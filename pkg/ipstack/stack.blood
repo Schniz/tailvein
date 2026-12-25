@@ -1,0 +1,1018 @@
+/// The userspace IP stack: socket table, UDP, ICMP, timers, events and packet dispatch.
+/// TCP lives in tcp.blood. The stack never does I/O; callers pass time and packet buffers.
+namespace ipstack
+
+/// Creates a handle from a slot index and generation.
+@inline
+pub fn new_handle(index: u64, gen: u32) -> u64 {
+    (gen.to_u64() << 32) | (index & 0xffffffff)
+}
+
+/// The slot index inside a handle.
+@inline
+pub fn handle_index(handle: u64) -> u64 {
+    handle & 0xffffffff
+}
+
+/// The generation counter inside a handle.
+@inline
+pub fn handle_gen(handle: u64) -> u32 {
+    (handle >> 32).to_u32()
+}
+
+/// A userspace IPv4/IPv6 TCP/UDP/ICMP stack. `caps: []`: pass the ISS/port secret to `new`.
+pub struct Stack {
+    pub config: Config
+    pub seed: [u8; 16]
+    pub addrs: Vec<std.sys.IpAddr>
+    pub sockets: Vec<Socket>
+    pub events: Vec<Event>
+    pub pending_buf: std.bytes.Bytes
+    pub pending_spans: Vec<PacketSpan>
+    pub reassembler: Reassembler
+    pub fallback: Vec<FallbackSyn>
+    pub ip_id_counter: u16
+    pub ephemeral_counter: u64
+    pub fallback_counter: u64
+}
+
+@overflow(wrap)
+priv fn next_gen(g: u32) -> u32 {
+    let n = g + 1
+    if n == 0 { 1 } else { n }
+}
+
+/// Creates a stack with default limits and a 16-byte key for ISS and ephemeral ports.
+pub fn Stack.new(seed: [u8; 16]) -> Stack {
+    Stack.with_config(seed, move Config.default())
+}
+
+/// Creates a stack with explicit limits.
+pub fn Stack.with_config(seed: [u8; 16], move config: Config) -> Stack {
+    Stack {
+        config
+        seed
+        addrs: []
+        sockets: []
+        events: []
+        pending_buf: std.bytes.Bytes.new()
+        pending_spans: []
+        reassembler: Reassembler.with_limits(config.max_reassemblies, config.max_reassembly_bytes, config.reassembly_timeout_ms)
+        fallback: []
+        ip_id_counter: 1
+        ephemeral_counter: 1
+        fallback_counter: 1
+    }
+}
+
+/// Adds a local address that the stack accepts and may use as a source.
+pub fn Stack.add_addr(mut s: Stack, addr: std.sys.IpAddr) -> () {
+    if !s.is_local(addr) { s.addrs.push(addr) }
+}
+
+/// Whether `addr` is one of the stack's local addresses.
+pub fn Stack.is_local(s: Stack, addr: std.sys.IpAddr) -> bool {
+    let i: u64 = 0
+    while i < s.addrs.len() {
+        if s.addrs[i] == addr { return true }
+        i += 1
+    }
+    false
+}
+
+/// First local address of the same family as `dst`.
+priv fn source_for(s: Stack, dst: std.sys.IpAddr) -> Option<std.sys.IpAddr> {
+    let v6: bool = dst is .V6(_)
+    let i: u64 = 0
+    while i < s.addrs.len() {
+        let a = s.addrs[i]
+        if v6 {
+            if a is .V6(_) { return .Some(a) }
+        } else {
+            if a is .V4(_) { return .Some(a) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Takes all pending events, leaving the event list empty.
+pub fn Stack.take_events(mut s: Stack) -> Vec<Event> {
+    std.mem.replace(mut s.events, [])
+}
+
+/// Read access to queued events.
+pub fn Stack.events(s: Stack) -> [Event] {
+    s.events.view_of()
+}
+
+priv fn emit(mut s: Stack, ev: Event) {
+    s.events.push(ev)
+}
+
+/// Validates `handle` and returns its slot index.
+pub fn Stack.lookup(s: Stack, handle: u64) -> Option<u64> {
+    let idx = handle_index(handle)
+    if idx >= s.sockets.len() { return .None }
+    if !s.sockets[idx].used { return .None }
+    if s.sockets[idx].gen != handle_gen(handle) { return .None }
+    .Some(idx)
+}
+
+/// Allocates a free socket slot with a new generation. Returns the handle or None when the
+/// socket table is full.
+priv fn alloc_socket(mut s: Stack, kind: SocketKind) -> Option<u64> {
+    let idx: u64 = 0
+    let found: bool = false
+    while idx < s.sockets.len() {
+        if !s.sockets[idx].used { found = true; break }
+        idx += 1
+    }
+    if !found {
+        if s.sockets.len() >= s.config.max_sockets { return .None }
+        s.sockets.push(Socket.new(kind))
+    }
+    let gen = if s.sockets[idx].gen == 0 { 1u32 } else { next_gen(s.sockets[idx].gen) }
+    let h = new_handle(idx, gen)
+    s.sockets[idx] = Socket.new(kind)
+    s.sockets[idx].gen = gen
+    s.sockets[idx].used = true
+    .Some(h)
+}
+
+/// Releases a socket slot, dropping all of its buffers.
+priv fn release_socket(mut s: Stack, idx: u64) {
+    let gen = s.sockets[idx].gen
+    s.sockets[idx] = Socket.new(.Udp)
+    s.sockets[idx].gen = gen
+    s.sockets[idx].used = false
+}
+
+/// Closes a socket and drops its state. Safe on any valid handle.
+pub fn Stack.close(mut s: Stack, handle: u64) -> () {
+    if s.lookup(handle) is .Some(idx) {
+        let sock = s.sockets[idx]
+        if sock.kind is .Tcp {
+            if sock.tcp.state is .Listen {
+                // Release every child still attached to this listener (pending and accepted).
+                let ci: u64 = 0
+                while ci < s.sockets.len() {
+                    if s.sockets[ci].used && s.sockets[ci].kind is .Tcp && s.sockets[ci].listener == handle {
+                        s.sockets[ci].listener = 0
+                        s.sockets[ci].listener_pending = false
+                        release_socket(mut s, ci)
+                    }
+                    ci += 1
+                }
+            }
+        }
+        release_socket(mut s, idx)
+    }
+}
+
+// --- Pending output queue ---
+
+priv fn pending_space(s: Stack) -> bool {
+    s.pending_spans.len() < s.config.max_pending
+}
+
+priv fn pending_commit(mut s: Stack, start: u64) -> bool {
+    if s.pending_spans.len() >= s.config.max_pending {
+        s.pending_buf.truncate(start)
+        return false
+    }
+    s.pending_spans.push(PacketSpan { off: start, len: s.pending_buf.len() - start })
+    true
+}
+
+@overflow(wrap)
+priv fn next_ip_id(mut s: Stack) -> u16 {
+    let id = s.ip_id_counter
+    s.ip_id_counter += 1
+    if s.ip_id_counter == 0 { s.ip_id_counter = 1 }
+    id
+}
+
+/// Appends an IP packet carrying a prebuilt transport payload to the pending queue,
+/// fragmenting it when it exceeds the MTU. Used for large UDP datagrams and tests.
+priv fn queue_ip_pending(
+    mut s: Stack,
+    src: std.sys.IpAddr,
+    dst: std.sys.IpAddr,
+    proto: u8,
+    payload: [u8],
+) -> bool {
+    let v6: bool = src is .V6(_)
+    let hdr: u64 = if v6 { 40 } else { 20 }
+    let total = hdr + payload.len()
+    if total <= s.config.mtu.to_u64() {
+        if !pending_space(s) { return false }
+        let start = s.pending_buf.len()
+        match src {
+            .V4(a) => {
+                match dst {
+                    .V4(b) => {
+                        let id = next_ip_id(mut s)
+                        let r = try ipv4_header(mut s.pending_buf, a, b, proto, s.config.ttl, id, payload.len())
+                        if r.is_err() { s.pending_buf.truncate(start); return false }
+                    }
+                    .V6(_) => return false,
+                }
+            }
+            .V6(a) => {
+                match dst {
+                    .V6(b) => {
+                        let r = try ipv6_header(mut s.pending_buf, a, b, proto, s.config.ttl, payload.len())
+                        if r.is_err() { s.pending_buf.truncate(start); return false }
+                    }
+                    .V4(_) => return false,
+                }
+            }
+        }
+        s.pending_buf.push_bytes(payload)
+        return pending_commit(mut s, start)
+    }
+    // Fragment.
+    if v6 {
+        let mtu = s.config.mtu.to_u64()
+        if mtu <= 48 { return false }
+        let max_piece: u64 = ((mtu - 48) / 8) * 8
+        if max_piece == 0 { return false }
+        let nfrags = (payload.len() + max_piece - 1) / max_piece
+        if s.pending_spans.len() + nfrags > s.config.max_pending { return false }
+        let fid: u32 = s.ip_id_counter.to_u32()
+        let off: u64 = 0
+        let start_off = s.pending_buf.len()
+        match src {
+            .V6(a) => {
+                match dst {
+                    .V6(b) => {
+                        while off < payload.len() {
+                            let n = if payload.len() - off > max_piece { max_piece } else { payload.len() - off }
+                            let more = off + n < payload.len()
+                            let st = s.pending_buf.len()
+                            let r = try build_ipv6_fragment(mut s.pending_buf, a, b, proto, s.config.ttl, fid, off, more, payload[off..off + n])
+                            if r.is_err() { s.pending_buf.truncate(start_off); return false }
+                            if !pending_commit(mut s, st) { return false }
+                            off += n
+                        }
+                    }
+                    .V4(_) => { s.pending_buf.truncate(start_off); return false }
+                }
+            }
+            .V4(_) => { s.pending_buf.truncate(start_off); return false }
+        }
+        let _ = s.ephemeral_counter
+        return true
+    } else {
+        let mtu = s.config.mtu.to_u64()
+        if mtu <= 28 { return false }
+        let max_piece: u64 = ((mtu - 20) / 8) * 8
+        if max_piece == 0 { return false }
+        let nfrags = (payload.len() + max_piece - 1) / max_piece
+        if s.pending_spans.len() + nfrags > s.config.max_pending { return false }
+        let id = next_ip_id(mut s)
+        let off: u64 = 0
+        let start_off = s.pending_buf.len()
+        match src {
+            .V4(a) => {
+                match dst {
+                    .V4(b) => {
+                        while off < payload.len() {
+                            let n = if payload.len() - off > max_piece { max_piece } else { payload.len() - off }
+                            let more = off + n < payload.len()
+                            let st = s.pending_buf.len()
+                            let r = try build_ipv4_fragment(mut s.pending_buf, a, b, proto, s.config.ttl, id, off, more, payload[off..off + n])
+                            if r.is_err() { s.pending_buf.truncate(start_off); return false }
+                            if !pending_commit(mut s, st) { return false }
+                            off += n
+                        }
+                    }
+                    .V6(_) => { s.pending_buf.truncate(start_off); return false }
+                }
+            }
+            .V6(_) => { s.pending_buf.truncate(start_off); return false }
+        }
+        return true
+    }
+}
+
+/// Queues one TCP segment (control or small payload) as an IP packet in the pending queue.
+/// TCP output payload never exceeds the MTU, so it is never fragmented here.
+priv fn queue_tcp_packet(
+    mut s: Stack,
+    src: std.sys.IpAddr,
+    dst: std.sys.IpAddr,
+    seg: TcpSegment,
+    payload: [u8],
+) -> bool {
+    let seg_len = tcp_segment_len(seg, payload.len())
+    let v6: bool = src is .V6(_)
+    let hdr: u64 = if v6 { 40 } else { 20 }
+    if hdr + seg_len > s.config.mtu.to_u64() { return false }
+    if !pending_space(s) { return false }
+    let start = s.pending_buf.len()
+    match src {
+        .V4(a) => {
+            match dst {
+                .V4(b) => {
+                    let id = next_ip_id(mut s)
+                    let r = try ipv4_header(mut s.pending_buf, a, b, PROTO_TCP, s.config.ttl, id, seg_len)
+                    if r.is_err() { s.pending_buf.truncate(start); return false }
+                }
+                .V6(_) => return false,
+            }
+        }
+        .V6(a) => {
+            match dst {
+                .V6(b) => {
+                    let r = try ipv6_header(mut s.pending_buf, a, b, PROTO_TCP, s.config.ttl, seg_len)
+                    if r.is_err() { s.pending_buf.truncate(start); return false }
+                }
+                .V4(_) => return false,
+            }
+        }
+    }
+    let hs = try tcp_write_header(mut s.pending_buf, seg)
+    let .Ok(seg_start) = hs else { s.pending_buf.truncate(start); return false }
+    s.pending_buf.push_bytes(payload)
+    tcp_finish_checksum(mut s.pending_buf, src, dst, seg_start)
+    pending_commit(mut s, start)
+}
+
+// --- UDP ---
+
+/// Picks a free ephemeral port (49152..=65535) for a UDP or TCP socket, keyed by the stack
+/// secret and the destination/address family.
+priv fn pick_ephemeral(mut s: Stack, kind: SocketKind, local_ip: std.sys.IpAddr, remote: std.sys.SocketAddr) -> Option<u16> {
+    let key = std.crypto.SipKey.from_bytes(s.seed)
+    let buf: [u8; 40] = [0; 40]
+    // Encode addresses and a counter.
+    let n: u64 = 0
+    buf[n] = if kind is .Tcp { 1 } else { 2 }
+    n += 1
+    match local_ip {
+        .V4(a) => {
+            let o = a.octets()
+            for i in 0..4 { buf[n + i] = o[i] }
+            n += 4
+        }
+        .V6(a) => {
+            let o = a.octets()
+            for i in 0..16 { buf[n + i] = o[i] }
+            n += 16
+        }
+    }
+    match remote.ip() {
+        .V4(a) => {
+            let o = a.octets()
+            for i in 0..4 { buf[n + i] = o[i] }
+            n += 4
+        }
+        .V6(a) => {
+            let o = a.octets()
+            for i in 0..16 { buf[n + i] = o[i] }
+            n += 16
+        }
+    }
+    buf[n] = (remote.port() >> 8).to_u8()
+    buf[n + 1] = remote.port().to_u8()
+    n += 2
+    let tries: u64 = 128
+    let t: u64 = 0
+    while t < tries {
+        s.ephemeral_counter = s.ephemeral_counter.wrapping_add(1)
+        let c = s.ephemeral_counter
+        // Mix the counter into the last bytes.
+        let mix: u64 = c
+        for i in 0..8 {
+            if n + i < 40 { buf[n + i] = (mix >> (8 * (i % 8))).to_u8() }
+        }
+        let h = key.hash13(buf[0..40])
+        let port: u16 = (49152 + (h % 16384)).to_u16()
+        if !port_in_use(s, kind, local_ip, port) { return .Some(port) }
+        t += 1
+    }
+    .None
+}
+
+priv fn port_in_use(s: Stack, kind: SocketKind, local_ip: std.sys.IpAddr, port: u16) -> bool {
+    let i: u64 = 0
+    while i < s.sockets.len() {
+        if s.sockets[i].used && s.sockets[i].kind == kind {
+            let sock = s.sockets[i]
+            let same_kind = match kind {
+                .Tcp => sock.tcp.state is .Listen || sock.tcp.state is .SynSent || sock.tcp.state is .SynReceived || sock.tcp.state is .Established || sock.tcp.state is .FinWait1 || sock.tcp.state is .FinWait2 || sock.tcp.state is .CloseWait || sock.tcp.state is .Closing || sock.tcp.state is .LastAck || sock.tcp.state is .TimeWait,
+                .Udp => true,
+            }
+            if same_kind && sock.local.port() == port && (sock.local.ip() == local_ip || local_ip is .V4(a) && a.bits() == 0 || local_ip is .V6(a) && a.octets() == [0; 16]) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Binds a UDP socket to `local`. Port 0 picks an ephemeral port. `local` may be a wildcard
+/// address (`0.0.0.0` or `::`).
+pub fn Stack.udp_bind(mut s: Stack, local: std.sys.SocketAddr) -> u64 fails { Error } {
+    let lip = local.ip()
+    let unspecified: bool = match lip {
+        .V4(a) => a.bits() == 0,
+        .V6(a) => a.octets() == [0; 16],
+    }
+    if !unspecified && !s.is_local(lip) { fail Error.BadAddress }
+    let .Some(handle) = alloc_socket(mut s, .Udp) else { fail Error.NoSpace }
+    let idx = handle_index(handle)
+    let port: u16 = if local.port() == 0 {
+        let rport = local.with_port(0)
+        let .Some(p) = pick_ephemeral(mut s, .Udp, lip, rport) else {
+            release_socket(mut s, idx)
+            fail Error.NoSpace
+        }
+        p
+    } else { local.port() }
+    s.sockets[idx].local = local.with_port(port)
+    s.sockets[idx].remote = std.sys.SocketAddr.from_ip(lip, 0)
+    s.sockets[idx].readable_reported = false
+    emit(mut s, Event.Writable { handle })
+    handle
+}
+
+/// Connects a UDP socket to `remote` so it can use `udp_send` and filters incoming datagrams.
+pub fn Stack.udp_connect(mut s: Stack, handle: u64, remote: std.sys.SocketAddr) -> () fails { Error } {
+    let .Some(idx) = s.lookup(handle) else { fail Error.BadHandle }
+    if s.sockets[idx].kind is .Tcp { fail Error.InvalidState }
+    let fam_local = s.sockets[idx].local.family()
+    if fam_local != remote.family() { fail Error.BadAddress }
+    s.sockets[idx].remote = remote
+    s.sockets[idx].udp_connected = true
+    emit(mut s, Event.Connected { handle })
+}
+
+/// Local endpoint of a bound UDP socket.
+pub fn Stack.udp_local(s: Stack, handle: u64) -> Option<std.sys.SocketAddr> {
+    let .Some(idx) = s.lookup(handle) else { return .None }
+    if s.sockets[idx].kind is .Tcp { return .None }
+    .Some(s.sockets[idx].local)
+}
+
+/// Remote endpoint of a connected UDP socket.
+pub fn Stack.udp_remote(s: Stack, handle: u64) -> Option<std.sys.SocketAddr> {
+    let .Some(idx) = s.lookup(handle) else { return .None }
+    if s.sockets[idx].kind is .Tcp { return .None }
+    if !s.sockets[idx].udp_connected { return .None }
+    .Some(s.sockets[idx].remote)
+}
+
+/// Sends a UDP datagram on a connected socket.
+pub fn Stack.udp_send(mut s: Stack, handle: u64, data: [u8]) -> () fails { Error } {
+    let .Some(idx) = s.lookup(handle) else { fail Error.BadHandle }
+    if s.sockets[idx].kind is .Tcp { fail Error.InvalidState }
+    if !s.sockets[idx].udp_connected { fail Error.NotConnected }
+    let remote = s.sockets[idx].remote
+    s.udp_send_to(handle, remote, data)?
+}
+
+/// Sends a UDP datagram to `dst`.
+pub fn Stack.udp_send_to(mut s: Stack, handle: u64, dst: std.sys.SocketAddr, data: [u8]) -> () fails { Error } {
+    let .Some(idx) = s.lookup(handle) else { fail Error.BadHandle }
+    if s.sockets[idx].kind is .Tcp { fail Error.InvalidState }
+    let local = s.sockets[idx].local
+    if local.family() != dst.family() { fail Error.BadAddress }
+    if 8 + data.len() > 65535 { fail Error.TooLarge }
+    let src_ip: std.sys.IpAddr = match local.ip() {
+        .V4(a) => {
+            if a.bits() == 0 {
+                let .Some(x) = source_for(s, dst.ip()) else { fail Error.BadAddress }
+                x
+            } else { .V4(a) }
+        }
+        .V6(a) => {
+            if a.octets() == [0; 16] {
+                let .Some(x) = source_for(s, dst.ip()) else { fail Error.BadAddress }
+                x
+            } else { .V6(a) }
+        }
+    }
+    let dst_ip = dst.ip()
+    let udp_len = 8 + data.len()
+    let v6: bool = src_ip is .V6(_)
+    let hdr: u64 = if v6 { 40 } else { 20 }
+    if hdr + udp_len <= s.config.mtu.to_u64() {
+        if !pending_space(s) { fail Error.QueueFull }
+        let start = s.pending_buf.len()
+        match src_ip {
+            .V4(a) => {
+                match dst_ip {
+                    .V4(b) => {
+                        let id = next_ip_id(mut s)
+                        let r = try ipv4_header(mut s.pending_buf, a, b, PROTO_UDP, s.config.ttl, id, udp_len)
+                        if r.is_err() { s.pending_buf.truncate(start); fail Error.BadAddress }
+                    }
+                    .V6(_) => { fail Error.BadAddress }
+                }
+            }
+            .V6(a) => {
+                match dst_ip {
+                    .V6(b) => {
+                        let r = try ipv6_header(mut s.pending_buf, a, b, PROTO_UDP, s.config.ttl, udp_len)
+                        if r.is_err() { s.pending_buf.truncate(start); fail Error.BadAddress }
+                    }
+                    .V4(_) => { fail Error.BadAddress }
+                }
+            }
+        }
+        let ur = try build_udp(mut s.pending_buf, src_ip, dst_ip, local.port(), dst.port(), data)
+        if ur.is_err() { s.pending_buf.truncate(start); fail Error.BadAddress }
+        if !pending_commit(mut s, start) { fail Error.QueueFull }
+        return ()
+    }
+    // Large datagram: build the UDP segment in scratch, then fragment.
+    let seg = std.bytes.Bytes.new()
+    build_udp(mut seg, src_ip, dst_ip, local.port(), dst.port(), data)?
+    if !queue_ip_pending(mut s, src_ip, dst_ip, PROTO_UDP, seg.view_of()) { fail Error.QueueFull }
+}
+
+/// Receives one queued UDP datagram. Clears `out`, appends the datagram payload and returns
+/// its source and destination endpoints. Returns None when no datagram is queued.
+pub fn Stack.udp_recv_from(
+    mut s: Stack,
+    handle: u64,
+    mut out: std.bytes.Bytes,
+) -> Option<DatagramInfo> fails { Error } {
+    let .Some(idx) = s.lookup(handle) else { fail Error.BadHandle }
+    if s.sockets[idx].kind is .Tcp { fail Error.InvalidState }
+    out.clear()
+    if s.sockets[idx].recvq.len() == 0 {
+        s.sockets[idx].readable_reported = false
+        return .None
+    }
+    let .Some(dg) = s.sockets[idx].recvq.try_remove(0) else {
+        s.sockets[idx].readable_reported = false
+        return .None
+    }
+    let n = dg.data.len()
+    out.push_bytes(dg.data)
+    s.sockets[idx].recv_bytes -= n
+    if s.sockets[idx].recvq.len() == 0 { s.sockets[idx].readable_reported = false }
+    .Some(DatagramInfo { src: dg.src, dst: dg.dst })
+}
+
+/// Whether a UDP socket has a queued datagram.
+pub fn Stack.udp_readable(s: Stack, handle: u64) -> bool {
+    let .Some(idx) = s.lookup(handle) else { return false }
+    s.sockets[idx].kind is .Udp && s.sockets[idx].recvq.len() > 0
+}
+
+priv fn udp_input(
+    mut s: Stack,
+    now_ms: u64,
+    info: IpInfo,
+    hdr: UdpHeader,
+    payload: [u8],
+    embed: [u8],
+) -> () {
+    let _ = now_ms
+    let v6: bool = info.version == 6
+    let src = std.sys.SocketAddr.from_ip(info.src, hdr.src_port)
+    let dst = std.sys.SocketAddr.from_ip(info.dst, hdr.dst_port)
+    let best_idx: Option<u64> = .None
+    let best_score: u64 = 0
+    let i: u64 = 0
+    while i < s.sockets.len() {
+        if s.sockets[i].used && s.sockets[i].kind is .Udp {
+            let sock = s.sockets[i]
+            if sock.local.port() == hdr.dst_port && sock.local.family() == info.dst.family() {
+                let local_exact = sock.local.ip() == info.dst
+                let local_wild = match sock.local.ip() {
+                    .V4(a) => a.bits() == 0,
+                    .V6(a) => a.octets() == [0; 16],
+                }
+                if local_exact || local_wild {
+                    let remote_ok = if sock.udp_connected {
+                        sock.remote.ip() == info.src && sock.remote.port() == hdr.src_port
+                    } else { true }
+                    if remote_ok {
+                        let score: u64 = (if local_exact { 2 } else { 1 }) + (if sock.udp_connected { 2 } else { 1 })
+                        if score > best_score {
+                            best_score = score
+                            best_idx = .Some(i)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if best_idx is .None {
+        // Port unreachable, unless the packet was a fragment we cannot embed.
+        if embed.len() > 0 {
+            if v6 {
+                send_icmp_unreachable(mut s, info.dst, info.src, true, 4, 0, embed)
+            } else {
+                send_icmp_unreachable(mut s, info.dst, info.src, false, 3, 0, embed)
+            }
+        }
+        return
+    }
+    let .Some(idx) = best_idx else { return }
+    let udp_data = payload[hdr.payload_off..hdr.payload_off + hdr.payload_len]
+    let qlen = s.sockets[idx].recvq.len()
+    if qlen >= s.config.max_udp_queue { return }
+    if s.sockets[idx].recv_bytes + udp_data.len() > s.config.max_udp_queue_bytes { return }
+    let data: Vec<u8> = std.slice.to_vec(udp_data)
+    s.sockets[idx].recvq.push(Datagram { src, dst, data })
+    s.sockets[idx].recv_bytes += udp_data.len()
+    if !s.sockets[idx].readable_reported {
+        s.sockets[idx].readable_reported = true
+        let h = new_handle(idx, s.sockets[idx].gen)
+        emit(mut s, Event.Readable { handle: h })
+    }
+}
+
+// --- ICMP ---
+
+/// Sends an ICMP/ICMPv6 echo request to `dst` with `id`, `seq` and `payload`.
+pub fn Stack.icmp_echo(
+    mut s: Stack,
+    dst: std.sys.IpAddr,
+    id: u16,
+    seq: u16,
+    payload: [u8],
+) -> () fails { Error } {
+    let .Some(src) = source_for(s, dst) else { fail Error.BadAddress }
+    let v6: bool = src is .V6(_)
+    let hdr: u64 = if v6 { 40 } else { 20 }
+    let icmp_len = 8 + payload.len()
+    if hdr + icmp_len > s.config.mtu.to_u64() { fail Error.TooLarge }
+    if !pending_space(s) { fail Error.QueueFull }
+    let start = s.pending_buf.len()
+    match src {
+        .V4(a) => {
+            match dst {
+                .V4(b) => {
+                    let pid = next_ip_id(mut s)
+                    let r = try ipv4_header(mut s.pending_buf, a, b, PROTO_ICMP, s.config.ttl, pid, icmp_len)
+                    if r.is_err() { s.pending_buf.truncate(start); fail Error.BadAddress }
+                }
+                .V6(_) => { fail Error.BadAddress }
+            }
+        }
+        .V6(a) => {
+            match dst {
+                .V6(b) => {
+                    let r = try ipv6_header(mut s.pending_buf, a, b, PROTO_ICMPV6, s.config.ttl, icmp_len)
+                    if r.is_err() { s.pending_buf.truncate(start); fail Error.BadAddress }
+                }
+                .V4(_) => { fail Error.BadAddress }
+            }
+        }
+    }
+    build_icmp_echo(mut s.pending_buf, src, dst, true, id, seq, payload)
+    if !pending_commit(mut s, start) { fail Error.QueueFull }
+}
+
+priv fn send_icmp_unreachable(
+    mut s: Stack,
+    src: std.sys.IpAddr,
+    dst: std.sys.IpAddr,
+    v6: bool,
+    code: u8,
+    mtu: u32,
+    embedded: [u8],
+) -> () {
+    let hdr: u64 = if v6 { 40 } else { 20 }
+    let icmp_len = 8 + embedded.len()
+    if hdr + icmp_len > s.config.mtu.to_u64() { return }
+    if !pending_space(s) { return }
+    let start = s.pending_buf.len()
+    match src {
+        .V4(a) => {
+            match dst {
+                .V4(b) => {
+                    let pid = next_ip_id(mut s)
+                    let r = try ipv4_header(mut s.pending_buf, a, b, PROTO_ICMP, s.config.ttl, pid, icmp_len)
+                    if r.is_err() { s.pending_buf.truncate(start); return }
+                    build_icmp_unreachable(mut s.pending_buf, src, dst, false, code, mtu, embedded)
+                }
+                .V6(_) => { s.pending_buf.truncate(start); return }
+            }
+        }
+        .V6(a) => {
+            match dst {
+                .V6(b) => {
+                    let r = try ipv6_header(mut s.pending_buf, a, b, PROTO_ICMPV6, s.config.ttl, icmp_len)
+                    if r.is_err() { s.pending_buf.truncate(start); return }
+                    build_icmp_unreachable(mut s.pending_buf, src, dst, true, code, mtu, embedded)
+                }
+                .V4(_) => { s.pending_buf.truncate(start); return }
+            }
+        }
+    }
+    let _ = pending_commit(mut s, start)
+}
+
+priv fn icmp_input(
+    mut s: Stack,
+    now_ms: u64,
+    info: IpInfo,
+    hdr: IcmpHeader,
+    payload: [u8],
+    raw: [u8],
+) -> () {
+    let v6: bool = info.version == 6
+    if v6 {
+        if hdr.kind == ICMPV6_ECHO_REQUEST {
+            let id = (hdr.rest >> 16).to_u16()
+            let seq = (hdr.rest & 0xffff).to_u16()
+            let data = payload[hdr.payload_off..hdr.payload_off + hdr.payload_len]
+            send_icmp_echo_reply(mut s, info.src, info.dst, true, id, seq, data)
+        } else if hdr.kind == ICMPV6_ECHO_REPLY {
+            emit(mut s, Event.IcmpEchoReply { src: info.src, id: (hdr.rest >> 16).to_u16(), seq: (hdr.rest & 0xffff).to_u16() })
+        } else if hdr.kind == ICMPV6_PACKET_TOO_BIG {
+            let mtu = hdr.rest
+            icmp_error(mut s, now_ms, info, hdr, payload, true, mtu, false)
+        } else if hdr.kind == ICMPV6_DEST_UNREACHABLE {
+            icmp_error(mut s, now_ms, info, hdr, payload, true, 0, hdr.code != 4)
+        }
+    } else {
+        if hdr.kind == ICMP_ECHO_REQUEST {
+            let id = (hdr.rest >> 16).to_u16()
+            let seq = (hdr.rest & 0xffff).to_u16()
+            let data = payload[hdr.payload_off..hdr.payload_off + hdr.payload_len]
+            send_icmp_echo_reply(mut s, info.src, info.dst, false, id, seq, data)
+        } else if hdr.kind == ICMP_ECHO_REPLY {
+            emit(mut s, Event.IcmpEchoReply { src: info.src, id: (hdr.rest >> 16).to_u16(), seq: (hdr.rest & 0xffff).to_u16() })
+        } else if hdr.kind == ICMP_DEST_UNREACHABLE {
+            if hdr.code == 4 {
+                let mtu = (hdr.rest & 0xffff)
+                icmp_error(mut s, now_ms, info, hdr, payload, false, mtu, false)
+            } else {
+                icmp_error(mut s, now_ms, info, hdr, payload, false, 0, true)
+            }
+        }
+    }
+    let _ = raw
+}
+
+priv fn send_icmp_echo_reply(
+    mut s: Stack,
+    dst: std.sys.IpAddr,
+    src: std.sys.IpAddr,
+    v6: bool,
+    id: u16,
+    seq: u16,
+    data: [u8],
+) -> () {
+    let hdr: u64 = if v6 { 40 } else { 20 }
+    let icmp_len = 8 + data.len()
+    if hdr + icmp_len > s.config.mtu.to_u64() { return }
+    if !pending_space(s) { return }
+    let start = s.pending_buf.len()
+    match src {
+        .V4(a) => {
+            match dst {
+                .V4(b) => {
+                    let pid = next_ip_id(mut s)
+                    let r = try ipv4_header(mut s.pending_buf, a, b, PROTO_ICMP, s.config.ttl, pid, icmp_len)
+                    if r.is_err() { s.pending_buf.truncate(start); return }
+                    build_icmp_echo(mut s.pending_buf, src, dst, false, id, seq, data)
+                }
+                .V6(_) => { s.pending_buf.truncate(start); return }
+            }
+        }
+        .V6(a) => {
+            match dst {
+                .V6(b) => {
+                    let r = try ipv6_header(mut s.pending_buf, a, b, PROTO_ICMPV6, s.config.ttl, icmp_len)
+                    if r.is_err() { s.pending_buf.truncate(start); return }
+                    build_icmp_echo(mut s.pending_buf, src, dst, false, id, seq, data)
+                }
+                .V4(_) => { s.pending_buf.truncate(start); return }
+            }
+        }
+    }
+    let _ = pending_commit(mut s, start)
+}
+
+/// Processes an ICMP error quoting one of our packets. Updates PMTU or emits an Error event.
+priv fn icmp_error(
+    mut s: Stack,
+    now_ms: u64,
+    info: IpInfo,
+    hdr: IcmpHeader,
+    payload: [u8],
+    v6: bool,
+    mtu: u32,
+    hard: bool,
+) -> () {
+    let _ = now_ms
+    if hdr.payload_len == 0 { return }
+    let embedded = payload[hdr.payload_off..hdr.payload_off + hdr.payload_len]
+    let eq = try parse_embedded_ip(embedded)
+    let .Ok(e) = eq else { return }
+    // Quoted packet was sent by us: its source is our local address.
+    if !s.is_local(e.src) { return }
+    if e.l4_off + 4 > embedded.len() { return }
+    let sport = std.bytes.load_u16_be(embedded, e.l4_off)
+    let dport = std.bytes.load_u16_be(embedded, e.l4_off + 2)
+    // Find the socket for the quoted flow.
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.sockets.len() {
+        if s.sockets[i].used {
+            let sock = s.sockets[i]
+            if sock.local.ip() == e.src && sock.local.port() == sport {
+                if sock.kind is .Udp {
+                    if !sock.udp_connected || (sock.remote.ip() == e.dst && sock.remote.port() == dport) {
+                        found = .Some(i)
+                        break
+                    }
+                } else if e.protocol == PROTO_TCP {
+                    if sock.remote.ip() == e.dst && sock.remote.port() == dport {
+                        found = .Some(i)
+                        break
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let .Some(idx) = found else { return }
+    let handle = new_handle(idx, s.sockets[idx].gen)
+    if mtu > 0 && !hard {
+        let min_mtu: u64 = if v6 { 1280 } else { 68 }
+        let m: u64 = if mtu.to_u64() < min_mtu { min_mtu } else { mtu.to_u64() }
+        if s.sockets[idx].kind is .Tcp {
+            if m < s.sockets[idx].tcp.pmtu.to_u64() || s.sockets[idx].tcp.pmtu == 0 {
+                s.sockets[idx].tcp.pmtu = m.to_u16()
+                let ip_hdr: u64 = if e.version == 6 { 40 } else { 20 }
+                let mss = if m > ip_hdr + 20 { m - ip_hdr - 20 } else { 1 }
+                s.sockets[idx].tcp.our_mss = mss.to_u16()
+                emit(mut s, Event.Pmtu { handle, mtu: m.to_u32() })
+            }
+        }
+        return
+    }
+    let code: u8 = if v6 { hdr.kind * 16 + hdr.code } else { (hdr.kind << 4) | hdr.code }
+    emit(mut s, Event.Error { handle, code })
+    let _ = v6
+}
+
+// --- Packet input ---
+
+/// Delivers one raw IP packet (IPv4 or IPv6) to the stack at monotonic time `now_ms`.
+pub fn Stack.on_packet(mut s: Stack, now_ms: u64, packet: [u8]) -> () {
+    let pr = try parse_ip(packet)
+    let .Ok(info) = pr else { return }
+    // Only accept packets addressed to one of our local addresses.
+    if !s.is_local(info.dst) { return }
+    if info.fragmentation {
+        if !s.config.reassembly { return }
+        let key = FragKey { v6: info.version == 6, src: info.src, dst: info.dst, proto: info.protocol, id: info.frag_id }
+        let piece = packet[info.payload_off..info.payload_off + info.payload_len]
+        let res = try s.reassembler.push(now_ms, key, info.frag_offset, info.more_fragments, piece)
+        let .Ok(maybe) = res else { return }
+        if maybe is .Some(done) {
+            dispatch_l4(mut s, now_ms, info.src, info.dst, info.protocol, info.version == 6, done.payload.view_of(), b"")
+        }
+        return
+    }
+    let payload = packet[info.payload_off..info.payload_off + info.payload_len]
+    // ICMP errors quote the IP header and at least 8 bytes of the original packet.
+    let embed_end: u64 = if info.payload_off + 8 < packet.len() { info.payload_off + 8 } else { packet.len() }
+    let embed = packet[0..embed_end]
+    dispatch_l4(mut s, now_ms, info.src, info.dst, info.protocol, info.version == 6, payload, embed)
+}
+
+priv fn dispatch_l4(
+    mut s: Stack,
+    now_ms: u64,
+    src: std.sys.IpAddr,
+    dst: std.sys.IpAddr,
+    proto: u8,
+    v6: bool,
+    payload: [u8],
+    embed: [u8],
+) -> () {
+    let info = IpInfo {
+        version: if v6 { 6 } else { 4 }
+        src
+        dst
+        protocol: proto
+        ttl: 0
+        fragmentation: false
+        more_fragments: false
+        frag_offset: 0
+        frag_id: 0
+        dont_fragment: true
+        payload_off: 0
+        payload_len: payload.len()
+    }
+    if proto == PROTO_TCP {
+        let tr = try parse_tcp(payload, src, dst)
+        let .Ok(hdr) = tr else { return }
+        tcp_input(mut s, now_ms, info, hdr, payload)
+    } else if proto == PROTO_UDP {
+        let ur = try parse_udp(payload, src, dst, v6)
+        let .Ok(hdr) = ur else { return }
+        udp_input(mut s, now_ms, info, hdr, payload, embed)
+    } else if (v6 && proto == PROTO_ICMPV6) || (!v6 && proto == PROTO_ICMP) {
+        let ir = try parse_icmp(payload, src, dst, v6)
+        let .Ok(hdr) = ir else { return }
+        icmp_input(mut s, now_ms, info, hdr, payload, embed)
+    }
+}
+
+// --- Polling and timers ---
+
+/// Runs timers and sends queued and ready packets into `out`. The caller should call
+/// [[OutArena.clear]] before each poll if it wants only this call's packets. Returns the
+/// total number of spans in `out` after the call.
+pub fn Stack.poll(mut s: Stack, now_ms: u64, mut out: OutArena) -> u64 {
+    // Drain packets queued by on_packet or API calls.
+    drain_pending(mut s, mut out)
+    // Expire old fragments and fallback SYNs.
+    s.reassembler.expire(now_ms)
+    let fi: u64 = 0
+    while fi < s.fallback.len() {
+        if s.fallback[fi].used && now_ms >= s.fallback[fi].expire_ms {
+            s.fallback[fi].used = false
+        }
+        fi += 1
+    }
+    // Bound TIME-WAIT sockets: evict the oldest entries until at most max_timewait remain.
+    let guard: u64 = 0
+    while guard < 4096 {
+        guard += 1
+        let tw_count: u64 = 0
+        let tw_oldest: u64 = 0
+        let tw_best: u64 = 0
+        let has_oldest: bool = false
+        let si: u64 = 0
+        while si < s.sockets.len() {
+            if s.sockets[si].used && s.sockets[si].kind is .Tcp && s.sockets[si].tcp.state is .TimeWait {
+                tw_count += 1
+                let d = s.sockets[si].tcp.timewait_deadline ?? 0
+                if !has_oldest || d < tw_best {
+                    tw_best = d
+                    tw_oldest = si
+                    has_oldest = true
+                }
+            }
+            si += 1
+        }
+        if tw_count <= s.config.max_timewait || !has_oldest { break }
+        release_socket(mut s, tw_oldest)
+    }
+    // Run socket timers and flush TCP output.
+    let n = s.sockets.len()
+    let i: u64 = 0
+    while i < n {
+        if s.sockets[i].used {
+            if s.sockets[i].kind is .Tcp {
+                tcp_poll_socket(mut s, i, now_ms, mut out)
+            }
+        }
+        i += 1
+    }
+    // Drain retransmissions queued by timers during this poll.
+    drain_pending(mut s, mut out)
+    out.packets.len()
+}
+
+/// Appends pending control packets to the output arena and clears the pending queue.
+priv fn drain_pending(mut s: Stack, mut out: OutArena) -> () {
+    if s.pending_spans.len() == 0 { return }
+    let pv = s.pending_buf.view_of()
+    for span in s.pending_spans {
+        let off = out.buf.len()
+        out.buf.push_bytes(pv[span.off..span.off + span.len])
+        out.packets.push(PacketSpan { off, len: span.len })
+    }
+    s.pending_buf.clear()
+    s.pending_spans.clear()
+}
+
+/// Earliest timer deadline in absolute monotonic milliseconds, or None when no timer is armed.
+pub fn Stack.next_deadline(s: Stack) -> Option<u64> {
+    let best: Option<u64> = .None
+    let rd = Reassembler.next_deadline(s.reassembler)
+    if rd is .Some(v) { best = .Some(v) }
+    for fb in s.fallback {
+        if fb.used {
+            if best is .None || fb.expire_ms < (best ?? 0) { best = .Some(fb.expire_ms) }
+        }
+    }
+    for sock in s.sockets {
+        if sock.used && sock.kind is .Tcp {
+            let d = tcp_next_deadline(sock.tcp)
+            if d is .Some(v) {
+                if best is .None || v < (best ?? 0) { best = .Some(v) }
+            }
+        }
+    }
+    best
+}

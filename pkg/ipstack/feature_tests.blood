@@ -1,0 +1,1094 @@
+namespace ipstack
+
+priv fn p4(ip: str) -> std.sys.Ipv4Addr fails { std.Malformed } {
+    std.sys.Ipv4Addr.parse(ip)?
+}
+
+priv fn fip4(ip: str) -> std.sys.IpAddr fails { std.Malformed } {
+    .V4(std.sys.Ipv4Addr.parse(ip)?)
+}
+
+priv fn p4v6(ip: str) -> std.sys.Ipv6Addr fails { std.Malformed } {
+    std.sys.Ipv6Addr.parse(ip)?
+}
+
+priv fn fip6(ip: str) -> std.sys.IpAddr fails { std.Malformed } {
+    .V6(std.sys.Ipv6Addr.parse(ip)?)
+}
+
+priv fn f4(ip: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+    std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse(ip)?), port)
+}
+
+priv fn f6(ip: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+    std.sys.SocketAddr.from_ip(.V6(std.sys.Ipv6Addr.parse(ip)?), port)
+}
+
+priv fn fcfg() -> Config {
+    let c = Config.default()
+    c.mtu = 1280
+    c.rto_min_ms = 50
+    c.rto_max_ms = 1000
+    c.delayed_ack_ms = 20
+    c.timewait_ms = 100
+    c.initial_buf = 512
+    c.max_send_buf = 8192
+    c.max_recv_buf = 8192
+    c.max_ooo_segments = 8
+    c.max_ooo_bytes = 8192
+    c.max_sockets = 64
+    c.max_syn_backlog = 8
+    c.max_accept_backlog = 8
+    c.max_fallback_syns = 4
+    c.max_timewait = 4
+    c.max_retries = 6
+    c
+}
+
+priv fn fpair() -> (Stack, Stack) fails { std.Malformed } {
+    let sa: [u8; 16] = [0x41; 16]
+    let sb: [u8; 16] = [0x42; 16]
+    let a = Stack.with_config(sa, fcfg())
+    let b = Stack.with_config(sb, fcfg())
+    a.add_addr(fip4("10.0.0.1")?)
+    a.add_addr(fip6("fd00::1")?)
+    b.add_addr(fip4("10.0.0.2")?)
+    b.add_addr(fip6("fd00::2")?)
+    (a, b)
+}
+
+priv fn fpump(mut a: Stack, mut b: Stack, now_ms: u64) -> u64 {
+    let arena = OutArena.new()
+    let n1 = a.poll(now_ms, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(now_ms, bytes)
+    }
+    arena.clear()
+    let n2 = b.poll(now_ms, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        a.on_packet(now_ms, bytes)
+    }
+    n1 + n2
+}
+
+priv fn fconnect(mut a: Stack, mut b: Stack, port: u16) -> (u64, u64, u64) fails { std.Malformed, Error } {
+    let ln = b.listen(f4("10.0.0.2", port)?)?
+    let c = a.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", port)?)?
+    let _ = a.tcp_set_nodelay(c, true)?
+    let srv: u64 = 0
+    let steps: u64 = 0
+    while steps < 40 && srv == 0 {
+        let _ = fpump(mut a, mut b, steps + 1)
+        if b.tcp_accept(ln)? is .Some(h) { srv = h }
+        steps += 1
+    }
+    if srv == 0 { fail Error.InvalidState }
+    (ln, c, srv)
+}
+
+priv fn has_event(evs: [Event], want: Event) -> bool {
+    for e in evs {
+        if e == want { return true }
+    }
+    false
+}
+
+test "tcp syn with no listener emits event and reject resets" {
+    let (a, b) = fpair()?
+    let c = a.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", 9999)?)?
+    let _ = fpump(mut a, mut b, 1)
+    let evs = b.take_events()
+    let key: u64 = 0
+    let found: bool = false
+    for e in evs {
+        if e is .SynNoListener { key: k, dst, .. } {
+            assert dst.port() == 9999
+            key = k
+            found = true
+        }
+    }
+    assert found
+    // Accepting/rejecting is the owner's decision; reject sends RST.
+    let _ = b.answer_syn(2, key, false)?
+    let _ = fpump(mut a, mut b, 3)
+    let _ = fpump(mut a, mut b, 4)
+    assert a.tcp_state(c) is .None
+    let eva = a.take_events()
+    let saw: bool = false
+    for e in eva {
+        if e is .Reset { .. } { saw = true }
+    }
+    assert saw
+}
+
+test "tcp abort sends reset to peer" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 83)?
+    let _ = ln
+    a.tcp_abort(5, c)?
+    let _ = fpump(mut a, mut b, 6)
+    let evs = b.take_events()
+    let saw: bool = false
+    for e in evs {
+        if e is .Reset { handle } {
+            assert handle == srv
+            saw = true
+        }
+    }
+    assert saw
+    assert b.tcp_state(srv) is .None
+}
+
+test "tcp simultaneous open" {
+    let (a, b) = fpair()?
+    let ca = a.tcp_connect(0, f4("10.0.0.1", 40000)?, f4("10.0.0.2", 40001)?)?
+    let cb = b.tcp_connect(0, f4("10.0.0.2", 40001)?, f4("10.0.0.1", 40000)?)?
+    let _ = a.tcp_set_nodelay(ca, true)?
+    let _ = b.tcp_set_nodelay(cb, true)?
+    let steps: u64 = 0
+    while steps < 20 {
+        let _ = fpump(mut a, mut b, steps + 1)
+        if a.tcp_state(ca) is .Some(.Established) && b.tcp_state(cb) is .Some(.Established) { break }
+        steps += 1
+    }
+    assert a.tcp_state(ca) is .Some(.Established)
+    assert b.tcp_state(cb) is .Some(.Established)
+    let _ = a.tcp_send(25, ca, b"sim open")?
+    let _ = fpump(mut a, mut b, 26)
+    let _ = fpump(mut a, mut b, 27)
+    let out = std.bytes.Bytes.new()
+    let n = b.tcp_recv(28, cb, mut out, 100)?
+    assert n == 8
+    assert out.to_str()? == "sim open"
+}
+
+test "tcp simultaneous close reaches bounded TIME-WAIT" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 84)?
+    let _ = ln
+    a.tcp_shutdown_write(10, c)?
+    b.tcp_shutdown_write(10, srv)?
+    let _ = fpump(mut a, mut b, 11)
+    let _ = fpump(mut a, mut b, 12)
+    let _ = fpump(mut a, mut b, 13)
+    // Both sides have exchanged FINs; at least one is TIME-WAIT, the other closes or
+    // waits in TIME-WAIT too.
+    let sa = a.tcp_state(c)
+    let sb = b.tcp_state(srv)
+    let a_tw = sa is .Some(.TimeWait) || sa is .None
+    let b_tw = sb is .Some(.TimeWait) || sb is .None
+    assert a_tw && b_tw
+    // Advance past the TIME-WAIT timeout; both sockets release.
+    let _ = fpump(mut a, mut b, 300)
+    let _ = fpump(mut a, mut b, 400)
+    assert a.tcp_state(c) is .None || a.tcp_state(c) is .Some(.TimeWait)
+    assert b.tcp_state(srv) is .None || b.tcp_state(srv) is .Some(.TimeWait)
+    let _ = fpump(mut a, mut b, 500)
+    assert a.tcp_state(c) is .None
+    assert b.tcp_state(srv) is .None
+}
+
+test "fallback syn listener decision reject and accept" {
+    let (a, b) = fpair()?
+    // Reject path.
+    let c1 = a.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", 8080)?)?
+    let _ = fpump(mut a, mut b, 1)
+    let evs = b.take_events()
+    let key: u64 = 0
+    let found: bool = false
+    for e in evs {
+        if e is .SynNoListener { key: k, src, dst } {
+            assert src.port() != 0
+            assert dst.port() == 8080
+            found = true
+            // key is scoped to the pattern arm; store through another match below.
+            let _ = k
+        }
+    }
+    assert found
+    // Extract key again from a second SYN after rejection test? Instead keep events until here.
+    let _ = key
+    let _ = c1
+    // Fresh pair for a clean accept path.
+    let (a2, b2) = fpair()?
+    let c2 = a2.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", 8081)?)?
+    let _ = a2.tcp_set_nodelay(c2, true)?
+    let _ = fpump(mut a2, mut b2, 1)
+    let evs2 = b2.take_events()
+    let k2: u64 = 0
+    let got_key: bool = false
+    for e in evs2 {
+        if e is .SynNoListener { key, .. } {
+            k2 = key
+            got_key = true
+        }
+    }
+    assert got_key
+    let rs = b2.answer_syn(2, k2, true)?
+    let .Some(srv) = rs else { assert false; return }
+    let steps: u64 = 0
+    while steps < 10 {
+        let _ = fpump(mut a2, mut b2, 3 + steps)
+        if b2.tcp_state(srv) is .Some(.Established) && a2.tcp_state(c2) is .Some(.Established) { break }
+        steps += 1
+    }
+    assert b2.tcp_state(srv) is .Some(.Established)
+    assert a2.tcp_state(c2) is .Some(.Established)
+    let evb = b2.take_events()
+    let connected: bool = false
+    for e in evb {
+        if e is .Connected { handle } {
+            if handle == srv { connected = true }
+        }
+    }
+    assert connected
+    let _ = a2.tcp_send(20, c2, b"via fallback")?
+    let _ = fpump(mut a2, mut b2, 21)
+    let _ = fpump(mut a2, mut b2, 22)
+    let out = std.bytes.Bytes.new()
+    let n = b2.tcp_recv(23, srv, mut out, 100)?
+    assert n == 12
+    assert out.to_str()? == "via fallback"
+}
+
+test "fallback syn reject sends reset" {
+    let (a, b) = fpair()?
+    let c = a.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", 8090)?)?
+    let _ = fpump(mut a, mut b, 1)
+    let evs = b.take_events()
+    let key: u64 = 0
+    let found: bool = false
+    for e in evs {
+        if e is .SynNoListener { key: k, .. } {
+            key = k
+            found = true
+        }
+    }
+    assert found
+    let r = b.answer_syn(2, key, false)?
+    assert r is .None
+    let _ = fpump(mut a, mut b, 3)
+    let _ = fpump(mut a, mut b, 4)
+    assert a.tcp_state(c) is .None
+}
+
+test "listen any port accepts arbitrary destination port" {
+    let (a, b) = fpair()?
+    let ln = b.listen_any_port(fip4("10.0.0.2")?) ?? 0
+    assert ln != 0
+    let c = a.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", 54321)?)?
+    let _ = a.tcp_set_nodelay(c, true)?
+    let srv: u64 = 0
+    let steps: u64 = 0
+    while steps < 20 && srv == 0 {
+        let _ = fpump(mut a, mut b, steps + 1)
+        if b.tcp_accept(ln)? is .Some(h) { srv = h }
+        steps += 1
+    }
+    assert srv != 0
+    let _ = a.tcp_send(25, c, b"any port")?
+    let _ = fpump(mut a, mut b, 26)
+    let _ = fpump(mut a, mut b, 27)
+    let out = std.bytes.Bytes.new()
+    let n = b.tcp_recv(28, srv, mut out, 100)?
+    assert n == 8
+    assert out.to_str()? == "any port"
+}
+
+test "nagle holds short writes until ack, nodelay sends immediately" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 85)?
+    let _ = ln
+    // Nagle is on by default (fconnect turned on nodelay, so disable it again).
+    let _ = a.tcp_set_nodelay(c, false)?
+    let _ = a.tcp_send(10, c, b"a")?
+    let arena = OutArena.new()
+    let n1 = a.poll(10, mut arena)
+    assert n1 > 0
+    // Deliver the data packet to B.
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(10, bytes)
+    }
+    arena.clear()
+    // Second short write while the first is unacknowledged must be held.
+    let _ = a.tcp_send(11, c, b"b")?
+    let n2 = a.poll(11, mut arena)
+    assert n2 == 0
+    // B delayed-ACK fires after delayed_ack_ms and acknowledges both? It acks "a".
+    let nb = b.poll(10 + 20, mut arena)
+    assert nb > 0
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        a.on_packet(30, bytes)
+    }
+    arena.clear()
+    // Now Nagle releases "b".
+    let n3 = a.poll(31, mut arena)
+    assert n3 > 0
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(31, bytes)
+    }
+    arena.clear()
+    let _ = b.poll(60, mut arena)
+    let out = std.bytes.Bytes.new()
+    let n = b.tcp_recv(61, srv, mut out, 100)?
+    assert n == 2
+    assert out.to_str()? == "ab"
+    // With nodelay, two short writes both go out immediately.
+    let (a2, b2) = fpair()?
+    let (ln2, c2, srv2) = fconnect(mut a2, mut b2, 86)?
+    let _ = ln2
+    let _ = a2.tcp_send(10, c2, b"x")?
+    let a3 = OutArena.new()
+    assert a2.poll(10, mut a3) > 0
+    let _ = a2.tcp_send(11, c2, b"y")?
+    let a4 = OutArena.new()
+    assert a2.poll(11, mut a4) > 0
+    let _ = srv2
+}
+
+test "delayed ack is deferred until its deadline and next_deadline reports it" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 87)?
+    let _ = ln
+    let _ = a.tcp_send(100, c, b"data")?
+    let arena = OutArena.new()
+    assert a.poll(100, mut arena) > 0
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(100, bytes)
+    }
+    arena.clear()
+    // No immediate ACK inside poll at the same time: ack_deadline is now+20.
+    assert b.poll(100, mut arena) == 0
+    let .Some(d) = b.next_deadline() else { assert false; return }
+    assert d == 120
+    assert b.poll(119, mut arena) == 0
+    assert b.poll(120, mut arena) == 1
+    let out = std.bytes.Bytes.new()
+    assert b.tcp_recv(121, srv, mut out, 100)? == 4
+}
+
+test "zero window persist probes resume after receiver reads" {
+    let (a, b) = fpair()?
+    let ca = fcfg()
+    ca.max_recv_buf = 1024
+    ca.max_send_buf = 2048
+    ca.initial_buf = 256
+    let cb = fcfg()
+    cb.max_recv_buf = 1024
+    cb.max_send_buf = 2048
+    cb.initial_buf = 256
+    let sa: [u8; 16] = [0x51; 16]
+    let sb: [u8; 16] = [0x52; 16]
+    let a = Stack.with_config(sa, move ca)
+    let b = Stack.with_config(sb, move cb)
+    a.add_addr(fip4("10.0.0.1")?)
+    b.add_addr(fip4("10.0.0.2")?)
+    let (ln, c, srv) = fconnect(mut a, mut b, 88)?
+    let _ = ln
+    let data: Vec<u8> = Vec.filled(3000, 0x5a)
+    let sent: u64 = 0
+    let steps: u64 = 0
+    let hit_zero: bool = false
+    let cidx = handle_index(c)
+    while steps < 400 {
+        if sent < 3000 {
+            let sr = try a.tcp_send(steps * 2 + 1, c, data[sent..])
+            if sr is .Ok(n) { sent += n }
+        }
+        let _ = fpump(mut a, mut b, steps * 2 + 1)
+        if b.sockets[handle_index(srv)].tcp.rcv_buf.len >= 1024 {
+            // Receiver window should now be zero.
+            assert advertised_window(b.sockets[handle_index(srv)]) == 0 || b.sockets[handle_index(srv)].tcp.rcv_buf.len == 1024
+            hit_zero = true
+        }
+        if hit_zero && a.sockets[cidx].tcp.persist_deadline is .Some(_) { break }
+        steps += 1
+    }
+    assert sent > 1024
+    assert a.sockets[cidx].tcp.persist_deadline is .Some(_)
+    // Run probes while the receiver is still not reading.
+    let probe_steps: u64 = 0
+    while probe_steps < 100 {
+        let _ = fpump(mut a, mut b, 1000 + probe_steps * 50)
+        probe_steps += 1
+    }
+    assert b.sockets[handle_index(srv)].tcp.rcv_buf.len == 1024
+    // Now drain the receiver slowly; the sender must resume and finish.
+    let got: Vec<u8> = Vec.with_capacity<u8>(3000)
+    let steps2: u64 = 0
+    while steps2 < 2000 && got.len() < 3000 {
+        let out = std.bytes.Bytes.new()
+        let n = b.tcp_recv(7000 + steps2, srv, mut out, 300)?
+        for x in out.view_of() { got.push(x) }
+        let _ = n
+        if sent < 3000 {
+            let sr = try a.tcp_send(7000 + steps2, c, data[sent..])
+            if sr is .Ok(n2) { sent += n2 }
+        }
+        let _ = fpump(mut a, mut b, 7001 + steps2)
+        steps2 += 1
+    }
+    assert got.len() == 3000
+    assert got == data
+}
+
+test "keepalive probes and eventual reset" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 89)?
+    let _ = ln
+    let _ = a.tcp_set_keepalive(10, c, 30)?
+    // Idle until the keepalive deadline: a probe should be emitted.
+    let arena = OutArena.new()
+    let n = a.poll(50, mut arena)
+    assert n >= 1
+    arena.clear()
+    // Keep the peer from answering by not delivering probes; after max probes the client aborts.
+    let t: u64 = 60
+    let steps: u64 = 0
+    while steps < 30 {
+        let _ = a.poll(t + steps * 1000, mut arena)
+        arena.clear()
+        steps += 1
+        if a.tcp_state(c) is .None { break }
+    }
+    assert a.tcp_state(c) is .None
+    let evs = a.take_events()
+    let reset_seen: bool = false
+    for e in evs {
+        if e is .Reset { .. } { reset_seen = true }
+    }
+    assert reset_seen
+    let _ = srv
+}
+
+test "sack blocks emitted for out-of-order data and gap fills" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 90)?
+    let _ = ln
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let aip = a.sockets[cidx].local
+    let bip = b.sockets[sidx].local
+    let rcv_nxt = b.sockets[sidx].tcp.rcv_nxt
+    let ack = b.sockets[sidx].tcp.snd_nxt
+    // Deliver an out-of-order segment [rcv+8, rcv+12).
+    let seg1 = TcpSegment {
+        src_port: aip.port()
+        dst_port: bip.port()
+        seq: sadd(rcv_nxt, 8)
+        ack
+        flags: TCP_ACK | TCP_PSH
+        window: 4096
+    }
+    let seg1_len = tcp_segment_len(seg1, 4)
+    let pkt1 = std.bytes.Bytes.new()
+    ipv4_header(mut pkt1, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_TCP, 64, 20, seg1_len)?
+    let s1 = tcp_write_header(mut pkt1, seg1)?
+    pkt1.push_bytes(b"BBBB")
+    tcp_finish_checksum(mut pkt1, .V4(std.sys.Ipv4Addr.parse("10.0.0.1")?), .V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), s1)
+    b.on_packet(35, pkt1.view_of())
+    // B must answer immediately with a duplicate ACK carrying a SACK block.
+    let arena = OutArena.new()
+    let n = b.poll(36, mut arena)
+    assert n == 1
+    let saw_sack: bool = false
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        let info = parse_ip(bytes)?
+        let tcpseg = bytes[info.payload_off..info.payload_off + info.payload_len]
+        let th = parse_tcp(tcpseg, info.src, info.dst)?
+        assert (th.flags & TCP_ACK) != 0
+        assert th.options.sack_count == 1
+        assert th.options.sack[0][0] == sadd(rcv_nxt, 8)
+        assert th.options.sack[0][1] == sadd(rcv_nxt, 12)
+        saw_sack = true
+    }
+    assert saw_sack
+    arena.clear()
+    // Deliver the missing first segment; both must become contiguous.
+    let seg2 = TcpSegment {
+        src_port: aip.port()
+        dst_port: bip.port()
+        seq: rcv_nxt
+        ack
+        flags: TCP_ACK | TCP_PSH
+        window: 4096
+    }
+    let seg2_len = tcp_segment_len(seg2, 8)
+    let pkt2 = std.bytes.Bytes.new()
+    ipv4_header(mut pkt2, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_TCP, 64, 21, seg2_len)?
+    let s2 = tcp_write_header(mut pkt2, seg2)?
+    pkt2.push_bytes(b"AAAAAAAA")
+    tcp_finish_checksum(mut pkt2, .V4(std.sys.Ipv4Addr.parse("10.0.0.1")?), .V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), s2)
+    b.on_packet(37, pkt2.view_of())
+    let out = std.bytes.Bytes.new()
+    let n2 = b.tcp_recv(38, srv, mut out, 100)?
+    assert n2 == 12
+    assert out.to_str()? == "AAAAAAAABBBB"
+}
+
+test "rst validation challenge ack and acceptable reset" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 92)?
+    let _ = ln
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let aip = a.sockets[cidx].local
+    let bip = b.sockets[sidx].local
+    let cseq = b.sockets[sidx].tcp.rcv_nxt
+    // RST with an in-window but non-exact sequence is rejected with a challenge ACK.
+    let seg = TcpSegment {
+        src_port: aip.port()
+        dst_port: bip.port()
+        seq: sadd(cseq, 1)
+        ack: 0
+        flags: TCP_RST
+        window: 0
+    }
+    let pkt = std.bytes.Bytes.new()
+    // Build a segmented IP packet from A to B.
+    let seg_len = tcp_segment_len(seg, 0)
+    ipv4_header(mut pkt, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_TCP, 64, 2, seg_len)?
+    let seg_start = tcp_write_header(mut pkt, seg)?
+    tcp_finish_checksum(mut pkt, fip4("10.0.0.1")?, fip4("10.0.0.2")?, seg_start)
+    b.on_packet(15, pkt.view_of())
+    assert b.tcp_state(srv) is .Some(.Established)
+    let arena = OutArena.new()
+    assert b.poll(16, mut arena) >= 1
+    arena.clear()
+    // Exact RST resets the connection.
+    let seg2 = TcpSegment {
+        src_port: aip.port()
+        dst_port: bip.port()
+        seq: cseq
+        ack: 0
+        flags: TCP_RST
+        window: 0
+    }
+    let pkt2 = std.bytes.Bytes.new()
+    let seg_len2 = tcp_segment_len(seg2, 0)
+    ipv4_header(mut pkt2, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_TCP, 64, 3, seg_len2)?
+    let s2 = tcp_write_header(mut pkt2, seg2)?
+    tcp_finish_checksum(mut pkt2, fip4("10.0.0.1")?, fip4("10.0.0.2")?, s2)
+    b.on_packet(17, pkt2.view_of())
+    assert b.tcp_state(srv) is .None
+    let evs = b.take_events()
+    let saw_reset: bool = false
+    for e in evs {
+        if e is .Reset { .. } { saw_reset = true }
+    }
+    assert saw_reset
+}
+
+test "paws drops stale timestamp segment" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 93)?
+    let _ = ln
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let aip = a.sockets[cidx].local
+    let bip = b.sockets[sidx].local
+    let cseq = b.sockets[sidx].tcp.rcv_nxt
+    let ack = b.sockets[sidx].tcp.snd_nxt
+    assert b.sockets[sidx].tcp.ts_ok
+    let old_ts = b.sockets[sidx].tcp.ts_recent.wrapping_sub(1000)
+    let seg = TcpSegment {
+        src_port: aip.port()
+        dst_port: bip.port()
+        seq: cseq
+        ack
+        flags: TCP_ACK | TCP_PSH
+        window: 4096
+        has_timestamps: true
+        ts_val: old_ts
+        ts_ecr: 0
+    }
+    let payload = b"stale"
+    let seg_len = tcp_segment_len(seg, payload.len())
+    let pkt = std.bytes.Bytes.new()
+    ipv4_header(mut pkt, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_TCP, 64, 4, seg_len)?
+    let st = tcp_write_header(mut pkt, seg)?
+    pkt.push_bytes(payload)
+    tcp_finish_checksum(mut pkt, fip4("10.0.0.1")?, fip4("10.0.0.2")?, st)
+    b.on_packet(20, pkt.view_of())
+    let out = std.bytes.Bytes.new()
+    assert b.tcp_recv(21, srv, mut out, 100)? == 0
+    let arena = OutArena.new()
+    assert b.poll(22, mut arena) >= 1
+    arena.clear()
+    // Without PAWS the same data would have been accepted.
+    assert b.sockets[sidx].tcp.rcv_nxt == cseq
+}
+
+test "pmtu icmp reduces tcp mss and emits event" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 94)?
+    let _ = ln
+    let cidx = handle_index(c)
+    let aip = a.sockets[cidx].local
+    let bip = b.sockets[handle_index(srv)].local
+    // Quote a TCP segment from A to B inside an ICMPv4 fragmentation-needed error.
+    let inner_seg = TcpSegment {
+        src_port: aip.port()
+        dst_port: bip.port()
+        seq: a.sockets[cidx].tcp.snd_nxt
+        ack: a.sockets[cidx].tcp.rcv_nxt
+        flags: TCP_ACK
+        window: 4096
+    }
+    let inner = std.bytes.Bytes.new()
+    let inner_len = tcp_segment_len(inner_seg, 8)
+    ipv4_header(mut inner, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_TCP, 64, 7, inner_len)?
+    let ist = tcp_write_header(mut inner, inner_seg)?
+    inner.push_bytes(b"12345678")
+    tcp_finish_checksum(mut inner, fip4("10.0.0.1")?, fip4("10.0.0.2")?, ist)
+    let emb = std.slice.to_vec(inner.view_range(0, 20 + 20 + 8))
+    let icmp_len = 8 + emb.len()
+    let pkt = std.bytes.Bytes.new()
+    ipv4_header(mut pkt, p4("10.0.0.2")?, p4("10.0.0.1")?, PROTO_ICMP, 64, 8, icmp_len)?
+    build_icmp_unreachable(mut pkt, fip4("10.0.0.2")?, fip4("10.0.0.1")?, false, 4, 1000, emb)
+    a.on_packet(30, pkt.view_of())
+    assert a.sockets[cidx].tcp.pmtu == 1000
+    assert a.sockets[cidx].tcp.our_mss == 960
+    let evs = a.take_events()
+    let saw: bool = false
+    for e in evs {
+        if e is .Pmtu { mtu, .. } {
+            assert mtu == 1000
+            saw = true
+        }
+    }
+    assert saw
+}
+
+test "udp large datagram fragments and reassembles over both families" {
+    let (a, b) = fpair()?
+    let ua = a.udp_bind(f4("10.0.0.1", 5300)?)?
+    let ub = b.udp_bind(f4("10.0.0.2", 5301)?)?
+    let data = test_pattern(3000)
+    a.udp_send_to(ua, f4("10.0.0.2", 5301)?, data)?
+    let arena = OutArena.new()
+    let n = a.poll(1, mut arena)
+    assert n > 1
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(1, bytes)
+    }
+    let out = std.bytes.Bytes.new()
+    let info = b.udp_recv_from(ub, mut out)?
+    assert info is .Some(_)
+    assert out.len() == 3000
+    assert out.view_of() == data
+    // IPv6.
+    let ua6 = a.udp_bind(std.sys.SocketAddr.unspecified_v6(0))?
+    let ub6 = b.udp_bind(f6("fd00::2", 5302)?)?
+    a.udp_send_to(ua6, f6("fd00::2", 5302)?, data)?
+    arena.clear()
+    let n6 = a.poll(2, mut arena)
+    assert n6 > 1
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(2, bytes)
+    }
+    let out6 = std.bytes.Bytes.new()
+    let info6 = b.udp_recv_from(ub6, mut out6)?
+    assert info6 is .Some(_)
+    assert out6.len() == 3000
+    assert out6.view_of() == data
+}
+
+test "incoming ipv4 fragmented udp reassembles" {
+    let (a, b) = fpair()?
+    let _ = a
+    let ub = b.udp_bind(f4("10.0.0.2", 5400)?)?
+    let udpseg = std.bytes.Bytes.new()
+    let payload = test_pattern(2000)
+    build_udp(mut udpseg, fip4("10.0.0.1")?, fip4("10.0.0.2")?, 5555, 5400, payload)?
+    let seg = udpseg.view_of()
+    // Send into B as two IPv4 fragments out of order.
+    let cut: u64 = 1000
+    let tail = std.bytes.Bytes.new()
+    build_ipv4_fragment(mut tail, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_UDP, 64, 77, cut, false, seg[cut..])?
+    b.on_packet(1, tail.view_of())
+    let head = std.bytes.Bytes.new()
+    build_ipv4_fragment(mut head, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_UDP, 64, 77, 0, true, seg[0..cut])?
+    b.on_packet(2, head.view_of())
+    let out = std.bytes.Bytes.new()
+    let info = b.udp_recv_from(ub, mut out)?
+    assert info is .Some(_)
+    assert out.len() == 2000
+    assert out.view_of() == payload
+}
+
+test "bounds: syn flood and port scan are capped" {
+    let (a, b) = fpair()?
+    // Port scan: many SYNs to distinct closed ports create at most max_fallback_syns entries.
+    let i: u64 = 0
+    while i < 20 {
+        let _ = a.tcp_connect(i, f4("10.0.0.1", 0)?, f4("10.0.0.2", 10000 + i.to_u16())?)?
+        i += 1
+    }
+    let arena = OutArena.new()
+    let _ = a.poll(1, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(1, bytes)
+    }
+    let active_fb: u64 = 0
+    for fb in b.fallback {
+        if fb.used { active_fb += 1 }
+    }
+    assert active_fb <= b.config.max_fallback_syns
+    // SYN flood to a listener: pending SynReceived children are capped by max_syn_backlog.
+    let ln = b.listen(f4("10.0.0.2", 7000)?)?
+    let j: u64 = 0
+    let arena2 = OutArena.new()
+    while j < 30 {
+        let _ = a.tcp_connect(100 + j, f4("10.0.0.1", 0)?, f4("10.0.0.2", 7000)?)?
+        let _ = a.poll(2 + j, mut arena2)
+        for span in arena2.packets {
+            let bytes = arena2.buf.view_range(span.off, span.off + span.len)
+            b.on_packet(2 + j, bytes)
+        }
+        arena2.clear()
+        j += 1
+    }
+    let lidx = handle_index(ln)
+    assert b.sockets[lidx].syn_children <= b.config.max_syn_backlog
+    let total: u64 = 0
+    for sock in b.sockets {
+        if sock.used { total += 1 }
+    }
+    assert total <= b.config.max_sockets
+    let rb = try a.udp_bind(f4("10.0.0.1", 5500)?)
+    assert rb.is_ok()
+    let _ = arena
+}
+
+test "bounds: socket table full returns NoSpace" {
+    let (a, b) = fpair()?
+    let _ = a
+    let ca = fcfg()
+    ca.max_sockets = 4
+    let sa: [u8; 16] = [0x61; 16]
+    let st = Stack.with_config(sa, move ca)
+    st.add_addr(fip4("10.0.0.3")?)
+    let h1 = try st.udp_bind(std.sys.SocketAddr.from_ip(fip4("10.0.0.3")?, 1))
+    let h2 = try st.udp_bind(std.sys.SocketAddr.from_ip(fip4("10.0.0.3")?, 2))
+    let h3 = try st.udp_bind(std.sys.SocketAddr.from_ip(fip4("10.0.0.3")?, 3))
+    let h4 = try st.udp_bind(std.sys.SocketAddr.from_ip(fip4("10.0.0.3")?, 4))
+    assert h1.is_ok() && h2.is_ok() && h3.is_ok() && h4.is_ok()
+    let h5 = try st.udp_bind(std.sys.SocketAddr.from_ip(fip4("10.0.0.3")?, 5))
+    assert h5 is .Err(Error.NoSpace)
+    let _ = b
+}
+
+test "fuzz random on_packet never traps and sinks stay bounded" {
+    let (a, b) = fpair()?
+    let _ = a
+    let ub = b.udp_bind(f4("10.0.0.2", 6000)?)?
+    let _ = ub
+    let x: u64 = 0xfeed_face_cafe_beef
+    let arena = OutArena.new()
+    let i: u64 = 0
+    while i < 5000 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let len: u64 = x % 200
+        let pkt: Vec<u8> = Vec.with_capacity<u8>(len)
+        for k in 0..len {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            if k == 0 && (i % 3) == 0 { pkt.push(0x45) } else if k == 0 && (i % 3) == 1 { pkt.push(0x60) } else { pkt.push((x >> 24).to_u8()) }
+        }
+        b.on_packet(i, pkt)
+        let _ = b.poll(i, mut arena)
+        arena.clear()
+        i += 1
+    }
+    let count: u64 = 0
+    for sock in b.sockets {
+        if sock.used { count += 1 }
+    }
+    assert count <= b.config.max_sockets
+    assert b.fallback.len() <= b.config.max_fallback_syns
+    assert b.reassembler.assemblies_len() <= b.config.max_reassemblies
+}
+
+test "wildcard listener matches all local addresses" {
+    let (a, b) = fpair()?
+    let wild = std.sys.SocketAddr.from_ip(fip4("0.0.0.0")?, 9100)
+    let ln = b.listen(wild) ?? 0
+    assert ln != 0
+    let c = a.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", 9100)?)?
+    let _ = a.tcp_set_nodelay(c, true)?
+    let srv: u64 = 0
+    let steps: u64 = 0
+    while steps < 20 && srv == 0 {
+        let _ = fpump(mut a, mut b, steps + 1)
+        if b.tcp_accept(ln)? is .Some(h) { srv = h }
+        steps += 1
+    }
+    assert srv != 0
+    assert b.tcp_state(srv) is .Some(.Established)
+}
+
+test "out-of-order receive assembly is bounded" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 95)?
+    let _ = ln
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let aip = a.sockets[cidx].local
+    let bip = b.sockets[sidx].local
+    let base = b.sockets[sidx].tcp.rcv_nxt
+    let ack = b.sockets[sidx].tcp.snd_nxt
+    let i: u64 = 0
+    while i < 20 {
+        let seq = sadd(base, 8 + i * 8)
+        let seg = TcpSegment {
+            src_port: aip.port()
+            dst_port: bip.port()
+            seq
+            ack
+            flags: TCP_ACK | TCP_PSH
+            window: 4096
+        }
+        let len = tcp_segment_len(seg, 4)
+        let pkt = std.bytes.Bytes.new()
+        ipv4_header(mut pkt, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_TCP, 64, 30 + i.to_u16(), len)?
+        let st = tcp_write_header(mut pkt, seg)?
+        pkt.push_bytes(b"XXXX")
+        tcp_finish_checksum(mut pkt, .V4(std.sys.Ipv4Addr.parse("10.0.0.1")?), .V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), st)
+        b.on_packet(40 + i, pkt.view_of())
+        i += 1
+    }
+    assert b.sockets[sidx].tcp.ooo.len() <= b.config.max_ooo_segments
+    assert b.sockets[sidx].tcp.ooo_bytes <= b.config.max_ooo_bytes
+    let arena = OutArena.new()
+    let _ = b.poll(100, mut arena)
+    arena.clear()
+}
+
+test "udp receive queue is bounded" {
+    let ca = fcfg()
+    ca.max_udp_queue = 4
+    ca.max_udp_queue_bytes = 1024
+    ca.max_sockets = 32
+    let cb = fcfg()
+    cb.max_udp_queue = 4
+    cb.max_udp_queue_bytes = 1024
+    cb.max_sockets = 32
+    let sa: [u8; 16] = [0x71; 16]
+    let sb: [u8; 16] = [0x72; 16]
+    let a = Stack.with_config(sa, move ca)
+    let b = Stack.with_config(sb, move cb)
+    a.add_addr(fip4("10.0.0.1")?)
+    b.add_addr(fip4("10.0.0.2")?)
+    let ua = a.udp_bind(f4("10.0.0.1", 5600)?)?
+    let ub = b.udp_bind(f4("10.0.0.2", 5601)?)?
+    let data: Vec<u8> = Vec.filled(100, 0x33)
+    let i: u64 = 0
+    while i < 10 {
+        a.udp_send_to(ua, f4("10.0.0.2", 5601)?, data)?
+        i += 1
+    }
+    let arena = OutArena.new()
+    let _ = a.poll(1, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(1, bytes)
+    }
+    let got: u64 = 0
+    while true {
+        let out = std.bytes.Bytes.new()
+        let rr = try b.udp_recv_from(ub, mut out)
+        assert rr.is_ok()
+        let .Ok(r) = rr else { break }
+        if r is .Some(_) { got += 1 } else { break }
+    }
+    assert got == 4
+    assert b.udp_readable(ub) == false
+}
+
+test "time-wait table is bounded" {
+    let ca = fcfg()
+    ca.max_timewait = 2
+    ca.max_sockets = 64
+    let cb = fcfg()
+    cb.max_timewait = 2
+    cb.max_sockets = 64
+    let max_tw = ca.max_timewait
+    let sa: [u8; 16] = [0x81; 16]
+    let sb: [u8; 16] = [0x82; 16]
+    let a = Stack.with_config(sa, move ca)
+    let b = Stack.with_config(sb, move cb)
+    a.add_addr(fip4("10.0.0.1")?)
+    b.add_addr(fip4("10.0.0.2")?)
+    let ln = b.listen(f4("10.0.0.2", 9200)?) ?? 0
+    // Establish 4 connections.
+    let clients: Vec<u64> = []
+    let servers: Vec<u64> = []
+    let i: u64 = 0
+    while i < 4 {
+        let c = a.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", 9200)?) ?? 0
+        clients.push(c)
+        i += 1
+    }
+    let steps: u64 = 0
+    while steps < 60 && servers.len() < 4 {
+        let _ = fpump(mut a, mut b, steps + 1)
+        if b.tcp_accept(ln)? is .Some(h) { servers.push(h) }
+        steps += 1
+    }
+    assert servers.len() == 4
+    // Close all four; each client becomes TIME-WAIT.
+    let j: u64 = 0
+    while j < 4 {
+        let cc = clients[j]
+        let ss = servers[j]
+        a.tcp_shutdown_write(100, cc) ?? ()
+        b.tcp_close(100, ss) ?? ()
+        let _ = fpump(mut a, mut b, 101)
+        let _ = fpump(mut a, mut b, 102)
+        let _ = fpump(mut a, mut b, 103)
+        j += 1
+    }
+    let arena = OutArena.new()
+    let _ = a.poll(110, mut arena)
+    arena.clear()
+    let tw: u64 = 0
+    for sock in a.sockets {
+        if sock.used && sock.kind is .Tcp && sock.tcp.state is .TimeWait { tw += 1 }
+    }
+    assert tw <= max_tw
+}
+
+test "ipv6 packet too big updates pmtu" {
+    let ca = fcfg()
+    ca.mtu = 1500
+    let cb = fcfg()
+    cb.mtu = 1500
+    let sa: [u8; 16] = [0x91; 16]
+    let sb: [u8; 16] = [0x92; 16]
+    let a = Stack.with_config(sa, move ca)
+    let b = Stack.with_config(sb, move cb)
+    a.add_addr(fip6("fd00::1")?)
+    b.add_addr(fip6("fd00::2")?)
+    let ln = b.listen(f6("fd00::2", 9300)?) ?? 0
+    let c = a.tcp_connect(0, f6("fd00::1", 0)?, f6("fd00::2", 9300)?) ?? 0
+    let _ = a.tcp_set_nodelay(c, true) ?? ()
+    let srv: u64 = 0
+    let steps: u64 = 0
+    while steps < 20 && srv == 0 {
+        let _ = fpump(mut a, mut b, steps + 1)
+        if b.tcp_accept(ln)? is .Some(h) { srv = h }
+        steps += 1
+    }
+    assert srv != 0
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let aip = a.sockets[cidx].local
+    let bip = b.sockets[sidx].local
+    let inner_seg = TcpSegment {
+        src_port: aip.port()
+        dst_port: bip.port()
+        seq: a.sockets[cidx].tcp.snd_nxt
+        ack: a.sockets[cidx].tcp.rcv_nxt
+        flags: TCP_ACK
+        window: 4096
+    }
+    let inner = std.bytes.Bytes.new()
+    let inner_len = tcp_segment_len(inner_seg, 8)
+    ipv6_header(mut inner, p4v6("fd00::1")?, p4v6("fd00::2")?, PROTO_TCP, 64, inner_len)?
+    let ist = tcp_write_header(mut inner, inner_seg)?
+    inner.push_bytes(b"12345678")
+    tcp_finish_checksum(mut inner, fip6("fd00::1")?, fip6("fd00::2")?, ist)
+    let emb = std.slice.to_vec(inner.view_range(0, 40 + 20 + 8))
+    let icmp_len = 8 + emb.len()
+    let pkt = std.bytes.Bytes.new()
+    ipv6_header(mut pkt, p4v6("fd00::2")?, p4v6("fd00::1")?, PROTO_ICMPV6, 64, icmp_len)?
+    build_icmpv6_packet_too_big(mut pkt, fip6("fd00::2")?, fip6("fd00::1")?, 1300, emb)
+    a.on_packet(30, pkt.view_of())
+    assert a.sockets[cidx].tcp.pmtu == 1300
+    assert a.sockets[cidx].tcp.our_mss == 1240
+    let evs = a.take_events()
+    let saw: bool = false
+    for e in evs {
+        if e is .Pmtu { mtu, .. } {
+            assert mtu == 1300
+            saw = true
+        }
+    }
+    assert saw
+}
+
+test "mutation fuzz on valid tcp packets never traps" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 96)?
+    let _ = ln
+    let _ = a.tcp_send(50, c, b"hello mutation")?
+    let arena = OutArena.new()
+    let _ = a.poll(50, mut arena)
+    let originals: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(arena.packets.len())
+    for span in arena.packets {
+        originals.push(std.slice.to_vec(arena.buf.view_range(span.off, span.off + span.len)))
+    }
+    arena.clear()
+    assert originals.len() > 0
+    let x: u64 = 0x1357_9bdf_2468_ace0
+    let i: u64 = 0
+    while i < 300 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let which = (x >> 32) % originals.len()
+        let pkt: Vec<u8> = std.slice.to_vec(originals[which])
+        let flips = 1 + (x % 4)
+        let f: u64 = 0
+        while f < flips {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            if pkt.len() > 0 {
+                let pos = (x >> 29) % pkt.len()
+                pkt[pos] = pkt[pos] ^ ((x >> 16).to_u32() | 1).to_u8()
+            }
+            f += 1
+        }
+        b.on_packet(60 + i, pkt)
+        let _ = b.poll(60 + i, mut arena)
+        arena.clear()
+        i += 1
+    }
+    let _ = b.tcp_state(srv)
+    assert true
+}
+
+test "listener close releases pending children" {
+    let (a, b) = fpair()?
+    let ln = b.listen(f4("10.0.0.2", 9400)?) ?? 0
+    let i: u64 = 0
+    while i < 4 {
+        let _ = a.tcp_connect(i, f4("10.0.0.1", 0)?, f4("10.0.0.2", 9400)?) ?? 0
+        i += 1
+    }
+    let arena = OutArena.new()
+    let _ = a.poll(1, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(1, bytes)
+    }
+    arena.clear()
+    let before: u64 = 0
+    for sock in b.sockets {
+        if sock.used && sock.kind is .Tcp { before += 1 }
+    }
+    b.tcp_close(2, ln) ?? ()
+    let after: u64 = 0
+    for sock in b.sockets {
+        if sock.used && sock.kind is .Tcp { after += 1 }
+    }
+    assert before >= 5
+    assert after == 0
+}

@@ -158,7 +158,7 @@ test "icmp echo checksum and parse" {
     let s4 = std.sys.Ipv4Addr.parse("10.0.0.1")?
     let d4 = std.sys.Ipv4Addr.parse("10.0.0.2")?
     let out = std.bytes.Bytes.new()
-    build_icmp_echo(mut out, .V4(s4), .V4(d4), false, true, 7, 9, b"ping")
+    build_icmp_echo(mut out, .V4(s4), .V4(d4), true, 7, 9, b"ping")
     let msg = out.view_of()
     let h = parse_icmp(msg, .V4(s4), .V4(d4), false)?
     assert h.kind == ICMP_ECHO_REQUEST
@@ -167,7 +167,7 @@ test "icmp echo checksum and parse" {
     let s6 = std.sys.Ipv6Addr.parse("fd00::1")?
     let d6 = std.sys.Ipv6Addr.parse("fd00::2")?
     let out6 = std.bytes.Bytes.new()
-    build_icmp_echo(mut out6, .V6(s6), .V6(d6), true, false, 1, 2, b"pong")
+    build_icmp_echo(mut out6, .V6(s6), .V6(d6), false, 1, 2, b"pong")
     let msg6 = out6.view_of()
     let h6 = parse_icmp(msg6, .V6(s6), .V6(d6), true)?
     assert h6.kind == ICMPV6_ECHO_REPLY

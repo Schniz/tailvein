@@ -1,0 +1,396 @@
+namespace ipstack
+
+priv struct InFlight {
+    pub at: u64
+    pub to_b: bool
+    pub data: Vec<u8>
+}
+
+priv struct Sim {
+    pub a: Stack
+    pub b: Stack
+    pub queue: Vec<InFlight>
+    pub arena_a: OutArena
+    pub arena_b: OutArena
+    pub now: u64
+    pub rng: u64
+    pub loss: u64
+    pub dup: u64
+    pub corrupt: u64
+    pub reorder_max: u64
+    pub step_ms: u64
+    pub delivered: u64
+    pub dropped: u64
+    pub sched: u64
+}
+
+priv fn sim_config(a_loss_unused: u64) -> Config {
+    let _ = a_loss_unused
+    let c = Config.default()
+    c.mtu = 1280
+    c.rto_min_ms = 50
+    c.rto_max_ms = 1000
+    c.delayed_ack_ms = 10
+    c.timewait_ms = 100
+    c.initial_buf = 1024
+    c.max_send_buf = 8192
+    c.max_recv_buf = 8192
+    c.max_ooo_segments = 16
+    c.max_ooo_bytes = 16384
+    c.max_retries = 12
+    c.max_sockets = 64
+    c.max_syn_backlog = 16
+    c.max_accept_backlog = 16
+    c.max_fallback_syns = 8
+    c.max_timewait = 16
+    c
+}
+
+priv fn new_sim(loss: u64, dup: u64, corrupt: u64, reorder_max: u64) -> Sim fails { std.Malformed } {
+    let sa: [u8; 16] = [0x11; 16]
+    let sb: [u8; 16] = [0x22; 16]
+    let cfg_a = sim_config(loss)
+    let cfg_b = sim_config(loss)
+    let a = Stack.with_config(sa, move cfg_a)
+    let b = Stack.with_config(sb, move cfg_b)
+    a.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?))
+    a.add_addr(.V6(std.sys.Ipv6Addr.parse("fd00::1")?))
+    b.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?))
+    b.add_addr(.V6(std.sys.Ipv6Addr.parse("fd00::2")?))
+    Sim {
+        a
+        b
+        queue: []
+        arena_a: OutArena.new()
+        arena_b: OutArena.new()
+        now: 0
+        rng: 0x1234_5678_9abc_def1
+        loss
+        dup
+        corrupt
+        reorder_max
+        step_ms: 2
+        delivered: 0
+        dropped: 0
+        sched: 0
+    }
+}
+
+priv fn Sim.rand(mut s: Sim) -> u64 {
+    s.rng = s.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    s.rng >> 33
+}
+
+priv fn Sim.chance(mut s: Sim, pct: u64) -> bool {
+    if pct == 0 { return false }
+    let r = Sim.rand(mut s) % 100
+    if r < pct { return true }
+    false
+}
+
+priv fn Sim.schedule(mut s: Sim, to_b: bool, bytes: [u8]) -> () {
+    s.sched += 1
+    if bytes.len() == 0 { return }
+    let loss_pct = s.loss
+    if s.chance(loss_pct) {
+        s.dropped += 1
+        return
+    }
+    let delay = if s.reorder_max > 0 { s.rand() % (s.reorder_max + 1) } else { 0 }
+    let copy: Vec<u8> = std.slice.to_vec(bytes)
+    let corrupt_pct = s.corrupt
+    if s.chance(corrupt_pct) && copy.len() > 0 {
+        let pos = s.rand() % copy.len()
+        copy[pos] = copy[pos] ^ 0x5a
+    }
+    s.queue.push(InFlight { at: s.now + delay, to_b, data: copy })
+    let dup_pct = s.dup
+    if s.chance(dup_pct) {
+        let copy2: Vec<u8> = std.slice.to_vec(bytes)
+        let extra = s.rand() % 5
+        s.queue.push(InFlight { at: s.now + delay + 1 + extra, to_b, data: copy2 })
+    }
+}
+
+priv fn collect_arena(arena: OutArena) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(arena.packets.len())
+    for span in arena.packets {
+        out.push(std.slice.to_vec(arena.buf.view_range(span.off, span.off + span.len)))
+    }
+    out
+}
+
+priv fn Sim.deliver(mut s: Sim) -> () {
+    let i: u64 = 0
+    while i < s.queue.len() {
+        if s.queue[i].at <= s.now {
+            let item = s.queue.try_remove(i)
+            if item is .Some(inf) {
+                let bytes = inf.data.view_of()
+                if inf.to_b {
+                    s.b.on_packet(s.now, bytes)
+                } else {
+                    s.a.on_packet(s.now, bytes)
+                }
+                s.delivered += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Advances simulated time by one step: delivers due packets, polls both stacks and schedules
+/// their output with configured loss, duplication, corruption, delay and reordering.
+priv fn Sim.step(mut s: Sim) -> () {
+    s.now += s.step_ms
+    s.deliver()
+    let n1 = s.a.poll(s.now, mut s.arena_a)
+    let pkts_a = collect_arena(s.arena_a)
+    s.arena_a.clear()
+    let n2 = s.b.poll(s.now, mut s.arena_b)
+    let pkts_b = collect_arena(s.arena_b)
+    s.arena_b.clear()
+    let _ = (n1, n2)
+    for pkt in pkts_a { s.schedule(true, pkt) }
+    for pkt in pkts_b { s.schedule(false, pkt) }
+}
+
+priv fn fnv_update(h0: u64, data: [u8]) -> u64 {
+    let h = h0
+    for b in data {
+        h = h ^ b.to_u64()
+        h = h.wrapping_mul(1099511628211)
+    }
+    h
+}
+
+priv fn test_pattern(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    let x: u64 = 0x9e3779b97f4a7c15
+    for i in 0..n {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        v.push((x >> 32).to_u8())
+    }
+    v
+}
+
+test "tcp transfer 64 KiB with 10 percent loss keeps data integrity" {
+    let sim = new_sim(10, 0, 0, 4)?
+    let ln = sim.b.listen(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), 80)) ?? 0
+    assert ln != 0
+    let c = sim.a.tcp_connect(0, std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?), 0), std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), 80)) ?? 0
+    assert c != 0
+    let _ = sim.a.tcp_set_nodelay(c, true)?
+    // Handshake.
+    let steps: u64 = 0
+    let srv: u64 = 0
+    let got_srv: bool = false
+    while steps < 2000 && !got_srv {
+        sim.step()
+        let r = try sim.b.tcp_accept(ln)
+        if r is .Ok(.Some(h)) {
+            got_srv = true
+            srv = h
+        }
+    }
+    assert got_srv
+    assert sim.a.tcp_state(c) is .Some(.Established)
+    // Transfer 64 KiB client -> server.
+    let total: u64 = 65536
+    let payload = test_pattern(total)
+    let sent: u64 = 0
+    let recv: Vec<u8> = Vec.with_capacity<u8>(total)
+    let h_sent: u64 = fnv_update(1469598103934665603, payload)
+    let h_recv: u64 = 1469598103934665603
+    let srv_eof: bool = false
+    let steps2: u64 = 0
+    while steps2 < 200000 {
+        if sent < total {
+            let chunk: u64 = if total - sent > 4000 { 4000 } else { total - sent }
+            let sr = try sim.a.tcp_send(sim.now, c, payload[sent..sent + chunk])
+            assert sr.is_ok()
+            let .Ok(n) = sr else { assert false; return }
+            sent += n
+        }
+        sim.step()
+        let out = std.bytes.Bytes.new()
+        let rr = try sim.b.tcp_recv(sim.now, srv, mut out, 8192)
+        assert rr.is_ok()
+        let .Ok(n) = rr else { assert false; return }
+        if n > 0 {
+            h_recv = fnv_update(h_recv, out.view_of())
+            for b in out.view_of() { recv.push(b) }
+        }
+        if recv.len() == total { break }
+        steps2 += 1
+    }
+    assert recv.len() == total
+    assert h_recv == h_sent
+    assert recv == payload
+    // Half close both ways.
+    let _ = sim.a.tcp_shutdown_write(sim.now, c)?
+    let steps3: u64 = 0
+    while steps3 < 20000 {
+        sim.step()
+        if sim.b.tcp_eof(srv) { break }
+        steps3 += 1
+    }
+    assert sim.b.tcp_eof(srv)
+    let _ = sim.b.tcp_close(sim.now, srv)?
+    let steps4: u64 = 0
+    while steps4 < 20000 {
+        sim.step()
+        if sim.a.tcp_eof(c) { break }
+        steps4 += 1
+    }
+    assert sim.a.tcp_eof(c)
+    let _ = sim.a.tcp_close(sim.now, c)?
+    let _ = steps
+    let _ = srv_eof
+}
+
+test "tcp transfer with reorder duplication and corruption 5 percent" {
+    let sim = new_sim(5, 10, 5, 8)?
+    let ln = sim.b.listen(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), 443)) ?? 0
+    let c = sim.a.tcp_connect(0, std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?), 0), std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), 443)) ?? 0
+    assert ln != 0 && c != 0
+    let _ = sim.a.tcp_set_nodelay(c, true)?
+    let srv: u64 = 0
+    let steps: u64 = 0
+    while steps < 5000 && srv == 0 {
+        sim.step()
+        let ra = try sim.b.tcp_accept(ln)
+        if ra is .Ok(.Some(h)) { srv = h }
+        steps += 1
+    }
+    assert srv != 0
+    // Bidirectional small messages.
+    let msg_a = test_pattern(2000)
+    let msg_b = test_pattern(3000)
+    let sent_a: u64 = 0
+    let sent_b: u64 = 0
+    let recv_a: Vec<u8> = Vec.with_capacity<u8>(3000)
+    let recv_b: Vec<u8> = Vec.with_capacity<u8>(2000)
+    let steps2: u64 = 0
+    while steps2 < 100000 {
+        if sent_a < msg_a.len() {
+            let n = sim.a.tcp_send(sim.now, c, msg_a[sent_a..]) ?? 0
+            sent_a += n
+        }
+        if sent_b < msg_b.len() {
+            let n = sim.b.tcp_send(sim.now, srv, msg_b[sent_b..]) ?? 0
+            sent_b += n
+        }
+        sim.step()
+        let oa = std.bytes.Bytes.new()
+        let na = sim.b.tcp_recv(sim.now, srv, mut oa, 10000) ?? 0
+        for x in oa.view_of() { recv_b.push(x) }
+        let ob = std.bytes.Bytes.new()
+        let nb = sim.a.tcp_recv(sim.now, c, mut ob, 10000) ?? 0
+        for x in ob.view_of() { recv_a.push(x) }
+        if recv_a.len() == 3000 && recv_b.len() == 2000 { break }
+        let _ = (na, nb)
+        steps2 += 1
+    }
+    assert recv_a == msg_b
+    assert recv_b == msg_a
+}
+
+test "sequence wrap at 2^32 keeps data integrity" {
+    let sa: [u8; 16] = [0x31; 16]
+    let sb: [u8; 16] = [0x32; 16]
+    let ca = sim_config(0)
+    ca.force_iss = true
+    ca.iss_value = 0xffff_ffe0
+    let cb = sim_config(0)
+    cb.force_iss = true
+    cb.iss_value = 0xffff_ff00
+    let a = Stack.with_config(sa, move ca)
+    let b = Stack.with_config(sb, move cb)
+    a.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?))
+    b.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?))
+    let sim = Sim {
+        a
+        b
+        queue: []
+        arena_a: OutArena.new()
+        arena_b: OutArena.new()
+        now: 0
+        rng: 0xabcd_1234
+        loss: 0
+        dup: 0
+        corrupt: 0
+        reorder_max: 0
+        step_ms: 2
+        delivered: 0
+        dropped: 0
+        sched: 0
+    }
+    let ln = sim.b.listen(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), 81)) ?? 0
+    let c = sim.a.tcp_connect(0, std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?), 0), std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), 81)) ?? 0
+    let _ = sim.a.tcp_set_nodelay(c, true)?
+    let srv: u64 = 0
+    let steps: u64 = 0
+    while steps < 1000 && srv == 0 {
+        sim.step()
+        let ra = try sim.b.tcp_accept(ln)
+        if ra is .Ok(.Some(h)) { srv = h }
+        steps += 1
+    }
+    assert srv != 0
+    let data = test_pattern(4096)
+    let sent: u64 = 0
+    let got: Vec<u8> = Vec.with_capacity<u8>(4096)
+    let steps2: u64 = 0
+    while steps2 < 50000 {
+        if sent < 4096 {
+            let n = sim.a.tcp_send(sim.now, c, data[sent..]) ?? 0
+            sent += n
+        }
+        sim.step()
+        let out = std.bytes.Bytes.new()
+        let n = sim.b.tcp_recv(sim.now, srv, mut out, 4096) ?? 0
+        for x in out.view_of() { got.push(x) }
+        let _ = n
+        if got.len() == 4096 { break }
+        steps2 += 1
+    }
+    assert got == data
+}
+
+test "ipv6 tcp transfer and half close" {
+    let sim = new_sim(0, 0, 0, 0)?
+    let ln = sim.b.listen(std.sys.SocketAddr.from_ip(.V6(std.sys.Ipv6Addr.parse("fd00::2")?), 82)) ?? 0
+    let c = sim.a.tcp_connect(0, std.sys.SocketAddr.from_ip(.V6(std.sys.Ipv6Addr.parse("fd00::1")?), 0), std.sys.SocketAddr.from_ip(.V6(std.sys.Ipv6Addr.parse("fd00::2")?), 82)) ?? 0
+    assert ln != 0 && c != 0
+    let _ = sim.a.tcp_set_nodelay(c, true)?
+    let srv: u64 = 0
+    let steps: u64 = 0
+    while steps < 1000 && srv == 0 {
+        sim.step()
+        let ra = try sim.b.tcp_accept(ln)
+        if ra is .Ok(.Some(h)) { srv = h }
+        steps += 1
+    }
+    assert srv != 0
+    let data = test_pattern(10000)
+    let sent: u64 = 0
+    let got: Vec<u8> = Vec.with_capacity<u8>(10000)
+    let steps2: u64 = 0
+    while steps2 < 50000 {
+        if sent < 10000 {
+            let n = sim.a.tcp_send(sim.now, c, data[sent..]) ?? 0
+            sent += n
+        }
+        sim.step()
+        let out = std.bytes.Bytes.new()
+        let n = sim.b.tcp_recv(sim.now, srv, mut out, 10000) ?? 0
+        for x in out.view_of() { got.push(x) }
+        let _ = n
+        if got.len() == 10000 { break }
+        steps2 += 1
+    }
+    assert got == data
+}
+

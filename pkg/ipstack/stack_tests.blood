@@ -1,0 +1,233 @@
+namespace ipstack
+
+priv fn test_config() -> Config {
+    let c = Config.default()
+    c.mtu = 1280
+    c.rto_min_ms = 50
+    c.rto_max_ms = 500
+    c.delayed_ack_ms = 10
+    c.timewait_ms = 100
+    c.initial_buf = 512
+    c.max_send_buf = 4096
+    c.max_recv_buf = 4096
+    c
+}
+
+priv fn new_pair(seed_a: u8, seed_b: u8) -> (Stack, Stack) fails { std.Malformed } {
+    let sa: [u8; 16] = [seed_a; 16]
+    let sb: [u8; 16] = [seed_b; 16]
+    let a = Stack.with_config(sa, test_config())
+    let b = Stack.with_config(sb, test_config())
+    a.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?))
+    a.add_addr(.V6(std.sys.Ipv6Addr.parse("fd00::1")?))
+    b.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?))
+    b.add_addr(.V6(std.sys.Ipv6Addr.parse("fd00::2")?))
+    (a, b)
+}
+
+
+priv fn a4(ip: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+    std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse(ip)?), port)
+}
+
+priv fn a6(ip: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+    std.sys.SocketAddr.from_ip(.V6(std.sys.Ipv6Addr.parse(ip)?), port)
+}
+
+priv fn pump(mut a: Stack, mut b: Stack, now_ms: u64) -> u64 {
+    let arena = OutArena.new()
+    let n1 = a.poll(now_ms, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(now_ms, bytes)
+    }
+    arena.clear()
+    let n2 = b.poll(now_ms, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        a.on_packet(now_ms, bytes)
+    }
+    n1 + n2
+}
+
+test "udp bind send receive ipv4 and ipv6" {
+    let (a, b) = new_pair(1, 2)?
+    let ua = a.udp_bind(a4("10.0.0.1", 5000)?)?
+    let ub = b.udp_bind(a4("10.0.0.2", 6000)?)?
+    let .Some(la) = a.udp_local(ua) else { assert false; return }
+    assert la.port() == 5000
+    let dst = a4("10.0.0.2", 6000)?
+    a.udp_send_to(ua, dst, b"hello udp")?
+    let _ = pump(mut a, mut b, 1)
+    let out = std.bytes.Bytes.new()
+    let info = b.udp_recv_from(ub, mut out)?
+    let .Some(d) = info else { assert false; return }
+    assert d.src.port() == 5000
+    assert d.dst.port() == 6000
+    assert out.len() == 9
+    assert out.to_str()? == "hello udp"
+    // v6 connected send.
+    let ua6 = a.udp_bind(std.sys.SocketAddr.unspecified_v6(0))?
+    let ub6 = b.udp_bind(a6("fd00::2", 7000)?)?
+    let .Some(la6) = a.udp_local(ua6) else { assert false; return }
+    assert la6.port() >= 49152
+    a.udp_send_to(ua6, a6("fd00::2", 7000)?, b"v6")?
+    let _ = pump(mut a, mut b, 2)
+    let out6 = std.bytes.Bytes.new()
+    let info6 = b.udp_recv_from(ub6, mut out6)?
+    let .Some(d6) = info6 else { assert false; return }
+    assert d6.src.ip() == .V6(std.sys.Ipv6Addr.parse("fd00::1")?)
+    assert out6.len() == 2
+    assert out6.to_str()? == "v6"
+}
+
+test "udp port unreachable becomes icmp error event" {
+    let (a, b) = new_pair(3, 4)?
+    let ua = a.udp_bind(a4("10.0.0.1", 5100)?)?
+    a.udp_connect(ua, a4("10.0.0.2", 9999)?)?
+    a.udp_send(ua, b"nobody home")?
+    // Deliver to B; B answers with ICMP port unreachable.
+    let arena = OutArena.new()
+    let _ = a.poll(1, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(1, bytes)
+    }
+    arena.clear()
+    let n = b.poll(1, mut arena)
+    assert n > 0
+    // There should be exactly one ICMP packet back to A.
+    assert arena.packets.len() == 1
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        let r1 = try parse_ip(bytes)
+        assert r1.is_ok()
+        let .Ok(pinfo) = r1 else { assert false; return }
+        assert pinfo.protocol == PROTO_ICMP
+        let seg = bytes[pinfo.payload_off..pinfo.payload_off + pinfo.payload_len]
+        let r2 = try parse_icmp(seg, pinfo.src, pinfo.dst, false)
+        assert r2.is_ok()
+        let .Ok(ih) = r2 else { assert false; return }
+        assert ih.kind == 3 && ih.code == 3
+        let emb = seg[ih.payload_off..ih.payload_off + ih.payload_len]
+        let r3 = try parse_embedded_ip(emb)
+        assert r3.is_ok()
+        let .Ok(eip) = r3 else { assert false; return }
+        assert eip.version == 4
+        assert eip.protocol == PROTO_UDP
+        assert eip.l4_off == 20
+        assert a.is_local(eip.src)
+        a.on_packet(1, bytes)
+    }
+    // Inspect the ICMP error packet B produced.
+    let rpkt = b.take_events()
+    assert rpkt.len() == 0
+    let evs = a.take_events()
+    assert evs.len() > 0
+    let saw_err: bool = false
+    for e in evs {
+        if e is .Error { code, .. } {
+            assert code == (3 * 16 + 3)
+            saw_err = true
+        }
+    }
+    assert saw_err
+    a.udp_recv_from(ua, mut std.bytes.Bytes.new())?
+    assert true
+}
+
+test "icmp echo both families and reply event" {
+    let (a, b) = new_pair(5, 6)?
+    let dst4: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.parse("10.0.0.2")?)
+    a.icmp_echo(dst4, 42, 7, b"ping body")?
+    let _ = pump(mut a, mut b, 3)
+    let _ = pump(mut a, mut b, 4)
+    let evs = a.take_events()
+    let got: bool = false
+    for e in evs {
+        if e is .IcmpEchoReply { src, id, seq } {
+            assert id == 42 && seq == 7
+            assert src == dst4
+            got = true
+        }
+    }
+    assert got
+    let dst6: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.parse("fd00::2")?)
+    a.icmp_echo(dst6, 9, 10, b"six")?
+    let _ = pump(mut a, mut b, 5)
+    let _ = pump(mut a, mut b, 6)
+    let evs6 = a.take_events()
+    let got6: bool = false
+    for e in evs6 {
+        if e is .IcmpEchoReply { src, id, seq } {
+            if id == 9 && seq == 10 && src == dst6 { got6 = true }
+        }
+    }
+    assert got6
+}
+
+test "tcp connect listen accept transfer half close" {
+    let (a, b) = new_pair(7, 8)?
+    let ln = b.listen(a4("10.0.0.2", 80)?) ?? 0
+    assert ln != 0
+    let c = a.tcp_connect(20, a4("10.0.0.1", 0)?, a4("10.0.0.2", 80)?) ?? 0
+    assert c != 0
+    let rn = try a.tcp_set_nodelay(c, true)
+    assert rn.is_ok()
+    let _ = pump(mut a, mut b, 20)
+    // B sees AcceptReady after handshake ACK arrives.
+    let _ = pump(mut a, mut b, 21)
+    let _ = pump(mut a, mut b, 22)
+    let ra = try b.tcp_accept(ln)
+    assert ra.is_ok()
+    let .Ok(s) = ra else { assert false; return }
+    let .Some(srv) = s else { assert false; return }
+    assert b.tcp_state(srv) is .Some(.Established)
+    assert a.tcp_state(c) is .Some(.Established)
+    let rs = try a.tcp_send(23, c, b"hello tcp world")
+    assert rs.is_ok()
+    let .Ok(sent) = rs else { assert false; return }
+    assert sent == 15
+    let _ = pump(mut a, mut b, 23)
+    let _ = pump(mut a, mut b, 24)
+    let out = std.bytes.Bytes.new()
+    let rr = try b.tcp_recv(25, srv, mut out, 100)
+    assert rr.is_ok()
+    let .Ok(n) = rr else { assert false; return }
+    assert n == 15
+    assert out.to_str()? == "hello tcp world"
+    // Half close from client.
+    let rsw = try a.tcp_shutdown_write(26, c)
+    assert rsw.is_ok()
+    let _ = pump(mut a, mut b, 26)
+    let _ = pump(mut a, mut b, 27)
+    assert b.tcp_eof(srv)
+    assert b.tcp_state(srv) is .Some(.CloseWait)
+    let rr2 = try b.tcp_recv(28, srv, mut std.bytes.Bytes.new(), 100)
+    assert rr2.is_ok()
+    let .Ok(n2) = rr2 else { assert false; return }
+    assert n2 == 0
+    // Server replies after half close, then closes.
+    let rs2 = try b.tcp_send(28, srv, b"reply")
+    assert rs2.is_ok()
+    let .Ok(sent2) = rs2 else { assert false; return }
+    assert sent2 == 5
+    let rc = try b.tcp_close(29, srv)
+    assert rc.is_ok()
+    let _ = pump(mut a, mut b, 29)
+    let _ = pump(mut a, mut b, 30)
+    let out2 = std.bytes.Bytes.new()
+    let rr3 = try a.tcp_recv(31, c, mut out2, 100)
+    assert rr3.is_ok()
+    let .Ok(n3) = rr3 else { assert false; return }
+    assert n3 == 5
+    assert out2.to_str()? == "reply"
+    assert a.tcp_eof(c)
+    let rc2 = try a.tcp_close(32, c)
+    assert rc2.is_ok()
+    let _ = pump(mut a, mut b, 32)
+    let _ = pump(mut a, mut b, 33)
+    let _ = pump(mut a, mut b, 34)
+    assert a.tcp_state(c) is .Some(.TimeWait)
+}
+

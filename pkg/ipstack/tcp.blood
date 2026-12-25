@@ -1,0 +1,1994 @@
+/// TCP per RFC 9293 with RFC 6298 retransmission, RFC 5681/6582 NewReno, RFC 2018 SACK,
+/// RFC 7323 window scaling and timestamps/PAWS, delayed ACK, Nagle, zero-window probes,
+/// keepalive, bounded out-of-order reassembly and bounded TIME-WAIT.
+namespace ipstack
+
+// --- Sequence number arithmetic (RFC 9293 §3.4) ---
+
+priv fn seq_lt(a: u32, b: u32) -> bool {
+    a.wrapping_sub(b).to_i32() < 0
+}
+
+priv fn seq_le(a: u32, b: u32) -> bool {
+    a == b || seq_lt(a, b)
+}
+
+priv fn seq_gt(a: u32, b: u32) -> bool {
+    seq_lt(b, a)
+}
+
+priv fn seq_ge(a: u32, b: u32) -> bool {
+    a == b || seq_lt(b, a)
+}
+
+@overflow(wrap)
+priv fn sadd(a: u32, n: u64) -> u32 {
+    let d: u32 = n.to_u32()
+    a + d
+}
+
+/// Signed difference `a - b` in sequence space.
+priv fn seq_diff(a: u32, b: u32) -> i64 {
+    a.wrapping_sub(b).to_i32().to_i64()
+}
+
+// --- Helpers ---
+
+priv fn ts_now(now_ms: u64) -> u32 {
+    (now_ms & 0xffffffff).to_u32()
+}
+
+priv fn choose_wscale(max_buf: u64) -> u8 {
+    let ws: u64 = 0
+    while ws < 14 {
+        if (65535u64 << ws) >= max_buf { break }
+        ws += 1
+    }
+    ws.to_u8()
+}
+
+priv fn mss_for(v6: bool, mtu: u16) -> u16 {
+    let hdr: u64 = if v6 { 40 } else { 20 }
+    let m: u64 = mtu.to_u64()
+    if m <= hdr + 20 { 1 } else { (m - hdr - 20).to_u16() }
+}
+
+priv fn tcp_rcv_free(tcp: TcpConn) -> u64 {
+    let sp = tcp.rcv_buf.space()
+    if tcp.ooo_bytes >= sp { 0 } else { sp - tcp.ooo_bytes }
+}
+
+priv fn advertised_window(sock: Socket) -> u16 {
+    let free = tcp_rcv_free(sock.tcp)
+    let raw: u64 = if sock.tcp.ws_ok { free >> sock.tcp.rcv_wscale.to_u64() } else { free }
+    if raw > 65535 { 65535 } else { raw.to_u16() }
+}
+
+/// Computes the initial sequence number with the RFC 6528 keyed hash over the tuple, time
+/// and a monotonic counter.
+priv fn compute_iss(mut s: Stack, now_ms: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr) -> u32 {
+    if s.config.force_iss { return s.config.iss_value }
+    s.ephemeral_counter = s.ephemeral_counter.wrapping_add(1)
+    let key = std.crypto.SipKey.from_bytes(s.seed)
+    let buf: [u8; 64] = [0; 64]
+    buf[0] = 0x51
+    let at = encode_endpoint(mut buf, 1, local)
+    let at2 = encode_endpoint(mut buf, at, remote)
+    let t = now_ms
+    for i in 0..8 { buf[at2 + i] = (t >> (8 * i)).to_u8() }
+    let c = s.ephemeral_counter
+    for i in 0..8 { buf[at2 + 8 + i] = (c >> (8 * i)).to_u8() }
+    key.hash13(buf[0..64]).to_u32()
+}
+
+priv fn encode_endpoint(mut buf: [u8; 64], at: u64, ep: std.sys.SocketAddr) -> u64 {
+    let n = at
+    buf[n] = if ep is .V4 { 4 } else { 6 }
+    n += 1
+    match ep.ip() {
+        .V4(a) => {
+            let o = a.octets()
+            for i in 0..4 { buf[n + i] = o[i] }
+        }
+        .V6(a) => {
+            let o = a.octets()
+            for i in 0..16 { buf[n + i] = o[i] }
+        }
+    }
+    n += 16
+    buf[n] = (ep.port() >> 8).to_u8()
+    buf[n + 1] = ep.port().to_u8()
+    n + 2
+}
+
+/// Initializes TCP state shared by active, passive and fallback connections.
+priv fn tcp_init_state(
+    mut s: Stack,
+    idx: u64,
+    iss: u32,
+    irs: u32,
+    v6: bool,
+    now_ms: u64,
+) -> () {
+    let config = s.config
+    s.sockets[idx].tcp.iss = iss
+    s.sockets[idx].tcp.irs = irs
+    s.sockets[idx].tcp.snd_una = iss
+    s.sockets[idx].tcp.snd_nxt = iss
+    s.sockets[idx].tcp.snd_buf = Ring.new(config.max_send_buf)
+    s.sockets[idx].tcp.rcv_buf = Ring.new(config.max_recv_buf)
+    s.sockets[idx].tcp.snd_wscale = 0
+    s.sockets[idx].tcp.rcv_wscale = choose_wscale(config.max_recv_buf)
+    s.sockets[idx].tcp.ws_ok = false
+    s.sockets[idx].tcp.ts_ok = false
+    s.sockets[idx].tcp.ts_recent = 0
+    s.sockets[idx].tcp.peer_mss = 536
+    s.sockets[idx].tcp.pmtu = config.mtu
+    s.sockets[idx].tcp.our_mss = mss_for(v6, config.mtu)
+    s.sockets[idx].tcp.sack_ok = false
+    s.sockets[idx].tcp.ssthresh = 1 << 30
+    s.sockets[idx].tcp.cwnd = 10u64 * s.sockets[idx].tcp.our_mss.to_u64()
+    s.sockets[idx].tcp.dup_acks = 0
+    s.sockets[idx].tcp.in_recovery = false
+    s.sockets[idx].tcp.rto_ms = config.rto_min_ms
+    s.sockets[idx].tcp.rto_deadline = .None
+    s.sockets[idx].tcp.retries = 0
+    s.sockets[idx].tcp.srtt_ms = 0
+    s.sockets[idx].tcp.rttvar_ms = 0
+    s.sockets[idx].tcp.rtt_active = false
+    s.sockets[idx].tcp.last_rx_ms = now_ms
+}
+
+priv fn base_segment(sock: Socket, now_ms: u64, flags: u16) -> TcpSegment {
+    let tcp = sock.tcp
+    let ts = ts_now(now_ms)
+    TcpSegment {
+        src_port: sock.local.port()
+        dst_port: sock.remote.port()
+        seq: tcp.snd_nxt
+        ack: if (flags & TCP_ACK) != 0 { tcp.rcv_nxt } else { 0 }
+        flags
+        window: advertised_window(sock)
+        has_timestamps: tcp.ts_ok
+        ts_val: if tcp.ts_ok { ts } else { 0 }
+        ts_ecr: if tcp.ts_ok { tcp.ts_recent } else { 0 }
+    }
+}
+
+priv fn attach_sack(move seg: TcpSegment, tcp: TcpConn) -> TcpSegment {
+    if !tcp.sack_ok || tcp.ooo.len() == 0 { return seg }
+    let n = tcp.ooo.len()
+    let k: u64 = 0
+    let idx = n
+    while idx > 0 && k < 3 {
+        idx -= 1
+        seg.sack[k][0] = tcp.ooo[idx].seq
+        seg.sack[k][1] = sadd(tcp.ooo[idx].seq, tcp.ooo[idx].data.len())
+        k += 1
+    }
+    seg.sack_count = k.to_u8()
+    seg
+}
+
+/// Builds a pure ACK (challenge ACK, delayed ACK or window update) and queues it.
+priv fn queue_ack_from_sock(mut s: Stack, idx: u64, now_ms: u64) -> bool {
+    let sock = s.sockets[idx]
+    let seg0 = base_segment(sock, now_ms, TCP_ACK)
+    let seg = attach_sack(move seg0, sock.tcp)
+    let src = sock.local.ip()
+    let dst = sock.remote.ip()
+    queue_tcp_packet(mut s, src, dst, seg, b"")
+}
+
+/// Queues a RST for a segment that hit no socket.
+priv fn queue_rst_reply(mut s: Stack, info: IpInfo, hdr: TcpHeader) -> () {
+    let flags: u16 = TCP_RST
+    let seq: u32 = hdr.ack
+    let ack: u32 = 0
+    if (hdr.flags & TCP_ACK) != 0 {
+        seq = hdr.ack
+        ack = 0
+    } else {
+        flags = TCP_RST | TCP_ACK
+        seq = 0
+        let syn_fin: u64 = (if (hdr.flags & TCP_SYN) != 0 { 1 } else { 0 }) + (if (hdr.flags & TCP_FIN) != 0 { 1 } else { 0 })
+        ack = sadd(hdr.seq, hdr.payload_len + syn_fin)
+    }
+    let seg = TcpSegment {
+        src_port: hdr.dst_port
+        dst_port: hdr.src_port
+        seq
+        ack
+        flags
+        window: 0
+    }
+    let _ = queue_tcp_packet(mut s, info.dst, info.src, seg, b"")
+}
+
+priv fn queue_syn_ack(mut s: Stack, idx: u64, now_ms: u64) -> bool {
+    let sock = s.sockets[idx]
+    let c = sock.tcp
+    let ts = ts_now(now_ms)
+    let win: u16 = {
+        let f = tcp_rcv_free(c)
+        if f > 65535 { 65535 } else { f.to_u16() }
+    }
+    let seg = TcpSegment {
+        src_port: sock.local.port()
+        dst_port: sock.remote.port()
+        seq: c.iss
+        ack: c.rcv_nxt
+        flags: TCP_SYN | TCP_ACK
+        window: win
+        mss: c.our_mss
+        sack_permitted: s.config.sacks
+        has_wscale: s.config.window_scaling
+        wscale: c.rcv_wscale
+        has_timestamps: c.ts_ok
+        ts_val: if c.ts_ok { ts } else { 0 }
+        ts_ecr: if c.ts_ok { c.ts_recent } else { 0 }
+    }
+    let src = sock.local.ip()
+    let dst = sock.remote.ip()
+    queue_tcp_packet(mut s, src, dst, seg, b"")
+}
+
+// --- Public socket API ---
+
+/// Creates a TCP listener on `(local address or wildcard, port)`. Port must be nonzero.
+pub fn Stack.listen(mut s: Stack, local: std.sys.SocketAddr) -> u64 fails { Error } {
+    if local.port() == 0 { fail Error.BadPort }
+    s.listen_inner(local, false)?
+}
+
+/// Creates a TCP listener that accepts SYNs for any local port on `addr` (which may be a
+/// wildcard address).
+pub fn Stack.listen_any_port(mut s: Stack, addr: std.sys.IpAddr) -> u64 fails { Error } {
+    let unspecified: bool = match addr {
+        .V4(a) => a.bits() == 0,
+        .V6(a) => a.octets() == [0; 16],
+    }
+    if !unspecified && !s.is_local(addr) { fail Error.BadAddress }
+    s.listen_inner(std.sys.SocketAddr.from_ip(addr, 0), true)?
+}
+
+priv fn Stack.listen_inner(mut s: Stack, local: std.sys.SocketAddr, any_port: bool) -> u64 fails { Error } {
+    let lip = local.ip()
+    let unspecified: bool = match lip {
+        .V4(a) => a.bits() == 0,
+        .V6(a) => a.octets() == [0; 16],
+    }
+    if !unspecified && !s.is_local(lip) { fail Error.BadAddress }
+    let count: u64 = 0
+    for sock in s.sockets {
+        if sock.used && sock.kind is .Tcp && sock.tcp.state is .Listen { count += 1 }
+    }
+    if count >= s.config.max_listeners { fail Error.NoSpace }
+    let .Some(handle) = alloc_socket(mut s, .Tcp) else { fail Error.NoSpace }
+    let idx = handle_index(handle)
+    s.sockets[idx].local = local
+    s.sockets[idx].remote = std.sys.SocketAddr.from_ip(lip, 0)
+    s.sockets[idx].any_port = any_port
+    s.sockets[idx].backlog = s.config.max_accept_backlog
+    s.sockets[idx].accept_queue = []
+    s.sockets[idx].syn_children = 0
+    s.sockets[idx].tcp.state = .Listen
+    handle
+}
+
+/// Starts an active TCP connection from `local` (port 0 picks an ephemeral port) to `remote`.
+pub fn Stack.tcp_connect(
+    mut s: Stack,
+    now_ms: u64,
+    local: std.sys.SocketAddr,
+    remote: std.sys.SocketAddr,
+) -> u64 fails { Error } {
+    if remote.port() == 0 { fail Error.BadPort }
+    if local.family() != remote.family() { fail Error.BadAddress }
+    let lip = local.ip()
+    let unspecified: bool = match lip {
+        .V4(a) => a.bits() == 0,
+        .V6(a) => a.octets() == [0; 16],
+    }
+    if !unspecified && !s.is_local(lip) { fail Error.BadAddress }
+    let src_ip: std.sys.IpAddr = if unspecified {
+        let .Some(x) = source_for(s, remote.ip()) else { fail Error.BadAddress }
+        x
+    } else { lip }
+    let .Some(handle) = alloc_socket(mut s, .Tcp) else { fail Error.NoSpace }
+    let idx = handle_index(handle)
+    let port: u16 = if local.port() == 0 {
+        let .Some(p) = pick_ephemeral(mut s, .Tcp, src_ip, remote) else {
+            release_socket(mut s, idx)
+            fail Error.NoSpace
+        }
+        p
+    } else { local.port() }
+    s.sockets[idx].local = std.sys.SocketAddr.from_ip(src_ip, port)
+    s.sockets[idx].remote = remote
+    let v6: bool = src_ip is .V6(_)
+    let iss = compute_iss(mut s, now_ms, s.sockets[idx].local, remote)
+    tcp_init_state(mut s, idx, iss, 0, v6, now_ms)
+    s.sockets[idx].tcp.state = .SynSent
+    s.sockets[idx].tcp.snd_nxt = sadd(iss, 1)
+    s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+    s.sockets[idx].tcp.ws_ok = s.config.window_scaling
+    s.sockets[idx].tcp.ts_ok = s.config.timestamps
+    s.sockets[idx].tcp.sack_ok = s.config.sacks
+    s.sockets[idx].tcp.rtt_active = true
+    s.sockets[idx].tcp.rtt_seq = s.sockets[idx].tcp.snd_nxt
+    s.sockets[idx].tcp.rtt_start_ms = now_ms
+    // Send SYN.
+    let sock = s.sockets[idx]
+    let win: u16 = {
+        let f = tcp_rcv_free(sock.tcp)
+        if f > 65535 { 65535 } else { f.to_u16() }
+    }
+    let ts = ts_now(now_ms)
+    let seg = TcpSegment {
+        src_port: sock.local.port()
+        dst_port: sock.remote.port()
+        seq: iss
+        ack: 0
+        flags: TCP_SYN
+        window: win
+        mss: sock.tcp.our_mss
+        sack_permitted: s.config.sacks
+        has_wscale: s.config.window_scaling
+        wscale: sock.tcp.rcv_wscale
+        has_timestamps: sock.tcp.ts_ok
+        ts_val: if sock.tcp.ts_ok { ts } else { 0 }
+        ts_ecr: 0
+    }
+    let ok = queue_tcp_packet(mut s, src_ip, remote.ip(), seg, b"")
+    if !ok {
+        release_socket(mut s, idx)
+        fail Error.QueueFull
+    }
+    handle
+}
+
+/// Pops an established connection from a listener's accept queue.
+pub fn Stack.tcp_accept(mut s: Stack, listener: u64) -> Option<u64> fails { Error } {
+    let .Some(lidx) = s.lookup(listener) else { fail Error.BadHandle }
+    if s.sockets[lidx].kind is .Tcp && s.sockets[lidx].tcp.state is .Listen {
+        while s.sockets[lidx].accept_queue.len() > 0 {
+            let .Some(ch) = s.sockets[lidx].accept_queue.try_remove(0) else { break }
+            if s.lookup(ch) is .Some(ci) {
+                if s.sockets[ci].kind is .Tcp && !(s.sockets[ci].tcp.state is .Closed) {
+                    s.sockets[ci].listener = 0
+                    s.sockets[ci].listener_pending = false
+                    return .Some(ch)
+                }
+            }
+        }
+        return .None
+    }
+    fail Error.InvalidState
+}
+
+/// Whether a listener has an established connection waiting for `tcp_accept`.
+pub fn Stack.tcp_accept_ready(s: Stack, listener: u64) -> bool {
+    let .Some(lidx) = s.lookup(listener) else { return false }
+    if !(s.sockets[lidx].kind is .Tcp) { return false }
+    let q = s.sockets[lidx].accept_queue
+    let i: u64 = 0
+    while i < q.len() {
+        let ch = q[i]
+        if s.lookup(ch) is .Some(ci) {
+            if s.sockets[ci].kind is .Tcp && !(s.sockets[ci].tcp.state is .Closed) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Answers a `SynNoListener` event. If `accept` is true, creates a connection in SYN-RECEIVED
+/// state, sends SYN-ACK and returns its handle (a `Connected` event arrives when the handshake
+/// completes). If false, sends a RST and returns None.
+pub fn Stack.answer_syn(mut s: Stack, now_ms: u64, key: u64, accept: bool) -> Option<u64> fails { Error } {
+    let fi = handle_index(key)
+    let fg = handle_gen(key)
+    if fi >= s.fallback.len() { return .None }
+    if !s.fallback[fi].used || s.fallback[fi].accepted { return .None }
+    if s.fallback[fi].gen != fg { return .None }
+    if !accept {
+        let fb = s.fallback[fi]
+        s.fallback[fi].used = false
+        let seg = TcpSegment {
+            src_port: fb.dst.port()
+            dst_port: fb.src.port()
+            seq: 0
+            ack: sadd(fb.peer_seq, 1)
+            flags: TCP_RST | TCP_ACK
+            window: 0
+        }
+        let _ = queue_tcp_packet(mut s, fb.dst.ip(), fb.src.ip(), seg, b"")
+        return .None
+    }
+    let fb = s.fallback[fi]
+    s.fallback[fi].accepted = true
+    s.fallback[fi].used = false
+    let .Some(handle) = alloc_socket(mut s, .Tcp) else { fail Error.NoSpace }
+    let idx = handle_index(handle)
+    s.sockets[idx].local = fb.dst
+    s.sockets[idx].remote = fb.src
+    s.sockets[idx].fallback_ready = true
+    let v6: bool = fb.dst.family() is .V6
+    tcp_init_state(mut s, idx, fb.our_seq, fb.peer_seq, v6, now_ms)
+    s.sockets[idx].tcp.state = .SynReceived
+    s.sockets[idx].tcp.snd_nxt = sadd(fb.our_seq, 1)
+    s.sockets[idx].tcp.rcv_nxt = sadd(fb.peer_seq, 1)
+    s.sockets[idx].tcp.peer_mss = if fb.peer_mss == 0 { 536 } else { fb.peer_mss }
+    s.sockets[idx].tcp.ts_ok = s.config.timestamps && fb.peer_ts
+    s.sockets[idx].tcp.ts_recent = fb.peer_ts_val
+    s.sockets[idx].tcp.ws_ok = s.config.window_scaling && fb.peer_wscale != 255
+    s.sockets[idx].tcp.snd_wscale = if fb.peer_wscale == 255 { 0 } else if fb.peer_wscale > 14 { 14 } else { fb.peer_wscale }
+    s.sockets[idx].tcp.sack_ok = s.config.sacks && fb.peer_sack
+    s.sockets[idx].tcp.snd_wnd = 65535
+    s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+    let ok = queue_syn_ack(mut s, idx, now_ms)
+    if !ok {
+        release_socket(mut s, idx)
+        fail Error.QueueFull
+    }
+    s.fallback[fi].handle = handle
+    .Some(handle)
+}
+
+/// Appends queued send bytes to the TCP send buffer. Returns the number of bytes accepted
+/// (possibly less than `data.len()`, and 0 when the buffer is full).
+pub fn Stack.tcp_send(mut s: Stack, now_ms: u64, handle: u64, data: [u8]) -> u64 fails { Error } {
+    let .Some(idx) = s.lookup(handle) else { fail Error.BadHandle }
+    if !(s.sockets[idx].kind is .Tcp) { fail Error.InvalidState }
+    let st = s.sockets[idx].tcp.state
+    if !(st is .Established) && !(st is .CloseWait) { fail Error.InvalidState }
+    if s.sockets[idx].tcp.fin_queued { fail Error.InvalidState }
+    let initial = s.config.initial_buf
+    let n = Ring.push_bytes_upto(mut s.sockets[idx].tcp.snd_buf, data, initial)
+    if n < data.len() { s.sockets[idx].tcp.send_blocked = true }
+    s.sockets[idx].tcp.need_flush = true
+    s.sockets[idx].tcp.last_rx_ms = now_ms
+    n
+}
+
+/// Reads up to `max` bytes from the TCP receive buffer, appending to `out`. Returns the
+/// number of bytes appended. Returns 0 both at EOF and when no data is ready; use
+/// [[Stack.tcp_eof]] to tell the difference.
+pub fn Stack.tcp_recv(
+    mut s: Stack,
+    now_ms: u64,
+    handle: u64,
+    mut out: std.bytes.Bytes,
+    max: u64,
+) -> u64 fails { Error } {
+    let .Some(idx) = s.lookup(handle) else { fail Error.BadHandle }
+    if !(s.sockets[idx].kind is .Tcp) { fail Error.InvalidState }
+    let avail = s.sockets[idx].tcp.rcv_buf.len
+    let n = if avail < max { avail } else { max }
+    if n == 0 { return 0 }
+    let oldw = advertised_window(s.sockets[idx])
+    let start = out.len()
+    out.resize(start + n, 0)
+    let copied = Ring.peek_into(s.sockets[idx].tcp.rcv_buf, 0, mut out.slice_mut(start, start + n))
+    out.truncate(start + copied)
+    Ring.consume(mut s.sockets[idx].tcp.rcv_buf, copied)
+    if s.sockets[idx].tcp.rcv_buf.len == 0 {
+        s.sockets[idx].readable_reported = false
+    }
+    let neww = advertised_window(s.sockets[idx])
+    let st = s.sockets[idx].tcp.state
+    if (oldw == 0 || neww > oldw) && n > 0 && !(st is .TimeWait) && !(st is .Closed) {
+        s.sockets[idx].tcp.ack_now = true
+        s.sockets[idx].tcp.last_rx_ms = now_ms
+    }
+    copied
+}
+
+/// Whether the peer has sent FIN and all buffered data has been read.
+pub fn Stack.tcp_eof(s: Stack, handle: u64) -> bool {
+    let .Some(idx) = s.lookup(handle) else { return true }
+    if !(s.sockets[idx].kind is .Tcp) { return true }
+    s.sockets[idx].tcp.peer_fin && s.sockets[idx].tcp.rcv_buf.len == 0
+}
+
+/// Current TCP state of `handle`.
+pub fn Stack.tcp_state(s: Stack, handle: u64) -> Option<TcpState> {
+    let .Some(idx) = s.lookup(handle) else { return .None }
+    if !(s.sockets[idx].kind is .Tcp) { return .None }
+    .Some(s.sockets[idx].tcp.state)
+}
+
+/// Local endpoint of a TCP socket.
+pub fn Stack.tcp_local(s: Stack, handle: u64) -> Option<std.sys.SocketAddr> {
+    let .Some(idx) = s.lookup(handle) else { return .None }
+    if !(s.sockets[idx].kind is .Tcp) { return .None }
+    .Some(s.sockets[idx].local)
+}
+
+/// Remote endpoint of a TCP socket.
+pub fn Stack.tcp_remote(s: Stack, handle: u64) -> Option<std.sys.SocketAddr> {
+    let .Some(idx) = s.lookup(handle) else { return .None }
+    if !(s.sockets[idx].kind is .Tcp) { return .None }
+    .Some(s.sockets[idx].remote)
+}
+
+/// Enables or disables Nagle's algorithm (TCP_NODELAY sets `on == true`).
+pub fn Stack.tcp_set_nodelay(mut s: Stack, handle: u64, on: bool) -> () fails { Error } {
+    let .Some(idx) = s.lookup(handle) else { fail Error.BadHandle }
+    if !(s.sockets[idx].kind is .Tcp) { fail Error.InvalidState }
+    s.sockets[idx].tcp.nodelay = on
+    s.sockets[idx].tcp.need_flush = true
+}
+
+/// Enables TCP keepalive with an idle period of `idle_ms` (0 disables it).
+pub fn Stack.tcp_set_keepalive(mut s: Stack, now_ms: u64, handle: u64, idle_ms: u64) -> () fails { Error } {
+    let .Some(idx) = s.lookup(handle) else { fail Error.BadHandle }
+    if !(s.sockets[idx].kind is .Tcp) { fail Error.InvalidState }
+    s.sockets[idx].tcp.keepalive_idle_ms = idle_ms
+    s.sockets[idx].tcp.keepalive_interval_ms = s.config.keepalive_interval_ms
+    s.sockets[idx].tcp.keepalive_max = s.config.keepalive_max
+    s.sockets[idx].tcp.keepalive_probes = 0
+    if idle_ms == 0 { s.sockets[idx].tcp.keepalive_deadline = .None } else { s.sockets[idx].tcp.keepalive_deadline = .Some(now_ms + idle_ms) }
+}
+
+/// Queues a FIN for sending (half close of the write side). Data queued before stays queued.
+pub fn Stack.tcp_shutdown_write(mut s: Stack, now_ms: u64, handle: u64) -> () fails { Error } {
+    let .Some(idx) = s.lookup(handle) else { fail Error.BadHandle }
+    if !(s.sockets[idx].kind is .Tcp) { fail Error.InvalidState }
+    let st = s.sockets[idx].tcp.state
+    if st is .Listen || st is .SynSent || st is .Closed || st is .TimeWait { fail Error.InvalidState }
+    if !s.sockets[idx].tcp.fin_queued {
+        s.sockets[idx].tcp.fin_queued = true
+        s.sockets[idx].tcp.fin_seq = sadd(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_buf.len)
+        s.sockets[idx].tcp.need_flush = true
+        s.sockets[idx].tcp.last_rx_ms = now_ms
+    }
+}
+
+/// Graceful close: queues a FIN and stops accepting new sends. The socket stays until both
+/// directions finish or TIME-WAIT expires.
+pub fn Stack.tcp_close(mut s: Stack, now_ms: u64, handle: u64) -> () fails { Error } {
+    let .Some(idx) = s.lookup(handle) else { fail Error.BadHandle }
+    if !(s.sockets[idx].kind is .Tcp) { fail Error.InvalidState }
+    let st = s.sockets[idx].tcp.state
+    if st is .Listen {
+        // Close listener and drop every child still attached to it.
+        let i: u64 = 0
+        while i < s.sockets.len() {
+            if i != idx && s.sockets[i].used && s.sockets[i].kind is .Tcp && s.sockets[i].listener == handle {
+                let ci = i
+                i += 1
+                s.abort_socket(ci, now_ms, true, false)
+                continue
+            }
+            i += 1
+        }
+        release_socket(mut s, idx)
+        emit(mut s, Event.Closed { handle })
+        return ()
+    }
+    if st is .SynSent || st is .SynReceived {
+        s.abort_socket(idx, now_ms, false, false)
+        return ()
+    }
+    if st is .Closed || st is .TimeWait || st is .FinWait1 || st is .FinWait2 || st is .Closing || st is .LastAck {
+        return ()
+    }
+    s.tcp_shutdown_write(now_ms, handle)?
+}
+
+/// Aborts the connection with a RST and releases the socket.
+pub fn Stack.tcp_abort(mut s: Stack, now_ms: u64, handle: u64) -> () fails { Error } {
+    let .Some(idx) = s.lookup(handle) else { fail Error.BadHandle }
+    if !(s.sockets[idx].kind is .Tcp) { fail Error.InvalidState }
+    s.abort_socket(idx, now_ms, true, false)
+}
+
+// --- Abort / close helpers ---
+
+priv fn detach_listener(mut s: Stack, idx: u64) {
+    let lh = s.sockets[idx].listener
+    if lh != 0 && s.sockets[idx].listener_pending {
+        if s.lookup(lh) is .Some(li) {
+            if s.sockets[li].syn_children > 0 { s.sockets[li].syn_children -= 1 }
+        }
+        s.sockets[idx].listener_pending = false
+    }
+    s.sockets[idx].listener = 0
+}
+
+/// Sends a RST (when requested), emits Reset or Closed, and releases the slot.
+priv fn Stack.abort_socket(mut s: Stack, idx: u64, now_ms: u64, send_rst: bool, emit_reset: bool) -> () {
+    if idx >= s.sockets.len() || !s.sockets[idx].used { return }
+    let handle = new_handle(idx, s.sockets[idx].gen)
+    let st = s.sockets[idx].tcp.state
+    detach_listener(mut s, idx)
+    if send_rst && !(st is .Listen) && !(st is .Closed) {
+        let sock = s.sockets[idx]
+        let ts = ts_now(now_ms)
+        let seg = TcpSegment {
+            src_port: sock.local.port()
+            dst_port: sock.remote.port()
+            seq: sock.tcp.snd_nxt
+            ack: sock.tcp.rcv_nxt
+            flags: TCP_RST | TCP_ACK
+            window: 0
+            has_timestamps: sock.tcp.ts_ok
+            ts_val: if sock.tcp.ts_ok { ts } else { 0 }
+            ts_ecr: if sock.tcp.ts_ok { sock.tcp.ts_recent } else { 0 }
+        }
+        let _ = queue_tcp_packet(mut s, sock.local.ip(), sock.remote.ip(), seg, b"")
+    }
+    release_socket(mut s, idx)
+    if emit_reset {
+        emit(mut s, Event.Reset { handle })
+    } else if !(st is .Listen) && !(st is .Closed) {
+        emit(mut s, Event.Closed { handle })
+    } else if st is .Listen {
+        emit(mut s, Event.Closed { handle })
+    }
+}
+
+// --- Out-of-order receive reassembly ---
+
+/// Inserts `data` at `seq` (strictly beyond `rcv_nxt`) into the sorted disjoint OOO list,
+/// merging overlaps and adjacent ranges. Respects the segment and byte limits.
+priv fn ooo_insert(mut s: Stack, idx: u64, seq: u32, data: [u8]) -> bool {
+    if data.len() == 0 { return false }
+    let max_segs = s.config.max_ooo_segments
+    let max_bytes = s.config.max_ooo_bytes
+    let mstart = seq
+    let mend = sadd(seq, data.len())
+    // Expand the merged range across overlaps and adjacencies.
+    let changed: bool = true
+    let guard: u64 = 0
+    while changed && guard < 64 {
+        changed = false
+        guard += 1
+        let i: u64 = 0
+        while i < s.sockets[idx].tcp.ooo.len() {
+            let a = s.sockets[idx].tcp.ooo[i].seq
+            let b = sadd(a, s.sockets[idx].tcp.ooo[i].data.len())
+            if seq_le(a, mend) && seq_ge(b, mstart) {
+                if seq_lt(a, mstart) { mstart = a; changed = true }
+                if seq_gt(b, mend) { mend = b; changed = true }
+            }
+            i += 1
+        }
+    }
+    // Collect overlapping segments and compute limits.
+    let overlap_count: u64 = 0
+    let overlap_bytes: u64 = 0
+    let i2: u64 = 0
+    while i2 < s.sockets[idx].tcp.ooo.len() {
+        let a = s.sockets[idx].tcp.ooo[i2].seq
+        let b = sadd(a, s.sockets[idx].tcp.ooo[i2].data.len())
+        if seq_le(a, mend) && seq_ge(b, mstart) {
+            overlap_count += 1
+            overlap_bytes += s.sockets[idx].tcp.ooo[i2].data.len()
+        }
+        i2 += 1
+    }
+    let merged_len: u64 = (mend.wrapping_sub(mstart)).to_u64()
+    let new_count = s.sockets[idx].tcp.ooo.len() - overlap_count + 1
+    let new_bytes = s.sockets[idx].tcp.ooo_bytes - overlap_bytes + merged_len
+    if new_count > max_segs || new_bytes > max_bytes { return false }
+    // Build the merged buffer: existing bytes first, then the new segment (overlap bytes match).
+    let buf: Vec<u8> = Vec.filled(merged_len, 0)
+    let i3: u64 = 0
+    while i3 < s.sockets[idx].tcp.ooo.len() {
+        let a = s.sockets[idx].tcp.ooo[i3].seq
+        let b = sadd(a, s.sockets[idx].tcp.ooo[i3].data.len())
+        if seq_le(a, mend) && seq_ge(b, mstart) {
+            let off = (a.wrapping_sub(mstart)).to_u64()
+            let n = s.sockets[idx].tcp.ooo[i3].data.len()
+            let _ = copy_slice(mut buf[off..off + n], s.sockets[idx].tcp.ooo[i3].data.view_of())
+        }
+        i3 += 1
+    }
+    let noff = (seq.wrapping_sub(mstart)).to_u64()
+    let _ = copy_slice(mut buf[noff..noff + data.len()], data)
+    // Remove overlapped segments (backwards).
+    let i4 = s.sockets[idx].tcp.ooo.len()
+    while i4 > 0 {
+        i4 -= 1
+        let a = s.sockets[idx].tcp.ooo[i4].seq
+        let b = sadd(a, s.sockets[idx].tcp.ooo[i4].data.len())
+        if seq_le(a, mend) && seq_ge(b, mstart) {
+            if s.sockets[idx].tcp.ooo.try_remove(i4) is .Some(old) {
+                s.sockets[idx].tcp.ooo_bytes -= old.data.len()
+            }
+        }
+    }
+    s.sockets[idx].tcp.ooo.push(OooSeg { seq: mstart, data: buf })
+    s.sockets[idx].tcp.ooo_bytes += merged_len
+    // Insertion sort by sequence (at most max_ooo_segments entries).
+    let n = s.sockets[idx].tcp.ooo.len()
+    let i5: u64 = 1
+    while i5 < n {
+        let j = i5
+        while j > 0 && seq_lt(s.sockets[idx].tcp.ooo[j].seq, s.sockets[idx].tcp.ooo[j - 1].seq) {
+            s.sockets[idx].tcp.ooo.swap(j, j - 1)
+            j -= 1
+        }
+        i5 += 1
+    }
+    true
+}
+
+@derive(Copy)
+priv struct DataOutcome {
+    pub advanced: bool
+    pub ooo: bool
+    pub duplicate: bool
+}
+
+/// Accepts in-window TCP data at `seq0`, advancing `rcv_nxt` and draining contiguous
+/// out-of-order segments. Caller trims nothing; this handles the whole window.
+priv fn tcp_accept_data(
+    mut s: Stack,
+    idx: u64,
+    seq0: u32,
+    data0: [u8],
+    now_ms: u64,
+) -> DataOutcome {
+    let _ = now_ms
+    let outc = DataOutcome { advanced: false, ooo: false, duplicate: false }
+    if data0.len() == 0 { return outc }
+    let rcv_nxt = s.sockets[idx].tcp.rcv_nxt
+    let seq = seq0
+    let data = data0
+    if seq_lt(seq, rcv_nxt) {
+        let skip = (rcv_nxt.wrapping_sub(seq)).to_u64()
+        if skip >= data.len() {
+            outc.duplicate = true
+            return outc
+        }
+        data = data0[skip..]
+        seq = rcv_nxt
+    }
+    let free = tcp_rcv_free(s.sockets[idx].tcp)
+    let win_end = sadd(rcv_nxt, free)
+    if seq_gt(seq, win_end) {
+        return outc
+    }
+    if seq_gt(sadd(seq, data.len()), win_end) {
+        let trim = (win_end.wrapping_sub(seq)).to_u64()
+        if trim == 0 { return outc }
+        data = data[0..trim]
+    }
+    if seq == rcv_nxt {
+        let initial = s.config.initial_buf
+        let pushed = Ring.push_bytes_upto(mut s.sockets[idx].tcp.rcv_buf, data, initial)
+        s.sockets[idx].tcp.rcv_nxt = sadd(s.sockets[idx].tcp.rcv_nxt, pushed)
+        if pushed > 0 { outc.advanced = true }
+        if pushed < data.len() { return outc }
+        // Drain contiguous out-of-order segments.
+        let guard: u64 = 0
+        while guard < 256 {
+            guard += 1
+            if s.sockets[idx].tcp.ooo.len() == 0 { break }
+            let a = s.sockets[idx].tcp.ooo[0].seq
+            let b = sadd(a, s.sockets[idx].tcp.ooo[0].data.len())
+            if seq_gt(a, s.sockets[idx].tcp.rcv_nxt) { break }
+            let rcv_n = s.sockets[idx].tcp.rcv_nxt
+            let skip = (rcv_n.wrapping_sub(a)).to_u64()
+            let seglen = s.sockets[idx].tcp.ooo[0].data.len()
+            let take_from = 0u64
+            if seq_gt(a, rcv_n) { take_from = 0 } else if skip >= seglen {
+                // Entirely consumed; drop it.
+                if s.sockets[idx].tcp.ooo.try_remove(0) is .Some(old) {
+                    s.sockets[idx].tcp.ooo_bytes -= old.data.len()
+                }
+                continue
+            } else { take_from = skip }
+            let n = seglen - take_from
+            let src_slice = s.sockets[idx].tcp.ooo[0].data[take_from..seglen]
+            let pushed2 = Ring.push_bytes_upto(mut s.sockets[idx].tcp.rcv_buf, src_slice, initial)
+            s.sockets[idx].tcp.rcv_nxt = sadd(s.sockets[idx].tcp.rcv_nxt, pushed2)
+            if pushed2 > 0 { outc.advanced = true }
+            if pushed2 < n { break }
+            if s.sockets[idx].tcp.ooo.try_remove(0) is .Some(old) {
+                s.sockets[idx].tcp.ooo_bytes -= old.data.len()
+            }
+            let _ = b
+        }
+    } else {
+        if ooo_insert(mut s, idx, seq, data) {
+            outc.ooo = true
+        }
+    }
+    outc
+}
+
+// --- Listener lookup and SYN handling ---
+
+priv fn find_listener(s: Stack, dst_ip: std.sys.IpAddr, dst_port: u16) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_score: u64 = 0
+    let i: u64 = 0
+    while i < s.sockets.len() {
+        if s.sockets[i].used && s.sockets[i].kind is .Tcp && s.sockets[i].tcp.state is .Listen {
+            let sock = s.sockets[i]
+            if sock.local.family() == dst_ip.family() {
+                let local_exact = sock.local.ip() == dst_ip
+                let local_wild = match sock.local.ip() {
+                    .V4(a) => a.bits() == 0,
+                    .V6(a) => a.octets() == [0; 16],
+                }
+                let port_ok = sock.any_port || sock.local.port() == dst_port
+                if (local_exact || local_wild) && port_ok {
+                    let s1: u64 = if local_exact { 2 } else { 1 }
+                    let s2: u64 = if !sock.any_port { 2 } else { 1 }
+                    let score = s1 * 4 + s2
+                    if score > best_score {
+                        best_score = score
+                        best = .Some(i)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn handle_syn_with_listener(
+    mut s: Stack,
+    lidx: u64,
+    now_ms: u64,
+    info: IpInfo,
+    hdr: TcpHeader,
+) -> () {
+    let lhandle = new_handle(lidx, s.sockets[lidx].gen)
+    let lbacklog = s.sockets[lidx].backlog
+    if s.sockets[lidx].syn_children >= s.config.max_syn_backlog { return }
+    if s.sockets[lidx].accept_queue.len() >= lbacklog { return }
+    let .Some(handle) = alloc_socket(mut s, .Tcp) else { return }
+    let idx = handle_index(handle)
+    let local = std.sys.SocketAddr.from_ip(info.dst, hdr.dst_port)
+    let remote = std.sys.SocketAddr.from_ip(info.src, hdr.src_port)
+    s.sockets[idx].local = local
+    s.sockets[idx].remote = remote
+    s.sockets[idx].listener = lhandle
+    s.sockets[idx].listener_pending = true
+    let v6: bool = info.version == 6
+    let iss = compute_iss(mut s, now_ms, local, remote)
+    tcp_init_state(mut s, idx, iss, hdr.seq, v6, now_ms)
+    s.sockets[idx].tcp.state = .SynReceived
+    s.sockets[idx].tcp.snd_nxt = sadd(iss, 1)
+    s.sockets[idx].tcp.rcv_nxt = sadd(hdr.seq, 1)
+    s.sockets[idx].tcp.peer_mss = if hdr.options.mss == 0 { 536 } else { hdr.options.mss }
+    if s.sockets[idx].tcp.peer_mss < 64 { s.sockets[idx].tcp.peer_mss = 64 }
+    s.sockets[idx].tcp.ts_ok = s.config.timestamps && hdr.options.has_timestamps
+    s.sockets[idx].tcp.ts_recent = hdr.options.ts_val
+    s.sockets[idx].tcp.ws_ok = s.config.window_scaling && hdr.options.has_wscale
+    s.sockets[idx].tcp.snd_wscale = if hdr.options.has_wscale {
+        if hdr.options.wscale > 14 { 14 } else { hdr.options.wscale }
+    } else { 0 }
+    s.sockets[idx].tcp.sack_ok = s.config.sacks && hdr.options.sack_permitted
+    s.sockets[idx].tcp.snd_wnd = hdr.window.to_u32()
+    s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+    s.sockets[lidx].syn_children += 1
+    if !queue_syn_ack(mut s, idx, now_ms) {
+        detach_listener(mut s, idx)
+        release_socket(mut s, idx)
+    }
+}
+
+priv fn handle_fallback_syn(mut s: Stack, now_ms: u64, info: IpInfo, hdr: TcpHeader) -> () {
+    let src = std.sys.SocketAddr.from_ip(info.src, hdr.src_port)
+    let dst = std.sys.SocketAddr.from_ip(info.dst, hdr.dst_port)
+    // Existing pending entry for this tuple? Refresh expiry and ignore.
+    let i: u64 = 0
+    while i < s.fallback.len() {
+        if s.fallback[i].used && !s.fallback[i].accepted && s.fallback[i].src == src && s.fallback[i].dst == dst && s.fallback[i].peer_seq == hdr.seq {
+            s.fallback[i].expire_ms = now_ms + s.config.fallback_syn_timeout_ms
+            return
+        }
+        i += 1
+    }
+    let idx: u64 = 0
+    let found: bool = false
+    while idx < s.fallback.len() {
+        if !s.fallback[idx].used { found = true; break }
+        idx += 1
+    }
+    if !found {
+        if s.fallback.len() >= s.config.max_fallback_syns { return }
+        s.fallback.push(FallbackSyn {})
+    }
+    let gen = next_gen(s.fallback[idx].gen)
+    let key = new_handle(idx, gen)
+    let iss = compute_iss(mut s, now_ms, dst, src)
+    let fb = FallbackSyn {
+        gen
+        used: true
+        key
+        src
+        dst
+        peer_seq: hdr.seq
+        our_seq: iss
+        expire_ms: now_ms + s.config.fallback_syn_timeout_ms
+        peer_mss: if hdr.options.mss == 0 { 536 } else { hdr.options.mss }
+        peer_wscale: if hdr.options.has_wscale { hdr.options.wscale } else { 255 }
+        peer_ts: hdr.options.has_timestamps
+        peer_ts_val: hdr.options.ts_val
+        peer_sack: hdr.options.sack_permitted
+        accepted: false
+        handle: 0
+    }
+    s.fallback[idx] = fb
+    emit(mut s, Event.SynNoListener { key, src, dst })
+}
+
+// --- Incoming segment dispatch ---
+
+priv fn find_tcp_socket(s: Stack, info: IpInfo, hdr: TcpHeader) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.sockets.len() {
+        if s.sockets[i].used && s.sockets[i].kind is .Tcp {
+            let sock = s.sockets[i]
+            let st = sock.tcp.state
+            if !(st is .Listen) && !(st is .Closed) {
+                if sock.local.ip() == info.dst && sock.local.port() == hdr.dst_port && sock.remote.ip() == info.src && sock.remote.port() == hdr.src_port {
+                    return .Some(i)
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn tcp_input(mut s: Stack, now_ms: u64, info: IpInfo, hdr: TcpHeader, segment: [u8]) -> () {
+    let payload = segment[hdr.payload_off..hdr.payload_off + hdr.payload_len]
+    let found = find_tcp_socket(s, info, hdr)
+    if found is .Some(idx) {
+        tcp_process(mut s, idx, now_ms, info, hdr, payload)
+        return
+    }
+    // No matching socket.
+    let is_syn = (hdr.flags & TCP_SYN) != 0
+    let is_ack = (hdr.flags & TCP_ACK) != 0
+    let is_rst = (hdr.flags & TCP_RST) != 0
+    if is_rst { return }
+    if is_syn && !is_ack {
+        if let_listener_or_fallback(mut s, now_ms, info, hdr) is .Some(v) {
+            let _ = v
+        }
+        return
+    }
+    queue_rst_reply(mut s, info, hdr)
+}
+
+/// Returns .Some(()) after handling a SYN via a listener or fallback path.
+priv fn let_listener_or_fallback(mut s: Stack, now_ms: u64, info: IpInfo, hdr: TcpHeader) -> Option<()> {
+    let l = find_listener(s, info.dst, hdr.dst_port)
+    if l is .Some(lidx) {
+        handle_syn_with_listener(mut s, lidx, now_ms, info, hdr)
+        return .Some(())
+    }
+    handle_fallback_syn(mut s, now_ms, info, hdr)
+    .Some(())
+}
+
+// --- Connection state machine ---
+
+/// Transfers an established child from SYN-RECEIVED to ESTABLISHED and notifies the owner.
+priv fn tcp_became_established(mut s: Stack, idx: u64, now_ms: u64) -> () {
+    let handle = new_handle(idx, s.sockets[idx].gen)
+    s.sockets[idx].tcp.state = .Established
+    s.sockets[idx].tcp.retries = 0
+    s.sockets[idx].tcp.last_rx_ms = now_ms
+    s.sockets[idx].tcp.rto_deadline = .None
+    s.sockets[idx].tcp.need_flush = true
+    if s.sockets[idx].tcp.keepalive_idle_ms > 0 {
+        s.sockets[idx].tcp.keepalive_deadline = .Some(now_ms + s.sockets[idx].tcp.keepalive_idle_ms)
+    }
+    if s.sockets[idx].fallback_ready {
+        s.sockets[idx].fallback_ready = false
+        s.sockets[idx].listener = 0
+        emit(mut s, Event.Connected { handle })
+        s.sockets[idx].tcp.writable_sent = true
+        emit(mut s, Event.Writable { handle })
+        return
+    }
+    let lh = s.sockets[idx].listener
+    if lh != 0 && s.sockets[idx].listener_pending {
+        if s.lookup(lh) is .Some(li) {
+            if s.sockets[li].syn_children > 0 { s.sockets[li].syn_children -= 1 }
+            s.sockets[idx].listener_pending = false
+            if s.sockets[li].accept_queue.len() < s.sockets[li].backlog {
+                s.sockets[li].accept_queue.push(handle)
+                emit(mut s, Event.AcceptReady { handle: lh })
+                return
+            }
+        }
+        // Listener gone or backlog full: abort child.
+        s.abort_socket(idx, now_ms, true, false)
+        return
+    }
+    // Fallback child that somehow still has listener 0.
+    emit(mut s, Event.Connected { handle })
+    s.sockets[idx].tcp.writable_sent = true
+    emit(mut s, Event.Writable { handle })
+}
+
+priv fn enter_timewait(mut s: Stack, idx: u64, now_ms: u64) -> () {
+    s.sockets[idx].tcp.state = .TimeWait
+    s.sockets[idx].tcp.timewait_deadline = .Some(now_ms + s.config.timewait_ms)
+    s.sockets[idx].tcp.rto_deadline = .None
+    s.sockets[idx].tcp.persist_deadline = .None
+    s.sockets[idx].tcp.ack_deadline = .None
+    s.sockets[idx].tcp.keepalive_deadline = .None
+    s.sockets[idx].tcp.ooo.clear()
+    s.sockets[idx].tcp.ooo_bytes = 0
+}
+
+priv fn finish_closed(mut s: Stack, idx: u64, now_ms: u64) -> () {
+    let handle = new_handle(idx, s.sockets[idx].gen)
+    detach_listener(mut s, idx)
+    release_socket(mut s, idx)
+    let _ = now_ms
+    emit(mut s, Event.Closed { handle })
+}
+
+/// Processes a peer FIN once all bytes before it have been received.
+priv fn process_peer_fin(mut s: Stack, idx: u64, now_ms: u64) -> () {
+    if s.sockets[idx].tcp.peer_fin { return }
+    let handle = new_handle(idx, s.sockets[idx].gen)
+    let st = s.sockets[idx].tcp.state
+    s.sockets[idx].tcp.peer_fin = true
+    s.sockets[idx].tcp.rcv_nxt = sadd(s.sockets[idx].tcp.rcv_nxt, 1)
+    s.sockets[idx].tcp.ack_now = true
+    s.sockets[idx].tcp.ack_deadline = .None
+    s.sockets[idx].tcp.ooo_fin = false
+    if !s.sockets[idx].readable_reported {
+        s.sockets[idx].readable_reported = true
+        emit(mut s, Event.Readable { handle })
+    }
+    if st is .Established {
+        s.sockets[idx].tcp.state = .CloseWait
+    } else if st is .FinWait1 {
+        if s.sockets[idx].tcp.fin_acked {
+            enter_timewait(mut s, idx, now_ms)
+        } else {
+            s.sockets[idx].tcp.state = .Closing
+        }
+    } else if st is .FinWait2 {
+        enter_timewait(mut s, idx, now_ms)
+    } else if st is .SynReceived {
+        s.sockets[idx].tcp.state = .CloseWait
+    } else if st is .LastAck {
+        if s.sockets[idx].tcp.fin_acked {
+            finish_closed(mut s, idx, now_ms)
+        }
+    } else if st is .TimeWait {
+        s.sockets[idx].tcp.timewait_deadline = .Some(now_ms + s.config.timewait_ms)
+    }
+}
+
+/// Advances the receive side with a segment's payload and FIN.
+priv fn process_receive(
+    mut s: Stack,
+    idx: u64,
+    now_ms: u64,
+    hdr: TcpHeader,
+    payload: [u8],
+) -> () {
+    let orig_len = payload.len()
+    let outcome = DataOutcome { advanced: false, ooo: false, duplicate: false }
+    if orig_len > 0 {
+        outcome = tcp_accept_data(mut s, idx, hdr.seq, payload, now_ms)
+    }
+    if outcome.advanced {
+        let handle = new_handle(idx, s.sockets[idx].gen)
+        if !s.sockets[idx].readable_reported {
+            s.sockets[idx].readable_reported = true
+            emit(mut s, Event.Readable { handle })
+        }
+        // Update TS.Recent (RFC 7323 §4.3) when timestamps are negotiated.
+        if s.sockets[idx].tcp.ts_ok && hdr.options.has_timestamps {
+            let tv = hdr.options.ts_val
+            let tr = s.sockets[idx].tcp.ts_recent
+            if tv.wrapping_sub(tr).to_i32() >= 0 {
+                s.sockets[idx].tcp.ts_recent = tv
+            }
+        }
+        s.sockets[idx].tcp.ack_segments += 1
+        if s.sockets[idx].tcp.ack_deadline is .None { s.sockets[idx].tcp.ack_deadline = .Some(now_ms + s.config.delayed_ack_ms) }
+        if s.sockets[idx].tcp.ack_segments >= 2 { s.sockets[idx].tcp.ack_now = true }
+    }
+    if outcome.ooo || outcome.duplicate {
+        s.sockets[idx].tcp.ack_now = true
+        s.sockets[idx].tcp.ack_deadline = .None
+    }
+    // Any queued out-of-order FIN that is now contiguous?
+    if s.sockets[idx].tcp.ooo_fin && s.sockets[idx].tcp.rcv_nxt == s.sockets[idx].tcp.ooo_fin_seq {
+        process_peer_fin(mut s, idx, now_ms);
+    }
+    // Current segment's FIN.
+    if (hdr.flags & TCP_FIN) != 0 {
+        let fin_seq = sadd(hdr.seq, orig_len)
+        let rcv_nxt = s.sockets[idx].tcp.rcv_nxt
+        if fin_seq == rcv_nxt {
+            process_peer_fin(mut s, idx, now_ms)
+        } else if seq_gt(fin_seq, rcv_nxt) {
+            s.sockets[idx].tcp.ooo_fin = true
+            s.sockets[idx].tcp.ooo_fin_seq = fin_seq
+            s.sockets[idx].tcp.ack_now = true
+            let _ = (outcome.advanced, outcome.ooo, outcome.duplicate)
+        } else {
+            s.sockets[idx].tcp.ack_now = true
+        }
+    }
+    s.sockets[idx].tcp.need_flush = true
+}
+
+/// Records SACK blocks from an incoming segment, dropping blocks already acknowledged.
+priv fn store_peer_sack(mut s: Stack, idx: u64, hdr: TcpHeader) -> () {
+    if hdr.options.sack_count == 0 { return }
+    let ack = s.sockets[idx].tcp.snd_una
+    let n = hdr.options.sack_count
+    let k: u64 = 0
+    let i: u64 = 0
+    while i < n.to_u64() && i < 4 && k < 4 {
+        let l = hdr.options.sack[i][0]
+        let r = hdr.options.sack[i][1]
+        if seq_lt(l, r) && seq_gt(r, ack) {
+            let nl = if seq_lt(l, ack) { ack } else { l }
+            s.sockets[idx].tcp.peer_sack[k][0] = nl
+            s.sockets[idx].tcp.peer_sack[k][1] = r
+            k += 1
+        }
+        i += 1
+    }
+    s.sockets[idx].tcp.peer_sack_count = k.to_u8()
+}
+
+/// Drops SACK blocks covered by the new acknowledgement.
+priv fn filter_peer_sack(mut s: Stack, idx: u64, ack: u32) -> () {
+    let n = s.sockets[idx].tcp.peer_sack_count
+    let k: u64 = 0
+    let i: u64 = 0
+    while i < n.to_u64() && i < 4 {
+        let l = s.sockets[idx].tcp.peer_sack[i][0]
+        let r = s.sockets[idx].tcp.peer_sack[i][1]
+        if seq_gt(r, ack) {
+            let nl = if seq_lt(l, ack) { ack } else { l }
+            s.sockets[idx].tcp.peer_sack[k][0] = nl
+            s.sockets[idx].tcp.peer_sack[k][1] = r
+            k += 1
+        }
+        i += 1
+    }
+    s.sockets[idx].tcp.peer_sack_count = k.to_u8()
+}
+
+/// Processes an incoming ACK field. Returns true when the segment is acceptable to continue.
+priv fn process_ack(
+    mut s: Stack,
+    idx: u64,
+    now_ms: u64,
+    hdr: TcpHeader,
+    payload_len: u64,
+    has_data_or_fin: bool,
+) -> bool {
+    if (hdr.flags & TCP_ACK) == 0 { return true }
+    let st = s.sockets[idx].tcp.state
+    if st is .SynSent { return true }
+    store_peer_sack(mut s, idx, hdr)
+    let handle = new_handle(idx, s.sockets[idx].gen)
+    let snd_nxt = s.sockets[idx].tcp.snd_nxt
+    let snd_una = s.sockets[idx].tcp.snd_una
+    if seq_gt(hdr.ack, snd_nxt) {
+        // ACK for data never sent: challenge ACK and drop the segment.
+        let _ = queue_ack_from_sock(mut s, idx, now_ms)
+        return false
+    }
+    if seq_gt(hdr.ack, snd_una) {
+        // New acknowledgement.
+        let ack = hdr.ack
+        let acked_span = (ack.wrapping_sub(snd_una)).to_u64()
+        // RTT sample (Karn: only when not retransmitting).
+        let rtt_active = s.sockets[idx].tcp.rtt_active
+        if rtt_active && seq_ge(ack, s.sockets[idx].tcp.rtt_seq) && seq_le(ack, snd_nxt) {
+            let sample: u64 = if now_ms > s.sockets[idx].tcp.rtt_start_ms { now_ms - s.sockets[idx].tcp.rtt_start_ms } else { 1 }
+            if s.sockets[idx].tcp.srtt_ms == 0 {
+                s.sockets[idx].tcp.srtt_ms = sample
+                s.sockets[idx].tcp.rttvar_ms = if sample > 1 { sample / 2 } else { 1 }
+            } else {
+                let diff: u64 = if s.sockets[idx].tcp.srtt_ms > sample { s.sockets[idx].tcp.srtt_ms - sample } else { sample - s.sockets[idx].tcp.srtt_ms }
+                s.sockets[idx].tcp.rttvar_ms = (3 * s.sockets[idx].tcp.rttvar_ms + diff) / 4
+                s.sockets[idx].tcp.srtt_ms = (7 * s.sockets[idx].tcp.srtt_ms + sample) / 8
+            }
+            let rto: u64 = s.sockets[idx].tcp.srtt_ms + if 4 * s.sockets[idx].tcp.rttvar_ms > 100 { 4 * s.sockets[idx].tcp.rttvar_ms } else { 100 }
+            if rto < s.config.rto_min_ms { rto = s.config.rto_min_ms }
+            if rto > s.config.rto_max_ms { rto = s.config.rto_max_ms }
+            s.sockets[idx].tcp.rto_ms = rto
+            s.sockets[idx].tcp.rtt_active = false
+            rtt_active = false
+        }
+        // Consume acknowledged send bytes.
+        let data_end = sadd(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_buf.len)
+        let data_acked: u64 = 0
+        if seq_ge(ack, data_end) {
+            data_acked = s.sockets[idx].tcp.snd_buf.len
+        } else {
+            data_acked = (ack.wrapping_sub(s.sockets[idx].tcp.snd_una)).to_u64()
+            if data_acked > s.sockets[idx].tcp.snd_buf.len { data_acked = s.sockets[idx].tcp.snd_buf.len }
+        }
+        Ring.consume(mut s.sockets[idx].tcp.snd_buf, data_acked)
+        s.sockets[idx].tcp.snd_una = ack
+        if s.sockets[idx].tcp.fin_queued && s.sockets[idx].tcp.fin_sent && seq_ge(ack, sadd(s.sockets[idx].tcp.fin_seq, 1)) {
+            s.sockets[idx].tcp.fin_acked = true
+        }
+        // Congestion control (NewReno).
+        let mss = s.sockets[idx].tcp.our_mss.to_u64()
+        if s.sockets[idx].tcp.in_recovery {
+            if seq_ge(ack, s.sockets[idx].tcp.recover_seq) {
+                s.sockets[idx].tcp.in_recovery = false
+                s.sockets[idx].tcp.cwnd = s.sockets[idx].tcp.ssthresh
+                s.sockets[idx].tcp.dup_acks = 0
+            } else {
+                // Partial ACK: retransmit the next unacked segment immediately.
+                let retx_seq = ack
+                s.sockets[idx].tcp.cwnd = s.sockets[idx].tcp.ssthresh
+                s.tcp_send_retransmit(idx, now_ms, retx_seq, false)
+                s.sockets[idx].tcp.dup_acks = 0
+                s.sockets[idx].tcp.need_flush = true
+            }
+        } else {
+            if s.sockets[idx].tcp.cwnd < s.sockets[idx].tcp.ssthresh {
+                let inc: u64 = if acked_span < mss { acked_span } else { mss }
+                s.sockets[idx].tcp.cwnd += inc
+            } else {
+                let inc: u64 = if s.sockets[idx].tcp.cwnd > 0 { (mss * mss) / s.sockets[idx].tcp.cwnd } else { 1 }
+                s.sockets[idx].tcp.cwnd += if inc < 1 { 1 } else { inc }
+            }
+        }
+        if s.sockets[idx].tcp.cwnd > (64 << 20) { s.sockets[idx].tcp.cwnd = 64 << 20 }
+        s.sockets[idx].tcp.dup_acks = 0
+        s.sockets[idx].tcp.last_ack = ack
+        // Update the send window (window scaling applies after the handshake).
+        let neww: u32 = if s.sockets[idx].tcp.ws_ok {
+            (hdr.window.to_u32()) << s.sockets[idx].tcp.snd_wscale.to_u32()
+        } else { hdr.window.to_u32() }
+        let oldw = s.sockets[idx].tcp.snd_wnd
+        if neww != oldw {
+            s.sockets[idx].tcp.snd_wnd = neww
+            if neww > 0 {
+                s.sockets[idx].tcp.persist_deadline = .None
+                s.sockets[idx].tcp.persist_backoff_ms = 0
+            }
+        }
+        s.sockets[idx].tcp.snd_wl1 = hdr.seq
+        s.sockets[idx].tcp.snd_wl2 = ack
+        s.sockets[idx].tcp.retries = 0
+        // Restart or clear the retransmit timer.
+        if s.sockets[idx].tcp.snd_una != s.sockets[idx].tcp.snd_nxt || (s.sockets[idx].tcp.fin_queued && s.sockets[idx].tcp.fin_sent && !s.sockets[idx].tcp.fin_acked) {
+            s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+        } else {
+            s.sockets[idx].tcp.rto_deadline = .None
+        }
+        // Wake a blocked writer when send buffer space opens.
+        if s.sockets[idx].tcp.send_blocked && s.sockets[idx].tcp.snd_buf.space() > 0 {
+            s.sockets[idx].tcp.send_blocked = false
+            emit(mut s, Event.Writable { handle })
+        } else {
+        }
+        // FIN acknowledgement state transitions.
+        if s.sockets[idx].tcp.fin_acked {
+            let st2 = s.sockets[idx].tcp.state
+            if st2 is .FinWait1 {
+                if s.sockets[idx].tcp.peer_fin {
+                    enter_timewait(mut s, idx, now_ms)
+                } else {
+                    s.sockets[idx].tcp.state = .FinWait2
+                }
+            } else if st2 is .Closing {
+                enter_timewait(mut s, idx, now_ms)
+            } else if st2 is .LastAck {
+                finish_closed(mut s, idx, now_ms)
+                return false
+            }
+        }
+        s.sockets[idx].tcp.need_flush = true
+        return true
+    }
+    // Duplicate ACK or window update.
+    let neww: u32 = if s.sockets[idx].tcp.ws_ok { (hdr.window.to_u32()) << s.sockets[idx].tcp.snd_wscale.to_u32() } else { hdr.window.to_u32() }
+    if neww > s.sockets[idx].tcp.snd_wnd {
+        s.sockets[idx].tcp.snd_wnd = neww
+        s.sockets[idx].tcp.persist_deadline = .None
+        s.sockets[idx].tcp.persist_backoff_ms = 0
+        s.sockets[idx].tcp.need_flush = true
+        return true
+    }
+    // Duplicate ACK: counts only when no data, SYN, FIN and the window did not change.
+    if payload_len == 0 && !has_data_or_fin && (hdr.flags & (TCP_SYN | TCP_FIN)) == 0 && s.sockets[idx].tcp.snd_nxt != s.sockets[idx].tcp.snd_una && hdr.ack == s.sockets[idx].tcp.snd_una {
+        s.sockets[idx].tcp.dup_acks += 1
+        s.sockets[idx].tcp.last_ack = hdr.ack
+        let mss = s.sockets[idx].tcp.our_mss.to_u64()
+        if s.sockets[idx].tcp.dup_acks == 3 && !s.sockets[idx].tcp.in_recovery {
+            let inflight: u64 = (s.sockets[idx].tcp.snd_nxt.wrapping_sub(s.sockets[idx].tcp.snd_una)).to_u64()
+            let half = if inflight / 2 > 2 * mss { inflight / 2 } else { 2 * mss }
+            s.sockets[idx].tcp.ssthresh = half
+            s.sockets[idx].tcp.cwnd = s.sockets[idx].tcp.ssthresh + 3 * mss
+            s.sockets[idx].tcp.in_recovery = true
+            s.sockets[idx].tcp.recover_seq = s.sockets[idx].tcp.snd_nxt
+            // Fast retransmit the first unacknowledged hole (or SACK hole).
+            let hole = first_hole(s.sockets[idx].tcp, s.sockets[idx].tcp.snd_una)
+            s.tcp_send_retransmit(idx, now_ms, hole, true)
+            s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+            s.sockets[idx].tcp.need_flush = true
+        } else if s.sockets[idx].tcp.in_recovery && s.sockets[idx].tcp.dup_acks > 3 {
+            s.sockets[idx].tcp.cwnd += mss
+            // A new SACK block may expose a new hole; retransmit one.
+            if hdr.options.sack_count > 0 {
+                let hole = first_hole(s.sockets[idx].tcp, s.sockets[idx].tcp.snd_una)
+                s.tcp_send_retransmit(idx, now_ms, hole, true)
+            }
+        } else {
+        }
+    } else {
+        // Window update or non-duplicate; update window if larger.
+    }
+    true
+}
+
+/// First sequence in [from, snd_nxt) not covered by a SACK block, or `from`.
+priv fn first_hole(tcp: TcpConn, from: u32) -> u32 {
+    if tcp.dup_acks < 3 { return from }
+    let probe = from
+    let guard: u64 = 0
+    while guard < 8 {
+        guard += 1
+        let inside: bool = false
+        let next_seq = probe
+        let i: u64 = 0
+        while i < tcp.peer_sack_count.to_u64() && i < 4 {
+            let a = tcp.peer_sack[i][0]
+            let b = tcp.peer_sack[i][1]
+            if seq_lt(a, b) && seq_ge(probe, a) && seq_lt(probe, b) {
+                inside = true
+                next_seq = b
+            }
+            i += 1
+        }
+        if !inside { return probe }
+        probe = next_seq
+        if seq_ge(probe, tcp.snd_nxt) { return tcp.snd_nxt }
+    }
+    probe
+}
+
+priv fn tcp_process(
+    mut s: Stack,
+    idx: u64,
+    now_ms: u64,
+    info: IpInfo,
+    hdr: TcpHeader,
+    payload: [u8],
+) -> () {
+    s.sockets[idx].tcp.last_rx_ms = now_ms
+    if s.sockets[idx].tcp.keepalive_idle_ms > 0 {
+        s.sockets[idx].tcp.keepalive_deadline = .Some(now_ms + s.sockets[idx].tcp.keepalive_idle_ms)
+        s.sockets[idx].tcp.keepalive_probes = 0
+    }
+    let st = s.sockets[idx].tcp.state
+    let handle = new_handle(idx, s.sockets[idx].gen)
+
+    if st is .SynSent {
+        if (hdr.flags & TCP_RST) != 0 {
+            if (hdr.flags & TCP_ACK) != 0 && hdr.ack == s.sockets[idx].tcp.snd_nxt {
+                s.abort_socket(idx, now_ms, false, true)
+            }
+            return
+        }
+        if (hdr.flags & TCP_ACK) != 0 && hdr.ack != s.sockets[idx].tcp.snd_nxt {
+            // Unacceptable ACK in SYN-SENT: send RST and drop.
+            let seg = TcpSegment {
+                src_port: hdr.dst_port
+                dst_port: hdr.src_port
+                seq: hdr.ack
+                ack: 0
+                flags: TCP_RST
+                window: 0
+            }
+            let _ = queue_tcp_packet(mut s, info.dst, info.src, seg, b"")
+            return
+        }
+        if (hdr.flags & TCP_SYN) != 0 {
+            if s.sockets[idx].tcp.peer_mss == 536 && hdr.options.mss != 0 {
+                let pm = if hdr.options.mss < 64 { 64 } else { hdr.options.mss }
+                s.sockets[idx].tcp.peer_mss = pm
+            }
+            s.sockets[idx].tcp.ts_ok = s.config.timestamps && s.sockets[idx].tcp.ts_ok && hdr.options.has_timestamps
+            s.sockets[idx].tcp.ts_recent = hdr.options.ts_val
+            if s.sockets[idx].tcp.ts_ok && !hdr.options.has_timestamps { s.sockets[idx].tcp.ts_ok = false }
+            if s.sockets[idx].tcp.ws_ok && hdr.options.has_wscale {
+                s.sockets[idx].tcp.snd_wscale = if hdr.options.wscale > 14 { 14 } else { hdr.options.wscale }
+            } else {
+                s.sockets[idx].tcp.ws_ok = false
+                s.sockets[idx].tcp.snd_wscale = 0
+            }
+            if s.sockets[idx].tcp.sack_ok && !hdr.options.sack_permitted { s.sockets[idx].tcp.sack_ok = false }
+            s.sockets[idx].tcp.rcv_nxt = sadd(hdr.seq, 1)
+            if (hdr.flags & TCP_ACK) != 0 && hdr.ack == s.sockets[idx].tcp.snd_nxt {
+                // Normal SYN-ACK.
+                s.sockets[idx].tcp.snd_una = hdr.ack
+                s.sockets[idx].tcp.snd_nxt = hdr.ack
+                s.sockets[idx].tcp.snd_wnd = hdr.window.to_u32()
+                tcp_became_established(mut s, idx, now_ms)
+                // Complete RTT sample from the handshake.
+                if s.sockets[idx].tcp.rtt_active && now_ms > s.sockets[idx].tcp.rtt_start_ms {
+                    let sample = now_ms - s.sockets[idx].tcp.rtt_start_ms
+                    s.sockets[idx].tcp.rttvar_ms = if sample > 1 { sample / 2 } else { 1 }
+                    s.sockets[idx].tcp.srtt_ms = sample
+                    let rto = sample + if 4 * s.sockets[idx].tcp.rttvar_ms > 100 { 4 * s.sockets[idx].tcp.rttvar_ms } else { 100 }
+                    if rto < s.config.rto_min_ms { rto = s.config.rto_min_ms }
+                    if rto > s.config.rto_max_ms { rto = s.config.rto_max_ms }
+                    s.sockets[idx].tcp.rto_ms = rto
+                    s.sockets[idx].tcp.rtt_active = false
+                }
+                s.sockets[idx].tcp.ack_now = true
+                s.sockets[idx].tcp.ack_deadline = .None
+                // Process any payload or FIN that arrived with the SYN-ACK.
+                if payload.len() > 0 || (hdr.flags & TCP_FIN) != 0 {
+                    process_receive(mut s, idx, now_ms, hdr, payload)
+                }
+                return
+            }
+            // Simultaneous open: SYN without ACK.
+            s.sockets[idx].tcp.state = .SynReceived
+            s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+            let _ = queue_syn_ack(mut s, idx, now_ms)
+            return
+        }
+        let _ = handle;
+        return
+    }
+
+    if st is .SynReceived {
+        if (hdr.flags & TCP_RST) != 0 {
+            if hdr.seq == s.sockets[idx].tcp.rcv_nxt {
+                s.abort_socket(idx, now_ms, false, true)
+            }
+            return
+        }
+        if (hdr.flags & TCP_SYN) != 0 && (hdr.flags & TCP_ACK) == 0 {
+            // Retransmitted SYN: resend SYN-ACK.
+            let _ = queue_syn_ack(mut s, idx, now_ms)
+            return
+        }
+        if (hdr.flags & TCP_ACK) != 0 {
+            if hdr.ack != s.sockets[idx].tcp.snd_nxt {
+                // Unacceptable ACK: send RST unless RST.
+                let seg = TcpSegment {
+                    src_port: hdr.dst_port
+                    dst_port: hdr.src_port
+                    seq: hdr.ack
+                    ack: 0
+                    flags: TCP_RST
+                    window: 0
+                }
+                let _ = queue_tcp_packet(mut s, info.dst, info.src, seg, b"")
+                return
+            }
+            s.sockets[idx].tcp.snd_una = hdr.ack
+            s.sockets[idx].tcp.snd_nxt = hdr.ack
+            s.sockets[idx].tcp.snd_wnd = if s.sockets[idx].tcp.ws_ok { (hdr.window.to_u32()) << s.sockets[idx].tcp.snd_wscale.to_u32() } else { hdr.window.to_u32() }
+            s.sockets[idx].tcp.snd_wl1 = hdr.seq
+            s.sockets[idx].tcp.snd_wl2 = hdr.ack
+            let is_fallback = s.sockets[idx].fallback_ready
+            tcp_became_established(mut s, idx, now_ms)
+            if !is_fallback && !(s.lookup(handle) is .Some(x) && x == idx) {
+                return
+            }
+            if s.lookup(handle) is .None { return }
+            if payload.len() > 0 || (hdr.flags & TCP_FIN) != 0 {
+                process_receive(mut s, idx, now_ms, hdr, payload)
+            }
+            return
+        }
+        return
+    }
+
+    if st is .Listen || st is .Closed { return }
+
+    // Synchronized states.
+
+    // RST validation (RFC 5961): exact sequence match resets; in-window sends challenge ACK.
+    if (hdr.flags & TCP_RST) != 0 {
+        let rcv_nxt = s.sockets[idx].tcp.rcv_nxt
+        let wnd = tcp_window_bytes(s.sockets[idx])
+        if hdr.seq == rcv_nxt {
+            if st is .TimeWait {
+                finish_closed(mut s, idx, now_ms)
+                return
+            }
+            s.abort_socket(idx, now_ms, false, true)
+            return
+        }
+        if seq_ge(hdr.seq, rcv_nxt) && seq_lt(hdr.seq, sadd(rcv_nxt, wnd)) {
+            let _ = queue_ack_from_sock(mut s, idx, now_ms)
+        }
+        return
+    }
+
+    // PAWS: reject segments with a timestamp older than TS.Recent.
+    if s.sockets[idx].tcp.ts_ok && hdr.options.has_timestamps {
+        let tv = hdr.options.ts_val
+        let tr = s.sockets[idx].tcp.ts_recent
+        if tv.wrapping_sub(tr).to_i32() < 0 {
+            let _ = queue_ack_from_sock(mut s, idx, now_ms)
+            return
+        }
+    }
+
+    // SYN in a synchronized state: challenge ACK and drop (RFC 5961).
+    if (hdr.flags & TCP_SYN) != 0 {
+        let _ = queue_ack_from_sock(mut s, idx, now_ms)
+        return
+    }
+
+    // Require ACK in synchronized states.
+    if (hdr.flags & TCP_ACK) == 0 { return }
+
+    if st is .TimeWait {
+        s.sockets[idx].tcp.timewait_deadline = .Some(now_ms + s.config.timewait_ms)
+        s.sockets[idx].tcp.ack_now = true
+        let _ = handle
+        return
+    }
+
+    let payload_len = payload.len()
+    let has_fin = (hdr.flags & TCP_FIN) != 0
+    let ok = process_ack(mut s, idx, now_ms, hdr, payload_len, payload_len > 0 || has_fin)
+    if !ok { return }
+    if s.lookup(handle) is .None { return }
+    if process_payload_after_ack(mut s, idx, now_ms, hdr, payload) {
+    }
+}
+
+/// Helper that returns the advertised receive window in bytes (for RST window checks).
+priv fn tcp_window_bytes(sock: Socket) -> u64 {
+    tcp_rcv_free(sock.tcp)
+}
+
+priv fn process_payload_after_ack(
+    mut s: Stack,
+    idx: u64,
+    now_ms: u64,
+    hdr: TcpHeader,
+    payload: [u8],
+) -> bool {
+    if payload.len() > 0 || (hdr.flags & TCP_FIN) != 0 {
+        process_receive(mut s, idx, now_ms, hdr, payload)
+        return true
+    }
+    // Update the window if the segment carries a window update with an acceptable ACK.
+    if (hdr.flags & TCP_ACK) != 0 {
+        let neww: u32 = if s.sockets[idx].tcp.ws_ok { (hdr.window.to_u32()) << s.sockets[idx].tcp.snd_wscale.to_u32() } else { hdr.window.to_u32() }
+        if neww > s.sockets[idx].tcp.snd_wnd {
+            s.sockets[idx].tcp.snd_wnd = neww
+            s.sockets[idx].tcp.persist_deadline = .None
+            s.sockets[idx].tcp.persist_backoff_ms = 0
+            s.sockets[idx].tcp.need_flush = true
+        }
+    }
+    false
+}
+
+// --- Output ---
+
+/// Emits one TCP segment from socket `idx` into the output arena. When `payload_len > 0`
+/// the bytes come from `snd_buf` at logical offset `ring_off`.
+priv fn emit_tcp_arena(
+    mut s: Stack,
+    idx: u64,
+    mut out: OutArena,
+    seg: TcpSegment,
+    ring_off: u64,
+    payload_len: u64,
+) -> bool {
+    let local = s.sockets[idx].local
+    let remote = s.sockets[idx].remote
+    let src = local.ip()
+    let dst = remote.ip()
+    let v6: bool = src is .V6(_)
+    let seg_len = tcp_segment_len(seg, payload_len)
+    let hdr: u64 = if v6 { 40 } else { 20 }
+    if hdr + seg_len > s.config.mtu.to_u64() { return false }
+    let start = out.buf.len()
+    let id = next_ip_id(mut s)
+    match src {
+        .V4(a) => {
+            match dst {
+                .V4(b) => {
+                    let r = try ipv4_header(mut out.buf, a, b, PROTO_TCP, s.config.ttl, id, seg_len)
+                    if r.is_err() { out.buf.truncate(start); return false }
+                }
+                .V6(_) => return false,
+            }
+        }
+        .V6(a) => {
+            match dst {
+                .V6(b) => {
+                    let r = try ipv6_header(mut out.buf, a, b, PROTO_TCP, s.config.ttl, seg_len)
+                    if r.is_err() { out.buf.truncate(start); return false }
+                }
+                .V4(_) => return false,
+            }
+        }
+    }
+    let hs = try tcp_write_header(mut out.buf, seg)
+    let .Ok(seg_start) = hs else {
+        out.buf.truncate(start)
+        return false
+    }
+    if payload_len > 0 {
+        let pstart = out.buf.len()
+        out.buf.resize(pstart + payload_len, 0)
+        let copied = Ring.peek_into(s.sockets[idx].tcp.snd_buf, ring_off, mut out.buf.slice_mut(pstart, pstart + payload_len))
+        if copied != payload_len {
+            out.buf.truncate(start)
+            return false
+        }
+    }
+    tcp_finish_checksum(mut out.buf, src, dst, seg_start)
+    out.packets.push(PacketSpan { off: start, len: out.buf.len() - start })
+    true
+}
+
+/// Option bytes carried by a non-SYN data segment for this connection.
+priv fn data_option_len(tcp: TcpConn) -> u64 {
+    let raw: u64 = if tcp.ts_ok { 10 } else { 0 }
+    let sack_extra: u64 = if tcp.sack_ok && tcp.ooo.len() > 0 {
+        let c: u64 = if tcp.ooo.len() > 3 { 3 } else { tcp.ooo.len() }
+        2 + 8 * c
+    } else { 0 }
+    let total = raw + sack_extra
+    if total == 0 { 0 } else { ((total + 3) / 4) * 4 }
+}
+
+priv fn effective_mss(sock: Socket) -> u64 {
+    let a = sock.tcp.peer_mss.to_u64()
+    let b = sock.tcp.our_mss.to_u64()
+    let m = if a < b { a } else { b }
+    let v6: bool = sock.local.ip() is .V6(_)
+    let ip_hdr: u64 = if v6 { 40 } else { 20 }
+    let opt = data_option_len(sock.tcp)
+    let mtu = sock.tcp.pmtu.to_u64()
+    if mtu > ip_hdr + 20 + opt {
+        let cap = mtu - ip_hdr - 20 - opt
+        if cap < m { m = cap }
+    }
+    if m < 1 { 1 } else { m }
+}
+
+/// Maximum number of new data segments emitted for one socket in one poll.
+const MAX_SEGMENTS_PER_POLL: u64 = 128
+
+/// Flushes queued data and FIN, and sends pending ACKs. Runs timers first.
+priv fn tcp_poll_socket(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) -> () {
+    if idx >= s.sockets.len() || !s.sockets[idx].used { return }
+    let st = s.sockets[idx].tcp.state
+    if st is .Listen || st is .Closed { return }
+
+    if st is .TimeWait {
+        let dl = s.sockets[idx].tcp.timewait_deadline ?? 0
+        if now_ms >= dl {
+            finish_closed(mut s, idx, now_ms)
+            return
+        }
+        // Answer a retransmitted FIN with an ACK while waiting out 2MSL.
+        let ack_due_tw: bool = s.sockets[idx].tcp.ack_now || (s.sockets[idx].tcp.ack_deadline is .Some(d) && now_ms >= d)
+        if ack_due_tw {
+            let sock = s.sockets[idx]
+            let seg = base_segment(sock, now_ms, TCP_ACK)
+            if emit_tcp_arena(mut s, idx, mut out, seg, 0, 0) {
+                s.sockets[idx].tcp.ack_now = false
+                s.sockets[idx].tcp.ack_deadline = .None
+                s.sockets[idx].tcp.ack_segments = 0
+            }
+        }
+        return
+    }
+
+    // SYN retransmission and timeout.
+    if st is .SynSent || st is .SynReceived {
+        let dl = s.sockets[idx].tcp.rto_deadline ?? (now_ms + 1)
+        if now_ms >= dl {
+            s.sockets[idx].tcp.retries += 1
+            if s.sockets[idx].tcp.retries > s.config.max_retries {
+                s.abort_socket(idx, now_ms, false, false)
+                return
+            }
+            let rto = s.sockets[idx].tcp.rto_ms * 2
+            if rto > s.config.rto_max_ms { rto = s.config.rto_max_ms }
+            s.sockets[idx].tcp.rto_ms = rto
+            s.sockets[idx].tcp.rto_deadline = .Some(now_ms + rto)
+            if st is .SynSent {
+                // Retransmit SYN.
+                let sock = s.sockets[idx]
+                let ts = ts_now(now_ms)
+                let win: u16 = {
+                    let f = tcp_rcv_free(sock.tcp)
+                    if f > 65535 { 65535 } else { f.to_u16() }
+                }
+                let seg = TcpSegment {
+                    src_port: sock.local.port()
+                    dst_port: sock.remote.port()
+                    seq: sock.tcp.iss
+                    ack: 0
+                    flags: TCP_SYN
+                    window: win
+                    mss: sock.tcp.our_mss
+                    sack_permitted: s.config.sacks
+                    has_wscale: s.config.window_scaling
+                    wscale: sock.tcp.rcv_wscale
+                    has_timestamps: sock.tcp.ts_ok
+                    ts_val: if sock.tcp.ts_ok { ts } else { 0 }
+                    ts_ecr: 0
+                }
+                let _ = queue_tcp_packet(mut s, sock.local.ip(), sock.remote.ip(), seg, b"")
+            } else {
+                let _ = queue_syn_ack(mut s, idx, now_ms)
+            }
+        }
+        return
+    }
+
+    // Retransmission timeout (RFC 6298) for synchronized states.
+    if s.sockets[idx].tcp.rto_deadline is .Some(d) && now_ms >= d {
+        let unacked = s.sockets[idx].tcp.snd_una != s.sockets[idx].tcp.snd_nxt || (s.sockets[idx].tcp.fin_queued && s.sockets[idx].tcp.fin_sent && !s.sockets[idx].tcp.fin_acked)
+        if unacked {
+            s.sockets[idx].tcp.retries += 1
+            if s.sockets[idx].tcp.retries > s.config.max_retries {
+                s.abort_socket(idx, now_ms, true, true)
+                return
+            }
+            let mss = s.sockets[idx].tcp.our_mss.to_u64()
+            let inflight: u64 = (s.sockets[idx].tcp.snd_nxt.wrapping_sub(s.sockets[idx].tcp.snd_una)).to_u64()
+            let half = if inflight / 2 > 2 * mss { inflight / 2 } else { 2 * mss }
+            s.sockets[idx].tcp.ssthresh = half
+            s.sockets[idx].tcp.cwnd = mss
+            s.sockets[idx].tcp.in_recovery = false
+            s.sockets[idx].tcp.dup_acks = 0
+            s.sockets[idx].tcp.rtt_active = false
+            let rto = s.sockets[idx].tcp.rto_ms * 2
+            if rto > s.config.rto_max_ms { rto = s.config.rto_max_ms }
+            s.sockets[idx].tcp.rto_ms = rto
+            s.sockets[idx].tcp.rto_deadline = .Some(now_ms + rto)
+            let hole = first_hole(s.sockets[idx].tcp, s.sockets[idx].tcp.snd_una)
+            s.tcp_send_retransmit(idx, now_ms, hole, false)
+        } else {
+            s.sockets[idx].tcp.rto_deadline = .None
+        }
+    }
+
+    // Delayed ACK.
+    let ack_due: bool = s.sockets[idx].tcp.ack_now || (s.sockets[idx].tcp.ack_deadline is .Some(d) && now_ms >= d)
+    if ack_due {
+        let sock = s.sockets[idx]
+        let seg0 = base_segment(sock, now_ms, TCP_ACK)
+        let seg = attach_sack(move seg0, sock.tcp)
+        if emit_tcp_arena(mut s, idx, mut out, seg, 0, 0) {
+            s.sockets[idx].tcp.ack_now = false
+            s.sockets[idx].tcp.ack_deadline = .None
+            s.sockets[idx].tcp.ack_segments = 0
+            s.sockets[idx].tcp.last_tx_ms = now_ms
+        }
+    }
+
+    // Zero-window persist timer.
+    if s.sockets[idx].tcp.persist_deadline is .Some(pd) && now_ms >= pd {
+        s.tcp_send_probe(idx, now_ms, mut out)
+    }
+
+    // Keepalive timer.
+    if s.sockets[idx].tcp.keepalive_idle_ms > 0 && s.sockets[idx].tcp.keepalive_deadline is .Some(kd) && now_ms >= kd {
+        if s.sockets[idx].tcp.keepalive_probes >= s.sockets[idx].tcp.keepalive_max {
+            s.abort_socket(idx, now_ms, true, true)
+            return
+        }
+        s.sockets[idx].tcp.keepalive_probes += 1
+        s.sockets[idx].tcp.keepalive_deadline = .Some(now_ms + s.sockets[idx].tcp.keepalive_interval_ms)
+        let sock = s.sockets[idx]
+        let seg = base_segment(sock, now_ms, TCP_ACK)
+        seg.seq = sock.tcp.snd_una.wrapping_sub(1)
+        if emit_tcp_arena(mut s, idx, mut out, seg, 0, 0) {
+            s.sockets[idx].tcp.last_tx_ms = now_ms
+        }
+    }
+
+    // Flush new data and FIN.
+    let st2 = s.sockets[idx].tcp.state
+    if st2 is .Established || st2 is .CloseWait || st2 is .FinWait1 {
+        s.tcp_flush(idx, now_ms, mut out)
+    }
+}
+
+/// Sends up to one MSS starting at `seq` (used for RTO, fast retransmit and NewReno partial
+/// ACK). The segment is queued into the pending output buffer.
+priv fn Stack.tcp_send_retransmit(
+    mut s: Stack,
+    idx: u64,
+    now_ms: u64,
+    seq: u32,
+    sack_only: bool,
+) -> () {
+    let _ = sack_only
+    let snd_una = s.sockets[idx].tcp.snd_una
+    let snd_nxt = s.sockets[idx].tcp.snd_nxt
+    let buf_len = s.sockets[idx].tcp.snd_buf.len
+    let fin_queued = s.sockets[idx].tcp.fin_queued
+    let fin_sent = s.sockets[idx].tcp.fin_sent
+    let fin_acked = s.sockets[idx].tcp.fin_acked
+    let fin_seq = s.sockets[idx].tcp.fin_seq
+    let data_end = sadd(snd_una, buf_len)
+    let src_ip = s.sockets[idx].local.ip()
+    let dst_ip = s.sockets[idx].remote.ip()
+    if seq_ge(seq, data_end) {
+        if fin_queued && fin_sent && !fin_acked && seq_ge(seq, fin_seq) {
+            let seg = base_segment(s.sockets[idx], now_ms, TCP_FIN | TCP_ACK)
+            seg.seq = fin_seq
+            let _ = queue_tcp_packet(mut s, src_ip, dst_ip, seg, b"")
+        }
+        return
+    }
+    let mss = effective_mss(s.sockets[idx])
+    let end_sent = if seq_lt(snd_nxt, data_end) { snd_nxt } else { data_end }
+    if seq_ge(seq, end_sent) { return }
+    let avail = (end_sent.wrapping_sub(seq)).to_u64()
+    if avail > mss { avail = mss }
+    if avail == 0 { return }
+    let ring_off = (seq.wrapping_sub(snd_una)).to_u64()
+    let payload: Vec<u8> = Vec.filled(avail, 0)
+    let _ = Ring.peek_into(s.sockets[idx].tcp.snd_buf, ring_off, mut payload.slice_mut(0, avail))
+    let seg = base_segment(s.sockets[idx], now_ms, TCP_ACK | TCP_PSH)
+    seg.seq = seq
+    let seg2 = attach_sack(move seg, s.sockets[idx].tcp)
+    let _ = queue_tcp_packet(mut s, src_ip, dst_ip, seg2, payload)
+    s.sockets[idx].tcp.last_tx_ms = now_ms
+}
+
+priv fn Stack.tcp_send_probe(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) -> () {
+    let sock = s.sockets[idx]
+    let c = sock.tcp
+    let data_end = sadd(c.snd_una, c.snd_buf.len)
+    let off: u64 = 0
+    let has_new = seq_lt(c.snd_nxt, data_end)
+    let seg = base_segment(sock, now_ms, TCP_ACK)
+    let payload_len: u64 = if has_new { 1 } else { 0 }
+    if has_new {
+        off = (c.snd_nxt.wrapping_sub(c.snd_una)).to_u64()
+        seg.seq = c.snd_nxt
+        seg.flags = TCP_ACK | TCP_PSH
+    } else if c.snd_buf.len > 0 {
+        seg.seq = c.snd_una
+        // Retransmit one already-sent byte as a probe.
+        off = 0
+    } else {
+        seg.seq = c.snd_nxt
+    }
+    let probe_len: u64 = if has_new { 1 } else if c.snd_buf.len > 0 { 1 } else { 0 }
+    if emit_tcp_arena(mut s, idx, mut out, seg, off, probe_len) {
+        if has_new { s.sockets[idx].tcp.snd_nxt = sadd(s.sockets[idx].tcp.snd_nxt, 1) }
+        s.sockets[idx].tcp.last_tx_ms = now_ms
+        let bo = s.sockets[idx].tcp.persist_backoff_ms
+        if bo == 0 { bo = s.sockets[idx].tcp.rto_ms } else { bo = bo * 2 }
+        if bo > s.config.rto_max_ms { bo = s.config.rto_max_ms }
+        s.sockets[idx].tcp.persist_backoff_ms = bo
+        s.sockets[idx].tcp.persist_deadline = .Some(now_ms + bo)
+    }
+    let _ = payload_len
+}
+
+priv fn Stack.tcp_flush(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) -> () {
+    let sent_count: u64 = 0
+    while sent_count < MAX_SEGMENTS_PER_POLL {
+        let sock = s.sockets[idx]
+        let c = sock.tcp
+        let mss = effective_mss(sock)
+        let data_len = c.snd_buf.len
+        let data_end = sadd(c.snd_una, data_len)
+        let inflight: u64 = {
+            let d = seq_diff(c.snd_nxt, c.snd_una)
+            if d < 0 { 0 } else if d.to_u64() > data_len + 1 { data_len + 1 } else { d.to_u64() }
+        }
+        let avail_unsent: u64 = if seq_lt(c.snd_nxt, data_end) {
+            let a = (data_end.wrapping_sub(c.snd_nxt)).to_u64()
+            a
+        } else { 0 }
+        let win = c.snd_wnd.to_u64()
+        let cwnd = c.cwnd
+        let usable = if win < cwnd { win } else { cwnd }
+        // FIN consumes one sequence number, so reserve one for it when queued.
+        let reserve_fin: u64 = if c.fin_queued && !c.fin_sent { 1 } else { 0 }
+        if usable > reserve_fin { usable -= reserve_fin } else { usable = 0 }
+        if win == 0 && (avail_unsent > 0 || (c.fin_queued && !c.fin_sent)) {
+            // Zero window: arm the persist timer instead of sending.
+            if c.persist_deadline is .None {
+                s.sockets[idx].tcp.persist_backoff_ms = s.sockets[idx].tcp.rto_ms
+                s.sockets[idx].tcp.persist_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+            }
+            return
+        }
+        if avail_unsent > 0 {
+            if inflight >= usable { return }
+            let n = avail_unsent
+            if n > mss { n = mss }
+            let room = usable - inflight
+            if n > room { n = room }
+            if n == 0 { return }
+            // Nagle (RFC 896): hold a short segment while unacked data is outstanding.
+            let unacked = c.snd_una != c.snd_nxt
+            if !c.nodelay && unacked && n < mss {
+                return
+            }
+            let ring_off = inflight
+            let seg = base_segment(sock, now_ms, TCP_ACK | TCP_PSH)
+            seg.seq = c.snd_nxt
+            seg = attach_sack(move seg, c)
+            if !emit_tcp_arena(mut s, idx, mut out, seg, ring_off, n) { return }
+            s.sockets[idx].tcp.snd_nxt = sadd(s.sockets[idx].tcp.snd_nxt, n)
+            if !s.sockets[idx].tcp.rtt_active {
+                s.sockets[idx].tcp.rtt_active = true
+                s.sockets[idx].tcp.rtt_seq = s.sockets[idx].tcp.snd_nxt
+                s.sockets[idx].tcp.rtt_start_ms = now_ms
+            }
+            if s.sockets[idx].tcp.rto_deadline is .None { s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms) }
+            s.sockets[idx].tcp.last_tx_ms = now_ms
+            sent_count += 1
+            continue
+        }
+        // No unsent data: send FIN if queued and not sent yet.
+        if c.fin_queued && !c.fin_sent {
+            if usable < 1 { return }
+            let seg = base_segment(sock, now_ms, TCP_FIN | TCP_ACK)
+            seg.seq = c.snd_nxt
+            if !emit_tcp_arena(mut s, idx, mut out, seg, 0, 0) { return }
+            if s.sockets[idx].tcp.snd_nxt == s.sockets[idx].tcp.fin_seq || seq_ge(s.sockets[idx].tcp.snd_nxt, s.sockets[idx].tcp.fin_seq) {
+                s.sockets[idx].tcp.snd_nxt = sadd(s.sockets[idx].tcp.fin_seq, 1)
+            } else {
+                s.sockets[idx].tcp.snd_nxt = sadd(s.sockets[idx].tcp.snd_nxt, 1)
+            }
+            s.sockets[idx].tcp.fin_sent = true
+            if s.sockets[idx].tcp.rto_deadline is .None { s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms) }
+            s.sockets[idx].tcp.last_tx_ms = now_ms
+            let st = s.sockets[idx].tcp.state
+            if st is .Established {
+                s.sockets[idx].tcp.state = .FinWait1
+            } else if st is .CloseWait {
+                s.sockets[idx].tcp.state = .LastAck
+            }
+            sent_count += 1
+        }
+        return
+    }
+}
+
+/// Earliest armed timer deadline for one connection.
+priv fn tcp_next_deadline(tcp: TcpConn) -> Option<u64> {
+    let best: Option<u64> = .None
+    if tcp.state is .Listen || tcp.state is .Closed { return .None }
+    if tcp.state is .TimeWait {
+        return tcp.timewait_deadline
+    }
+    if tcp.rto_deadline is .Some(d) { best = .Some(d) }
+    if tcp.ack_deadline is .Some(d) {
+        if best is .None || d < (best ?? 0) { best = .Some(d) }
+    }
+    if tcp.persist_deadline is .Some(d) {
+        if best is .None || d < (best ?? 0) { best = .Some(d) }
+    }
+    if tcp.keepalive_deadline is .Some(d) {
+        if best is .None || d < (best ?? 0) { best = .Some(d) }
+    }
+    best
+}

@@ -182,6 +182,34 @@ pub fn parse_ipv4(pkt: [u8]) -> Ipv4Header fails { Error } {
     }
 }
 
+/// Appends only a 20-byte IPv4 header whose total length is `payload_len` bytes of payload.
+/// The caller must append exactly that many payload bytes next. Used by the stack to write
+/// transport bytes straight into the output arena.
+pub fn ipv4_header(
+    mut out: std.bytes.Bytes,
+    src: std.sys.Ipv4Addr,
+    dst: std.sys.Ipv4Addr,
+    proto: u8,
+    ttl: u8,
+    id: u16,
+    payload_len: u64,
+) fails { Error } {
+    if 20 + payload_len > 65535 { fail Error.TooLarge }
+    let start = out.len()
+    out.push_byte(0x45)
+    out.push_byte(0)
+    out.push_u16_be((20 + payload_len).to_u16())
+    out.push_u16_be(id)
+    out.push_u16_be(0)
+    out.push_byte(ttl)
+    out.push_byte(proto)
+    out.push_u16_be(0)
+    out.push_bytes(src.octets())
+    out.push_bytes(dst.octets())
+    let sum = checksum(out.view_range(start, start + 20))
+    out.put_u16_be(start + 10, sum)
+}
+
 /// Appends an IPv4 packet (20-byte header plus `payload`) to `out`.
 pub fn build_ipv4(
     mut out: std.bytes.Bytes,
@@ -192,21 +220,8 @@ pub fn build_ipv4(
     id: u16,
     payload: [u8],
 ) fails { Error } {
-    if 20 + payload.len() > 65535 { fail Error.TooLarge }
-    let start = out.len()
-    out.push_byte(0x45)
-    out.push_byte(0)
-    out.push_u16_be((20 + payload.len()).to_u16())
-    out.push_u16_be(id)
-    out.push_u16_be(0)
-    out.push_byte(ttl)
-    out.push_byte(proto)
-    out.push_u16_be(0)
-    out.push_bytes(src.octets())
-    out.push_bytes(dst.octets())
+    ipv4_header(mut out, src, dst, proto, ttl, id, payload.len())?
     out.push_bytes(payload)
-    let sum = checksum(out.view_range(start, start + 20))
-    out.put_u16_be(start + 10, sum)
 }
 
 /// Appends one IPv4 fragment starting at `frag_offset` bytes into the original payload.
@@ -322,6 +337,28 @@ pub fn parse_ipv6(pkt: [u8]) -> Ipv6Header fails { Error } {
     }
 }
 
+/// Appends only a 40-byte IPv6 header whose payload length is `payload_len`. The caller must
+/// append exactly that many payload bytes next.
+pub fn ipv6_header(
+    mut out: std.bytes.Bytes,
+    src: std.sys.Ipv6Addr,
+    dst: std.sys.Ipv6Addr,
+    next: u8,
+    hop_limit: u8,
+    payload_len: u64,
+) fails { Error } {
+    if payload_len > 65535 { fail Error.TooLarge }
+    out.push_byte(0x60)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u16_be(payload_len.to_u16())
+    out.push_byte(next)
+    out.push_byte(hop_limit)
+    out.push_bytes(src.octets())
+    out.push_bytes(dst.octets())
+}
+
 /// Appends an IPv6 packet (40-byte header plus `payload`) to `out`.
 pub fn build_ipv6(
     mut out: std.bytes.Bytes,
@@ -331,16 +368,7 @@ pub fn build_ipv6(
     hop_limit: u8,
     payload: [u8],
 ) fails { Error } {
-    if payload.len() > 65535 { fail Error.TooLarge }
-    out.push_byte(0x60)
-    out.push_byte(0)
-    out.push_byte(0)
-    out.push_byte(0)
-    out.push_u16_be(payload.len().to_u16())
-    out.push_byte(next)
-    out.push_byte(hop_limit)
-    out.push_bytes(src.octets())
-    out.push_bytes(dst.octets())
+    ipv6_header(mut out, src, dst, next, hop_limit, payload.len())?
     out.push_bytes(payload)
 }
 
@@ -379,7 +407,7 @@ pub fn build_ipv6_fragment(
 // --- Unified IP parse ---
 
 /// A parsed IP packet (IPv4 or IPv6) with its upper-layer protocol and fragment fields.
-@derive(Copy, Eq, std.Show)
+@derive(Eq, std.Show)
 pub struct IpInfo {
     pub version: u8
     pub src: std.sys.IpAddr
@@ -492,6 +520,25 @@ pub fn Reassembler.new() -> Reassembler {
 /// Creates a reassembler with explicit limits.
 pub fn Reassembler.with_limits(max_assemblies: u64, max_total_bytes: u64, timeout_ms: u64) -> Reassembler {
     Reassembler { max_assemblies, max_total_bytes, timeout_ms, assemblies: [], total_bytes: 0 }
+}
+
+
+
+/// Number of active fragment assemblies (bounded by `max_assemblies`).
+pub fn Reassembler.assemblies_len(r: Reassembler) -> u64 {
+    r.assemblies.len()
+}
+
+/// Earliest expiry deadline among active assemblies, or None.
+pub fn Reassembler.next_deadline(r: Reassembler) -> Option<u64> {
+    if r.assemblies.len() == 0 { return .None }
+    let best = r.assemblies[0].expire_ms
+    let i: u64 = 1
+    while i < r.assemblies.len() {
+        if r.assemblies[i].expire_ms < best { best = r.assemblies[i].expire_ms }
+        i += 1
+    }
+    .Some(best)
 }
 
 /// Drops assemblies whose deadline has passed.
@@ -669,7 +716,7 @@ pub struct TcpOptions {
 }
 
 /// Parsed TCP header.
-@derive(Copy, Eq, std.Show)
+@derive(Eq, std.Show)
 pub struct TcpHeader {
     pub src_port: u16
     pub dst_port: u16
@@ -752,7 +799,6 @@ pub fn parse_tcp(seg: [u8], src: std.sys.IpAddr, dst: std.sys.IpAddr) -> TcpHead
 }
 
 /// Fields for building a TCP segment. Zero/false values omit the optional kinds.
-@derive(Copy)
 pub struct TcpSegment {
     pub src_port: u16
     pub dst_port: u16
@@ -772,6 +818,13 @@ pub struct TcpSegment {
     pub sack: [[u32; 2]; 4] = [[0, 0], [0, 0], [0, 0], [0, 0]]
 }
 
+/// Total TCP segment length (header with options plus payload) that [[build_tcp]] writes.
+pub fn tcp_segment_len(seg: TcpSegment, payload_len: u64) -> u64 {
+    let raw_opts = tcp_option_len(seg)
+    let ol: u64 = ((raw_opts + 3) / 4) * 4
+    20 + ol + payload_len
+}
+
 /// Number of option bytes a segment will carry, before padding.
 priv fn tcp_option_len(seg: TcpSegment) -> u64 {
     let n: u64 = 0
@@ -786,14 +839,9 @@ priv fn tcp_option_len(seg: TcpSegment) -> u64 {
     n
 }
 
-/// Appends a TCP segment with options, payload and checksum.
-pub fn build_tcp(
-    mut out: std.bytes.Bytes,
-    src: std.sys.IpAddr,
-    dst: std.sys.IpAddr,
-    seg: TcpSegment,
-    payload: [u8],
-) fails { Error } {
+/// Appends a TCP header and options with a zero checksum and returns its start offset.
+/// [[tcp_finish_checksum]] fills the checksum after the caller appends the payload.
+pub fn tcp_write_header(mut out: std.bytes.Bytes, seg: TcpSegment) -> u64 fails { Error } {
     let raw_opts = tcp_option_len(seg)
     let ol: u64 = ((raw_opts + 3) / 4) * 4
     let data_off: u64 = 20 + ol
@@ -841,9 +889,102 @@ pub fn build_tcp(
     let written = out.len() - og_start
     let pad = ol - written
     for _ in 0..pad { out.push_byte(1) }
-    out.push_bytes(payload)
+    start
+}
+
+/// Computes and stores the TCP checksum for the segment starting at `start` through the
+/// current end of `out`.
+pub fn tcp_finish_checksum(
+    mut out: std.bytes.Bytes,
+    src: std.sys.IpAddr,
+    dst: std.sys.IpAddr,
+    start: u64,
+) -> () {
     let sum = pseudo_checksum(src, dst, PROTO_TCP, out.view_range(start, out.len()))
     out.put_u16_be(start + 16, sum)
+}
+
+/// Appends a TCP segment with options, payload and checksum.
+pub fn build_tcp(
+    mut out: std.bytes.Bytes,
+    src: std.sys.IpAddr,
+    dst: std.sys.IpAddr,
+    seg: TcpSegment,
+    payload: [u8],
+) fails { Error } {
+    let start = tcp_write_header(mut out, seg)?
+    out.push_bytes(payload)
+    tcp_finish_checksum(mut out, src, dst, start)
+}
+
+// --- Embedded IP header (ICMP errors) ---
+
+/// Header fields of an IP packet quoted inside an ICMP error. The quoted payload may be cut
+/// short, so this does not require the full declared length to be present.
+@derive(Copy, Eq, std.Show)
+pub struct EmbeddedIp {
+    pub version: u8
+    pub src: std.sys.IpAddr
+    pub dst: std.sys.IpAddr
+    pub protocol: u8
+    pub l4_off: u64
+}
+
+/// Parses just the IP header of a quoted packet.
+pub fn parse_embedded_ip(pkt: [u8]) -> EmbeddedIp fails { Error } {
+    if pkt.len() < 1 { fail Error.Truncated }
+    let ver = pkt[0] >> 4
+    if ver == 4 {
+        if pkt.len() < 20 { fail Error.Truncated }
+        let ihl: u64 = (pkt[0] & 15).to_u64() * 4
+        if ihl < 20 || ihl > pkt.len() { fail Error.BadHeader }
+        let s4: [u8; 4] = [pkt[12], pkt[13], pkt[14], pkt[15]]
+        let d4: [u8; 4] = [pkt[16], pkt[17], pkt[18], pkt[19]]
+        EmbeddedIp {
+            version: 4
+            src: .V4(std.sys.Ipv4Addr.from_octets(s4))
+            dst: .V4(std.sys.Ipv4Addr.from_octets(d4))
+            protocol: pkt[9]
+            l4_off: ihl
+        }
+    } else if ver == 6 {
+        if pkt.len() < 40 { fail Error.Truncated }
+        let s6: [u8; 16] = [
+            pkt[8], pkt[9], pkt[10], pkt[11], pkt[12], pkt[13], pkt[14], pkt[15],
+            pkt[16], pkt[17], pkt[18], pkt[19], pkt[20], pkt[21], pkt[22], pkt[23],
+        ]
+        let d6: [u8; 16] = [
+            pkt[24], pkt[25], pkt[26], pkt[27], pkt[28], pkt[29], pkt[30], pkt[31],
+            pkt[32], pkt[33], pkt[34], pkt[35], pkt[36], pkt[37], pkt[38], pkt[39],
+        ]
+        let proto: u8 = pkt[6]
+        let off: u64 = 40
+        let steps: u64 = 0
+        while steps < 8 && (proto == 0 || proto == 43 || proto == 60 || proto == PROTO_IPV6_FRAG) {
+            steps += 1
+            if proto == PROTO_IPV6_FRAG {
+                if off + 8 > pkt.len() { break }
+                proto = pkt[off]
+                off += 8
+            } else {
+                if off + 8 > pkt.len() { break }
+                let nh = pkt[off]
+                let el = (pkt[off + 1].to_u64() + 1) * 8
+                if off + el > pkt.len() { break }
+                off += el
+                proto = nh
+            }
+        }
+        EmbeddedIp {
+            version: 6
+            src: .V6(std.sys.Ipv6Addr.from_octets(s6))
+            dst: .V6(std.sys.Ipv6Addr.from_octets(d6))
+            protocol: proto
+            l4_off: off
+        }
+    } else {
+        fail Error.BadVersion
+    }
 }
 
 // --- ICMP ---
@@ -885,13 +1026,13 @@ pub fn build_icmp_echo(
     mut out: std.bytes.Bytes,
     src: std.sys.IpAddr,
     dst: std.sys.IpAddr,
-    v6: bool,
     request: bool,
     id: u16,
     seq: u16,
     payload: [u8],
 ) -> () {
     let start = out.len()
+    let v6: bool = src is .V6(_)
     let kind: u8 = if v6 {
         if request { ICMPV6_ECHO_REQUEST } else { ICMPV6_ECHO_REPLY }
     } else {
@@ -926,7 +1067,6 @@ pub fn build_icmp_unreachable(
     let kind: u8 = if v6 { ICMPV6_DEST_UNREACHABLE } else { ICMP_DEST_UNREACHABLE }
     out.push_byte(kind)
     out.push_byte(code)
-    out.push_u16_be(0)
     out.push_u16_be(0)
     if v6 {
         // MTU (or unused) lives in the 4-byte rest field.

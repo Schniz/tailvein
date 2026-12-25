@@ -1,0 +1,398 @@
+/// Shared state types for the IP stack: socket handles, rings, TCP connection state, events
+/// and the reusable output arena.
+namespace ipstack
+
+priv fn copy_slice(mut dst: [u8], src: [u8]) -> u64 {
+    std.slice.copy_bytes(mut dst, src)
+}
+
+/// A byte ring buffer with a hard maximum capacity. It allocates nothing until first use and
+/// grows geometrically up to `max`.
+pub struct Ring {
+    pub buf: Vec<u8>
+    pub head: u64
+    pub len: u64
+    pub max: u64
+}
+
+/// Creates an empty ring with maximum capacity `max` bytes.
+pub fn Ring.new(max: u64) -> Ring {
+    Ring { buf: [], head: 0, len: 0, max }
+}
+
+/// Number of free bytes under the ring's maximum.
+pub fn Ring.space(r: Ring) -> u64 {
+    if r.len >= r.max { 0 } else { r.max - r.len }
+}
+
+/// Copies the existing logical bytes into a fresh allocation of at least `need` bytes.
+pub fn Ring.ensure(mut r: Ring, need: u64, initial: u64) -> bool {
+    if need > r.max { return false }
+    if need <= r.buf.len() { return true }
+    let cap: u64 = if r.buf.len() == 0 {
+        let a: u64 = if initial == 0 { 1024 } else { initial }
+        if a > r.max { r.max } else { a }
+    } else {
+        r.buf.len()
+    }
+    while cap < need {
+        cap = cap * 2
+        if cap > r.max { cap = r.max }
+    }
+    if cap < need { return false }
+    let nb: Vec<u8> = Vec.filled(cap, 0)
+    if r.len > 0 {
+        let oldcap = r.buf.len()
+        let first = if oldcap - r.head < r.len { oldcap - r.head } else { r.len }
+        let _ = copy_slice(mut nb[0..first], r.buf[r.head..r.head + first])
+        if first < r.len {
+            let rest = r.len - first
+            let _ = copy_slice(mut nb[first..first + rest], r.buf[0..rest])
+        }
+    }
+    r.buf = nb
+    r.head = 0
+    true
+}
+
+/// Appends up to `data.len()` bytes, limited by space and the ring maximum. Returns how many
+/// bytes were appended.
+pub fn Ring.push_bytes_upto(mut r: Ring, data: [u8], initial: u64) -> u64 {
+    let space = r.space()
+    let take: u64 = if data.len() < space { data.len() } else { space }
+    if take == 0 { return 0 }
+    if !r.ensure(r.len + take, initial) { return 0 }
+    let cap = r.buf.len()
+    let tail = (r.head + r.len) % cap
+    let first = if cap - tail < take { cap - tail } else { take }
+    let _ = copy_slice(mut r.buf[tail..tail + first], data[0..first])
+    if first < take {
+        let rest = take - first
+        let _ = copy_slice(mut r.buf[0..rest], data[first..first + rest])
+    }
+    r.len += take
+    take
+}
+
+/// Copies up to `dst.len()` bytes from logical offset `off` into `dst`. Returns the count.
+pub fn Ring.peek_into(r: Ring, off: u64, mut dst: [u8]) -> u64 {
+    if off >= r.len || r.buf.len() == 0 || dst.len() == 0 { return 0 }
+    let avail = r.len - off
+    let n = if dst.len() < avail { dst.len() } else { avail }
+    let cap = r.buf.len()
+    let start = (r.head + off) % cap
+    let first = if cap - start < n { cap - start } else { n }
+    let _ = copy_slice(mut dst[0..first], r.buf[start..start + first])
+    if first < n {
+        let rest = n - first
+        let _ = copy_slice(mut dst[first..first + rest], r.buf[0..rest])
+    }
+    n
+}
+
+/// Copies all logical bytes into a fresh `Vec<u8>` (used by tests and rare paths).
+pub fn Ring.to_vec(r: Ring) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(r.len)
+    for i in 0..r.len {
+        let b: u8 = r.buf[(r.head + i) % r.buf.len()]
+        out.push(b)
+    }
+    out
+}
+
+/// Drops the oldest `n` bytes.
+pub fn Ring.consume(mut r: Ring, n: u64) {
+    let take: u64 = if n > r.len { r.len } else { n }
+    if take == 0 { return }
+    r.head = (r.head + take) % r.buf.len()
+    r.len -= take
+    if r.len == 0 { r.head = 0 }
+}
+
+/// Empties the ring while keeping its allocation.
+pub fn Ring.clear(mut r: Ring) {
+    r.head = 0
+    r.len = 0
+}
+
+
+/// A pending TCP SYN with no matching listener, waiting for the owner's decision.
+pub struct FallbackSyn {
+    pub gen: u32 = 0
+    pub used: bool = false
+    pub key: u64 = 0
+    pub src: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
+    pub dst: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
+    pub peer_seq: u32 = 0
+    pub our_seq: u32 = 0
+    pub expire_ms: u64 = 0
+    pub peer_mss: u16 = 536
+    pub peer_wscale: u8 = 0
+    pub peer_ts: bool = false
+    pub peer_ts_val: u32 = 0
+    pub peer_sack: bool = false
+    pub accepted: bool = false
+    pub handle: u64 = 0
+}
+
+/// TCP connection states from RFC 9293.
+@derive(Copy, Eq, std.Show)
+pub enum TcpState {
+    Closed
+    Listen
+    SynSent
+    SynReceived
+    Established
+    FinWait1
+    FinWait2
+    CloseWait
+    Closing
+    LastAck
+    TimeWait
+}
+
+/// One out-of-order TCP receive segment, kept sorted and disjoint.
+pub struct OooSeg {
+    pub seq: u32
+    pub data: Vec<u8>
+}
+
+/// A received UDP datagram and its source and destination endpoints.
+pub struct Datagram {
+    pub src: std.sys.SocketAddr
+    pub dst: std.sys.SocketAddr
+    pub data: Vec<u8>
+}
+
+/// TCP per-socket state. Idle connections allocate no byte buffers.
+pub struct TcpConn {
+    pub state: TcpState = .Closed
+
+    // Send sequence space. `snd_buf` holds bytes from `snd_una` to `snd_una + snd_buf.len`.
+    pub snd_una: u32 = 0
+    pub snd_nxt: u32 = 0
+    pub snd_wnd: u32 = 0
+    pub snd_wl1: u32 = 0
+    pub snd_wl2: u32 = 0
+    pub snd_buf: Ring = Ring.new(0)
+    pub fin_queued: bool = false
+    pub fin_sent: bool = false
+    pub fin_acked: bool = false
+    pub fin_seq: u32 = 0
+    pub nodelay: bool = false
+
+    // Receive sequence space.
+    pub rcv_nxt: u32 = 0
+    pub rcv_buf: Ring = Ring.new(0)
+    pub ooo: Vec<OooSeg> = []
+    pub ooo_bytes: u64 = 0
+    pub ooo_fin: bool = false
+    pub ooo_fin_seq: u32 = 0
+    pub peer_fin: bool = false
+    pub irs: u32 = 0
+
+    // Negotiated options.
+    pub iss: u32 = 0
+    pub snd_wscale: u8 = 0
+    pub rcv_wscale: u8 = 0
+    pub ws_ok: bool = false
+    pub ts_ok: bool = false
+    pub ts_recent: u32 = 0
+    pub peer_mss: u16 = 536
+    pub our_mss: u16 = 1220
+    pub pmtu: u16 = 1280
+    pub sack_ok: bool = false
+    pub peer_sack_count: u8 = 0
+    pub peer_sack: [[u32; 2]; 4] = [[0, 0], [0, 0], [0, 0], [0, 0]]
+
+    // Retransmission and congestion control.
+    pub cwnd: u64 = 0
+    pub ssthresh: u64 = 0
+    pub dup_acks: u64 = 0
+    pub last_ack: u32 = 0
+    pub in_recovery: bool = false
+    pub recover_seq: u32 = 0
+    pub rto_deadline: Option<u64> = .None
+    pub rto_ms: u64 = 1000
+    pub srtt_ms: u64 = 0
+    pub rttvar_ms: u64 = 0
+    pub rtt_active: bool = false
+    pub rtt_seq: u32 = 0
+    pub rtt_start_ms: u64 = 0
+    pub retries: u64 = 0
+    pub syn_ack_received: bool = false
+    pub fin_acked_seq: u64 = 0
+
+    // Timers.
+    pub ack_deadline: Option<u64> = .None
+    pub ack_now: bool = false
+    pub ack_segments: u64 = 0
+    pub persist_deadline: Option<u64> = .None
+    pub persist_backoff_ms: u64 = 0
+    pub timewait_deadline: Option<u64> = .None
+    pub keepalive_idle_ms: u64 = 0
+    pub keepalive_interval_ms: u64 = 1000
+    pub keepalive_max: u64 = 9
+    pub keepalive_deadline: Option<u64> = .None
+    pub keepalive_probes: u64 = 0
+    pub last_rx_ms: u64 = 0
+    pub last_tx_ms: u64 = 0
+    pub send_blocked: bool = false
+    pub writable_sent: bool = false
+    pub established_reported: bool = false
+    pub reset_reported: bool = false
+    pub closed_reported: bool = false
+    pub need_flush: bool = false
+}
+
+/// TCP or UDP socket kind.
+@derive(Copy, Eq, std.Show)
+pub enum SocketKind {
+    Udp
+    Tcp
+}
+
+/// One slot in the socket table. `used == false` slots are free and keep their allocation.
+pub struct Socket {
+    pub gen: u32
+    pub used: bool
+    pub kind: SocketKind
+    pub local: std.sys.SocketAddr
+    pub remote: std.sys.SocketAddr
+    pub tcp: TcpConn
+
+    // UDP state.
+    pub udp_connected: bool
+    pub recvq: Vec<Datagram>
+    pub recv_bytes: u64
+    pub readable_reported: bool
+
+    // Listener state.
+    pub any_port: bool
+    pub backlog: u64
+    pub accept_queue: Vec<u64>
+    pub syn_children: u64
+    pub listener: u64
+    pub listener_pending: bool
+
+    // Fallback-SYN child accepted by the owner.
+    pub fallback_ready: bool
+}
+
+
+/// Creates an unused socket slot of `kind`.
+pub fn Socket.new(kind: SocketKind) -> Socket {
+    Socket {
+        gen: 0
+        used: false
+        kind
+        local: std.sys.SocketAddr.localhost(0)
+        remote: std.sys.SocketAddr.localhost(0)
+        tcp: TcpConn {}
+        udp_connected: false
+        recvq: []
+        recv_bytes: 0
+        readable_reported: false
+        any_port: false
+        backlog: 0
+        accept_queue: []
+        syn_children: 0
+        listener: 0
+        listener_pending: false
+        fallback_ready: false
+    }
+}
+
+/// A socket table slot together with its generation. The public handle packs both.
+pub struct Slot {
+    pub gen: u32
+    pub sock: Socket
+}
+
+/// Events produced by the stack. The owner drains them with `Stack.take_events`.
+@derive(Copy, Eq, std.Show)
+pub enum Event {
+    AcceptReady { handle: u64 }
+    Connected { handle: u64 }
+    Readable { handle: u64 }
+    Writable { handle: u64 }
+    Closed { handle: u64 }
+    Reset { handle: u64 }
+    Error { handle: u64, code: u8 }
+    SynNoListener { key: u64, src: std.sys.SocketAddr, dst: std.sys.SocketAddr }
+    IcmpEchoReply { src: std.sys.IpAddr, id: u16, seq: u16 }
+    Pmtu { handle: u64, mtu: u32 }
+}
+
+/// Source and destination of one received UDP datagram.
+@derive(Copy, Eq, std.Show)
+pub struct DatagramInfo {
+    pub src: std.sys.SocketAddr
+    pub dst: std.sys.SocketAddr
+}
+
+/// One emitted packet span inside [[OutArena]].
+@derive(Copy, Eq, std.Show)
+pub struct PacketSpan {
+    pub off: u64
+    pub len: u64
+}
+
+/// Reusable output arena: one byte buffer plus spans of the IP packets inside it.
+pub struct OutArena {
+    pub buf: std.bytes.Bytes
+    pub packets: Vec<PacketSpan>
+}
+
+/// Creates an empty output arena.
+pub fn OutArena.new() -> OutArena {
+    OutArena { buf: std.bytes.Bytes.new(), packets: [] }
+}
+
+/// Clears bytes and spans while keeping capacity.
+pub fn OutArena.clear(mut a: OutArena) {
+    a.buf.clear()
+    a.packets.clear()
+}
+
+/// Configuration for a [[Stack]]. All limits are hard bounds on remote-driven growth.
+pub struct Config {
+    pub mtu: u16 = 1280
+    pub ttl: u8 = 64
+    pub max_sockets: u64 = 1024
+    pub max_listeners: u64 = 64
+    pub max_accept_backlog: u64 = 128
+    pub max_syn_backlog: u64 = 128
+    pub max_ooo_segments: u64 = 32
+    pub max_ooo_bytes: u64 = 262144
+    pub max_timewait: u64 = 512
+    pub max_send_buf: u64 = 1048576
+    pub max_recv_buf: u64 = 1048576
+    pub initial_buf: u64 = 4096
+    pub max_retries: u64 = 8
+    pub rto_min_ms: u64 = 1000
+    pub rto_max_ms: u64 = 60000
+    pub delayed_ack_ms: u64 = 40
+    pub timewait_ms: u64 = 60000
+    pub keepalive_interval_ms: u64 = 1000
+    pub keepalive_max: u64 = 9
+    pub max_pending: u64 = 1024
+    pub max_udp_queue: u64 = 64
+    pub max_udp_queue_bytes: u64 = 262144
+    pub max_fallback_syns: u64 = 32
+    pub fallback_syn_timeout_ms: u64 = 3000
+    pub window_scaling: bool = true
+    pub timestamps: bool = true
+    pub sacks: bool = true
+    pub reassembly: bool = true
+    pub max_reassemblies: u64 = 32
+    pub max_reassembly_bytes: u64 = 1048576
+    pub reassembly_timeout_ms: u64 = 30000
+    pub force_iss: bool = false
+    pub iss_value: u32 = 0
+}
+
+/// Default configuration.
+pub fn Config.default() -> Config {
+    Config {}
+}
