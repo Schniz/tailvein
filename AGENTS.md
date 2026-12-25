@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Rules for everyone who changes this repository.
+Rules for everyone who changes the `tailvein` repository.
 
 ## Compiler and environment
 

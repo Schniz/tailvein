@@ -1,6 +1,6 @@
-# tsnet_blood
+# tailvein
 
-A port of Tailscale's Go `tsnet` library to the Blood programming language.
+A port of Tailscale's Go `tsnet` library, and later `tailcat`, to the Blood programming language.
 
 The workspace is a Blood workspace. Each protocol package is a without-I/O (SANS-I/O) state
 machine. Only `tsnet` owns sockets, tasks and clocks.
