@@ -1,0 +1,124 @@
+/// Disco envelope tests: magic, source extraction, seal/open and failure handling.
+namespace disco
+
+priv fn open_fails(p: [u8], shared: tskey.DiscoShared, mut out: std.bytes.Bytes) -> bool {
+    try { open_envelope(p, shared, mut out)?; false } catch {
+        Error.Short => true,
+        Error.BadMagic => true,
+        Error.UnknownType(_) => true,
+        Error.TooManyEndpoints => true,
+        tskey.Error.ZeroKey => true,
+        tskey.Error.LowOrderPoint => true,
+        tskey.Error.TooShort => true,
+        tskey.Error.BadTag => true,
+        tskey.Error.BadPrefix => true,
+        tskey.Error.BadLength => true,
+        tskey.Error.BadHex => true,
+    }
+}
+
+test "magic is TS speech balloon and wrapper check needs the full header" {
+    assert MAGIC == [0x54, 0x53, 0xf0, 0x9f, 0x92, 0xac]
+    assert MAGIC.len() == 6
+    assert WRAPPER_HEADER_LEN == 62
+
+    let short: [u8; 61] = [0; 61]
+    short[0] = MAGIC[0]
+    short[1] = MAGIC[1]
+    short[2] = MAGIC[2]
+    short[3] = MAGIC[3]
+    short[4] = MAGIC[4]
+    short[5] = MAGIC[5]
+    assert !looks_like_wrapper(short)
+
+    let full: [u8; 62] = [0; 62]
+    for i in 0..6 { full[i] = MAGIC[i] }
+    assert looks_like_wrapper(full)
+    full[5] = 0
+    assert !looks_like_wrapper(full)
+    assert source(full) is .None
+}
+
+test "seal envelope, extract source, open and parse round trip" {
+    let orig = Message.Ping(Ping {
+        tx_id: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        node_key: tskey.NodePublic.from_raw32([7; 32]),
+        padding: 5,
+    })
+    provide { std.sys.Random.Live } {
+        let a = tskey.DiscoPrivate.new()?
+        let b = tskey.DiscoPrivate.new()?
+        let a_pub = a.public()?
+        let b_pub = b.public()?
+        let a_shared = a.shared(b_pub)?
+        let b_shared = b.shared(a_pub)?
+
+        let wire = std.bytes.Bytes.new()
+        wire.push_str("pre")
+        seal_envelope(a_shared, a_pub, orig, mut wire)?
+
+        let env = wire.view_of()[3..]
+        assert looks_like_wrapper(env)
+        assert env.len() > WRAPPER_HEADER_LEN
+        assert wire.view_of()[0] == 'p' && wire.view_of()[1] == 'r' && wire.view_of()[2] == 'e'
+
+        if source(env) is .Some(src) {
+            assert src == a_pub
+        } else {
+            assert false
+        }
+
+        let plain = std.bytes.Bytes.new()
+        open_envelope(env, b_shared, mut plain)?
+        let got = Message.parse(plain.view_of())?
+        assert got == orig
+
+        // A different recipient key fails with BadTag and leaves the output unchanged.
+        let c = tskey.DiscoPrivate.new()?
+        let c_shared = c.shared(a_pub)?
+        let keep = std.bytes.Bytes.new()
+        keep.push_str("keep")
+        assert open_fails(env, c_shared, mut keep)
+        assert (keep.to_str() ?? "x") == "keep"
+
+        // A wrong magic fails with BadMagic and leaves the output unchanged.
+        let bad_magic = std.bytes.Bytes.new()
+        bad_magic.push_bytes(env)
+        bad_magic.set(0, 0)
+        let keep2 = std.bytes.Bytes.new()
+        keep2.push_str("keep")
+        assert open_fails(bad_magic.view_of(), b_shared, mut keep2)
+        assert (keep2.to_str() ?? "x") == "keep"
+
+        // A tampered box tag fails with BadTag and leaves the output unchanged.
+        let tampered = std.bytes.Bytes.new()
+        tampered.push_bytes(env)
+        tampered.set(env.len() - 1, env[env.len() - 1] ^ 1u8)
+        let keep3 = std.bytes.Bytes.new()
+        keep3.push_str("keep")
+        assert open_fails(tampered.view_of(), b_shared, mut keep3)
+        assert (keep3.to_str() ?? "x") == "keep"
+
+        // Every truncation fails cleanly and leaves the output unchanged.
+        for cut in 0..env.len() {
+            let out = std.bytes.Bytes.new()
+            out.push_str("keep")
+            let piece = env[0..cut]
+            let ok = try { open_envelope(piece, b_shared, mut out)?; true } catch {
+                Error.Short => false,
+                Error.BadMagic => false,
+                Error.UnknownType(_) => false,
+                Error.TooManyEndpoints => false,
+                tskey.Error.ZeroKey => false,
+                tskey.Error.LowOrderPoint => false,
+                tskey.Error.TooShort => false,
+                tskey.Error.BadTag => false,
+                tskey.Error.BadPrefix => false,
+                tskey.Error.BadLength => false,
+                tskey.Error.BadHex => false,
+            }
+            assert !ok
+            assert (out.to_str() ?? "x") == "keep"
+        }
+    }
+}

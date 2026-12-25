@@ -1,0 +1,490 @@
+/// Disco message tests ported from tailscale.com/disco/disco_test.go and fuzz_test.go,
+/// plus truncation, version and endpoint-cap tests.
+namespace disco
+
+priv fn h32(s: str) -> [u8; 32] {
+    let v = std.enc.hex_decode_vec(s) catch { std.Malformed { .. } => return [0; 32] }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = v[i] }
+    out
+}
+
+priv fn unspaced(s: str) -> str {
+    s.replace(" ", "")
+}
+
+priv fn must_sock(s: str) -> std.sys.SocketAddr fails { std.Malformed } {
+    std.sys.SocketAddr.parse(s)?
+}
+
+// Go: DiscoPublicFromRaw32(mem.B([]byte{1: 1, 2: 2, 30: 30, 31: 31}))
+priv fn key_remote() -> tskey.DiscoPublic {
+    tskey.DiscoPublic.from_raw32(h32("0001020000000000000000000000000000000000000000000000000000001e1f"))
+}
+
+// Go: []byte{1: 1, 2: 2, 3: 3, 30: 30, 31: 31}
+priv fn key_client0() -> tskey.DiscoPublic {
+    tskey.DiscoPublic.from_raw32(h32("0001020300000000000000000000000000000000000000000000000000001e1f"))
+}
+
+// Go: []byte{1: 1, 2: 2, 4: 4, 30: 30, 31: 31}
+priv fn key_client1() -> tskey.DiscoPublic {
+    tskey.DiscoPublic.from_raw32(h32("0001020004000000000000000000000000000000000000000000000000001e1f"))
+}
+
+priv fn relay_common() -> BindUDPRelayEndpointCommon {
+    let challenge: [u8; 32] = [0; 32]
+    for i in 0..32 { challenge[i] = i.to_u8() }
+    BindUDPRelayEndpointCommon {
+        vni: 1,
+        generation: 2,
+        remote_key: key_remote(),
+        challenge,
+    }
+}
+
+priv fn sample_udp_relay_endpoint() -> UDPRelayEndpoint fails { std.Malformed } {
+    UDPRelayEndpoint {
+        server_disco: key_remote(),
+        client_disco: [key_client0(), key_client1()],
+        lamport_id: 123,
+        vni: 456,
+        bind_lifetime: 1_000_000_000,
+        steady_state_lifetime: 60_000_000_000,
+        addr_ports: [must_sock("1.2.3.4:567")?, must_sock("[2001::3456]:789")?],
+    }
+}
+
+priv fn check_marshal(m: Message, want: str) fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("foo")
+    m.append(mut out)
+    let got = std.enc.hex_str(out.view_of()[3..])
+    assert got == unspaced(want)
+    let back = Message.parse(out.view_of()[3..])?
+    assert back == m
+}
+
+priv fn parse_ok_bool(p: [u8]) -> bool {
+    try { let _ = Message.parse(p)?; true } catch {
+        Error.Short => false,
+        Error.BadMagic => false,
+        Error.UnknownType(_) => false,
+        Error.TooManyEndpoints => false,
+    }
+}
+
+priv fn parse_error_kind(p: [u8]) -> u8 {
+    try { let _ = Message.parse(p)?; 0 } catch {
+        Error.Short => 1,
+        Error.BadMagic => 2,
+        Error.UnknownType(t) => if t == 0x42 { 3 } else { 4 },
+        Error.TooManyEndpoints => 5,
+    }
+}
+
+priv fn tx12() -> [u8; 12] {
+    let t: [u8; 12] = [0; 12]
+    for i in 0..12 { t[i] = (i + 1).to_u8() }
+    t
+}
+
+test "marshal and parse all message types (Go TestMarshalAndParse)" {
+    check_marshal(
+        .Ping(Ping { tx_id: tx12(), node_key: tskey.NodePublic.from_raw32([0; 32]), padding: 0 }),
+        "01 00 01 02 03 04 05 06 07 08 09 0a 0b 0c",
+    )?
+    check_marshal(
+        .Ping(Ping {
+            tx_id: tx12(),
+            node_key: tskey.NodePublic.from_raw32(h32("0001020000000000000000000000000000000000000000000000000000001e1f")),
+            padding: 0,
+        }),
+        "01 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 00 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 1f",
+    )?
+    check_marshal(
+        .Ping(Ping { tx_id: tx12(), node_key: tskey.NodePublic.from_raw32([0; 32]), padding: 3 }),
+        "01 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 00 00 00",
+    )?
+    check_marshal(
+        .Ping(Ping {
+            tx_id: tx12(),
+            node_key: tskey.NodePublic.from_raw32(h32("0001020000000000000000000000000000000000000000000000000000001e1f")),
+            padding: 3,
+        }),
+        "01 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 00 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 1f 00 00 00",
+    )?
+    check_marshal(
+        .Pong(Pong { tx_id: tx12(), src: must_sock("2.3.4.5:1234")? }),
+        "02 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 00 00 00 00 00 00 00 00 00 00 ff ff 02 03 04 05 04 d2",
+    )?
+    check_marshal(
+        .Pong(Pong { tx_id: tx12(), src: must_sock("[fed0::12]:6666")? }),
+        "02 00 01 02 03 04 05 06 07 08 09 0a 0b 0c fe d0 00 00 00 00 00 00 00 00 00 00 00 00 00 12 1a 0a",
+    )?
+    check_marshal(.CallMeMaybe(CallMeMaybe { my_number: [] }), "03 00")?
+    check_marshal(
+        .CallMeMaybe(CallMeMaybe { my_number: [must_sock("1.2.3.4:567")?, must_sock("[2001::3456]:789")?] }),
+        "03 00 00 00 00 00 00 00 00 00 00 00 ff ff 01 02 03 04 02 37 20 01 00 00 00 00 00 00 00 00 00 00 00 00 34 56 03 15",
+    )?
+    check_marshal(
+        .BindUDPRelayEndpoint(relay_common()),
+        "04 00 00 00 00 01 00 00 00 02 00 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 1f 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f",
+    )?
+    check_marshal(
+        .BindUDPRelayEndpointChallenge(relay_common()),
+        "05 00 00 00 00 01 00 00 00 02 00 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 1f 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f",
+    )?
+    check_marshal(
+        .BindUDPRelayEndpointAnswer(relay_common()),
+        "06 00 00 00 00 01 00 00 00 02 00 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 1f 00 01 02 03 04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 10 11 12 13 14 15 16 17 18 19 1a 1b 1c 1d 1e 1f",
+    )?
+    check_marshal(
+        .CallMeMaybeVia(CallMeMaybeVia { endpoint: sample_udp_relay_endpoint()? }),
+        "07 00 00 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 1f 00 01 02 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 1f 00 01 02 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 1f 00 00 00 00 00 00 00 7b 00 00 01 c8 00 00 00 00 3b 9a ca 00 00 00 00 0d f8 47 58 00 00 00 00 00 00 00 00 00 00 00 ff ff 01 02 03 04 02 37 20 01 00 00 00 00 00 00 00 00 00 00 00 00 34 56 03 15",
+    )?
+    check_marshal(
+        .AllocateUDPRelayEndpointRequest(AllocateUDPRelayEndpointRequest {
+            client_disco: [key_client0(), key_client1()],
+            generation: 1,
+        }),
+        "08 00 00 01 02 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 1f 00 01 02 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 1f 00 00 00 01",
+    )?
+    check_marshal(
+        .AllocateUDPRelayEndpointResponse(AllocateUDPRelayEndpointResponse { generation: 1, endpoint: sample_udp_relay_endpoint()? }),
+        "09 00 00 00 00 01 00 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 1f 00 01 02 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 1f 00 01 02 00 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 1e 1f 00 00 00 00 00 00 00 7b 00 00 01 c8 00 00 00 00 3b 9a ca 00 00 00 00 0d f8 47 58 00 00 00 00 00 00 00 00 00 00 00 ff ff 01 02 03 04 02 37 20 01 00 00 00 00 00 00 00 00 00 00 00 00 34 56 03 15",
+    )?
+}
+
+test "summary strings match Go MessageSummary" {
+    let ping = Message.Ping(Ping { tx_id: tx12(), node_key: tskey.NodePublic.from_raw32([0; 32]), padding: 3 })
+    assert ping.summary() == "ping tx=010203040506 padding=3"
+
+    let pong = Message.Pong(Pong { tx_id: tx12(), src: must_sock("2.3.4.5:1234")? })
+    assert pong.summary() == "pong tx=010203040506"
+
+    assert Message.CallMeMaybe(CallMeMaybe { my_number: [] }).summary() == "call-me-maybe"
+    assert Message.CallMeMaybeVia(CallMeMaybeVia { endpoint: sample_udp_relay_endpoint()? }).summary() == "call-me-maybe-via"
+
+    assert Message.BindUDPRelayEndpoint(relay_common()).summary() == "bind-udp-relay-endpoint"
+    assert Message.BindUDPRelayEndpointChallenge(relay_common()).summary() == "bind-udp-relay-endpoint-challenge"
+    assert Message.BindUDPRelayEndpointAnswer(relay_common()).summary() == "bind-udp-relay-endpoint-answer"
+
+    let req = AllocateUDPRelayEndpointRequest {
+        client_disco: [key_client0(), key_client1()],
+        generation: 1,
+    }
+    assert Message.AllocateUDPRelayEndpointRequest(req).summary() == "allocate-udp-relay-endpoint-request"
+    let resp = AllocateUDPRelayEndpointResponse { generation: 1, endpoint: sample_udp_relay_endpoint()? }
+    assert Message.AllocateUDPRelayEndpointResponse(resp).summary() == "allocate-udp-relay-endpoint-response"
+}
+
+test "ping padding, node key and trailing-byte forward compatibility" {
+    // 12 tx bytes + 3 zero bytes: no NodeKey, all 3 are padding.
+    let p1: [u8; 17] = [0; 17]
+    p1[0] = TYPE_PING
+    let m1 = Message.parse(p1)?
+    if m1 is .Ping(p) {
+        assert p.padding == 3
+        assert p.node_key.is_zero()
+    } else {
+        assert false
+    }
+
+    // 12 tx bytes + 32 zero bytes + 3 zero bytes: zero key is not a key, so all 35 are padding.
+    let p2: [u8; 49] = [0; 49]
+    p2[0] = TYPE_PING
+    let m2 = Message.parse(p2)?
+    if m2 is .Ping(p) {
+        assert p.padding == 35
+        assert p.node_key.is_zero()
+    } else {
+        assert false
+    }
+
+    // Fewer than 32 trailing bytes never form a NodeKey.
+    let p3: [u8; 22] = [0; 22]
+    p3[0] = TYPE_PING
+    let m3 = Message.parse(p3)?
+    if m3 is .Ping(p) {
+        assert p.padding == 8
+        assert p.node_key.is_zero()
+    } else {
+        assert false
+    }
+
+    // Nonzero NodeKey plus trailing padding.
+    let wire = std.bytes.Bytes.new()
+    wire.push_byte(TYPE_PING)
+    wire.push_byte(V0)
+    wire.push_bytes(tx12())
+    wire.push_bytes(h32("0001020000000000000000000000000000000000000000000000000000001e1f"))
+    wire.push_byte(0)
+    wire.push_byte(0)
+    let m4 = Message.parse(wire.view_of())?
+    if m4 is .Ping(p) {
+        assert p.padding == 2
+        assert !p.node_key.is_zero()
+    } else {
+        assert false
+    }
+
+    // Version byte is ignored for Ping; a shorter payload fails with Short.
+    let vwire = std.bytes.Bytes.new()
+    vwire.push_bytes(wire.view_of())
+    vwire.set(1, 9)
+    let m5 = Message.parse(vwire.view_of())?
+    assert m5 is .Ping(_)
+
+    let bad: [u8; 13] = [TYPE_PING, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert parse_error_kind(bad) == 1
+    assert parse_error_kind(b"") == 1
+    assert parse_error_kind(b"\x01") == 1
+    assert parse_error_kind(b"\x42\x00") == 3
+}
+
+test "pong trailing bytes and short payload" {
+    let base = std.bytes.Bytes.new()
+    base.push_byte(TYPE_PONG)
+    base.push_byte(7)
+    base.push_bytes(tx12())
+    base.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 2, 3, 4, 5])
+    base.push_u16_be(1234)
+    base.push_byte(0xaa)
+    let m = Message.parse(base.view_of())?
+    if m is .Pong(p) {
+        assert p.src == must_sock("2.3.4.5:1234")?
+    } else {
+        assert false
+    }
+    let short = base.view_of()[0..31]
+    assert parse_error_kind(short) == 1
+}
+
+test "version and trailing-byte quirks match Go" {
+    // CallMeMaybe: nonzero version or non-multiple length yields an empty message, no error.
+    let cmm_wire = std.bytes.Bytes.new()
+    cmm_wire.push_byte(TYPE_CALL_ME_MAYBE)
+    cmm_wire.push_byte(4)
+    for i in 0..18 { cmm_wire.push_byte(i.to_u8()) }
+    let cmm = Message.parse(cmm_wire.view_of())?
+    if cmm is .CallMeMaybe(c) {
+        assert c.my_number.len() == 0
+    } else {
+        assert false
+    }
+
+    let cmm_bad_len = std.bytes.Bytes.new()
+    cmm_bad_len.push_byte(TYPE_CALL_ME_MAYBE)
+    cmm_bad_len.push_byte(0)
+    cmm_bad_len.push_byte(1)
+    let cmm2 = Message.parse(cmm_bad_len.view_of())?
+    if cmm2 is .CallMeMaybe(c) {
+        assert c.my_number.len() == 0
+    } else {
+        assert false
+    }
+
+    // Bind messages ignore version and trailing bytes.
+    let relay = relay_common()
+    let bind_out = std.bytes.Bytes.new()
+    Message.BindUDPRelayEndpoint(relay).append(mut bind_out)
+    bind_out.set(1, 255)
+    bind_out.push_byte(0x55)
+    let bm = Message.parse(bind_out.view_of())?
+    if bm is .BindUDPRelayEndpoint(c) {
+        assert c.vni == 1 && c.generation == 2
+        assert c.remote_key == key_remote()
+    } else {
+        assert false
+    }
+
+    // CallMeMaybeVia: nonzero version yields the zero endpoint message.
+    let mv = Message.parse(b"\x07\x01"[..])?
+    if mv is .CallMeMaybeVia(v) {
+        assert v.endpoint.addr_ports.len() == 0
+        assert v.endpoint.lamport_id == 0
+    } else {
+        assert false
+    }
+
+    // Allocate request: nonzero version yields the zero request.
+    let mr = Message.parse(b"\x08\x03"[..])?
+    if mr is .AllocateUDPRelayEndpointRequest(r) {
+        assert r.generation == 0
+        assert r.client_disco[0].is_zero() && r.client_disco[1].is_zero()
+    } else {
+        assert false
+    }
+
+    // Allocate response: nonzero version yields the zero response.
+    let mo = Message.parse(b"\x09\x03"[..])?
+    if mo is .AllocateUDPRelayEndpointResponse(r) {
+        assert r.generation == 0
+        assert r.endpoint.addr_ports.len() == 0
+    } else {
+        assert false
+    }
+
+    // Allocate request ignores trailing bytes; short payload fails.
+    let req = std.bytes.Bytes.new()
+    Message.AllocateUDPRelayEndpointRequest(AllocateUDPRelayEndpointRequest {
+        client_disco: [key_client0(), key_client1()],
+        generation: 9,
+    }).append(mut req)
+    req.push_byte(1)
+    let mr2 = Message.parse(req.view_of())?
+    if mr2 is .AllocateUDPRelayEndpointRequest(r) {
+        assert r.generation == 9
+    } else {
+        assert false
+    }
+    assert parse_error_kind(req.view_of()[0.. calc_short_req_len()]) == 1
+
+    // Wrong endpoint-list alignment for UDP relay endpoints is Short.
+    let short_resp = std.bytes.Bytes.new()
+    short_resp.push_byte(TYPE_ALLOCATE_UDP_RELAY_ENDPOINT_RESPONSE)
+    short_resp.push_byte(0)
+    short_resp.push_u32_be(1)
+    assert parse_error_kind(short_resp.view_of()) == 1
+}
+
+priv fn calc_short_req_len() -> u64 {
+    2 + ALLOCATE_UDP_RELAY_ENDPOINT_REQUEST_LEN - 1
+}
+
+test "endpoint count cap bounds remote state growth" {
+    // Exactly MAX_ENDPOINTS is accepted.
+    let ok = std.bytes.Bytes.new()
+    ok.push_byte(TYPE_CALL_ME_MAYBE)
+    ok.push_byte(0)
+    for i in 0..MAX_ENDPOINTS {
+        ok.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4])
+        ok.push_u16_be(i.to_u16())
+    }
+    let m = Message.parse(ok.view_of())?
+    if m is .CallMeMaybe(c) {
+        assert c.my_number.len() == MAX_ENDPOINTS
+    } else {
+        assert false
+    }
+
+    // One more than MAX_ENDPOINTS fails with TooManyEndpoints.
+    let over = std.bytes.Bytes.new()
+    over.push_byte(TYPE_CALL_ME_MAYBE)
+    over.push_byte(0)
+    for i in 0..(MAX_ENDPOINTS + 1) {
+        over.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4])
+        over.push_u16_be(i.to_u16())
+    }
+    assert parse_error_kind(over.view_of()) == 5
+
+    // The same cap applies to the endpoint list inside UDPRelayEndpoint.
+    let via_over = std.bytes.Bytes.new()
+    via_over.push_byte(TYPE_CALL_ME_MAYBE_VIA)
+    via_over.push_byte(0)
+    let hdr: [u8; 124] = [0; 124]
+    via_over.push_bytes(hdr)
+    for i in 0..(MAX_ENDPOINTS + 1) {
+        via_over.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4])
+        via_over.push_u16_be(i.to_u16())
+    }
+    assert parse_error_kind(via_over.view_of()) == 5
+}
+
+priv fn sample_messages() -> Vec<Message> fails { std.Malformed } {
+    [
+        Message.Ping(Ping { tx_id: tx12(), node_key: tskey.NodePublic.from_raw32(h32("0001020000000000000000000000000000000000000000000000000000001e1f")), padding: 3 }),
+        Message.Pong(Pong { tx_id: tx12(), src: must_sock("2.3.4.5:1234")? }),
+        Message.CallMeMaybe(CallMeMaybe { my_number: [must_sock("1.2.3.4:567")?] }),
+        Message.BindUDPRelayEndpoint(relay_common()),
+        Message.BindUDPRelayEndpointChallenge(relay_common()),
+        Message.BindUDPRelayEndpointAnswer(relay_common()),
+        Message.CallMeMaybeVia(CallMeMaybeVia { endpoint: sample_udp_relay_endpoint()? }),
+        Message.AllocateUDPRelayEndpointRequest(AllocateUDPRelayEndpointRequest {
+            client_disco: [key_client0(), key_client1()],
+            generation: 1,
+        }),
+        Message.AllocateUDPRelayEndpointResponse(AllocateUDPRelayEndpointResponse {
+            generation: 1,
+            endpoint: sample_udp_relay_endpoint()?,
+        }),
+    ]
+}
+
+test "truncation at every length never traps" {
+    let saw_ok = false
+    for m in sample_messages()? {
+        let wire = std.bytes.Bytes.new()
+        m.append(mut wire)
+        for cut in 0..wire.len() + 1 {
+            let ok = parse_ok_bool(wire.view_of()[0..cut])
+            if cut == wire.len() { assert ok }
+            if ok { saw_ok = true }
+        }
+    }
+    assert saw_ok
+    assert parse_ok_bool(b"") == false
+}
+
+test "fuzz parse/append/parse round trip (Go FuzzDiscoParse idea)" (seed: u64) {
+    let state: u64 = seed + 0x9e3779b97f4a7c15u64
+    let buf = std.bytes.Bytes.new()
+    for n in 0..140 {
+        buf.clear()
+        for i in 0..n {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+            buf.push_byte(state.to_u8())
+        }
+        assert fuzz_roundtrip_ok(buf.view_of())
+    }
+    // Also feed every sample message and every truncation of it.
+    for m in sample_messages()? {
+        let sample = std.bytes.Bytes.new()
+        m.append(mut sample)
+        for cut in 0..sample.len() + 1 {
+            assert fuzz_roundtrip_ok(sample.view_of()[0..cut])
+        }
+    }
+    // Nonzero-version zero messages encode without endpoints; Go's decoder rejects the
+    // re-encoding and its fuzzer then compares zero with zero.
+    assert fuzz_roundtrip_ok(b"\x07\x01"[..])
+    assert fuzz_roundtrip_ok(b"\x09\x01"[..])
+}
+
+priv fn fuzz_roundtrip_ok(p: [u8]) -> bool {
+    let m = try { Message.parse(p)? } catch {
+        Error.Short => return true,
+        Error.BadMagic => return true,
+        Error.UnknownType(_) => return true,
+        Error.TooManyEndpoints => return true,
+    }
+    let wire = std.bytes.Bytes.new()
+    m.append(mut wire)
+    let m2 = try { Message.parse(wire.view_of())? } catch {
+        Error.Short => return zero_unencodable(m),
+        Error.BadMagic => return false,
+        Error.UnknownType(_) => return false,
+        Error.TooManyEndpoints => return false,
+    }
+    m == m2
+}
+
+// Go parses a nonzero-version CallMeMaybeVia or AllocateUDPRelayEndpointResponse as a zero
+// message; that zero message encodes without an endpoint, which Go's decoder then rejects.
+// Go's fuzz test compares it with the zero message returned alongside the error.
+priv fn zero_unencodable(m: Message) -> bool {
+    match m {
+        .CallMeMaybeVia(v) => v.endpoint.addr_ports.len() == 0,
+        .AllocateUDPRelayEndpointResponse(r) => r.endpoint.addr_ports.len() == 0,
+        .Ping(_) => false,
+        .Pong(_) => false,
+        .CallMeMaybe(_) => false,
+        .BindUDPRelayEndpoint(_) => false,
+        .BindUDPRelayEndpointChallenge(_) => false,
+        .BindUDPRelayEndpointAnswer(_) => false,
+        .AllocateUDPRelayEndpointRequest(_) => false,
+    }
+}
