@@ -1,0 +1,293 @@
+// Ported from golang.org/x/crypto/nacl/box, nacl/secretbox and salsa20/salsa (BSD-3-Clause).
+/// NaCl primitives missing from `std.crypto`: HSalsa20, XSalsa20, secretbox (XSalsa20-Poly1305)
+/// and box (X25519 + HSalsa20 + secretbox). Wire compatible with Go's `nacl/box` and
+/// `nacl/secretbox`: the 16-byte Poly1305 tag comes first, then the ciphertext.
+///
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+namespace nacl
+
+/// Key, nonce and tag sizes shared by secretbox and box.
+pub const KEY_LEN: u64 = 32
+pub const NONCE_LEN: u64 = 24
+pub const TAG_LEN: u64 = 16
+
+/// Failure of a NaCl operation. Open never traps on bad input: it fails with one of these and
+/// leaves the output buffer unchanged.
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    /// The peer key is a low-order Curve25519 point (or zero), so the shared secret is all zero.
+    LowOrderPoint
+    /// The ciphertext is shorter than the 16-byte tag.
+    TooShort
+    /// The Poly1305 tag does not match the ciphertext.
+    BadTag
+}
+
+/// "expand 32-byte k", the Salsa20 sigma constant.
+priv const SIGMA: [u8; 16] = b"expand 32-byte k"
+
+/// The 16 Salsa20 state words: constants, key, input, in Salsa20 order.
+priv fn salsa_state(key: [u8; 32], input: [u8; 16]) -> [u32; 16] {
+    let j: [u32; 16] = [0; 16]
+    j[0] = std.bytes.load_u32_le(SIGMA, 0)
+    j[1] = std.bytes.load_u32_le(key, 0)
+    j[2] = std.bytes.load_u32_le(key, 4)
+    j[3] = std.bytes.load_u32_le(key, 8)
+    j[4] = std.bytes.load_u32_le(key, 12)
+    j[5] = std.bytes.load_u32_le(SIGMA, 4)
+    j[6] = std.bytes.load_u32_le(input, 0)
+    j[7] = std.bytes.load_u32_le(input, 4)
+    j[8] = std.bytes.load_u32_le(input, 8)
+    j[9] = std.bytes.load_u32_le(input, 12)
+    j[10] = std.bytes.load_u32_le(SIGMA, 8)
+    j[11] = std.bytes.load_u32_le(key, 16)
+    j[12] = std.bytes.load_u32_le(key, 20)
+    j[13] = std.bytes.load_u32_le(key, 24)
+    j[14] = std.bytes.load_u32_le(key, 28)
+    j[15] = std.bytes.load_u32_le(SIGMA, 12)
+    j
+}
+
+/// One column round of Salsa20 over `x`.
+@inline
+@overflow(wrap)
+priv fn salsa_column(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    let u = x[a] + x[d]
+    x[b] = x[b] ^ u.rotate_left(7)
+    let u2 = x[b] + x[a]
+    x[c] = x[c] ^ u2.rotate_left(9)
+    let v = x[c] + x[b]
+    x[d] = x[d] ^ v.rotate_left(13)
+    let w = x[d] + x[c]
+    x[a] = x[a] ^ w.rotate_left(18)
+}
+
+/// One row round of Salsa20 over `x`.
+@inline
+@overflow(wrap)
+priv fn salsa_row(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    let u = x[a] + x[d]
+    x[b] = x[b] ^ u.rotate_left(7)
+    let v = x[b] + x[a]
+    x[c] = x[c] ^ v.rotate_left(9)
+    let w = x[c] + x[b]
+    x[d] = x[d] ^ w.rotate_left(13)
+    let z = x[d] + x[c]
+    x[a] = x[a] ^ z.rotate_left(18)
+}
+
+/// Ten double rounds of Salsa20 over the 16 state words in place.
+@overflow(wrap)
+priv fn salsa_rounds(mut x: [u32; 16]) {
+    for _ in 0..10 {
+        salsa_column(mut x, 0, 4, 8, 12)
+        salsa_column(mut x, 5, 9, 13, 1)
+        salsa_column(mut x, 10, 14, 2, 6)
+        salsa_column(mut x, 15, 3, 7, 11)
+        salsa_row(mut x, 0, 1, 2, 3)
+        salsa_row(mut x, 5, 6, 7, 4)
+        salsa_row(mut x, 10, 11, 8, 9)
+        salsa_row(mut x, 15, 12, 13, 14)
+    }
+}
+
+/// HSalsa20: the Salsa20 core rounds without the final feed-forward, taking the 16-byte input
+/// and 32-byte key with the standard sigma constant. Returns 32 bytes.
+pub fn hsalsa20(key: [u8; 32], input: [u8; 16]) -> [u8; 32] {
+    let x = salsa_state(key, input)
+    salsa_rounds(mut x)
+    let out: [u8; 32] = [0; 32]
+    std.bytes.store_u32_le_slice(mut out, 0, x[0])
+    std.bytes.store_u32_le_slice(mut out, 4, x[5])
+    std.bytes.store_u32_le_slice(mut out, 8, x[10])
+    std.bytes.store_u32_le_slice(mut out, 12, x[15])
+    std.bytes.store_u32_le_slice(mut out, 16, x[6])
+    std.bytes.store_u32_le_slice(mut out, 20, x[7])
+    std.bytes.store_u32_le_slice(mut out, 24, x[8])
+    std.bytes.store_u32_le_slice(mut out, 28, x[9])
+    std.mem.volatile_zero_slice(mut x)
+    out
+}
+
+/// The 64-byte Salsa20 keystream block for `key` and the 16-byte `input`
+/// (8-byte nonce followed by an 8-byte little-endian block counter).
+priv fn salsa20_block(key: [u8; 32], input: [u8; 16]) -> [u8; 64] {
+    let j = salsa_state(key, input)
+    let x: [u32; 16] = j
+    salsa_rounds(mut x)
+    let out: [u8; 64] = [0; 64]
+    for i in 0..16 {
+        let w = x[i].wrapping_add(j[i])
+        std.bytes.store_u32_le_slice(mut out, 4 * i, w)
+    }
+    std.mem.volatile_zero_slice(mut x)
+    out
+}
+
+/// The 16-byte Salsa20 input for XSalsa20: the last 8 nonce bytes and a block counter.
+priv fn xsalsa_input(nonce: [u8; 24], counter: u64) -> [u8; 16] {
+    let input: [u8; 16] = [0; 16]
+    for i in 0..8 { input[i] = nonce[16 + i] }
+    std.bytes.store_u64_le_slice(mut input, 8, counter)
+    input
+}
+
+/// XSalsa20 keystream XOR: writes `out[i] = input[i] ^ keystream[i]`. `out` and `input` must not
+/// overlap. Fails nothing; `out` must be the same length as `input`.
+pub fn xsalsa20_xor(
+    mut out: [u8],
+    input: [u8],
+    nonce: [u8; 24],
+    key: [u8; 32],
+) requires out.len == input.len {
+    let hnonce: [u8; 16] = [0; 16]
+    for i in 0..16 { hnonce[i] = nonce[i] }
+    let subkey = hsalsa20(key, hnonce)
+    defer std.mem.volatile_zero(mut subkey)
+    let at: u64 = 0
+    let counter: u64 = 0
+    while at < input.len {
+        let input16 = xsalsa_input(nonce, counter)
+        let block = salsa20_block(subkey, input16)
+        let n = std.num.min<u64>(64, input.len - at)
+        for i in 0..n { out[at + i] = input[at + i] ^ block[i] }
+        std.mem.volatile_zero(mut block)
+        at = at + n
+        counter = counter + 1
+    }
+}
+
+/// XSalsa20-Poly1305 seal (same wire format as Go's `secretbox.Seal` and NaCl secretbox):
+/// appends the 16-byte tag, then the ciphertext, to `out`. `key` is the 32-byte secretbox key.
+pub fn seal(mut out: std.bytes.Bytes, msg: [u8], nonce: [u8; 24], key: [u8; 32]) {
+    let hnonce: [u8; 16] = [0; 16]
+    for i in 0..16 { hnonce[i] = nonce[i] }
+    let subkey = hsalsa20(key, hnonce)
+    defer std.mem.volatile_zero(mut subkey)
+
+    let first = salsa20_block(subkey, xsalsa_input(nonce, 0))
+    defer std.mem.volatile_zero(mut first)
+    let poly_key: [u8; 32] = [0; 32]
+    for i in 0..32 { poly_key[i] = first[i] }
+    defer std.mem.volatile_zero(mut poly_key)
+
+    let ct = std.bytes.Bytes.with_capacity(msg.len + 64)
+    let first_n = std.num.min<u64>(32, msg.len)
+    for i in 0..first_n { ct.push_byte(first[32 + i] ^ msg[i]) }
+    let at: u64 = first_n
+    let counter: u64 = 1
+    while at < msg.len {
+        let block = salsa20_block(subkey, xsalsa_input(nonce, counter))
+        let n = std.num.min<u64>(64, msg.len - at)
+        for i in 0..n { ct.push_byte(block[i] ^ msg[at + i]) }
+        std.mem.volatile_zero(mut block)
+        at = at + n
+        counter = counter + 1
+    }
+
+    let tag: [u8; 16] = [0; 16]
+    std.crypto.poly1305_mac(poly_key, ct.view_of(), mut tag)
+    out.push_bytes(tag)
+    out.push_bytes(ct.view_of())
+}
+
+/// XSalsa20-Poly1305 open (same wire format as Go's `secretbox.Open`): authenticates the
+/// ciphertext first, then appends the plaintext to `out`. On any failure `out` is unchanged.
+pub fn open(
+    mut out: std.bytes.Bytes,
+    boxed: [u8],
+    nonce: [u8; 24],
+    key: [u8; 32],
+) fails { Error } {
+    if boxed.len < TAG_LEN { fail Error.TooShort }
+    let hnonce: [u8; 16] = [0; 16]
+    for i in 0..16 { hnonce[i] = nonce[i] }
+    let subkey = hsalsa20(key, hnonce)
+    defer std.mem.volatile_zero(mut subkey)
+
+    let first = salsa20_block(subkey, xsalsa_input(nonce, 0))
+    defer std.mem.volatile_zero(mut first)
+    let poly_key: [u8; 32] = [0; 32]
+    for i in 0..32 { poly_key[i] = first[i] }
+    defer std.mem.volatile_zero(mut poly_key)
+
+    let want: [u8; 16] = [0; 16]
+    std.crypto.poly1305_mac(poly_key, boxed[TAG_LEN..], mut want)
+    let tag = boxed[0..TAG_LEN]
+    if !std.crypto.ct_eq_fixed(tag, want) { fail Error.BadTag }
+
+    let body = boxed[TAG_LEN..]
+    let first_n = std.num.min<u64>(32, body.len)
+    for i in 0..first_n { out.push_byte(first[32 + i] ^ body[i]) }
+    let at: u64 = first_n
+    let counter: u64 = 1
+    while at < body.len {
+        let block = salsa20_block(subkey, xsalsa_input(nonce, counter))
+        let n = std.num.min<u64>(64, body.len - at)
+        for i in 0..n { out.push_byte(block[i] ^ body[at + i]) }
+        std.mem.volatile_zero(mut block)
+        at = at + n
+        counter = counter + 1
+    }
+}
+
+/// The NaCl box shared key between `priv` and `peer_pub`: X25519, then HSalsa20 with a zero
+/// 16-byte input. Fails `LowOrderPoint` when X25519 yields the all-zero shared secret, as Go's
+/// `curve25519.X25519` does.
+pub fn precompute(private_key: [u8; 32], peer_pub: [u8; 32]) -> [u8; 32] fails { Error } {
+    let sk = try { std.crypto.x25519_shared(private_key, peer_pub)? } catch {
+        std.crypto.X25519Error.LowOrderPoint => fail Error.LowOrderPoint
+    }
+    defer std.mem.volatile_zero(mut sk)
+    let zeros: [u8; 16] = [0; 16]
+    hsalsa20(sk, zeros)
+}
+
+/// NaCl box seal with a precomputed shared key (`precompute`). Appends tag then ciphertext.
+pub fn seal_precomputed(
+    mut out: std.bytes.Bytes,
+    msg: [u8],
+    nonce: [u8; 24],
+    shared_key: [u8; 32],
+) {
+    seal(mut out, msg, nonce, shared_key)
+}
+
+/// NaCl box open with a precomputed shared key (`precompute`). On failure `out` is unchanged.
+pub fn open_precomputed(
+    mut out: std.bytes.Bytes,
+    boxed: [u8],
+    nonce: [u8; 24],
+    shared_key: [u8; 32],
+) fails { Error } {
+    open(mut out, boxed, nonce, shared_key)?
+}
+
+/// NaCl box seal (Curve25519 + HSalsa20 precompute, then XSalsa20-Poly1305) from `private_key` to
+/// `peer_pub`. Fails `LowOrderPoint` when `peer_pub` is a low-order point.
+pub fn seal_box(
+    mut out: std.bytes.Bytes,
+    msg: [u8],
+    nonce: [u8; 24],
+    private_key: [u8; 32],
+    peer_pub: [u8; 32],
+) fails { Error } {
+    let shared = precompute(private_key, peer_pub)?
+    defer std.mem.volatile_zero(mut shared)
+    seal(mut out, msg, nonce, shared)
+}
+
+/// NaCl box open (Curve25519 + HSalsa20 precompute, then XSalsa20-Poly1305) from `peer_pub` to
+/// `private_key`. Fails `LowOrderPoint` when `peer_pub` is a low-order point, as Go's `box.Open` returns
+/// false. On failure `out` is unchanged.
+pub fn open_box(
+    mut out: std.bytes.Bytes,
+    boxed: [u8],
+    nonce: [u8; 24],
+    private_key: [u8; 32],
+    peer_pub: [u8; 32],
+) fails { Error } {
+    let shared = precompute(private_key, peer_pub)?
+    defer std.mem.volatile_zero(mut shared)
+    open(mut out, boxed, nonce, shared)?
+}

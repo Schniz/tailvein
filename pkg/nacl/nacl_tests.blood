@@ -1,0 +1,289 @@
+// Ported from golang.org/x/crypto/nacl (BSD-3-Clause)
+/// NaCl known-answer vectors from libsodium (test/default/box.c, secretbox.c, core1.c), the
+/// HSalsa20 chapters of DJB's naclcrypto-20090310.pdf, and Go x/crypto cross-check vectors.
+///
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+namespace nacl
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    let v: Vec<u8> = std.enc.hex_decode_vec(s) ?? []
+    v
+}
+
+priv fn hex32(s: str) -> [u8; 32] {
+    let v = hex_bytes(s)
+    let a: [u8; 32] = [0; 32]
+    for i in 0..32 { a[i] = v[i] }
+    a
+}
+
+priv fn hex24(s: str) -> [u8; 24] {
+    let v = hex_bytes(s)
+    let a: [u8; 24] = [0; 24]
+    for i in 0..24 { a[i] = v[i] }
+    a
+}
+
+priv fn hex16(s: str) -> [u8; 16] {
+    let v = hex_bytes(s)
+    let a: [u8; 16] = [0; 16]
+    for i in 0..16 { a[i] = v[i] }
+    a
+}
+
+priv fn hex_eq(a: [u8], s: str) -> bool {
+    let v = hex_bytes(s)
+    if a.len != v.len() { return false }
+    std.crypto.ct_eq_fixed(a, v.view_of())
+}
+
+@overflow(wrap)
+priv fn seq_msg(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n { v.push(0xa0u8 + (i * 7u64).to_u8()) }
+    v
+}
+
+priv const KEY1_HEX: str = "1b27556473e985d462cd51197a9a46c76009549eac6474f206c4ee0844f68389"
+priv const ALICE_SK_HEX: str = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+priv const BOB_PK_HEX: str = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+priv const NONCE_HEX: str = "69696ee955b62b73cd62bda875fc73d68219e0036b7a0b37"
+priv const MSG131_HEX: str =
+    "be075fc53c81f2d5cf141316ebeb0c7b5228c52a4c62cbd44b66849b64244ffce5ecbaaf33bd751a1ac728d45e6c61296cdc3c01233561f41db66cce314adb310e3be8250c46f06dceea3a7fa1348057e2f6556ad6b1318a024a838f21af1fde048977eb48f59ffd4924ca1c60902e52f0a089bc76897040e082f937763848645e0705"
+priv const CT131_HEX: str =
+    "f3ffc7703f9400e52a7dfb4b3d3305d98e993b9f48681273c29650ba32fc76ce48332ea7164d96a4476fb8c531a1186ac0dfc17c98dce87b4da7f011ec48c97271d2c20f9b928fe2270d6fb863d51738b48eeee314a7cc8ab932164548e526ae90224368517acfeabd6bb3732bc0e9da99832b61ca01b6de56244a9e88d5f9b37973f622a43d14a6599b1f654cb45a74e355a5"
+priv const MSG0_HEX: str = ""
+priv const CT0_HEX: str = "2539121d8e234e652d651fa4c8cff880"
+priv const MSG1_HEX: str = "a0"
+priv const CT1_HEX: str = "0f0d07f3562f9da7ef9d5a03db5131af90"
+priv const MSG32_HEX: str = "a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b7279"
+priv const CT32_HEX: str = "36af0fb6c0d09ded0af5c4aa2660b8fc9039caefc82a2a77d55da5412dec78bc0a0cf5a8761c673144466a0331ee25ef"
+priv const MSG33_HEX: str = "a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980"
+priv const CT33_HEX: str = "a3bab26776bf248c3fcfd1bc613b79209039caefc82a2a77d55da5412dec78bc0a0cf5a8761c673144466a0331ee25efa5"
+priv const MSG64_HEX: str = "a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b5259"
+priv const CT64_HEX: str = "803aa4c3e3cd4918e683545b8ce8c4689039caefc82a2a77d55da5412dec78bc0a0cf5a8761c673144466a0331ee25efa5b4f54637c237d0efdf1e0866ff4ab2edf9000bb4b4f4371294354b16d49e50"
+priv const MSG65_HEX: str = "a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960"
+priv const CT65_HEX: str = "d8121b17b33c9c05b879d4f3377e21999039caefc82a2a77d55da5412dec78bc0a0cf5a8761c673144466a0331ee25efa5b4f54637c237d0efdf1e0866ff4ab2edf9000bb4b4f4371294354b16d49e50da"
+priv const MSG128_HEX: str = "a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b1219"
+priv const CT128_HEX: str = "0366d3e2be8205089c99663ad80a7b349039caefc82a2a77d55da5412dec78bc0a0cf5a8761c673144466a0331ee25efa5b4f54637c237d0efdf1e0866ff4ab2edf9000bb4b4f4371294354b16d49e50dad268b36462b676ef478a975d6a6430a203c8e76b380461b72e26e12e44c43ddd4d12dfde974352677f060f7cde75483964c15b1e67be0751f610af3e870009"
+priv const MSG129_HEX: str = "a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920"
+priv const CT129_HEX: str = "d5cd535750b15d2b59899bedc86799809039caefc82a2a77d55da5412dec78bc0a0cf5a8761c673144466a0331ee25efa5b4f54637c237d0efdf1e0866ff4ab2edf9000bb4b4f4371294354b16d49e50dad268b36462b676ef478a975d6a6430a203c8e76b380461b72e26e12e44c43ddd4d12dfde974352677f060f7cde75483964c15b1e67be0751f610af3e8700099d"
+priv const MSG130_HEX: str = "a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b12192027"
+priv const CT130_HEX: str = "58afe5f587691eff727beceedef8ab209039caefc82a2a77d55da5412dec78bc0a0cf5a8761c673144466a0331ee25efa5b4f54637c237d0efdf1e0866ff4ab2edf9000bb4b4f4371294354b16d49e50dad268b36462b676ef478a975d6a6430a203c8e76b380461b72e26e12e44c43ddd4d12dfde974352677f060f7cde75483964c15b1e67be0751f610af3e8700099d75"
+priv const XSALSA20_64_HEX: str = "eea6a7251c1e72916d11c2cb214d3c252539121d8e234e652d651fa4c8cff880309e645a74e9e0a60d8243acd9177ab51a1beb8d5a2f5d700c093c5e55855796"
+priv const XSALSA20_130_HEX: str = "eea6a7251c1e72916d11c2cb214d3c252539121d8e234e652d651fa4c8cff880309e645a74e9e0a60d8243acd9177ab51a1beb8d5a2f5d700c093c5e5585579625337bd3ab619d615760d8c5b224a85b1d0efe0eb8a7ee163abb0376529fcc09bab506c618e13ce777d82c3ae9d1a6f972d4160287cbfe60bf2130fc0a6ff6049d0a"
+
+priv fn opens_ok(mut out: std.bytes.Bytes, boxed: [u8], nonce: [u8; 24], key: [u8; 32]) -> bool {
+    try { open(mut out, boxed, nonce, key)? } catch { Error.LowOrderPoint => return false, Error.TooShort => return false, Error.BadTag => return false }
+    true
+}
+
+priv fn open_tag_is_bad(mut out: std.bytes.Bytes, boxed: [u8], nonce: [u8; 24], key: [u8; 32]) -> bool {
+    try { open(mut out, boxed, nonce, key)? } catch { Error.BadTag => return true, Error.LowOrderPoint => return false, Error.TooShort => return false }
+    false
+}
+
+priv fn seal_box_ok(mut out: std.bytes.Bytes, msg: [u8], nonce: [u8; 24], sk: [u8; 32], pk: [u8; 32]) -> bool {
+    try { seal_box(mut out, msg, nonce, sk, pk)? } catch { Error.LowOrderPoint => return false, Error.TooShort => return false, Error.BadTag => return false }
+    true
+}
+
+priv fn open_box_ok(mut out: std.bytes.Bytes, boxed: [u8], nonce: [u8; 24], sk: [u8; 32], pk: [u8; 32]) -> bool {
+    try { open_box(mut out, boxed, nonce, sk, pk)? } catch { Error.LowOrderPoint => return false, Error.TooShort => return false, Error.BadTag => return false }
+    true
+}
+
+priv fn open_precomputed_ok(mut out: std.bytes.Bytes, boxed: [u8], nonce: [u8; 24], key: [u8; 32]) -> bool {
+    try { open_precomputed(mut out, boxed, nonce, key)? } catch { Error.LowOrderPoint => return false, Error.TooShort => return false, Error.BadTag => return false }
+    true
+}
+
+test "hsalsa20 published vector 1" {
+    let key = hex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+    let input: [u8; 16] = [0; 16]
+    let got = hsalsa20(key, input)
+    assert hex_eq(got, "1b27556473e985d462cd51197a9a46c76009549eac6474f206c4ee0844f68389")
+}
+
+test "hsalsa20 published vector 2" {
+    let key = hex32(KEY1_HEX)
+    let input = hex16("69696ee955b62b73cd62bda875fc73d6")
+    let got = hsalsa20(key, input)
+    assert hex_eq(got, "dc908dda0b9344a953629b733820778880f3ceb421bb61b91cbd4c3e66256ce4")
+}
+
+test "box precompute matches published shared key" {
+    let sk = hex32(ALICE_SK_HEX)
+    let pk = hex32(BOB_PK_HEX)
+    let got = precompute(sk, pk) ?? [0; 32]
+    assert hex_eq(got, KEY1_HEX)
+}
+
+test "secretbox published 131-byte vector seals tag first" {
+    let key = hex32(KEY1_HEX)
+    let nonce = hex24(NONCE_HEX)
+    let msg = hex_bytes(MSG131_HEX)
+    let out = std.bytes.Bytes.new()
+    seal(mut out, msg.view_of(), nonce, key)
+    assert hex_eq(out.view_of(), CT131_HEX)
+    assert out.len() == 147
+}
+
+test "secretbox published 131-byte vector opens" {
+    let key = hex32(KEY1_HEX)
+    let nonce = hex24(NONCE_HEX)
+    let ct = hex_bytes(CT131_HEX)
+    let out = std.bytes.Bytes.new()
+    assert opens_ok(mut out, ct.view_of(), nonce, key)
+    assert hex_eq(out.view_of(), MSG131_HEX)
+}
+
+test "box published 131-byte vector seals and opens" {
+    let alice_sk = hex32(ALICE_SK_HEX)
+    let bob_pk = hex32(BOB_PK_HEX)
+    let nonce = hex24(NONCE_HEX)
+    let msg = hex_bytes(MSG131_HEX)
+    let ct = std.bytes.Bytes.new()
+    assert seal_box_ok(mut ct, msg.view_of(), nonce, alice_sk, bob_pk)
+    assert hex_eq(ct.view_of(), CT131_HEX)
+    let out = std.bytes.Bytes.new()
+    assert open_box_ok(mut out, ct.view_of(), nonce, alice_sk, bob_pk)
+    assert hex_eq(out.view_of(), MSG131_HEX)
+}
+
+test "secretbox edge lengths match Go x/crypto" {
+    let key = hex32(KEY1_HEX)
+    let nonce = hex24(NONCE_HEX)
+    check_secretbox_len(key, nonce, 0, MSG0_HEX, CT0_HEX)
+    check_secretbox_len(key, nonce, 1, MSG1_HEX, CT1_HEX)
+    check_secretbox_len(key, nonce, 32, MSG32_HEX, CT32_HEX)
+    check_secretbox_len(key, nonce, 33, MSG33_HEX, CT33_HEX)
+    check_secretbox_len(key, nonce, 64, MSG64_HEX, CT64_HEX)
+    check_secretbox_len(key, nonce, 65, MSG65_HEX, CT65_HEX)
+    check_secretbox_len(key, nonce, 128, MSG128_HEX, CT128_HEX)
+    check_secretbox_len(key, nonce, 129, MSG129_HEX, CT129_HEX)
+    check_secretbox_len(key, nonce, 130, MSG130_HEX, CT130_HEX)
+}
+
+priv fn check_secretbox_len(key: [u8; 32], nonce: [u8; 24], n: u64, msg_hex: str, ct_hex: str) {
+    let msg = seq_msg(n)
+    let want_msg = hex_bytes(msg_hex)
+    assert std.crypto.ct_eq_fixed(msg.view_of(), want_msg.view_of())
+    let ct = std.bytes.Bytes.new()
+    seal(mut ct, msg.view_of(), nonce, key)
+    assert hex_eq(ct.view_of(), ct_hex)
+    let out = std.bytes.Bytes.new()
+    assert opens_ok(mut out, ct.view_of(), nonce, key)
+    assert std.crypto.ct_eq_fixed(out.view_of(), msg.view_of())
+}
+
+test "xsalsa20 keystream matches secretbox first blocks" {
+    let key = hex32(KEY1_HEX)
+    let nonce = hex24(NONCE_HEX)
+    let zeros64: [u8; 64] = [0; 64]
+    let out64: [u8; 64] = [0; 64]
+    xsalsa20_xor(mut out64, zeros64, nonce, key)
+    assert hex_eq(out64, XSALSA20_64_HEX)
+    let msg130: [u8; 130] = [0; 130]
+    let out130: [u8; 130] = [0; 130]
+    xsalsa20_xor(mut out130, msg130, nonce, key)
+    assert hex_eq(out130, XSALSA20_130_HEX)
+    let back: [u8; 130] = [0; 130]
+    xsalsa20_xor(mut back, out130, nonce, key)
+    assert std.crypto.ct_eq_fixed(back, msg130)
+}
+
+test "secretbox tamper fails and leaves out unchanged" {
+    let key = hex32(KEY1_HEX)
+    let nonce = hex24(NONCE_HEX)
+    let msg = hex_bytes(MSG131_HEX)
+    let ct = std.bytes.Bytes.new()
+    seal(mut ct, msg.view_of(), nonce, key)
+
+    let bad_tag = std.bytes.Bytes.new()
+    bad_tag.push_bytes(ct.view_of())
+    let tag_bytes = bad_tag.slice_mut(0, 1)
+    tag_bytes[0] = tag_bytes[0] ^ 1u8
+    let out = std.bytes.Bytes.new()
+    out.push_str("keep")
+    assert open_tag_is_bad(mut out, bad_tag.view_of(), nonce, key)
+    assert (out.to_str() ?? "x") == "keep"
+
+    let bad_body = std.bytes.Bytes.new()
+    bad_body.push_bytes(ct.view_of())
+    let body_bytes = bad_body.slice_mut(20, 21)
+    body_bytes[0] = body_bytes[0] ^ 0x80u8
+    let out2 = std.bytes.Bytes.new()
+    out2.push_byte(7)
+    assert open_tag_is_bad(mut out2, bad_body.view_of(), nonce, key)
+    assert out2.len() == 1 && out2.view_of()[0] == 7
+}
+
+test "secretbox short ciphertext fails even when empty" {
+    let key = hex32(KEY1_HEX)
+    let nonce = hex24(NONCE_HEX)
+    for n in 0..16 {
+        let short: Vec<u8> = Vec.filled<u8>(n, 0)
+        let out = std.bytes.Bytes.new()
+        out.push_str("abc")
+        let is_short = try { open(mut out, short.view_of(), nonce, key)?; false } catch { Error.TooShort => true, Error.LowOrderPoint => false, Error.BadTag => false }
+        assert is_short
+        assert (out.to_str() ?? "x") == "abc"
+    }
+}
+
+test "secretbox empty message round trips" {
+    let key = hex32(KEY1_HEX)
+    let nonce = hex24(NONCE_HEX)
+    let msg = seq_msg(0)
+    let ct = std.bytes.Bytes.new()
+    seal(mut ct, msg.view_of(), nonce, key)
+    assert ct.len() == TAG_LEN
+    let out = std.bytes.Bytes.new()
+    assert opens_ok(mut out, ct.view_of(), nonce, key)
+    assert out.len() == 0
+}
+
+test "box rejects low-order points like Go" {
+    let sk = hex32(ALICE_SK_HEX)
+    let zero: [u8; 32] = [0; 32]
+    let points = [
+        hex32("0000000000000000000000000000000000000000000000000000000000000000"),
+        hex32("0100000000000000000000000000000000000000000000000000000000000000"),
+        hex32("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+        hex32("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"),
+        hex32("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        hex32("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        hex32("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+    ]
+    let nonce: [u8; 24] = [0; 24]
+    for p in points {
+        let is_low = try { let _ = precompute(sk, p)?; false } catch { Error.LowOrderPoint => true, Error.TooShort => false, Error.BadTag => false }
+        assert is_low
+        let out = std.bytes.Bytes.new()
+        let sealed = try { seal_box(mut out, zero, nonce, sk, p)?; false } catch { Error.LowOrderPoint => true, Error.TooShort => false, Error.BadTag => false }
+        assert sealed && out.len() == 0
+        let opened = try { open_box(mut out, zero, nonce, sk, p)?; false } catch { Error.LowOrderPoint => true, Error.TooShort => false, Error.BadTag => false }
+        assert opened
+    }
+}
+
+test "box round trip with generated pair" {
+    let alice_sk = hex32(ALICE_SK_HEX)
+    let alice_pk = std.crypto.x25519_public(alice_sk)
+    let bob_sk = hex32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+    let bob_pk = std.crypto.x25519_public(bob_sk)
+    let nonce = hex24(NONCE_HEX)
+    let msg = hex_bytes(MSG131_HEX)
+    let shared_a = precompute(alice_sk, bob_pk) ?? [0; 32]
+    let shared_b = precompute(bob_sk, alice_pk) ?? [0; 32]
+    assert std.crypto.ct_eq_fixed(shared_a, shared_b)
+    let ct = std.bytes.Bytes.new()
+    assert seal_box_ok(mut ct, msg.view_of(), nonce, alice_sk, bob_pk)
+    let out = std.bytes.Bytes.new()
+    assert open_box_ok(mut out, ct.view_of(), nonce, bob_sk, alice_pk)
+    assert std.crypto.ct_eq_fixed(out.view_of(), msg.view_of())
+    let out_shared = std.bytes.Bytes.new()
+    assert open_precomputed_ok(mut out_shared, ct.view_of(), nonce, shared_b)
+    assert std.crypto.ct_eq_fixed(out_shared.view_of(), msg.view_of())
+}
