@@ -1,2 +1,333 @@
-/// Placeholder for the STUN client package.
+// Ported from tailscale.com/net/stun/stun.go (BSD-3-Clause)
+/// STUN packet generation and parsing.
+///
+/// Wire formats match Tailscale's `net/stun`: binding requests carry the
+/// `tailnode` SOFTWARE attribute and a FINGERPRINT; responses are parsed from
+/// XOR-MAPPED-ADDRESS (and the non-standard 0x8020 alias), with MAPPED-ADDRESS
+/// as a fallback.
+///
+/// This package is sans-I/O and has no capabilities. Callers generate the
+/// 12-byte transaction ID and pass it to [[request]].
 namespace stun
+
+/// Fixed STUN header length in bytes.
+pub const HEADER_LEN: u64 = 20
+
+/// Attribute type for SOFTWARE (RFC 5389 section 15.5).
+pub const ATTR_NUM_SOFTWARE: u16 = 0x8022
+/// Attribute type for FINGERPRINT (RFC 5389 section 15.5).
+pub const ATTR_NUM_FINGERPRINT: u16 = 0x8028
+/// Attribute type for MAPPED-ADDRESS.
+pub const ATTR_MAPPED_ADDRESS: u16 = 0x0001
+/// Attribute type for XOR-MAPPED-ADDRESS (RFC 5389 section 15.2).
+pub const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020
+/// Non-standard alias for XOR-MAPPED-ADDRESS that some servers send.
+pub const ATTR_XOR_MAPPED_ADDRESS_ALT: u16 = 0x8020
+
+/// The SOFTWARE value that marks a Tailscale STUN request.
+pub const SOFTWARE: str = "tailnode"
+
+/// The STUN magic cookie, bytes 4..8.
+priv const MAGIC_COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42]
+
+/// Length of the FINGERPRINT attribute (4-byte header + 4-byte CRC).
+priv const LEN_FINGERPRINT: u64 = 8
+
+/// Size of a FINGERPRINT attribute value.
+priv const LEN_FINGERPRINT_VALUE: u64 = 4
+
+/// STUN parse failures.
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    /// The message is shorter than a STUN header or lacks the magic cookie.
+    NotSTUN
+    /// The message type is not a binding success response (0x0101).
+    NotSuccessResponse
+    /// An attribute list is truncated, padded incorrectly, or has a bad address.
+    MalformedAttrs
+    /// The message type is not a binding request (0x0001).
+    NotBindingRequest
+    /// The request did not carry SOFTWARE = "tailnode".
+    WrongSoftware
+    /// The last attribute was not FINGERPRINT.
+    NoFingerprint
+    /// The FINGERPRINT attribute did not match the CRC32 of the packet.
+    WrongFingerprint
+}
+
+/// A STUN transaction ID (12 bytes).
+@derive(Copy, Eq)
+pub struct TxID {
+    pub bytes: [u8; 12]
+}
+
+/// Builds a transaction ID from 12 raw bytes.
+pub fn TxID.from_bytes(bytes: [u8; 12]) -> TxID {
+    TxID { bytes: bytes }
+}
+
+/// Copies 12 bytes out of a slice, or returns None if the slice is not 12 bytes.
+pub fn TxID.from_slice(bs: [u8]) -> Option<TxID> {
+    if bs.len() != 12 { return .None }
+    let out: [u8; 12] = [0; 12]
+    for i in 0..12 { out[i] = bs[i] }
+    .Some(TxID { bytes: out })
+}
+
+/// Whether `b` is a STUN message: at least a header, top two bits clear, and
+/// the magic cookie at offset 4.
+pub fn is_stun(b: [u8]) -> bool {
+    if b.len() < HEADER_LEN { return false }
+    if (b[0] & 0b1100_0000) != 0 { return false }
+    b[4] == MAGIC_COOKIE[0] && b[5] == MAGIC_COOKIE[1] && b[6] == MAGIC_COOKIE[2] && b[7] == MAGIC_COOKIE[3]
+}
+
+/// Generates a binding request STUN packet for `tx` and appends it to `out`.
+///
+/// The packet is 40 bytes: STUN header, SOFTWARE ("tailnode"), and FINGERPRINT.
+/// Attribute order matches Tailscale because package `derp/xdp` relies on it.
+pub fn request(tx: TxID, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    let attr_len: u16 = 4 + 8 + 8
+
+    // STUN header, RFC 5389 section 6.
+    out.push_byte(0x00)
+    out.push_byte(0x01)
+    out.push_u16_be(attr_len)
+    out.push_bytes(MAGIC_COOKIE[..])
+    out.push_bytes(tx.bytes[..])
+
+    // Attribute SOFTWARE, RFC 5389 section 15.5.
+    out.push_u16_be(ATTR_NUM_SOFTWARE)
+    out.push_u16_be(8)
+    out.push_str(SOFTWARE)
+
+    // Attribute FINGERPRINT, RFC 5389 section 15.5.
+    let fp = fingerprint(out.view_range(start, out.len()))
+    out.push_u16_be(ATTR_NUM_FINGERPRINT)
+    out.push_u16_be(LEN_FINGERPRINT_VALUE.to_u16())
+    out.push_u32_be(fp)
+}
+
+/// CRC32 (IEEE) of `b`, XORed with the FINGERPRINT constant 0x5354554e.
+priv fn fingerprint(b: [u8]) -> u32 {
+    std.hash.crc32(b) ^ 0x5354_554e
+}
+
+/// Reads a big-endian u16 at `at`. Caller must have checked bounds.
+priv fn read_u16_be(b: [u8], at: u64) -> u16 {
+    (b[at].to_u16() << 8) | b[at + 1].to_u16()
+}
+
+/// Reads a big-endian u32 at `at`. Caller must have checked bounds.
+priv fn read_u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+/// Whether the attribute value `a` equals the UTF-8 string `s`.
+priv fn attr_eq_str(a: [u8], s: str) -> bool {
+    if a.len() != s.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+/// Copies the 12-byte transaction ID at offset 8 of a STUN header.
+priv fn tx_id_at(b: [u8]) -> TxID {
+    let out: [u8; 12] = [0; 12]
+    for i in 0..12 { out[i] = b[8 + i] }
+    TxID { bytes: out }
+}
+
+/// Parses a STUN binding request. It fails unless the request advertises
+/// SOFTWARE = "tailnode" and ends with a valid FINGERPRINT.
+pub fn parse_binding_request(b: [u8]) -> TxID fails { Error } {
+    if !is_stun(b) { fail Error.NotSTUN }
+    if b[0] != 0x00 || b[1] != 0x01 { fail Error.NotBindingRequest }
+    let tx = tx_id_at(b)
+
+    let software_ok = false
+    let last_attr: u16 = 0
+    let got_fp: u32 = 0
+
+    let at: u64 = HEADER_LEN
+    while at < b.len() {
+        if b.len() - at < 4 { fail Error.MalformedAttrs }
+        let attr_type = read_u16_be(b, at)
+        let attr_len = read_u16_be(b, at + 2).to_u64()
+        let padded = ((attr_len + 3) / 4) * 4
+        at += 4
+        if padded > b.len() - at { fail Error.MalformedAttrs }
+        let a_start = at
+        at += padded
+
+        last_attr = attr_type
+        if attr_type == ATTR_NUM_SOFTWARE && attr_eq_str(b[a_start..a_start + attr_len], SOFTWARE) {
+            software_ok = true
+        }
+        if attr_type == ATTR_NUM_FINGERPRINT && attr_len == LEN_FINGERPRINT_VALUE {
+            got_fp = read_u32_be(b, a_start)
+        }
+    }
+
+    if !software_ok { fail Error.WrongSoftware }
+    if last_attr != ATTR_NUM_FINGERPRINT { fail Error.NoFingerprint }
+    let want_fp = fingerprint(b[0..b.len() - LEN_FINGERPRINT])
+    if got_fp != want_fp { fail Error.WrongFingerprint }
+    tx
+}
+
+/// Generates a binding success response with `addr` in XOR-MAPPED-ADDRESS and
+/// appends it to `out`.
+pub fn response(tx: TxID, addr: std.sys.SocketAddr, mut out: std.bytes.Bytes) {
+    let addr_len: u64 = match addr.family() {
+        std.sys.IpFamily.V4 => 4,
+        std.sys.IpFamily.V6 => 16,
+    }
+    let attrs_len: u16 = (8 + addr_len).to_u16()
+
+    // Header.
+    out.push_byte(0x01)
+    out.push_byte(0x01)
+    out.push_u16_be(attrs_len)
+    out.push_bytes(MAGIC_COOKIE[..])
+    out.push_bytes(tx.bytes[..])
+
+    // Attribute XOR-MAPPED-ADDRESS.
+    out.push_u16_be(ATTR_XOR_MAPPED_ADDRESS)
+    out.push_u16_be((4 + addr_len).to_u16())
+    out.push_byte(0)
+    match addr {
+        std.sys.SocketAddr.V4 { ip: ip, port: p } => {
+            out.push_byte(1)
+            out.push_u16_be(p ^ 0x2112)
+            let octets = ip.octets()
+            for i in 0..4 { out.push_byte(octets[i] ^ MAGIC_COOKIE[i]) }
+        }
+        std.sys.SocketAddr.V6 { ip: ip, port: p, scope_id: _ } => {
+            out.push_byte(2)
+            out.push_u16_be(p ^ 0x2112)
+            let octets = ip.octets()
+            for i in 0..16 {
+                if i < 4 {
+                    out.push_byte(octets[i] ^ MAGIC_COOKIE[i])
+                } else {
+                    out.push_byte(octets[i] ^ tx.bytes[i - 4])
+                }
+            }
+        }
+    }
+}
+
+/// Result of parsing a STUN binding success response.
+@derive(Copy, Eq)
+pub struct ParsedResponse {
+    pub tx_id: TxID
+    pub addr: std.sys.SocketAddr
+}
+
+/// Whether a 16-byte address is an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`).
+priv fn is_v4_mapped(octets: [u8; 16]) -> bool {
+    for i in 0..10 {
+        if octets[i] != 0 { return false }
+    }
+    octets[10] == 0xff && octets[11] == 0xff
+}
+
+/// Converts a raw address of `len` bytes (4 or 16) to a SocketAddr, unmapping
+/// IPv4-mapped IPv6 addresses as Go's `netip.Addr.Unmap` does.
+priv fn addr_port_from_slice(raw: [u8], port: u16) -> std.sys.SocketAddr {
+    if raw.len() == 4 {
+        let o: [u8; 4] = [0; 4]
+        for i in 0..4 { o[i] = raw[i] }
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(o), port)
+    }
+    let o16: [u8; 16] = [0; 16]
+    for i in 0..16 { o16[i] = raw[i] }
+    if is_v4_mapped(o16) {
+        let o: [u8; 4] = [0; 4]
+        for i in 0..4 { o[i] = o16[12 + i] }
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(o), port)
+    }
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(o16), port)
+}
+
+/// Family address length: 4 for IPv4 (0x01), 16 for IPv6 (0x02), 0 otherwise.
+priv fn family_addr_len(fam: u8) -> u64 {
+    match fam {
+        0x01 => 4,
+        0x02 => 16,
+        _ => 0,
+    }
+}
+
+/// Decodes a XOR-MAPPED-ADDRESS attribute value.
+priv fn xor_mapped_address(tx: TxID, b: [u8]) -> std.sys.SocketAddr fails { Error } {
+    if b.len() < 4 { fail Error.MalformedAttrs }
+    let xor_port = read_u16_be(b, 2)
+    let port = xor_port ^ 0x2112
+    let addr_len = family_addr_len(b[1])
+    if addr_len == 0 { fail Error.MalformedAttrs }
+    if b.len() - 4 < addr_len { fail Error.MalformedAttrs }
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..addr_len {
+        let x = b[4 + i]
+        if i < 4 {
+            raw[i] = x ^ MAGIC_COOKIE[i]
+        } else {
+            raw[i] = x ^ tx.bytes[i - 4]
+        }
+    }
+    addr_port_from_slice(raw[0..addr_len], port)
+}
+
+/// Decodes a MAPPED-ADDRESS attribute value.
+priv fn mapped_address(b: [u8]) -> std.sys.SocketAddr fails { Error } {
+    if b.len() < 4 { fail Error.MalformedAttrs }
+    let port = read_u16_be(b, 2)
+    let addr_len = family_addr_len(b[1])
+    if addr_len == 0 { fail Error.MalformedAttrs }
+    if b.len() - 4 < addr_len { fail Error.MalformedAttrs }
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..addr_len { raw[i] = b[4 + i] }
+    addr_port_from_slice(raw[0..addr_len], port)
+}
+
+/// Parses a successful binding response. The address comes from
+/// XOR-MAPPED-ADDRESS (or its 0x8020 alias), falling back to MAPPED-ADDRESS.
+pub fn parse_response(b: [u8]) -> ParsedResponse fails { Error } {
+    if !is_stun(b) { fail Error.NotSTUN }
+    let tx = tx_id_at(b)
+    if b[0] != 0x01 || b[1] != 0x01 { fail Error.NotSuccessResponse }
+    let attrs_len = read_u16_be(b, 2).to_u64()
+    let rest_len = b.len() - HEADER_LEN
+    if attrs_len > rest_len { fail Error.MalformedAttrs }
+    let end = HEADER_LEN + attrs_len
+
+    let addr: Option<std.sys.SocketAddr> = .None
+    let fallback: Option<std.sys.SocketAddr> = .None
+
+    let at: u64 = HEADER_LEN
+    while at < end {
+        if end - at < 4 { fail Error.MalformedAttrs }
+        let attr_type = read_u16_be(b, at)
+        let attr_len = read_u16_be(b, at + 2).to_u64()
+        let padded = ((attr_len + 3) / 4) * 4
+        at += 4
+        if padded > end - at { fail Error.MalformedAttrs }
+        let a_start = at
+        at += padded
+        let value = b[a_start..a_start + attr_len]
+
+        if attr_type == ATTR_XOR_MAPPED_ADDRESS || attr_type == ATTR_XOR_MAPPED_ADDRESS_ALT {
+            addr = .Some(xor_mapped_address(tx, value)?)
+        } else if attr_type == ATTR_MAPPED_ADDRESS {
+            fallback = .Some(mapped_address(value)?)
+        }
+    }
+
+    if addr is .Some(a) { return ParsedResponse { tx_id: tx, addr: a } }
+    if fallback is .Some(a) { return ParsedResponse { tx_id: tx, addr: a } }
+    fail Error.MalformedAttrs
+}

@@ -1,0 +1,336 @@
+// Ported from tailscale.com/net/stun (BSD-3-Clause)
+/// Golden vectors from Go `net/stun` plus truncation and seeded fuzz checks.
+namespace stun
+
+priv fn hex(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+priv fn tx_pattern(n: u8) -> TxID {
+    let b: [u8; 12] = [0; 12]
+    for i in 0..12 { b[i] = n }
+    TxID.from_bytes(b)
+}
+
+priv fn parse_v4(s: str) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.parse(s) ?? std.sys.Ipv4Addr.LOCALHOST
+}
+
+priv fn parse_v6(s: str) -> std.sys.Ipv6Addr {
+    std.sys.Ipv6Addr.parse(s) ?? std.sys.Ipv6Addr.LOCALHOST
+}
+
+priv fn socket_ip_text(a: std.sys.SocketAddr) -> str {
+    match a {
+        std.sys.SocketAddr.V4 { ip, port: _ } => ip.text(),
+        std.sys.SocketAddr.V6 { ip, port: _, scope_id: _ } => ip.text(),
+    }
+}
+
+priv fn expect_parse_response(data: [u8], want_tid_hex: str, want_ip: str, want_port: u16) -> bool {
+    let got = parse_response(data) catch {
+        Error.NotSTUN => return false,
+        Error.NotSuccessResponse => return false,
+        Error.MalformedAttrs => return false,
+        Error.NotBindingRequest => return false,
+        Error.WrongSoftware => return false,
+        Error.NoFingerprint => return false,
+        Error.WrongFingerprint => return false,
+    }
+    if std.enc.hex_str(got.tx_id.bytes[..]) != want_tid_hex { return false }
+    if socket_ip_text(got.addr) != want_ip { return false }
+    if got.addr.port() != want_port { return false }
+    true
+}
+
+priv fn parse_response_ok(b: [u8]) -> bool {
+    try { let _ = parse_response(b)?; true } catch {
+        Error.NotSTUN => false,
+        Error.NotSuccessResponse => false,
+        Error.MalformedAttrs => false,
+        Error.NotBindingRequest => false,
+        Error.WrongSoftware => false,
+        Error.NoFingerprint => false,
+        Error.WrongFingerprint => false,
+    }
+}
+
+priv fn parse_request_ok(b: [u8]) -> bool {
+    try { let _ = parse_binding_request(b)?; true } catch {
+        Error.NotSTUN => false,
+        Error.NotSuccessResponse => false,
+        Error.MalformedAttrs => false,
+        Error.NotBindingRequest => false,
+        Error.WrongSoftware => false,
+        Error.NoFingerprint => false,
+        Error.WrongFingerprint => false,
+    }
+}
+
+/// A deterministic 64-bit LCG for seeded input mutation. No Random service.
+@overflow(wrap)
+priv fn lcg_next(state: u64) -> u64 {
+    state * 6364136223846793005 + 1442695040888963407
+}
+
+test "request matches Go golden bytes and attribute order" {
+    let tx = TxID.from_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    let out = std.bytes.Bytes.new()
+    request(tx, mut out)
+    assert std.enc.hex_str(out.view_of()) == "000100142112a4420102030405060708090a0b0c802200087461696c6e6f646580280004b32c370f"
+    assert out.len() == 40
+
+    // package derp/xdp assumes this attribute order.
+    assert out.view_of()[20] == 0x80 && out.view_of()[21] == 0x22
+    assert out.view_of()[24] == 't' && out.view_of()[31] == 'e'
+
+    let got = parse_binding_request(out.view_of()) catch { Error.NotSTUN => return, Error.NotSuccessResponse => return, Error.MalformedAttrs => return, Error.NotBindingRequest => return, Error.WrongSoftware => return, Error.NoFingerprint => return, Error.WrongFingerprint => return }
+    assert got.bytes == tx.bytes
+}
+
+test "request round trips with patterned TxID" {
+    let tx = TxID.from_bytes([0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab])
+    let req = std.bytes.Bytes.new()
+    request(tx, mut req)
+    let got = parse_binding_request(req.view_of()) ?? TxID.from_bytes([0; 12])
+    assert got.bytes == tx.bytes
+}
+
+test "request appends to the caller buffer" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("pre")
+    let tx = TxID.from_bytes([9; 12])
+    request(tx, mut out)
+    assert out.len() == 3 + 40
+    assert out.view_of()[0] == 'p' && out.view_of()[2] == 'e'
+    assert parse_request_ok(out.view_range(3, 43))
+}
+
+test "response matches Go golden bytes for v4 and v6" {
+    let tx1 = TxID.from_bytes([1; 12])
+    let out = std.bytes.Bytes.new()
+    response(tx1, std.sys.SocketAddr.v4(parse_v4("1.2.3.4"), 254), mut out)
+    assert std.enc.hex_str(out.view_of()) == "0101000c2112a44201010101010101010101010100200008000121ec2010a746"
+
+    let tx2 = TxID.from_bytes([2; 12])
+    out.clear()
+    response(tx2, std.sys.SocketAddr.v4(parse_v4("1.2.3.4"), 257), mut out)
+    assert std.enc.hex_str(out.view_of()) == "0101000c2112a44202020202020202020202020200200008000120132010a746"
+
+    let tx3 = TxID.from_bytes([3; 12])
+    out.clear()
+    response(tx3, std.sys.SocketAddr.v6(parse_v6("1::4"), 254), mut out)
+    assert std.enc.hex_str(out.view_of()) == "010100182112a44203030303030303030303030300200014000221ec2113a442030303030303030303030307"
+
+    let tx4 = TxID.from_bytes([4; 12])
+    out.clear()
+    response(tx4, std.sys.SocketAddr.v6(parse_v6("1::4"), 257), mut out)
+    assert std.enc.hex_str(out.view_of()) == "010100182112a44204040404040404040404040400200014000220132113a442040404040404040404040400"
+}
+
+priv fn response_roundtrip(tx: TxID, addr: std.sys.SocketAddr) -> bool {
+    let port = addr.port()
+    let out = std.bytes.Bytes.new()
+    response(tx, addr, mut out)
+    let got = parse_response(out.view_of()) catch {
+        Error.NotSTUN => return false,
+        Error.NotSuccessResponse => return false,
+        Error.MalformedAttrs => return false,
+        Error.NotBindingRequest => return false,
+        Error.WrongSoftware => return false,
+        Error.NoFingerprint => return false,
+        Error.WrongFingerprint => return false,
+    }
+    got.tx_id.bytes == tx.bytes && socket_ip_text(got.addr) == socket_ip_text(addr) && got.addr.port() == port
+}
+
+test "response round trips like Go TestResponse" {
+    assert response_roundtrip(tx_pattern(1), std.sys.SocketAddr.v4(parse_v4("1.2.3.4"), 254))
+    assert response_roundtrip(tx_pattern(2), std.sys.SocketAddr.v4(parse_v4("1.2.3.4"), 257))
+    assert response_roundtrip(tx_pattern(3), std.sys.SocketAddr.v6(parse_v6("1::4"), 254))
+    assert response_roundtrip(tx_pattern(4), std.sys.SocketAddr.v6(parse_v6("1::4"), 257))
+}
+
+test "parse_response matches Go responseTests" {
+    assert expect_parse_response(hex("0101000c2112a4422360b11e3ec68ffa93e08007002000080001c7866957856f"), "2360b11e3ec68ffa93e08007", "72.69.33.45", 59028)
+    assert expect_parse_response(hex("0101000c2112a442f9f121cbde7d7c75923ce271002000080001c7876957856f"), "f9f121cbde7d7c75923ce271", "72.69.33.45", 59029)
+    assert expect_parse_response(hex("010100442112a442482eb64715e8b28eaead6444000100080001e4ab4845212d0004000800012710d90a44980005000800012711d9747a8a802000080001c5b96957856f80220010566f766964612e6f726720302e393600"), "482eb64715e8b28eaead6444", "72.69.33.45", 58539)
+    assert expect_parse_response(hex("010100242112a4427e57966829f444609d1deaa6000100080001e9d34845212d0004000800010d964d48a9d40005000800010d974d48a9d5"), "7e57966829f444609d1deaa6", "72.69.33.45", 59859)
+    assert expect_parse_response(hex("010100242112a442ebc2d36ef471217c4f3e308e8022000a656e64706f696e7465720000002000080001ce665e12a44380280004b699bb02010100242112a442"), "ebc2d36ef471217c4f3e308e", "127.0.0.1", 61300)
+    // software padding: 1-byte and 3-byte values before XOR-MAPPED-ADDRESS.
+    assert expect_parse_response(hex("010100142112a442ebc2d36ef471217c4f3e308e8022000161000000002000080001ce665e12a443"), "ebc2d36ef471217c4f3e308e", "127.0.0.1", 61300)
+    assert expect_parse_response(hex("010100142112a442ebc2d36ef471217c4f3e308e8022000361626300002000080001ce665e12a443"), "ebc2d36ef471217c4f3e308e", "127.0.0.1", 61300)
+    // 4-in-6 address is unmapped to IPv4.
+    assert expect_parse_response(hex("010100182112a4424fd5d202dcb37d31fc773306002000140002cd3d2112a4424fd5d202dcb382ce2dc3fcc7"), "4fd5d202dcb37d31fc773306", "209.180.207.193", 60463)
+}
+
+test "parse_response accepts the IPv6 Go vector" {
+    let b = hex("010100482112a44206f56685d28af3e69ce341e200010014000290ce260200d1b4cfc10038b231fffeef96f6802b001400020d962604a880000200d10000000000c57001002000140002b1dc0710a493b23aa785ea38c219620cd714")
+    assert expect_parse_response(b, "06f56685d28af3e69ce341e2", "2602:d1:b4cf:c100:38b2:31ff:feef:96f6", 37070)
+}
+
+test "parse_response falls back to MAPPED-ADDRESS and accepts 0x8020" {
+    assert expect_parse_response(hex("0101000c2112a442a0a1a2a3a4a5a6a7a8a9aaab00010008000104d201020304"), "a0a1a2a3a4a5a6a7a8a9aaab", "1.2.3.4", 1234)
+    assert expect_parse_response(hex("0101000c2112a442a0a1a2a3a4a5a6a7a8a9aaab80200008000131f32414a34a"), "a0a1a2a3a4a5a6a7a8a9aaab", "5.6.7.8", 4321)
+    assert expect_parse_response(hex("010100182112a442a0a1a2a3a4a5a6a7a8a9aaab00010014000204d300000000000000000000ffff090a0b0c"), "a0a1a2a3a4a5a6a7a8a9aaab", "9.10.11.12", 1235)
+}
+
+test "parse_response errors" {
+    let bad_attr = hex("010100082112a442a0a1a2a3a4a5a6a7a8a9aaab0020000800010000")
+    let got_bad = try { let _ = parse_response(bad_attr)?; false } catch {
+        Error.MalformedAttrs => true,
+        Error.NotSTUN => false,
+        Error.NotSuccessResponse => false,
+        Error.NotBindingRequest => false,
+        Error.WrongSoftware => false,
+        Error.NoFingerprint => false,
+        Error.WrongFingerprint => false,
+    }
+    assert got_bad
+
+    let unknown_family = hex("0101000c2112a442a0a1a2a3a4a5a6a7a8a9aaab002000080003000001020304")
+    let got_uf = try { let _ = parse_response(unknown_family)?; false } catch {
+        Error.MalformedAttrs => true,
+        Error.NotSTUN => false,
+        Error.NotSuccessResponse => false,
+        Error.NotBindingRequest => false,
+        Error.WrongSoftware => false,
+        Error.NoFingerprint => false,
+        Error.WrongFingerprint => false,
+    }
+    assert got_uf
+
+    let not_success = hex("000100142112a4420102030405060708090a0b0c802200087461696c6e6f646580280004b32c370f")
+    let got_ns = try { let _ = parse_response(not_success)?; false } catch {
+        Error.NotSuccessResponse => true,
+        Error.NotSTUN => false,
+        Error.MalformedAttrs => false,
+        Error.NotBindingRequest => false,
+        Error.WrongSoftware => false,
+        Error.NoFingerprint => false,
+        Error.WrongFingerprint => false,
+    }
+    assert got_ns
+
+    let got_ns2 = try { let _ = parse_response(hex("deadbeef"))?; false } catch {
+        Error.NotSTUN => true,
+        Error.NotSuccessResponse => false,
+        Error.MalformedAttrs => false,
+        Error.NotBindingRequest => false,
+        Error.WrongSoftware => false,
+        Error.NoFingerprint => false,
+        Error.WrongFingerprint => false,
+    }
+    assert got_ns2
+}
+
+test "is_stun matches Go TestIs" {
+    // "" and short inputs.
+    assert !is_stun(hex(""))
+    assert !is_stun(hex("0000000000000000000000000000000000000000"))
+    assert !is_stun(hex("000000002112a44200000000000000000000"))
+    assert is_stun(hex("000000002112a442000000000000000000000000"))
+    assert is_stun(hex("000000002112a442000000000000000000000000666f6f"))
+    // high bits set
+    assert !is_stun(hex("f00000002112a442000000000000000000000000"))
+    assert !is_stun(hex("400000002112a442000000000000000000000000"))
+    // first byte non-zero, but high bits clear
+    assert is_stun(hex("200000002112a442000000000000000000000000"))
+}
+
+test "parse_binding_request errors match Go" {
+    // Golden from Go: Request(tx), software byte mutated to 'x', fingerprint recomputed.
+    let ws = hex("000100142112a442a0a1a2a3a4a5a6a7a8a9aaab802200087861696c6e6f646580280004c600b20e")
+    let got_ws = try { let _ = parse_binding_request(ws)?; false } catch {
+        Error.WrongSoftware => true,
+        Error.NotSTUN => false,
+        Error.NotSuccessResponse => false,
+        Error.MalformedAttrs => false,
+        Error.NotBindingRequest => false,
+        Error.NoFingerprint => false,
+        Error.WrongFingerprint => false,
+    }
+    assert got_ws
+
+    let no_fp = hex("0001000c2112a442a0a1a2a3a4a5a6a7a8a9aaab802200087461696c6e6f6465")
+    let got_nf = try { let _ = parse_binding_request(no_fp)?; false } catch {
+        Error.NoFingerprint => true,
+        Error.NotSTUN => false,
+        Error.NotSuccessResponse => false,
+        Error.MalformedAttrs => false,
+        Error.NotBindingRequest => false,
+        Error.WrongSoftware => false,
+        Error.WrongFingerprint => false,
+    }
+    assert got_nf
+
+    let wrong_fp = hex("000100142112a4420102030405060708090a0b0c802200087461696c6e6f646580280004b32c370e")
+    let got_wf = try { let _ = parse_binding_request(wrong_fp)?; false } catch {
+        Error.WrongFingerprint => true,
+        Error.NotSTUN => false,
+        Error.NotSuccessResponse => false,
+        Error.MalformedAttrs => false,
+        Error.NotBindingRequest => false,
+        Error.WrongSoftware => false,
+        Error.NoFingerprint => false,
+    }
+    assert got_wf
+
+    let not_binding = hex("0101000c2112a44201010101010101010101010100200008000121ec2010a746")
+    let got_nb = try { let _ = parse_binding_request(not_binding)?; false } catch {
+        Error.NotBindingRequest => true,
+        Error.NotSTUN => false,
+        Error.NotSuccessResponse => false,
+        Error.MalformedAttrs => false,
+        Error.WrongSoftware => false,
+        Error.NoFingerprint => false,
+        Error.WrongFingerprint => false,
+    }
+    assert got_nb
+}
+
+test "parse_response never traps on truncation at every length" {
+    let seeds = [
+        "010100242112a442ebc2d36ef471217c4f3e308e8022000a656e64706f696e7465720000002000080001ce665e12a44380280004b699bb02010100242112a442",
+        "010100482112a44206f56685d28af3e69ce341e200010014000290ce260200d1b4cfc10038b231fffeef96f6802b001400020d962604a880000200d10000000000c57001002000140002b1dc0710a493b23aa785ea38c219620cd714",
+        "0101000c2112a442a0a1a2a3a4a5a6a7a8a9aaab00010008000104d201020304",
+    ]
+    let checked: u64 = 0
+    for seed in seeds {
+        let data = hex(seed)
+        for n in 0..=data.len() {
+            let _ = parse_response_ok(data[0..n])
+            checked += 1
+        }
+    }
+    assert checked > 0
+}
+
+test "parse_binding_request never traps on truncation at every length" {
+    let data = hex("000100142112a4420102030405060708090a0b0c802200087461696c6e6f646580280004b32c370f")
+    let checked: u64 = 0
+    for n in 0..=data.len() {
+        let _ = parse_request_ok(data[0..n])
+        checked += 1
+    }
+    assert checked == data.len() + 1
+}
+
+test "seeded random bytes never trap the parsers" {
+    let state: u64 = 0x1234_5678_9abc_def0
+    let s = state
+    let ran: u64 = 0
+    for _ in 0..500 {
+        s = lcg_next(s)
+        let n = s % 96
+        let buf = Vec.filled<u8>(n, 0)
+        for i in 0..n {
+            s = lcg_next(s)
+            buf[i] = (s >> 24).to_u8()
+        }
+        let _ = parse_response_ok(buf.view_of())
+        let _ = parse_request_ok(buf.view_of())
+        ran += 1
+    }
+    assert ran == 500 && s != 0
+}
