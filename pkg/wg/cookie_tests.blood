@@ -1,0 +1,117 @@
+// Ported from wireguard-go cookie_test.go and ratelimiter behaviour tests.
+namespace wg
+
+test "cookie MAC1, MAC2, reply roundtrip and expiry" {
+    provide { WgRandom(11) } {
+        let sk = tskey.NodePrivate.from_raw32(hex_arr32(
+            "9001d72799479c9fd1fbceab7753831d58d53e9900f3b735ee697ec26c495253",
+        ))
+        let pk = sk.public()?
+        let checker = CookieChecker.new()
+        let gen = CookieGenerator.new()
+        checker.init(pk)
+        gen.init(pk)
+
+        let src = test_src()
+        let other_src = std.sys.SocketAddr.localhost(41642)
+
+        let msg: [u8; 148] = [0; 148]
+        msg[0] = 1
+        msg[8] = 7
+        gen.add_macs(mut msg, 0)
+        assert checker.check_mac1(msg)
+        assert !checker.check_mac2(msg, src, 0)
+
+        // Tamper MAC1: rejected.
+        let bad_mac1 = msg
+        bad_mac1[120] = bad_mac1[147] ^ 1
+        assert !checker.check_mac1(bad_mac1)
+
+        let reply = checker.create_reply(msg, 0x11223344, src, 0)?
+        assert reply.len == 64
+        assert std.bytes.load_u32_le(reply, 0) == 3
+        assert std.bytes.load_u32_le(reply, 4) == 0x11223344
+        assert gen.consume_reply(reply, 0)
+
+        let msg2 = msg
+        gen.add_macs(mut msg2, 0)
+        assert checker.check_mac2(msg2, src, 0)
+        assert !checker.check_mac2(msg2, other_src, 0)
+
+        let tampered_mac2 = msg2
+        tampered_mac2[147] = tampered_mac2[147] ^ 1
+        assert !checker.check_mac2(tampered_mac2, src, 0)
+        let tampered_body = msg2
+        tampered_body[20] = tampered_body[20] ^ 1
+        assert !checker.check_mac2(tampered_body, src, 0)
+
+        // Invalid reply does not change the cookie.
+        let bad_reply = reply
+        bad_reply[40] = bad_reply[40] ^ 1
+        assert !gen.consume_reply(bad_reply, 10)
+
+        // Cookie and secret expire after 120 s.
+        assert checker.check_mac2(msg2, src, 120000)
+        assert !checker.check_mac2(msg2, src, 120001)
+        let msg3 = msg
+        gen.add_macs(mut msg3, 120001)
+        assert is_zero_bytes(msg3[132..148])
+
+        let reply2 = checker.create_reply(msg, 0x55667788, src, 120001)?
+        let reply3 = checker.create_reply(msg, 0x55667788, src, 120001)?
+        // Fresh secret means a different cookie (and different random nonce).
+        assert !bytes_eq(reply2[32..64], reply3[32..64])
+        assert gen.consume_reply(reply2, 120001)
+        let msg4 = msg
+        gen.add_macs(mut msg4, 120001)
+        assert !is_zero_bytes(msg4[132..148])
+        assert checker.check_mac2(msg4, src, 120001)
+        assert !checker.check_mac2(msg4, src, 240002)
+
+        // Checker refreshes its own secret after 120 s.
+        let reply4 = checker.create_reply(msg, 1, src, 240002)?
+        assert std.bytes.load_u32_le(reply4, 4) == 1
+    }
+}
+
+test "rate limiter token bucket matches Go semantics and collects stale entries" {
+    let key = std.crypto.SipKey.from_bytes([7u8, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7])
+    let rl = RateLimiter.new(key)
+    let ip1 = v4_prefix_ip(10, 0, 0, 1)
+    let ip2 = v4_prefix_ip(10, 0, 0, 2)
+    // New entry allows one packet; burst leaves 4 total at t=0 (inherited strict comparison).
+    assert rl.allow(ip1, 0)
+    assert rl.allow(ip1, 0)
+    assert rl.allow(ip1, 0)
+    assert rl.allow(ip1, 0)
+    assert !rl.allow(ip1, 0)
+    // Other IPs are independent.
+    assert rl.allow(ip2, 0)
+    // Tokens replenish at 20 packets/s (50 ms per packet).
+    assert rl.allow(ip1, 100)
+    assert rl.allow(ip1, 100)
+    assert !rl.allow(ip1, 100)
+    // At 50 ms exactly one token arrives; tokens are capped at the burst size.
+    assert rl.allow(ip1, 150)
+    assert !rl.allow(ip1, 150)
+    assert rl.allow(ip1, 100000)
+    assert rl.allow(ip1, 100000)
+    assert rl.allow(ip1, 100000)
+    assert rl.allow(ip1, 100000)
+    assert !rl.allow(ip1, 100000)
+}
+
+test "rate limiter bounds its table and denies new sources when full" {
+    let key = std.crypto.SipKey.from_bytes([9u8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9])
+    let rl = RateLimiter.new(key)
+    for i in 0..MAX_RATE_LIMIT_ENTRIES {
+        let ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_bits((0x0a000000u32 + i.to_u32())))
+        assert rl.allow(ip, 0)
+    }
+    let overflow_ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_bits(0x0a000000u32 + MAX_RATE_LIMIT_ENTRIES.to_u32()))
+    assert !rl.allow(overflow_ip, 0)
+    // Existing entry still works; stale ones are collected after a second.
+    let first_ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_bits(0x0a000000u32))
+    assert rl.allow(first_ip, 2000)
+    assert rl.allow(overflow_ip, 2000)
+}

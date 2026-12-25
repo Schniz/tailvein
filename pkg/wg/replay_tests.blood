@@ -1,0 +1,88 @@
+// Ported from wireguard-go replay/replay_test.go (MIT, WireGuard LLC).
+namespace wg
+
+priv const TEST_REJECT_AFTER_MESSAGES: u64 = 0xffffffffffffdfff
+priv const TEST_WINDOW_SIZE: u64 = (128 - 1) * 64
+
+priv fn replay_expect(mut f: ReplayFilter, n: u64, expected: bool, num: u64) {
+    let got = f.validate_counter(n, TEST_REJECT_AFTER_MESSAGES)
+    if got != expected {
+        assert got == expected
+    }
+    let _ = num
+}
+
+test "replay filter matches the kernel-derived sequence" {
+    let f = ReplayFilter.new()
+    f.reset()
+    let lim = TEST_WINDOW_SIZE + 1
+    let cases: [[u64; 2]; 34] = [
+        [0, 1], [1, 1], [1, 0], [9, 1], [8, 1], [7, 1], [7, 0], [lim, 1],
+        [lim - 1, 1], [lim - 1, 0], [lim - 2, 1], [2, 1], [2, 0], [lim + 16, 1],
+        [3, 0], [lim + 16, 0], [lim * 4, 1], [lim * 4 - (lim - 1), 1], [10, 0],
+        [lim * 4 - lim, 0], [lim * 4 - (lim + 1), 0], [lim * 4 - (lim - 2), 1],
+        [lim * 4 + 1 - lim, 0], [0, 0], [TEST_REJECT_AFTER_MESSAGES, 0],
+        [TEST_REJECT_AFTER_MESSAGES - 1, 1], [TEST_REJECT_AFTER_MESSAGES, 0],
+        [TEST_REJECT_AFTER_MESSAGES - 1, 0], [TEST_REJECT_AFTER_MESSAGES - 2, 1],
+        [TEST_REJECT_AFTER_MESSAGES + 1, 0], [TEST_REJECT_AFTER_MESSAGES + 2, 0],
+        [TEST_REJECT_AFTER_MESSAGES - 2, 0], [TEST_REJECT_AFTER_MESSAGES - 3, 1],
+        [0, 0],
+    ]
+    for i in 0..34 {
+        replay_expect(mut f, cases[i][0], cases[i][1] == 1, i) 
+    }
+}
+
+test "replay filter bulk sequences" {
+    let f = ReplayFilter.new()
+    let w = TEST_WINDOW_SIZE
+
+    // Bulk 1: 1..=window then 0 accepted once.
+    f.reset()
+    for i in 1..=w { replay_expect(mut f, i, true, i) }
+    replay_expect(mut f, 0, true, 0)
+    replay_expect(mut f, 0, false, 0)
+
+    // Bulk 2: 2..=window+1 then 1 accepted, 0 rejected.
+    f.reset()
+    for i in 2..=(w + 1) { replay_expect(mut f, i, true, i) }
+    replay_expect(mut f, 1, true, 1)
+    replay_expect(mut f, 0, false, 0)
+
+    // Bulk 3: descending window+1..=1 all accepted.
+    f.reset()
+    let i: u64 = w + 1
+    while i > 0 {
+        replay_expect(mut f, i, true, i)
+        i -= 1
+    }
+
+    // Bulk 4: descending window+2..=2 all accepted, 0 rejected.
+    f.reset()
+    let j: u64 = w + 2
+    while j > 1 {
+        replay_expect(mut f, j, true, j)
+        j -= 1
+    }
+    replay_expect(mut f, 0, false, 0)
+
+    // Bulk 5: descending window..=1, then window+1 accepted, 0 rejected.
+    f.reset()
+    let k: u64 = w
+    while k > 0 {
+        replay_expect(mut f, k, true, k)
+        k -= 1
+    }
+    replay_expect(mut f, w + 1, true, w + 1)
+    replay_expect(mut f, 0, false, 0)
+
+    // Bulk 6: descending window..=1, then 0 and window+1 accepted.
+    f.reset()
+    let m: u64 = w
+    while m > 0 {
+        replay_expect(mut f, m, true, m)
+        m -= 1
+    }
+    replay_expect(mut f, 0, true, 0)
+    replay_expect(mut f, w + 1, true, w + 1)
+}

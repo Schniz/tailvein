@@ -1,0 +1,365 @@
+// Ported wireguard-go noise, cookie-under-load, tamper and fuzz tests.
+namespace wg
+
+priv fn copy_arr148(v: [u8]) -> [u8; 148] {
+    let out: [u8; 148] = [0; 148]
+    let n = if v.len < 148 { v.len } else { 148 }
+    for i in 0..n { out[i] = v[i] }
+    out
+}
+
+priv fn copy_arr92(v: [u8]) -> [u8; 92] {
+    let out: [u8; 92] = [0; 92]
+    let n = if v.len < 92 { v.len } else { 92 }
+    for i in 0..n { out[i] = v[i] }
+    out
+}
+
+priv fn copy_vec(v: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(v.len)
+    out.push_bytes(v)
+    out
+}
+
+test "unknown peer initiation is reported as an event without state growth" {
+    provide { WgRandom(21) } {
+        let sk1 = tskey.NodePrivate.new()?
+        let sk2 = tskey.NodePrivate.new()?
+        let pk1 = sk1.public()?
+        let pk2 = sk2.public()?
+        let a = Device.new()?
+        let b = Device.new()?
+        a.set_private_key(sk1)?
+        b.set_private_key(sk2)?
+        let ips: Vec<Prefix> = [Prefix.v4(10, 0, 0, 2, 32)]
+        a.upsert_peer(PeerConfig { public_key: pk2, allowed_ips: ips, preshared_key: .None, persistent_keepalive: 0 })?
+
+        let out_a = DatagramArena.new()
+        let packet = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+        a.encrypt(packet.view_of(), 100, 1700000000000, mut out_a)?
+        assert out_a.items.len() == 1
+        let init_item = out_a.items[0]
+        let init_bytes = out_a.bytes.view_range(init_item.off, init_item.off + init_item.len)
+
+        let pkts = PacketArena.new()
+        let out_b = DatagramArena.new()
+        let events: Vec<Event> = []
+        b.decrypt(init_bytes, test_src(), 101, 1700000000001, mut pkts, mut out_b, mut events)?
+        assert events.len() == 1
+        let ev = events[0]
+        assert ev is Event.UnknownPeerInitiation(k) && k == pk1
+        assert out_b.items.len() == 0
+        assert pkts.items.len() == 0
+        assert b.peer_count() == 0
+        assert b.peers.len() == 0
+        assert b.keypairs.len() == 0
+        assert b.index.map.len() == 0
+
+        // A second copy is reported again; still no growth.
+        b.decrypt(init_bytes, test_src(), 102, 1700000000002, mut pkts, mut out_b, mut events)?
+        assert events.len() == 2
+        assert b.peer_count() == 0 && b.peers.len() == 0 && b.keypairs.len() == 0
+
+        // Invalid MAC1 is rejected before the event is emitted.
+        let bad = copy_arr148(init_bytes)
+        bad[100] = bad[100] ^ 1
+        b.decrypt(bad, test_src(), 103, 1700000000003, mut pkts, mut out_b, mut events)?
+        assert events.len() == 2
+        assert b.peer_count() == 0
+    }
+}
+
+test "preshared key mismatch fails and matching PSK succeeds" {
+    provide { WgRandom(22) } {
+        let p = make_pair(.Some([1u8; 32]), 0)?
+        // Change only the responder's PSK.
+        let ips_b: Vec<Prefix> = [Prefix.v4(10, 0, 0, 1, 32)]
+        p.b.upsert_peer(PeerConfig {
+            public_key: p.pk_a,
+            allowed_ips: ips_b,
+            preshared_key: .Some([2u8; 32]),
+            persistent_keepalive: 0,
+        })?
+
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+        p.a.encrypt(msg.view_of(), 100, 1700000000000, mut out_a)?
+        deliver_all(mut p.b, out_a, 101, 1700000000001, mut pkts_b, mut out_b, mut ev_b)?
+        assert out_b.items.len() == 1
+        out_a.clear()
+        deliver_all(mut p.a, out_b, 102, 1700000000002, mut pkts_a, mut out_a, mut ev_a)?
+        assert p.a.peers[0].current_kp is .None
+        assert out_a.items.len() == 0
+        assert p.a.peers[0].staged.len() == 1
+        assert pkts_b.items.len() == 0
+
+        // Matching PSK completes a fresh pair.
+        let q = make_pair(.Some([0xabu8; 32]), 0)?
+        assert establish(mut q, 100, 1700000000000, mut out_a, mut out_b, mut pkts_a, mut pkts_b, mut ev_a, mut ev_b)?
+        // Data both ways.
+        pkts_b.clear()
+        out_a.clear()
+        q.a.encrypt(msg.view_of(), 200, 1700000000100, mut out_a)?
+        deliver_all(mut q.b, out_a, 201, 1700000000101, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 1
+        let reply = ipv4_packet([10, 0, 0, 2], [10, 0, 0, 1], 20)
+        out_b.clear()
+        pkts_a.clear()
+        q.b.encrypt(reply.view_of(), 202, 1700000000102, mut out_b)?
+        deliver_all(mut q.a, out_b, 203, 1700000000103, mut pkts_a, mut out_a, mut ev_a)?
+        assert pkts_a.items.len() == 1
+        assert pkts_a.items[0].peer == q.pk_b
+    }
+}
+
+test "truncated and tampered messages never trap or produce output" {
+    provide { WgRandom(23) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_b: Vec<Event> = []
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+        out_a.clear()
+        p.a.encrypt(msg.view_of(), 100, 1700000000000, mut out_a)?
+        let init_vec = copy_vec(out_a.bytes.view_range(0, out_a.items[0].len))
+
+        let out_b = DatagramArena.new()
+        out_b.clear()
+        deliver_all(mut p.b, out_a, 101, 1700000000001, mut pkts_b, mut out_b, mut ev_b)?
+        let resp_vec = copy_vec(out_b.bytes.view_range(0, out_b.items[0].len))
+
+        out_a.clear()
+        let tmp_pkts = PacketArena.new()
+        let tmp_ev: Vec<Event> = []
+        deliver_all(mut p.a, out_b, 102, 1700000000002, mut tmp_pkts, mut out_a, mut tmp_ev)?
+        assert out_a.items.len() == 1
+        let data_vec = copy_vec(out_a.bytes.view_range(0, out_a.items[0].len))
+
+        // Truncations at every length for initiation, response and transport.
+        let src = test_src()
+        let t_out = DatagramArena.new()
+        let t_pkts = PacketArena.new()
+        let t_ev: Vec<Event> = []
+        for l in 0..init_vec.len() {
+            t_out.clear()
+            t_pkts.clear()
+            t_ev.clear()
+            p.b.decrypt(init_vec.view_of()[0..l], src, 200, 1700000000050, mut t_pkts, mut t_out, mut t_ev)?
+            assert t_out.items.len() == 0 && t_pkts.items.len() == 0 && t_ev.len() == 0
+        }
+        for l in 0..resp_vec.len() {
+            t_out.clear()
+            t_pkts.clear()
+            t_ev.clear()
+            p.a.decrypt(resp_vec.view_of()[0..l], src, 201, 1700000000051, mut t_pkts, mut t_out, mut t_ev)?
+            assert t_out.items.len() == 0 && t_pkts.items.len() == 0 && t_ev.len() == 0
+        }
+        for l in 0..data_vec.len() {
+            t_out.clear()
+            t_pkts.clear()
+            t_ev.clear()
+            p.b.decrypt(data_vec.view_of()[0..l], src, 202, 1700000000052, mut t_pkts, mut t_out, mut t_ev)?
+            assert t_out.items.len() == 0 && t_pkts.items.len() == 0 && t_ev.len() == 0
+        }
+
+        // Tamper each transport part.
+        for pos in [0u64, 4, 8, 16, data_vec.len() / 2, data_vec.len() - 1] {
+            let bad = copy_vec(data_vec.view_of())
+            bad[pos] = bad[pos] ^ 1
+            t_out.clear()
+            t_pkts.clear()
+            t_ev.clear()
+            p.b.decrypt(bad.view_of(), src, 210, 1700000000060, mut t_pkts, mut t_out, mut t_ev)?
+            assert t_pkts.items.len() == 0 && t_out.items.len() == 0
+        }
+
+        // Tampered initiation ciphertext with a recomputed valid MAC1, on a fresh pair.
+        let q = make_pair(.None, 0)?
+        let q_out_a = DatagramArena.new()
+        q.a.encrypt(msg.view_of(), 100, 1700000000000, mut q_out_a)?
+        let q_init_vec = copy_vec(q_out_a.bytes.view_range(0, q_out_a.items[0].len))
+        let q_out_b = DatagramArena.new()
+        let q_pkts = PacketArena.new()
+        let q_ev: Vec<Event> = []
+        for pos in [8u64, 40, 88] {
+            let tampered = copy_arr148(q_init_vec.view_of())
+            tampered[pos] = tampered[pos] ^ 1
+            q.a.peers[0].cookie_generator.add_macs(mut tampered, 100)
+            q_out_b.clear()
+            q_pkts.clear()
+            q_ev.clear()
+            q.b.decrypt(tampered, src, 101, 1700000000001, mut q_pkts, mut q_out_b, mut q_ev)?
+            assert q_out_b.items.len() == 0 && q_pkts.items.len() == 0 && q_ev.len() == 0
+        }
+        // Untampered still works.
+        q_out_b.clear()
+        q_pkts.clear()
+        q_ev.clear()
+        q.b.decrypt(q_init_vec.view_of(), src, 102, 1700000000002, mut q_pkts, mut q_out_b, mut q_ev)?
+        assert q_out_b.items.len() == 1 && q_out_b.items[0].len == 92
+
+        // Tampered response with recomputed MAC1 fails, then the good response succeeds.
+        let good_resp = copy_arr92(q_out_b.bytes.view_range(0, q_out_b.items[0].len))
+        let bad_resp = copy_arr92(good_resp)
+        bad_resp[12] = bad_resp[12] ^ 1
+        q.b.peers[0].cookie_generator.add_macs(mut bad_resp, 102)
+        q_out_a.clear()
+        q_pkts.clear()
+        q_ev.clear()
+        q.a.decrypt(bad_resp, src, 103, 1700000000003, mut q_pkts, mut q_out_a, mut q_ev)?
+        assert q.a.peers[0].current_kp is .None
+        assert q_out_a.items.len() == 0
+        q_out_a.clear()
+        q.a.decrypt(good_resp, src, 104, 1700000000004, mut q_pkts, mut q_out_a, mut q_ev)?
+        assert q.a.peers[0].current_kp is .Some(_)
+    }
+}
+
+test "fuzzed remote datagrams never trap" {
+    provide { WgRandom(24) } {
+        let p = make_pair(.None, 0)?
+        let rng: std.rand.Rng = std.rand.seeded(0xf00d)
+        let src = test_src()
+        let out = DatagramArena.new()
+        let pkts = PacketArena.new()
+        let events: Vec<Event> = []
+        for i in 0..600 {
+            let len: u64 = rng.below(301)
+            let data: Vec<u8> = Vec.with_capacity<u8>(len)
+            let words = (len + 7) / 8
+            for _ in 0..words {
+                let w = rng.next()
+                for j in 0..8 {
+                    if data.len() < len {
+                        let sh: u64 = 56 - 8 * j
+                        data.push_byte((w >> sh).to_u8())
+                    }
+                }
+            }
+            out.clear()
+            pkts.clear()
+            events.clear()
+            p.b.decrypt(data.view_of(), src, 100 + i, 1700000000000 + i, mut pkts, mut out, mut events)?
+            assert pkts.items.len() == 0
+            assert out.items.len() == 0
+            assert events.len() == 0
+        }
+        assert p.b.peer_count() == 1
+    }
+}
+
+test "transport replay window accepts reordering and rejects duplicates" {
+    provide { WgRandom(25) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall = 1700000000000
+        assert establish(mut p, 100, wall, mut out_a, mut out_b, mut pkts_a, mut pkts_b, mut ev_a, mut ev_b)?
+
+        // Generate five transport datagrams (counters 0..4).
+        out_a.clear()
+        for i in 0..5 {
+            let pkt = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 1 + i)
+            p.a.encrypt(pkt.view_of(), 200 + i, wall + 100 + i, mut out_a)?
+        }
+        assert out_a.items.len() == 5
+        let d2 = copy_vec(DatagramArena.view(out_a, out_a.items[2]))
+        let d0 = copy_vec(DatagramArena.view(out_a, out_a.items[0]))
+        let d1 = copy_vec(DatagramArena.view(out_a, out_a.items[1]))
+        let d4 = copy_vec(DatagramArena.view(out_a, out_a.items[4]))
+        let d3 = copy_vec(DatagramArena.view(out_a, out_a.items[3]))
+        let src = test_src()
+
+        pkts_b.clear()
+        p.b.decrypt(d2.view_of(), src, 300, wall + 110, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 1
+        p.b.decrypt(d0.view_of(), src, 301, wall + 111, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 2
+        p.b.decrypt(d1.view_of(), src, 302, wall + 112, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 3
+        // Duplicate counter 0 rejected.
+        p.b.decrypt(d0.view_of(), src, 303, wall + 113, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 3
+        // Jump forward to 4, then accept 3, then reject 2 (already inside window and seen).
+        p.b.decrypt(d4.view_of(), src, 304, wall + 114, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 4
+        p.b.decrypt(d3.view_of(), src, 305, wall + 115, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 5
+        p.b.decrypt(d2.view_of(), src, 306, wall + 116, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 5
+    }
+}
+
+test "cookies and rate limiting under load complete a handshake" {
+    provide { WgRandom(26) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall0 = 1700000000000
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+
+        p.b.set_under_load(1000)
+        p.a.encrypt(msg.view_of(), 1000, wall0, mut out_a)?
+        assert out_a.items.len() == 1 && out_a.items[0].len == 148
+        deliver_all(mut p.b, out_a, 1000, wall0, mut pkts_b, mut out_b, mut ev_b)?
+        assert out_b.items.len() == 1
+        assert out_b.items[0].len == 64
+        assert out_b.items[0].peer.is_zero()
+        assert pkts_b.items.len() == 0
+
+        // Cookie reply is consumed by the initiator.
+        out_a.clear()
+        pkts_a.clear()
+        ev_a.clear()
+        deliver_all(mut p.a, out_b, 1001, wall0 + 1, mut pkts_a, mut out_a, mut ev_a)?
+        assert p.a.peers[0].cookie_generator.has_cookie
+        assert out_a.items.len() == 0
+
+        // Retransmit timer fires after 5 s + jitter.
+        let due_opt = p.a.next_deadline()
+        let .Some(due) = due_opt else { fail Error.BadKey }
+        assert due >= 6000 && due <= 6334
+        let wall2 = wall0 + (due - 1000)
+        out_a.clear()
+        ev_a.clear()
+        pkts_a.clear()
+        p.a.on_timer(due, wall2, mut out_a, mut ev_a)?
+        assert out_a.items.len() == 1
+        assert out_a.items[0].len == 148
+        let init_item = out_a.items[0]
+        let init_bytes = out_a.bytes.view_range(init_item.off, init_item.off + init_item.len)
+        assert !is_zero_bytes(init_bytes[132..148])
+
+        // Still under load; MAC2 verifies and the handshake completes.
+        p.b.set_under_load(due)
+        out_b.clear()
+        pkts_b.clear()
+        ev_b.clear()
+        deliver_all(mut p.b, out_a, due, wall2, mut pkts_b, mut out_b, mut ev_b)?
+        assert out_b.items.len() == 1 && out_b.items[0].len == 92
+        out_a.clear()
+        pkts_a.clear()
+        ev_a.clear()
+        deliver_all(mut p.a, out_b, due + 1, wall2 + 1, mut pkts_a, mut out_a, mut ev_a)?
+        assert out_a.items.len() == 1
+        out_b.clear()
+        pkts_b.clear()
+        ev_b.clear()
+        deliver_all(mut p.b, out_a, due + 2, wall2 + 2, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 1
+        assert pkts_b.items[0].peer == p.pk_a
+    }
+}

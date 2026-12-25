@@ -1,0 +1,233 @@
+// Ported wireguard-go device tests and handshake/transport integration tests.
+namespace wg
+
+/// A stateful deterministic Random layer for reproducible tests.
+priv fn test_random_state(seed: u64) -> std.sync.Shared<std.sync.Mutex<u64>> {
+    std.sync.Shared.new_mutex<u64>(seed)
+}
+
+priv layer WgRandom(seed: u64): std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = test_random_state(seed)
+    @overflow(wrap)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.sync.Shared.with_mutex<u64, Vec<u8>>(state, |mut st: u64| -> Vec<u8> {
+            let out: Vec<u8> = Vec.with_capacity<u8>(n)
+            let words: u64 = (n + 7) / 8
+            for _ in 0..words {
+                st = st + 0x9e3779b97f4a7c15
+                let w: u64 = std.rand.splitmix_mix(st)
+                for j in 0..8 {
+                    if out.len() < n {
+                        let sh: u64 = 56 - 8 * j
+                        out.push_byte((w >> sh).to_u8())
+                    }
+                }
+            }
+            out
+        })
+    }
+}
+
+priv fn ipv4_packet(src: [u8; 4], dst: [u8; 4], payload_len: u64) -> Vec<u8> {
+    let total: u64 = 20 + payload_len
+    let p: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0..total { p.push(0u8) }
+    p[0] = 0x45
+    std.bytes.store_u16_be_slice(mut p, 2, total.to_u16())
+    p[8] = 64
+    p[9] = 17
+    for i in 0..4 {
+        p[12 + i] = src[i]
+        p[16 + i] = dst[i]
+    }
+    for i in 0..payload_len {
+        p[20 + i] = (i + 1).to_u8()
+    }
+    p
+}
+
+priv fn v4_prefix_ip(a: u8, b: u8, c: u8, d: u8) -> std.sys.IpAddr {
+    std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([a, b, c, d]))
+}
+
+
+test "basic handshake and data both ways" {
+    provide { WgRandom(7) } {
+        let dev1 = Device.new()?
+        let dev2 = Device.new()?
+        let sk1 = tskey.NodePrivate.new()?
+        let sk2 = tskey.NodePrivate.new()?
+        let pk1 = sk1.public()?
+        let pk2 = sk2.public()?
+        dev1.set_private_key(sk1)?
+        dev2.set_private_key(sk2)?
+
+        let ips1: Vec<Prefix> = [Prefix.v4(10, 0, 0, 2, 32)]
+        let ips2: Vec<Prefix> = [Prefix.v4(10, 0, 0, 1, 32)]
+        dev1.upsert_peer(PeerConfig { public_key: pk2, allowed_ips: ips1, preshared_key: .None, persistent_keepalive: 0 })?
+        dev2.upsert_peer(PeerConfig { public_key: pk1, allowed_ips: ips2, preshared_key: .None, persistent_keepalive: 0 })?
+
+        let src = std.sys.SocketAddr.localhost(12345)
+        let out1 = DatagramArena.new()
+        let out2 = DatagramArena.new()
+        let pkts1 = PacketArena.new()
+        let pkts2 = PacketArena.new()
+        let ev1: Vec<Event> = []
+        let ev2: Vec<Event> = []
+
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 32)
+        dev1.encrypt(msg.view_of(), 1000, 1700000000000, mut out1)?
+        assert out1.items.len() == 1
+        let init_item = out1.items[0]
+        assert init_item.len == 148
+        assert init_item.peer == pk2
+
+        // Feed initiation to dev2 -> response.
+        let init_bytes = out1.bytes.view_range(init_item.off, init_item.off + init_item.len)
+        dev2.decrypt(init_bytes, src, 1001, 1700000000001, mut pkts1, mut out2, mut ev2)?
+        assert out2.items.len() == 1
+        let resp_item = out2.items[0]
+        assert resp_item.len == 92
+        assert resp_item.peer == pk1
+
+        // Feed response to dev1 -> queued staged packet is encrypted and sent.
+        let resp_bytes = out2.bytes.view_range(resp_item.off, resp_item.off + resp_item.len)
+        dev1.decrypt(resp_bytes, src, 1002, 1700000000002, mut pkts1, mut out1, mut ev1)?
+        assert out1.items.len() == 2
+        let data_item = out1.items[1]
+        assert data_item.peer == pk2
+        assert data_item.len >= 32 + 52
+
+        // Feed transport data to dev2 -> decrypted IP packet for dev1.
+        let data_bytes = out1.bytes.view_range(data_item.off, data_item.off + data_item.len)
+        dev2.decrypt(data_bytes, src, 1003, 1700000000003, mut pkts2, mut out2, mut ev2)?
+        assert pkts2.items.len() == 1
+        assert pkts2.items[0].peer == pk1
+        assert pkts2.items[0].len == 52
+        let got_pkt = pkts2.bytes.view_range(pkts2.items[0].off, pkts2.items[0].off + pkts2.items[0].len)
+        assert got_pkt.len == 52
+        assert got_pkt[0] == 0x45
+        assert got_pkt[3] == 52
+        assert got_pkt[20] == 1
+
+        // Reply from dev2 to dev1 through the responder keypair.
+        let reply = ipv4_packet([10, 0, 0, 2], [10, 0, 0, 1], 16)
+        let out2b = DatagramArena.new()
+        dev2.encrypt(reply.view_of(), 1004, 1700000000004, mut out2b)?
+        assert out2b.items.len() == 1
+        let reply_bytes = out2b.bytes.view_range(out2b.items[0].off, out2b.items[0].off + out2b.items[0].len)
+        dev1.decrypt(reply_bytes, src, 1005, 1700000000005, mut pkts1, mut out1, mut ev1)?
+        assert pkts1.items.len() == 1
+        assert pkts1.items[0].peer == pk2
+        assert pkts1.items[0].len == 36
+    }
+}
+
+priv struct WgPair {
+    priv a: Device
+    priv b: Device
+    priv pk_a: tskey.NodePublic
+    priv pk_b: tskey.NodePublic
+}
+
+priv fn make_pair(psk: Option<[u8; 32]>, keepalive_a: u16) -> WgPair needs { std.sys.Random } fails { std.os.Errno, tskey.Error, Error } {
+    let a = Device.new()?
+    let b = Device.new()?
+    let ska = tskey.NodePrivate.new()?
+    let skb = tskey.NodePrivate.new()?
+    let pka = ska.public()?
+    let pkb = skb.public()?
+    a.set_private_key(ska)?
+    b.set_private_key(skb)?
+    let ips_a: Vec<Prefix> = [Prefix.v4(10, 0, 0, 2, 32)]
+    let ips_b: Vec<Prefix> = [Prefix.v4(10, 0, 0, 1, 32)]
+    a.upsert_peer(PeerConfig {
+        public_key: pkb,
+        allowed_ips: ips_a,
+        preshared_key: psk,
+        persistent_keepalive: keepalive_a,
+    })?
+    b.upsert_peer(PeerConfig {
+        public_key: pka,
+        allowed_ips: ips_b,
+        preshared_key: psk,
+        persistent_keepalive: 0,
+    })?
+    WgPair { a, b, pk_a: pka, pk_b: pkb }
+}
+
+priv fn test_src() -> std.sys.SocketAddr {
+    std.sys.SocketAddr.localhost(41641)
+}
+
+priv fn deliver_all(
+    mut target: Device,
+    from: DatagramArena,
+    now_ms: u64,
+    wall_ms: u64,
+    mut packets: PacketArena,
+    mut out: DatagramArena,
+    mut events: Vec<Event>,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    let src = test_src()
+    for i in 0..from.items.len() {
+        let item = from.items[i]
+        let bytes = from.bytes.view_range(item.off, item.off + item.len)
+        target.decrypt(bytes, src, now_ms, wall_ms, mut packets, mut out, mut events)?
+    }
+}
+
+priv fn establish(
+    mut p: WgPair,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out_a: DatagramArena,
+    mut out_b: DatagramArena,
+    mut pkts_a: PacketArena,
+    mut pkts_b: PacketArena,
+    mut ev_a: Vec<Event>,
+    mut ev_b: Vec<Event>,
+) -> bool needs { std.sys.Random } fails { std.os.Errno } {
+    out_a.clear()
+    out_b.clear()
+    pkts_a.clear()
+    pkts_b.clear()
+    let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+    p.a.encrypt(msg.view_of(), now_ms, wall_ms, mut out_a)?
+    deliver_all(mut p.b, out_a, now_ms + 1, wall_ms + 1, mut pkts_b, mut out_b, mut ev_b)?
+    out_a.clear()
+    deliver_all(mut p.a, out_b, now_ms + 2, wall_ms + 2, mut pkts_a, mut out_a, mut ev_a)?
+    out_b.clear()
+    deliver_all(mut p.b, out_a, now_ms + 3, wall_ms + 3, mut pkts_b, mut out_b, mut ev_b)?
+    out_a.clear()
+    out_b.clear()
+    pkts_b.items.len() == 1
+}
+
+/// Establishes a session without staged data, using the keepalive confirmation.
+priv fn establish_keepalive(
+    mut p: WgPair,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out_a: DatagramArena,
+    mut out_b: DatagramArena,
+    mut pkts_a: PacketArena,
+    mut pkts_b: PacketArena,
+    mut ev_a: Vec<Event>,
+    mut ev_b: Vec<Event>,
+) -> bool needs { std.sys.Random } fails { std.os.Errno } {
+    out_a.clear()
+    out_b.clear()
+    pkts_a.clear()
+    pkts_b.clear()
+    send_handshake_initiation(mut p.a, 0, false, now_ms, wall_ms, mut out_a)?
+    deliver_all(mut p.b, out_a, now_ms + 1, wall_ms + 1, mut pkts_b, mut out_b, mut ev_b)?
+    out_a.clear()
+    deliver_all(mut p.a, out_b, now_ms + 2, wall_ms + 2, mut pkts_a, mut out_a, mut ev_a)?
+    out_b.clear()
+    if out_a.items.len() != 1 || out_a.items[0].len != 32 { return false }
+    deliver_all(mut p.b, out_a, now_ms + 3, wall_ms + 3, mut pkts_b, mut out_b, mut ev_b)?
+    out_a.clear()
+    out_b.clear()
+    pkts_a.items.len() == 0 && pkts_b.items.len() == 0 && p.a.peers[0].current_kp is .Some(_) && p.b.peers[0].current_kp is .Some(_)
+}

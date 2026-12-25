@@ -1,0 +1,442 @@
+// Timer state-machine tests under simulated time (wireguard-go device/timers_test.go plus
+// handshake loss, rekey, expiry, keepalive and simultaneous initiation scenarios).
+namespace wg
+
+priv fn has_item_len(a: DatagramArena, len: u64) -> bool {
+    for i in 0..a.items.len() {
+        if a.items[i].len == len { return true }
+    }
+    false
+}
+
+test "timer lost initiation retransmits and gives up" {
+    provide { WgRandom(31) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let ev_a: Vec<Event> = []
+        let wall0 = 1700000000000u64
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+        p.a.encrypt(msg.view_of(), 0, wall0, mut out_a)?
+        assert out_a.items.len() == 1 && out_a.items[0].len == 148
+
+        let last_due: u64 = 0
+        for attempt in 0..20 {
+            let due_opt = p.a.next_deadline()
+            let .Some(due) = due_opt else { fail Error.BadKey }
+            assert due > last_due
+            if attempt == 0 {
+                assert due >= 5000 && due <= 5334
+            }
+            last_due = due
+            out_a.clear()
+            ev_a.clear()
+            p.a.on_timer(due, wall0 + due, mut out_a, mut ev_a)?
+            if attempt < 19 {
+                assert out_a.items.len() == 1
+                assert out_a.items[0].len == 148
+            } else {
+                assert out_a.items.len() == 0
+            }
+        }
+        assert p.a.peers[0].staged.len() == 0
+        assert p.a.peers[0].timers.handshake_attempts == 19
+
+        // After giving up, zeroKeyMaterial is scheduled for 3 * RejectAfterTime.
+        let z_opt = p.a.next_deadline()
+        let .Some(z) = z_opt else { fail Error.BadKey }
+        assert z == last_due + REJECT_AFTER_TIME_MS * 3
+        out_a.clear()
+        p.a.on_timer(z, wall0 + z, mut out_a, mut ev_a)?
+        assert p.a.peers[0].handshake.state == HS_ZEROED
+        assert p.a.peers[0].current_kp is .None
+        assert out_a.items.len() == 0
+    }
+}
+
+test "timer lost response retransmits and completes the handshake" {
+    provide { WgRandom(32) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall0 = 1700000000000u64
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+
+        p.a.encrypt(msg.view_of(), 0, wall0, mut out_a)?
+        deliver_all(mut p.b, out_a, 1, wall0 + 1, mut pkts_b, mut out_b, mut ev_b)?
+        assert out_b.items.len() == 1 && out_b.items[0].len == 92
+        out_b.clear() // lose the response
+
+        let due_opt = p.a.next_deadline()
+        let .Some(due) = due_opt else { fail Error.BadKey }
+        assert due >= 5000 && due <= 5334
+        out_a.clear()
+        ev_a.clear()
+        p.a.on_timer(due, wall0 + due, mut out_a, mut ev_a)?
+        assert out_a.items.len() == 1 && out_a.items[0].len == 148
+
+        deliver_all(mut p.b, out_a, due, wall0 + due, mut pkts_b, mut out_b, mut ev_b)?
+        assert out_b.items.len() == 1 && out_b.items[0].len == 92
+        out_a.clear()
+        deliver_all(mut p.a, out_b, due + 1, wall0 + due + 1, mut pkts_a, mut out_a, mut ev_a)?
+        assert p.a.peers[0].current_kp is .Some(_)
+        assert out_a.items.len() == 1
+        out_b.clear()
+        deliver_all(mut p.b, out_a, due + 2, wall0 + due + 2, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 1
+        assert pkts_b.items[0].peer == p.pk_a
+    }
+}
+
+test "timer lost final confirmation is recovered by the next data packet" {
+    provide { WgRandom(33) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall0 = 1700000000000u64
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+
+        p.a.encrypt(msg.view_of(), 0, wall0, mut out_a)?
+        deliver_all(mut p.b, out_a, 1, wall0 + 1, mut pkts_b, mut out_b, mut ev_b)?
+        out_a.clear()
+        deliver_all(mut p.a, out_b, 2, wall0 + 2, mut pkts_a, mut out_a, mut ev_a)?
+        out_b.clear()
+        assert out_a.items.len() == 1
+        // Drop the data packet that would confirm the responder's next keypair.
+        out_a.clear()
+        assert p.b.peers[0].current_kp is .None
+        assert p.b.peers[0].next_kp is .Some(_)
+
+        // The next data packet uses counter 1 and confirms the next keypair.
+        p.a.encrypt(msg.view_of(), 3, wall0 + 3, mut out_a)?
+        assert out_a.items.len() == 1
+        deliver_all(mut p.b, out_a, 4, wall0 + 4, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 1
+        assert p.b.peers[0].current_kp is .Some(_)
+        assert p.b.peers[0].next_kp is .None
+    }
+}
+
+test "timer keepalive confirmation loss is recovered" {
+    provide { WgRandom(34) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall0 = 1700000000000u64
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+
+        send_handshake_initiation(mut p.a, 0, false, 0, wall0, mut out_a)?
+        deliver_all(mut p.b, out_a, 1, wall0 + 1, mut pkts_b, mut out_b, mut ev_b)?
+        out_a.clear()
+        deliver_all(mut p.a, out_b, 2, wall0 + 2, mut pkts_a, mut out_a, mut ev_a)?
+        out_b.clear()
+        assert out_a.items.len() == 1 && out_a.items[0].len == 32
+        // Drop the keepalive confirmation.
+        assert p.b.peers[0].current_kp is .None
+        assert p.b.peers[0].next_kp is .Some(_)
+
+        p.a.encrypt(msg.view_of(), 3, wall0 + 3, mut out_a)?
+        deliver_all(mut p.b, out_a, 4, wall0 + 4, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 1
+        assert p.b.peers[0].current_kp is .Some(_)
+    }
+}
+
+test "timer rekey starts at 120 seconds and completes" {
+    provide { WgRandom(35) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall0 = 1700000000000u64
+        assert establish(mut p, 1000, wall0, mut out_a, mut out_b, mut pkts_a, mut pkts_b, mut ev_a, mut ev_b)?
+        let old_b_kp = p.b.peers[0].current_kp
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+
+        let now = 1000 + 121000
+        let wall = wall0 + 121000
+        out_a.clear()
+        p.a.encrypt(msg.view_of(), now, wall, mut out_a)?
+        assert out_a.items.len() == 2
+        assert has_item_len(out_a, 148)
+        assert p.a.peers[0].handshake.state == HS_INITIATION_CREATED
+
+        // Deliver the old-key data and the new initiation to the responder.
+        out_b.clear()
+        pkts_b.clear()
+        ev_b.clear()
+        deliver_all(mut p.b, out_a, now + 1, wall + 1, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 1
+        assert out_b.items.len() == 1 && out_b.items[0].len == 92
+        out_a.clear()
+        pkts_a.clear()
+        ev_a.clear()
+        deliver_all(mut p.a, out_b, now + 2, wall + 2, mut pkts_a, mut out_a, mut ev_a)?
+        assert out_a.items.len() == 1 && out_a.items[0].len == 32
+        out_b.clear()
+        pkts_b.clear()
+        ev_b.clear()
+        deliver_all(mut p.b, out_a, now + 3, wall + 3, mut pkts_b, mut out_b, mut ev_b)?
+        assert p.b.peers[0].current_kp is .Some(_)
+        assert p.b.peers[0].current_kp != old_b_kp
+
+        // Data flows on the new session both ways.
+        pkts_b.clear()
+        out_a.clear()
+        p.a.encrypt(msg.view_of(), now + 4, wall + 4, mut out_a)?
+        deliver_all(mut p.b, out_a, now + 5, wall + 5, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 1
+        let reply = ipv4_packet([10, 0, 0, 2], [10, 0, 0, 1], 4)
+        out_b.clear()
+        pkts_a.clear()
+        p.b.encrypt(reply.view_of(), now + 6, wall + 6, mut out_b)?
+        deliver_all(mut p.a, out_b, now + 7, wall + 7, mut pkts_a, mut out_a, mut ev_a)?
+        assert pkts_a.items.len() == 1
+    }
+}
+
+test "timer receive keep-fresh handshake at 165 seconds" {
+    provide { WgRandom(36) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall0 = 1700000000000u64
+        assert establish(mut p, 1000, wall0, mut out_a, mut out_b, mut pkts_a, mut pkts_b, mut ev_a, mut ev_b)?
+
+        let now = 1000 + 170000
+        let wall = wall0 + 170000
+        let reply = ipv4_packet([10, 0, 0, 2], [10, 0, 0, 1], 8)
+        out_b.clear()
+        p.b.encrypt(reply.view_of(), now, wall, mut out_b)?
+        assert out_b.items.len() == 1
+        out_a.clear()
+        pkts_a.clear()
+        ev_a.clear()
+        deliver_all(mut p.a, out_b, now + 1, wall + 1, mut pkts_a, mut out_a, mut ev_a)?
+        assert pkts_a.items.len() == 1
+        assert out_a.items.len() == 1 && out_a.items[0].len == 148
+        assert p.a.peers[0].handshake.state == HS_INITIATION_CREATED
+    }
+}
+
+test "timer expiry at 180 seconds rejects sends and receives" {
+    provide { WgRandom(37) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall0 = 1700000000000u64
+        assert establish(mut p, 1000, wall0, mut out_a, mut out_b, mut pkts_a, mut pkts_b, mut ev_a, mut ev_b)?
+
+        // Make one transport packet now and hold it until after expiry.
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+        out_a.clear()
+        p.a.encrypt(msg.view_of(), 2000, wall0 + 1000, mut out_a)?
+        assert out_a.items.len() == 1
+        let old_d = copy_vec(DatagramArena.view(out_a, out_a.items[0]))
+
+        let now = 1000 + 182000
+        let wall = wall0 + 182000
+        out_a.clear()
+        p.a.encrypt(msg.view_of(), now, wall, mut out_a)?
+        assert out_a.items.len() == 1 && out_a.items[0].len == 148
+        assert p.a.peers[0].staged.len() == 1
+
+        out_b.clear()
+        let reply = ipv4_packet([10, 0, 0, 2], [10, 0, 0, 1], 8)
+        p.b.encrypt(reply.view_of(), now, wall, mut out_b)?
+        assert out_b.items.len() == 1 && out_b.items[0].len == 148
+        assert p.b.peers[0].staged.len() == 1
+
+        // Old transport is rejected because the keypair is older than RejectAfterTime.
+        out_b.clear()
+        pkts_b.clear()
+        ev_b.clear()
+        p.b.decrypt(old_d.view_of(), test_src(), now, wall, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 0
+        assert out_b.items.len() == 0
+    }
+}
+
+test "timer session expiry and zero key material" {
+    provide { WgRandom(38) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall0 = 1700000000000u64
+        assert establish_keepalive(mut p, 1000, wall0, mut out_a, mut out_b, mut pkts_a, mut pkts_b, mut ev_a, mut ev_b)?
+        assert p.a.next_deadline() is .Some(_)
+        assert p.b.next_deadline() is .Some(_)
+
+        // Drive both devices through all timer deadlines up to 600 s.
+        let steps: u64 = 0
+        while steps < 40 {
+            let da = p.a.next_deadline()
+            let db = p.b.next_deadline()
+            let due_opt: Option<u64> = if da is .None && db is .None {
+                .None
+            } else if da is .None {
+                db
+            } else if db is .None {
+                da
+            } else {
+                let a_val = da ?? 0
+                let b_val = db ?? 0
+                if a_val <= b_val { da } else { db }
+            }
+            let .Some(due) = due_opt else { break }
+            if due > 1000 + 600000 { break }
+            out_a.clear()
+            out_b.clear()
+            pkts_a.clear()
+            pkts_b.clear()
+            p.a.on_timer(due, wall0 + due, mut out_a, mut ev_a)?
+            p.b.on_timer(due, wall0 + due, mut out_b, mut ev_b)?
+            deliver_all(mut p.a, out_b, due + 1, wall0 + due + 1, mut pkts_a, mut out_a, mut ev_a)?
+            deliver_all(mut p.b, out_a, due + 1, wall0 + due + 1, mut pkts_b, mut out_b, mut ev_b)?
+            steps += 1
+        }
+        assert steps < 40
+        assert p.a.peers[0].current_kp is .None
+        assert p.b.peers[0].current_kp is .None
+        assert p.a.peers[0].previous_kp is .None
+        assert p.b.peers[0].previous_kp is .None
+        assert p.a.peers[0].handshake.state == HS_ZEROED
+        assert p.b.peers[0].handshake.state == HS_ZEROED
+    }
+}
+
+test "timer persistent keepalive fires every interval" {
+    provide { WgRandom(39) } {
+        let p = make_pair(.None, 10)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall0 = 1700000000000u64
+        assert establish_keepalive(mut p, 1000, wall0, mut out_a, mut out_b, mut pkts_a, mut pkts_b, mut ev_a, mut ev_b)?
+        let due_opt = p.a.next_deadline()
+        let .Some(due) = due_opt else { fail Error.BadKey }
+        assert due == 1002 + 10000
+        out_a.clear()
+        ev_a.clear()
+        p.a.on_timer(due, wall0 + (due - 1000), mut out_a, mut ev_a)?
+        assert out_a.items.len() == 1
+        assert out_a.items[0].len == 32
+        assert out_a.items[0].peer == p.pk_b
+        let next_keep = p.a.next_deadline()
+        assert next_keep is .Some(v) && v == due + 10000
+    }
+}
+
+test "timer simultaneous initiation converges" {
+    provide { WgRandom(40) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall0 = 1700000000000u64
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+        let reply = ipv4_packet([10, 0, 0, 2], [10, 0, 0, 1], 8)
+
+        // Both peers initiate at the same time.
+        p.a.encrypt(msg.view_of(), 0, wall0, mut out_a)?
+        p.b.encrypt(reply.view_of(), 0, wall0, mut out_b)?
+        assert out_a.items.len() == 1 && out_a.items[0].len == 148
+        assert out_b.items.len() == 1 && out_b.items[0].len == 148
+        deliver_all(mut p.b, out_a, 1, wall0 + 1, mut pkts_b, mut out_b, mut ev_b)?
+        deliver_all(mut p.a, out_b, 1, wall0 + 1, mut pkts_a, mut out_a, mut ev_a)?
+        out_a.clear()
+        out_b.clear()
+        // Each response targets a deleted initiation index and is dropped.
+        deliver_all(mut p.b, out_a, 2, wall0 + 2, mut pkts_b, mut out_b, mut ev_b)?
+        deliver_all(mut p.a, out_b, 2, wall0 + 2, mut pkts_a, mut out_a, mut ev_a)?
+        out_a.clear()
+        out_b.clear()
+
+        let converged = false
+        let steps: u64 = 0
+        let now: u64 = 2
+        while steps < 200 {
+            // Deliver any pending cross datagrams first.
+            let pending_a = out_a.items.len() > 0
+            let pending_b = out_b.items.len() > 0
+            if pending_a {
+                deliver_all(mut p.b, out_a, now, wall0 + now, mut pkts_b, mut out_b, mut ev_b)?
+                out_a.clear()
+                continue
+            }
+            if pending_b {
+                deliver_all(mut p.a, out_b, now, wall0 + now, mut pkts_a, mut out_a, mut ev_a)?
+                out_b.clear()
+                continue
+            }
+            if p.a.peers[0].current_kp is .Some(_) && p.b.peers[0].current_kp is .Some(_) {
+                converged = true
+                break
+            }
+            let da = p.a.next_deadline()
+            let db = p.b.next_deadline()
+            let due_opt: Option<u64> = if da is .None && db is .None {
+                .None
+            } else if da is .None {
+                db
+            } else if db is .None {
+                da
+            } else {
+                let a_val = da ?? 0
+                let b_val = db ?? 0
+                if a_val <= b_val { da } else { db }
+            }
+            let .Some(due) = due_opt else { break }
+            now = due
+            out_a.clear()
+            out_b.clear()
+            p.a.on_timer(due, wall0 + due, mut out_a, mut ev_a)?
+            p.b.on_timer(due, wall0 + due, mut out_b, mut ev_b)?
+            steps += 1
+        }
+        assert converged
+        // Data flows both ways after convergence.
+        pkts_b.clear()
+        out_a.clear()
+        p.a.encrypt(msg.view_of(), now + 10, wall0 + now + 10, mut out_a)?
+        deliver_all(mut p.b, out_a, now + 11, wall0 + now + 11, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 1
+        pkts_a.clear()
+        out_b.clear()
+        p.b.encrypt(reply.view_of(), now + 12, wall0 + now + 12, mut out_b)?
+        deliver_all(mut p.a, out_b, now + 13, wall0 + now + 13, mut pkts_a, mut out_a, mut ev_a)?
+        assert pkts_a.items.len() == 1
+    }
+}

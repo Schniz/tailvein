@@ -1,0 +1,119 @@
+// Throughput benchmark for 1280-byte transport packets. Run with:
+//   blood test pkg/wg -k benchmark --release --show-output
+namespace wg
+
+priv fn gbps_tenths(bits: u64, ns: u64) -> u64 {
+    if ns == 0 { return 0 }
+    let tenths = (bits * 10) / ns
+    tenths
+}
+
+test "benchmark 1280-byte transport seal and open" {
+    provide { std.sys.Host } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall0 = 1700000000000u64
+        assert establish(mut p, 1000, wall0, mut out_a, mut out_b, mut pkts_a, mut pkts_b, mut ev_a, mut ev_b)?
+
+        let pkt = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 1280 - 20)
+        assert pkt.len() == 1280
+        let src = test_src()
+        let iterations: u64 = 4096
+        let bits: u64 = iterations * 1280 * 8
+        out_a.clear()
+        pkts_b.clear()
+
+        // Bulk seal loop (encrypt only).
+        let seal_start = std.sys.Clock.now()
+        for i in 0..iterations {
+            out_a.clear()
+            p.a.encrypt(pkt.view_of(), 10000 + i, wall0 + i, mut out_a)?
+        }
+        let seal_ns = std.sys.Clock.now() - seal_start
+        assert out_a.items.len() == 1 && out_a.items[0].len == 1312
+
+        // Round-trip loop; accumulate decrypt-only time for the open throughput.
+        let open_acc: u64 = 0
+        let received: u64 = 0
+        let rt_start = std.sys.Clock.now()
+        for i in 0..iterations {
+            out_a.clear()
+            pkts_b.clear()
+            p.a.encrypt(pkt.view_of(), 20000 + i, wall0 + i, mut out_a)?
+            let item = out_a.items[0]
+            let bytes = out_a.bytes.view_range(item.off, item.off + item.len)
+            let d0 = std.sys.Clock.now()
+            p.b.decrypt(bytes, src, 40000 + i, wall0 + i, mut pkts_b, mut out_b, mut ev_b)?
+            let d1 = std.sys.Clock.now()
+            open_acc += d1 - d0
+            received += pkts_b.items.len()
+        }
+        let rt_ns = std.sys.Clock.now() - rt_start
+        assert received == iterations
+        assert pkts_b.items.len() == 1 && pkts_b.items[0].len == 1280
+
+        let seal_tenths = gbps_tenths(bits, seal_ns)
+        let open_tenths = gbps_tenths(bits, open_acc)
+        let rt_tenths = gbps_tenths(bits, rt_ns)
+        std.sys.Stdio.eprintln("wg 1280B release bench: seal ${seal_tenths / 10}.${seal_tenths % 10} Gbit/s, open ${open_tenths / 10}.${open_tenths % 10} Gbit/s, roundtrip ${rt_tenths / 10}.${rt_tenths % 10} Gbit/s (${iterations} packets, seal ${seal_ns} ns, open ${open_acc} ns, roundtrip ${rt_ns} ns)")
+        assert seal_ns > 0 && open_acc > 0 && rt_ns > 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_loop(
+    mut a: Device,
+    mut b: Device,
+    pkt: [u8],
+    src: std.sys.SocketAddr,
+    mut out_a: DatagramArena,
+    mut out_b: DatagramArena,
+    mut pkts_b: PacketArena,
+    mut ev_b: Vec<Event>,
+) -> () needs { std.sys.Random } fails { std.os.Errno, Error } {
+    for i in 0..64 {
+        out_a.clear()
+        pkts_b.clear()
+        a.encrypt(pkt, 50000 + i, 1700000000000 + i, mut out_a)?
+        if out_a.items.len() != 1 { fail Error.BadKey }
+        let item = out_a.items[0]
+        let bytes = out_a.bytes.view_range(item.off, item.off + item.len)
+        b.decrypt(bytes, src, 60000 + i, 1700000000000 + i, mut pkts_b, mut out_b, mut ev_b)?
+        if pkts_b.items.len() != 1 { fail Error.BadKey }
+    }
+}
+
+test "transport seal and open do not allocate per packet" {
+    provide { WgRandom(41) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall0 = 1700000000000u64
+        assert establish(mut p, 1000, wall0, mut out_a, mut out_b, mut pkts_a, mut pkts_b, mut ev_a, mut ev_b)?
+        let pkt = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 1280 - 20)
+
+        let arena_a = DatagramArena {
+            bytes: std.bytes.Bytes.with_capacity(4096),
+            items: Vec.with_capacity<OutDatagram>(8),
+        }
+        let arena_b = DatagramArena {
+            bytes: std.bytes.Bytes.with_capacity(512),
+            items: Vec.with_capacity<OutDatagram>(8),
+        }
+        let par = PacketArena {
+            bytes: std.bytes.Bytes.with_capacity(4096),
+            items: Vec.with_capacity<InPacket>(8),
+        }
+        let events: Vec<Event> = Vec.with_capacity<Event>(4)
+        zero_alloc_loop(mut p.a, mut p.b, pkt.view_of(), test_src(), mut arena_a, mut arena_b, mut par, mut events)?
+    }
+}

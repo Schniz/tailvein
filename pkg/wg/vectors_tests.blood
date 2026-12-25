@@ -1,0 +1,332 @@
+// Golden vectors generated from Go wireguard-go by interop/vectors/wireguard.json.
+/// Handshake, cookie and transport known-answer tests for Noise_IKpsk2, both without and with PSK.
+namespace wg
+
+priv struct VectorTransport {
+    priv ip_hex: str
+    priv message_hex: str
+}
+
+priv struct VectorCase {
+    priv name: str
+    priv psk_hex: str
+    priv initiator_priv_hex: str
+    priv initiator_pub_hex: str
+    priv responder_priv_hex: str
+    priv responder_pub_hex: str
+    priv initiator_eph_hex: str
+    priv initiator_eph_pub_hex: str
+    priv responder_eph_hex: str
+    priv responder_eph_pub_hex: str
+    priv initiator_index: u32
+    priv responder_index: u32
+    priv timestamp_sec: u64
+    priv timestamp_nano: u32
+    priv timestamp_hex: str
+    priv initiation_hex: str
+    priv response_hex: str
+    priv handshake_hash_hex: str
+    priv init_send_hex: str
+    priv init_recv_hex: str
+    priv resp_send_hex: str
+    priv resp_recv_hex: str
+    priv cookie_src_hex: str
+    priv cookie_secret_hex: str
+    priv cookie_hex: str
+    priv xnonce_hex: str
+    priv mac1_hex: str
+    priv mac2_hex: str
+    priv reply_hex: str
+    priv init_with_cookie_hex: str
+    priv transports: Vec<VectorTransport>
+}
+
+priv fn hex_vec(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+priv fn hex_arr32(s: str) -> [u8; 32] {
+    let v = hex_vec(s)
+    let out: [u8; 32] = [0; 32]
+    if v.len() >= 32 {
+        for i in 0..32 { out[i] = v[i] }
+    }
+    out
+}
+
+priv fn hex_arr16(s: str) -> [u8; 16] {
+    let v = hex_vec(s)
+    let out: [u8; 16] = [0; 16]
+    if v.len() >= 16 {
+        for i in 0..16 { out[i] = v[i] }
+    }
+    out
+}
+
+priv fn hex_arr24(s: str) -> [u8; 24] {
+    let v = hex_vec(s)
+    let out: [u8; 24] = [0; 24]
+    if v.len() >= 24 {
+        for i in 0..24 { out[i] = v[i] }
+    }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn check_vector_case(c: VectorCase, seed: u64) -> () needs { std.sys.Random } fails { std.os.Errno, tskey.Error, Error } {
+    let _ = seed
+    let init_priv = tskey.NodePrivate.from_raw32(hex_arr32(c.initiator_priv_hex))
+    let resp_priv = tskey.NodePrivate.from_raw32(hex_arr32(c.responder_priv_hex))
+    let init_pub = tskey.NodePublic.from_raw32(hex_arr32(c.initiator_pub_hex))
+    let resp_pub = tskey.NodePublic.from_raw32(hex_arr32(c.responder_pub_hex))
+    assert init_priv.public()? == init_pub
+    assert resp_priv.public()? == resp_pub
+
+    let init_eph = hex_arr32(c.initiator_eph_hex)
+    let resp_eph = hex_arr32(c.responder_eph_hex)
+    assert public_key_of(init_eph) == hex_arr32(c.initiator_eph_pub_hex)
+    assert public_key_of(resp_eph) == hex_arr32(c.responder_eph_pub_hex)
+
+    // TAI64N timestamp from a millisecond wall time inside the expected nanosecond bucket.
+    let wall_ms = c.timestamp_sec * 1000 + c.timestamp_nano.to_u64() / 1_000_000 + 1
+    assert bytes_eq(tai64n_stamp(wall_ms), hex_vec(c.timestamp_hex).view_of())
+
+    let dev1 = Device.new()?
+    let dev2 = Device.new()?
+    dev1.set_private_key(init_priv)?
+    dev2.set_private_key(resp_priv)?
+
+    let psk = hex_arr32(c.psk_hex)
+    let psk_opt: Option<[u8; 32]> = if is_zero_bytes(psk) { .None } else { .Some(psk) }
+    let ips1: Vec<Prefix> = [Prefix.v4(10, 0, 0, 2, 32)]
+    let ips2: Vec<Prefix> = [Prefix.v4(10, 0, 0, 1, 32)]
+    dev1.upsert_peer(PeerConfig { public_key: resp_pub, allowed_ips: ips1, preshared_key: psk_opt, persistent_keepalive: 0 })?
+    dev2.upsert_peer(PeerConfig { public_key: init_pub, allowed_ips: ips2, preshared_key: psk_opt, persistent_keepalive: 0 })?
+
+    // Initiation: raw fields, MAC1, cookie reply consumption and MAC2.
+    let init_opt = create_message_initiation_with(mut dev1, 0, wall_ms, init_eph, .Some(c.initiator_index))?
+    let .Some(init_raw) = init_opt else { fail Error.BadKey }
+    let init_vec = hex_vec(c.initiation_hex)
+    assert bytes_eq(init_raw[0..116], init_vec.view_of()[0..116])
+
+    let init_msg = init_raw
+    dev1.peers[0].cookie_generator.add_macs(mut init_msg, 1000)
+    assert bytes_eq(init_msg, init_vec.view_of())
+    assert bytes_eq(dev1.peers[0].cookie_generator.last_mac1, hex_arr16(c.mac1_hex))
+
+    // Cookie derivation, MAC2 and XChaCha20-Poly1305 cookie reply.
+    let src_vec = hex_vec(c.cookie_src_hex)
+    let cookie_secret = hex_arr32(c.cookie_secret_hex)
+    let cookie_calc = mac128(cookie_secret, src_vec.view_of(), "")
+    assert bytes_eq(cookie_calc, hex_vec(c.cookie_hex).view_of())
+    let cookie_arr = hex_arr16(c.cookie_hex)
+    let mac2_calc = mac128(cookie_arr, init_msg[0..132], "")
+    assert bytes_eq(mac2_calc, hex_vec(c.mac2_hex).view_of())
+
+    let xnonce = hex_arr24(c.xnonce_hex)
+    let mac1_arr = hex_arr16(c.mac1_hex)
+    let mac2_enc_key = hash256(WG_LABEL_COOKIE, hex_arr32(c.responder_pub_hex))
+    let sealed_cookie = std.bytes.Bytes.new()
+    xchacha_seal(mac2_enc_key, xnonce, mac1_arr, cookie_arr, mut sealed_cookie) catch {
+        std.crypto.AeadSealError.InputTooLong => fail Error.BadKey,
+    }
+    let reply_vec = hex_vec(c.reply_hex)
+    assert bytes_eq(reply_vec.view_of()[0..4], b"\x03\x00\x00\x00"[..])
+    assert std.bytes.load_u32_le(reply_vec.view_of(), 4) == c.initiator_index
+    assert bytes_eq(reply_vec.view_of()[8..32], xnonce)
+    assert bytes_eq(sealed_cookie.view_of(), reply_vec.view_of()[32..64])
+
+    // CookieGenerator consumes the reply and then MAC2 appears.
+    assert dev1.peers[0].cookie_generator.consume_reply(reply_vec.view_of(), 1000)
+    assert bytes_eq(dev1.peers[0].cookie_generator.cookie, cookie_arr)
+    let init_cookie_msg = init_msg
+    dev1.peers[0].cookie_generator.add_macs(mut init_cookie_msg, 1000)
+    assert bytes_eq(init_cookie_msg, hex_vec(c.init_with_cookie_hex).view_of())
+
+    // Responder consumes the initiation and creates the response.
+    let events: Vec<Event> = []
+    let pid2_opt = consume_message_initiation(mut dev2, init_msg, 1000, mut events)
+    let .Some(pid2) = pid2_opt else { fail Error.BadKey }
+    assert pid2 == 0
+    assert events.len() == 0
+    let resp_opt = create_message_response_with(mut dev2, 0, resp_eph, .Some(c.responder_index))?
+    let .Some(resp_raw) = resp_opt else { fail Error.BadKey }
+    let resp_msg = resp_raw
+    dev2.peers[0].cookie_generator.add_macs(mut resp_msg, 1000)
+    assert bytes_eq(resp_msg, hex_vec(c.response_hex).view_of())
+
+    // Initiator consumes the response and both derive the symmetric session.
+    let pid1_opt = consume_message_response(mut dev1, resp_msg, 1000, wall_ms)
+    let .Some(pid1) = pid1_opt else { fail Error.BadKey }
+    assert pid1 == 0
+    assert bytes_eq(dev1.peers[0].handshake.hash, hex_vec(c.handshake_hash_hex).view_of())
+
+    assert begin_symmetric_session(mut dev1, 0, 2000, wall_ms)
+    assert begin_symmetric_session(mut dev2, 0, 2000, wall_ms)
+    let k1_opt = dev1.peers[0].current_kp
+    let .Some(k1) = k1_opt else { fail Error.BadKey }
+    assert bytes_eq(dev1.keypairs[k1].send_key, hex_vec(c.init_send_hex).view_of())
+    assert bytes_eq(dev1.keypairs[k1].recv_key, hex_vec(c.init_recv_hex).view_of())
+    let k2_opt = dev2.peers[0].next_kp
+    let .Some(k2) = k2_opt else { fail Error.BadKey }
+    assert bytes_eq(dev2.keypairs[k2].send_key, hex_vec(c.resp_send_hex).view_of())
+    assert bytes_eq(dev2.keypairs[k2].recv_key, hex_vec(c.resp_recv_hex).view_of())
+
+    // Transport datagrams are byte-identical to the Go vectors.
+    let out1 = DatagramArena.new()
+    let out2 = DatagramArena.new()
+    let pkts1 = PacketArena.new()
+    let pkts2 = PacketArena.new()
+    let ev1: Vec<Event> = []
+    let ev2: Vec<Event> = []
+    let src_addr = std.sys.SocketAddr.localhost(41641)
+
+    let ip0 = hex_vec(c.transports[0].ip_hex)
+    dev1.encrypt(ip0.view_of(), 2000, wall_ms, mut out1)?
+    assert out1.items.len() == 1
+    assert out1.items[0].len == hex_vec(c.transports[0].message_hex).len()
+    assert bytes_eq(DatagramArena.view(out1, out1.items[0]), hex_vec(c.transports[0].message_hex).view_of())
+    dev2.decrypt(DatagramArena.view(out1, out1.items[0]), src_addr, 2001, wall_ms + 1, mut pkts2, mut out2, mut ev2)?
+    assert pkts2.items.len() == 1
+    assert pkts2.items[0].peer == init_pub
+    assert bytes_eq(PacketArena.view(pkts2, pkts2.items[0]), ip0.view_of())
+
+    let ip1 = hex_vec(c.transports[1].ip_hex)
+    dev1.encrypt(ip1.view_of(), 2002, wall_ms + 2, mut out1)?
+    assert out1.items.len() == 2
+    assert bytes_eq(DatagramArena.view(out1, out1.items[1]), hex_vec(c.transports[1].message_hex).view_of())
+    dev2.decrypt(DatagramArena.view(out1, out1.items[1]), src_addr, 2003, wall_ms + 3, mut pkts2, mut out2, mut ev2)?
+    assert pkts2.items.len() == 2
+    assert bytes_eq(PacketArena.view(pkts2, pkts2.items[1]), ip1.view_of())
+
+    // Replaying counter 0 is rejected.
+    dev2.decrypt(DatagramArena.view(out1, out1.items[0]), src_addr, 2004, wall_ms + 4, mut pkts2, mut out2, mut ev2)?
+    assert pkts2.items.len() == 2
+
+    // Responder now has the confirmed keypair as current and its transport matches too.
+    let ip2 = hex_vec(c.transports[2].ip_hex)
+    dev2.encrypt(ip2.view_of(), 2005, wall_ms + 5, mut out2)?
+    assert out2.items.len() == 1
+    assert bytes_eq(DatagramArena.view(out2, out2.items[0]), hex_vec(c.transports[2].message_hex).view_of())
+    dev1.decrypt(DatagramArena.view(out2, out2.items[0]), src_addr, 2006, wall_ms + 6, mut pkts1, mut out1, mut ev1)?
+    assert pkts1.items.len() == 1
+    assert pkts1.items[0].peer == resp_pub
+    assert bytes_eq(PacketArena.view(pkts1, pkts1.items[0]), ip2.view_of())
+}
+
+priv fn vector_case_no_psk() -> VectorCase {
+    VectorCase {
+        name: "no_psk",
+        psk_hex: "0000000000000000000000000000000000000000000000000000000000000000",
+        initiator_priv_hex: "9001d72799479c9fd1fbceab7753831d58d53e9900f3b735ee697ec26c495253",
+        initiator_pub_hex: "6c76470d4cddc1598b492f5bcdcc58e52b420a87ce29183aac7747d90c389342",
+        responder_priv_hex: "408e03b5ad2aec66505224fba866fca3c36945c72e8cddd0031aab78c4513a75",
+        responder_pub_hex: "38f74e3ac865171c05c97a1f9d2da86ecb1c9b93a43b4cc295366f32675b7a48",
+        initiator_eph_hex: "3826fd52412e71b49ff44436cbef8854e43aca95d7310ce7210a622c16e96d70",
+        initiator_eph_pub_hex: "e083cc9fa43d4e6b32ca23a776ff54a345ec4b5abdd3eb2a8ec960903807bf4e",
+        responder_eph_hex: "3896cfae27a1e79308acff93c9716538e0b3e7ab54f60d433f876d5af1fe9441",
+        responder_eph_pub_hex: "e2a462c333713cf4d8181b11922970021a1630b3574ccc608eee7aaf310f8f79",
+        initiator_index: 287454020,
+        responder_index: 1432778632,
+        timestamp_sec: 1735689600,
+        timestamp_nano: 301989888,
+        timestamp_hex: "400000006774858a12000000",
+        initiation_hex: "0100000044332211e083cc9fa43d4e6b32ca23a776ff54a345ec4b5abdd3eb2a8ec960903807bf4e986bead2ccf02258773ff84da2bc84ba712164975f497bf0aa10a109a5c0a8f0199526c35154e7191bdc0037150d1f2c49d632fdf7b7b23525adebcdf63ab7c07466d3c0a8b1b83ffe164280f6ad2fc1d6ff9eb628da02474f0ecf5200000000000000000000000000000000",
+        response_hex: "020000008877665544332211e2a462c333713cf4d8181b11922970021a1630b3574ccc608eee7aaf310f8f7938a1321c2f2d8640d184bf5f8eb73c911d554964916d3a6f50d6cc4ef17f501f00000000000000000000000000000000",
+        handshake_hash_hex: "cc543236c31a7768d16861d7f43b1cff1242146d4da6ad610e5e2f7654729ad6",
+        init_send_hex: "25b5d0d9f0faeade60e1c4ee1562ebfe6228604e35f597c85bcb8b666ab58aa8",
+        init_recv_hex: "3ebc9f4f01c71e58b8c5491e08e3a18a025d575cd3c192109ffd7ad6fb7352f8",
+        resp_send_hex: "3ebc9f4f01c71e58b8c5491e08e3a18a025d575cd3c192109ffd7ad6fb7352f8",
+        resp_recv_hex: "25b5d0d9f0faeade60e1c4ee1562ebfe6228604e35f597c85bcb8b666ab58aa8",
+        cookie_src_hex: "3132372e302e302e313a3431363431",
+        cookie_secret_hex: "1fc65c4db56f805c2a86349bd47423e6198f0f4ad3c768ddb51761475ae7301c",
+        cookie_hex: "9770aa3a71c4fc0388fe4300baba3b0f",
+        xnonce_hex: "1c688df70eb69b20a404352ca07d0c2257bb89f63e7e2d00",
+        mac1_hex: "f6ad2fc1d6ff9eb628da02474f0ecf52",
+        mac2_hex: "f16178d9f2f474d90c21898e2cac799a",
+        reply_hex: "03000000443322111c688df70eb69b20a404352ca07d0c2257bb89f63e7e2d00c6c74b9679796f464d4961d9af885efdcfa3f7e5273aed1a2a58b59507cb7cbc",
+        init_with_cookie_hex: "0100000044332211e083cc9fa43d4e6b32ca23a776ff54a345ec4b5abdd3eb2a8ec960903807bf4e986bead2ccf02258773ff84da2bc84ba712164975f497bf0aa10a109a5c0a8f0199526c35154e7191bdc0037150d1f2c49d632fdf7b7b23525adebcdf63ab7c07466d3c0a8b1b83ffe164280f6ad2fc1d6ff9eb628da02474f0ecf52f16178d9f2f474d90c21898e2cac799a",
+        transports: [
+        VectorTransport {
+            ip_hex: "4500002300000000401100000a0000010a00000277672d7472616e73706f72742d3021",
+            message_hex: "040000008877665500000000000000006436d719735dd864959a1eac38a866a5d1a10f20b9ab66402e31f49eb3d8cf86a13b1038cc2aa9439b0f3642f6ef562d35ed7289651fecfdedd860269e73ece8",
+        },
+        VectorTransport {
+            ip_hex: "4500002300000000401100000a0000010a00000277672d7472616e73706f72742d3121",
+            message_hex: "04000000887766550100000000000000d2fc25d2132650edb1d761c479f6b6b9e65428ee726c9a0c9ef8b17d883abcc24e2d7a2012cd0eca74369e567bc91a03b4e2860937a6e02aa853cb1751f17425",
+        },
+        VectorTransport {
+            ip_hex: "4500002300000000401100000a0000020a00000177672d7472616e73706f72742d3221",
+            message_hex: "040000004433221100000000000000004f3718ca7a7a48ab727ecbf20d3080713987d4377e43fc20b74172f9321d6c065b723504116b5a6ed0bceb5d3e6986c6d643754bac431dc72ff208b106ea169d",
+        }
+        ],
+    }
+}
+
+priv fn vector_case_with_psk() -> VectorCase {
+    VectorCase {
+        name: "with_psk",
+        psk_hex: "ecfe39708af5953cf41f86dfcd13d7cb91b7b32e28d23451c1cda0bc209298a7",
+        initiator_priv_hex: "3884977ffd377df185645f9d3253180ad4fc4f00fe54634607797a05fe3e527a",
+        initiator_pub_hex: "51b893c3c980696f263c92f0407bac71958d311e4299c820ce32337a8331f179",
+        responder_priv_hex: "d81612f497413353da95ac38b6cc059f22559f1425b1c1661fc8b37414c5e07d",
+        responder_pub_hex: "2b89bd8a808d71181096671b055bb483501b1c3ef39b91c707aa92e4b78e346f",
+        initiator_eph_hex: "c8ada58cc5eed1256b15f618d85826d2d74753b9d4a291fc95538d5dd87cc041",
+        initiator_eph_pub_hex: "c88e6562df9ffcfe42cf03a741cdcb1ea86d85f2ef75960c0be5fe6a640c5566",
+        responder_eph_hex: "20a7261f122ecfbaaa144fdb711932ca60bcc6308d994b2aa5933725296b6d45",
+        responder_eph_pub_hex: "2e50f3489efbc263735b567810accf6e5ac8f42217f51e5c6e04d031f19d1c07",
+        initiator_index: 287454020,
+        responder_index: 1432778632,
+        timestamp_sec: 1735689600,
+        timestamp_nano: 301989888,
+        timestamp_hex: "400000006774858a12000000",
+        initiation_hex: "0100000044332211c88e6562df9ffcfe42cf03a741cdcb1ea86d85f2ef75960c0be5fe6a640c55660627ce09bdbfeab885c7b75f424e8353d63dd0fc665beb8b603668655e1bf22100e9a5a89226a1769ebbb714545ae37b239a49b5c15596f30b0fa1b18d4d169000faa0cfb962181c7c2ae46a2a30efc6bf6d667176fe2215a83aeb9b00000000000000000000000000000000",
+        response_hex: "0200000088776655443322112e50f3489efbc263735b567810accf6e5ac8f42217f51e5c6e04d031f19d1c079dd31fe7968e1af9ba3f0822b198bfa38ba1b42c8ae2ad07f1016746f1a6c25100000000000000000000000000000000",
+        handshake_hash_hex: "7f7ffb2e3f3d0de3dc9636ce78929d542781f0a0734bb2ab1ada4408bd14c96a",
+        init_send_hex: "59e1c50a98405e89c9850fe1e85e80855ff7bf4ee7d4ea2b03fa14aa58d2ef06",
+        init_recv_hex: "224fb27e4e94af848249d47ee6f312100b18b80b71dda64eb6c732e2f8025dac",
+        resp_send_hex: "224fb27e4e94af848249d47ee6f312100b18b80b71dda64eb6c732e2f8025dac",
+        resp_recv_hex: "59e1c50a98405e89c9850fe1e85e80855ff7bf4ee7d4ea2b03fa14aa58d2ef06",
+        cookie_src_hex: "3132372e302e302e313a3431363431",
+        cookie_secret_hex: "ab9584e5043f2945c3880732e086658adacee11f7a92e10041ec79c2aac22800",
+        cookie_hex: "1057dace87363b21c64e6c8140e29620",
+        xnonce_hex: "b5e5949ad37c45a9ae97bb92efacdd454e1a7a331068d2b6",
+        mac1_hex: "2a30efc6bf6d667176fe2215a83aeb9b",
+        mac2_hex: "5805f4c2727e53eb22f9d77b06e7e1e2",
+        reply_hex: "0300000044332211b5e5949ad37c45a9ae97bb92efacdd454e1a7a331068d2b61b33818f53defa4ee8530afc45ee419fad45ff186028f325bc6c5b92494ef4dd",
+        init_with_cookie_hex: "0100000044332211c88e6562df9ffcfe42cf03a741cdcb1ea86d85f2ef75960c0be5fe6a640c55660627ce09bdbfeab885c7b75f424e8353d63dd0fc665beb8b603668655e1bf22100e9a5a89226a1769ebbb714545ae37b239a49b5c15596f30b0fa1b18d4d169000faa0cfb962181c7c2ae46a2a30efc6bf6d667176fe2215a83aeb9b5805f4c2727e53eb22f9d77b06e7e1e2",
+        transports: [
+        VectorTransport {
+            ip_hex: "4500002300000000401100000a0000010a00000277672d7472616e73706f72742d3021",
+            message_hex: "040000008877665500000000000000001baaeae4762a6a0ba27cfd2f715906cdc576ec18726e459b3b0e48dbba4cc4a1847b242281aad2982c20802ac73e971b48288fb2e50e66cfc2a550cef830217c",
+        },
+        VectorTransport {
+            ip_hex: "4500002300000000401100000a0000010a00000277672d7472616e73706f72742d3121",
+            message_hex: "04000000887766550100000000000000869c9f9fa01cdcf4b67a1f58848dcaf2fe92bdc2ce423acc4f57e5b93da7db9222a36d9cfd32239eb3081d830ea5abc4c2e443b5b6bbf907b58792b34b9f3888",
+        },
+        VectorTransport {
+            ip_hex: "4500002300000000401100000a0000020a00000177672d7472616e73706f72742d3221",
+            message_hex: "040000004433221100000000000000005680dd01dbb65b0fa3b27d440d462a239c3309740d329c7fbc46d3107baec47820b5b3ee39732ba277f54992c31b42d20e63e4399cdd0d124e574001f355a19f",
+        }
+        ],
+    }
+}
+
+test "wireguard golden vectors no_psk" {
+    provide { WgRandom(3) } {
+        check_vector_case(vector_case_no_psk(), 3)?
+    }
+}
+
+test "wireguard golden vectors with_psk" {
+    provide { WgRandom(4) } {
+        check_vector_case(vector_case_with_psk(), 4)?
+    }
+}

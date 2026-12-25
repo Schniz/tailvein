@@ -1,0 +1,259 @@
+// Ported from wireguard-go device/allowedips_test.go (MIT, WireGuard LLC).
+namespace wg
+
+priv fn v4p(a: u8, b: u8, c: u8, d: u8, bits: u8) -> Prefix {
+    Prefix.v4(a, b, c, d, bits)
+}
+
+priv fn lookup4_eq(t: AllowedIps, a: u8, b: u8, c: u8, d: u8, peer: u64) {
+    let got = t.lookup_v4([a, b, c, d])
+    assert got is .Some(v) && v == peer
+}
+
+priv fn lookup4_not(t: AllowedIps, a: u8, b: u8, c: u8, d: u8, peer: u64) {
+    let got = t.lookup_v4([a, b, c, d])
+    if got is .Some(v) {
+        assert v != peer
+    }
+}
+
+priv fn v6_from_words(a: u32, b: u32, c: u32, d: u32) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    std.bytes.store_u32_be_slice(mut out, 0, a)
+    std.bytes.store_u32_be_slice(mut out, 4, b)
+    std.bytes.store_u32_be_slice(mut out, 8, c)
+    std.bytes.store_u32_be_slice(mut out, 12, d)
+    out
+}
+
+test "allowedips IPv4 matches the kernel selftest" {
+    let t = AllowedIps.new()
+    t.insert(v4p(192, 168, 4, 0, 24), 1)
+    t.insert(v4p(192, 168, 4, 4, 32), 2)
+    t.insert(v4p(192, 168, 0, 0, 16), 3)
+    t.insert(v4p(192, 95, 5, 64, 27), 4)
+    t.insert(v4p(192, 95, 5, 65, 27), 3)
+    t.insert(v4p(0, 0, 0, 0, 0), 5)
+    t.insert(v4p(64, 15, 112, 0, 20), 6)
+    t.insert(v4p(64, 15, 123, 211, 25), 7)
+    t.insert(v4p(10, 0, 0, 0, 25), 1)
+    t.insert(v4p(10, 0, 0, 128, 25), 2)
+    t.insert(v4p(10, 1, 0, 0, 30), 1)
+    t.insert(v4p(10, 1, 0, 4, 30), 2)
+    t.insert(v4p(10, 1, 0, 8, 29), 3)
+    t.insert(v4p(10, 1, 0, 16, 29), 4)
+
+    lookup4_eq(t, 192, 168, 4, 20, 1)
+    lookup4_eq(t, 192, 168, 4, 0, 1)
+    lookup4_eq(t, 192, 168, 4, 4, 2)
+    lookup4_eq(t, 192, 168, 200, 182, 3)
+    lookup4_eq(t, 192, 95, 5, 68, 3)
+    lookup4_eq(t, 192, 95, 5, 96, 5)
+    lookup4_eq(t, 64, 15, 116, 26, 6)
+    lookup4_eq(t, 64, 15, 127, 3, 6)
+
+    t.insert(v4p(1, 0, 0, 0, 32), 1)
+    t.insert(v4p(64, 0, 0, 0, 32), 1)
+    t.insert(v4p(128, 0, 0, 0, 32), 1)
+    t.insert(v4p(192, 0, 0, 0, 32), 1)
+    t.insert(v4p(255, 0, 0, 0, 32), 1)
+    lookup4_eq(t, 1, 0, 0, 0, 1)
+    lookup4_eq(t, 64, 0, 0, 0, 1)
+    lookup4_eq(t, 128, 0, 0, 0, 1)
+    lookup4_eq(t, 192, 0, 0, 0, 1)
+    lookup4_eq(t, 255, 0, 0, 0, 1)
+
+    t.remove_by_peer(1)
+    lookup4_not(t, 1, 0, 0, 0, 1)
+    lookup4_not(t, 64, 0, 0, 0, 1)
+    lookup4_not(t, 128, 0, 0, 0, 1)
+    lookup4_not(t, 192, 0, 0, 0, 1)
+    lookup4_not(t, 255, 0, 0, 0, 1)
+
+    t.remove_by_peer(1)
+    t.remove_by_peer(2)
+    t.remove_by_peer(3)
+    t.remove_by_peer(4)
+    t.remove_by_peer(5)
+    t.remove_by_peer(6)
+    t.remove_by_peer(7)
+    assert t.is_empty()
+
+    t.insert(v4p(192, 168, 0, 0, 16), 1)
+    t.insert(v4p(192, 168, 0, 0, 24), 1)
+    t.remove_by_peer(1)
+    lookup4_not(t, 192, 168, 0, 1, 1)
+    assert t.is_empty()
+}
+
+test "allowedips IPv6 matches the kernel selftest" {
+    let t = AllowedIps.new()
+    t.insert(Prefix.v6(v6_from_words(0x26075300, 0x60006b00, 0, 0xc05f0543), 128), 4)
+    t.insert(Prefix.v6(v6_from_words(0x26075300, 0x60006b00, 0, 0), 64), 3)
+    t.insert(Prefix.v6(v6_from_words(0, 0, 0, 0), 0), 5)
+    t.insert(Prefix.v6(v6_from_words(0, 0, 0, 0), 0), 6)
+    t.insert(Prefix.v6(v6_from_words(0x24046800, 0, 0, 0), 32), 7)
+    t.insert(Prefix.v6(v6_from_words(0x24046800, 0x40040800, 0xdeadbeef, 0xdeadbeef), 64), 8)
+    t.insert(Prefix.v6(v6_from_words(0x24046800, 0x40040800, 0xdeadbeef, 0xdeadbeef), 128), 1)
+    t.insert(Prefix.v6(v6_from_words(0x24446800, 0x40e40800, 0xdeaebeef, 0xdefbeef), 128), 3)
+    t.insert(Prefix.v6(v6_from_words(0x24446800, 0xf0e40800, 0xeeaebeef, 0), 98), 2)
+
+    assert t.lookup_v6(v6_from_words(0x26075300, 0x60006b00, 0, 0xc05f0543)) == .Some(4)
+    assert t.lookup_v6(v6_from_words(0x26075300, 0x60006b00, 0, 0xc02e01ee)) == .Some(3)
+    assert t.lookup_v6(v6_from_words(0x26075300, 0x60006b01, 0, 0)) == .Some(6)
+    assert t.lookup_v6(v6_from_words(0x24046800, 0x40040806, 0, 0x1006)) == .Some(7)
+    assert t.lookup_v6(v6_from_words(0x24046800, 0x40040806, 0x1234, 0x5678)) == .Some(7)
+    assert t.lookup_v6(v6_from_words(0x240467ff, 0x40040806, 0x1234, 0x5678)) == .Some(6)
+    assert t.lookup_v6(v6_from_words(0x24046801, 0x40040806, 0x1234, 0x5678)) == .Some(6)
+    assert t.lookup_v6(v6_from_words(0x24046800, 0x40040800, 0x1234, 0x5678)) == .Some(8)
+    assert t.lookup_v6(v6_from_words(0x24046800, 0x40040800, 0, 0)) == .Some(8)
+    assert t.lookup_v6(v6_from_words(0x24046800, 0x40040800, 0x10101010, 0x10101010)) == .Some(8)
+    assert t.lookup_v6(v6_from_words(0x24046800, 0x40040800, 0xdeadbeef, 0xdeadbeef)) == .Some(1)
+}
+
+test "allowedips parses prefixes" {
+    let p = Prefix.parse("192.168.1.7/24")?
+    assert p.bits == 24
+    let q = Prefix.parse("fd00::1/8")?
+    assert q.bits == 8
+    let t = AllowedIps.new()
+    t.insert(p, 1)
+    assert t.lookup(v4_prefix_ip(192, 168, 1, 99)) == .Some(1)
+    assert t.lookup(v4_prefix_ip(192, 168, 2, 1)) == .None
+}
+
+@derive(Copy, Eq)
+priv struct RefEntry {
+    priv family: u8
+    priv bits: u8
+    priv net: [u8; 16]
+    priv peer: u64
+}
+
+priv fn ref_mask(bits: u8) -> [u8; 16] {
+    let mask: [u8; 16] = [0; 16]
+    let full = bits.to_u64() / 8
+    let rem: u8 = bits % 8
+    for i in 0..16 {
+        if i < full {
+            mask[i] = 0xff
+        } else if i == full && rem > 0 {
+            let sh: u8 = 8 - rem
+            mask[i] = (0xffu16 << sh.to_u16()).to_u8()
+        } else {
+            mask[i] = 0
+        }
+    }
+    mask
+}
+
+priv fn ref_masked(net: [u8; 16], bits: u8) -> [u8; 16] {
+    let m = ref_mask(bits)
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = net[i] & m[i] }
+    out
+}
+
+priv fn ref_insert(mut refs: Vec<RefEntry>, family: u8, net: [u8; 16], bits: u8, peer: u64) {
+    let masked = ref_masked(net, bits)
+    for i in 0..refs.len() {
+        if refs[i].family == family && refs[i].bits == bits && refs[i].net == masked {
+            refs[i].peer = peer
+            return
+        }
+    }
+    refs.push(RefEntry { family, bits, net: masked, peer })
+}
+
+priv fn ref_contains(e: RefEntry, net: [u8; 16]) -> bool {
+    let masked = ref_masked(net, e.bits)
+    masked == e.net
+}
+
+priv fn ref_lookup(refs: Vec<RefEntry>, family: u8, net: [u8; 16]) -> Option<u64> {
+    let best_bits: i32 = -1
+    let best: Option<u64> = .None
+    for i in 0..refs.len() {
+        let e = refs[i]
+        if e.family != family { continue }
+        if !ref_contains(e, net) { continue }
+        if e.bits.to_i32() > best_bits {
+            best_bits = e.bits.to_i32()
+            best = .Some(e.peer)
+        }
+    }
+    best
+}
+
+priv fn rand_ip(mut rng: std.rand.Rng, family: u8) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let w1: u64 = rng.next()
+    let w2: u64 = rng.next()
+    std.bytes.store_u64_be_slice(mut out, 0, w1)
+    std.bytes.store_u64_be_slice(mut out, 8, w2)
+    if family == 4 {
+        for i in 4..16 { out[i] = 0 }
+    }
+    out
+}
+
+priv fn rand_prefix(mut rng: std.rand.Rng, family: u8) -> ([u8; 16], u8) {
+    let ip = rand_ip(mut rng, family)
+    let max_bits: u64 = if family == 4 { 32 } else { 128 }
+    let bits: u8 = rng.below(max_bits + 1).to_u8()
+    (ip, bits)
+}
+
+priv fn insert_rand_prefix(mut t: AllowedIps, mut refs: Vec<RefEntry>, mut rng: std.rand.Rng, family: u8, peer: u64) {
+    let (ip, bits) = rand_prefix(mut rng, family)
+    if family == 4 {
+        t.insert(Prefix.v4(ip[0], ip[1], ip[2], ip[3], bits), peer)
+    } else {
+        t.insert(Prefix.v6(ip, bits), peer)
+    }
+    ref_insert(mut refs, family, ip, bits, peer)
+}
+
+test "allowedips randomized trie matches a slow reference" {
+    for seed in 0..8 {
+        let rng: std.rand.Rng = std.rand.seeded(seed * 131 + 17)
+        let t = AllowedIps.new()
+        let refs: Vec<RefEntry> = []
+        for step in 0..220 {
+            let op: u64 = rng.below(10)
+            let family: u8 = if rng.below(2) == 0 { 4 } else { 6 }
+            if op < 6 {
+                let peer: u64 = 1 + rng.below(5)
+                insert_rand_prefix(mut t, mut refs, mut rng, family, peer)
+            } else if op < 7 {
+                let peer: u64 = 1 + rng.below(5)
+                t.remove_by_peer(peer)
+                let kept: Vec<RefEntry> = refs.filter { e => e.peer != peer }
+                refs.clear()
+                for e in kept { refs.push(e) }
+            } else {
+                // Lookup a random address in either family.
+                let f: u8 = if rng.below(2) == 0 { 4 } else { 6 }
+                let ip = rand_ip(mut rng, f)
+                let got = if f == 4 {
+                    t.lookup_v4([ip[0], ip[1], ip[2], ip[3]])
+                } else {
+                    t.lookup_v6(ip)
+                }
+                assert got == ref_lookup(refs, f, ip)
+            }
+            let _ = step
+        }
+        // Final dense check of both tries against the reference.
+        for _ in 0..200 {
+            let f: u8 = if rng.below(2) == 0 { 4 } else { 6 }
+            let ip = rand_ip(mut rng, f)
+            let got = if f == 4 {
+                t.lookup_v4([ip[0], ip[1], ip[2], ip[3]])
+            } else {
+                t.lookup_v6(ip)
+            }
+            assert got == ref_lookup(refs, f, ip)
+        }
+    }
+}

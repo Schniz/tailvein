@@ -1,0 +1,170 @@
+// Ported WireGuard device API and curve wrapper checks.
+namespace wg
+
+priv fn upsert_rejects_bad_key(mut dev: Device, conf: PeerConfig) -> bool {
+    try {
+        dev.upsert_peer(conf)?
+        false
+    } catch {
+        Error.NoPrivateKey => false,
+        Error.BadKey => true,
+        Error.TooManyPeers => false,
+        Error.UnknownPeer => false,
+    }
+}
+
+test "curve wrappers and low-order rejection" {
+    provide { WgRandom(51) } {
+        let sk1 = new_private_key()?
+        let sk2 = new_private_key()?
+        let pk1 = public_key_of(sk1)
+        let pk2 = public_key_of(sk2)
+        let ss1 = x25519_shared_local(sk1, pk2)
+        let ss2 = x25519_shared_local(sk2, pk1)
+        assert ss1 is .Some(a) && ss2 is .Some(b) && a == b
+        let zero: [u8; 32] = [0; 32]
+        assert x25519_shared_local(sk1, zero) is .None
+        let one: [u8; 32] = [0; 32]
+        one[0] = 1
+        assert x25519_shared_local(sk1, one) is .None
+    }
+}
+
+test "device configuration rejects bad keys and bounds peers" {
+    provide { WgRandom(52) } {
+        let dev = Device.new()?
+        let zero_key_rejected = try {
+            let _ = dev.set_private_key(tskey.NodePrivate.from_raw32([0; 32]))?
+            false
+        } catch {
+            Error.NoPrivateKey => false,
+            Error.BadKey => true,
+            Error.TooManyPeers => false,
+            Error.UnknownPeer => false,
+        }
+        assert zero_key_rejected
+        let sk = tskey.NodePrivate.new()?
+        dev.set_private_key(sk)?
+        assert dev.has_private_key()
+        assert dev.public_key() == sk.public()?
+        assert dev.public_key().is_low_order() == false
+
+        let zero_pub = tskey.NodePublic.from_raw32([0; 32])
+        assert upsert_rejects_bad_key(mut dev, PeerConfig {
+            public_key: zero_pub,
+            allowed_ips: [Prefix.v4(10, 0, 0, 1, 32)],
+            preshared_key: .None,
+            persistent_keepalive: 0,
+        })
+
+        let low: [u8; 32] = [0; 32]
+        low[0] = 1
+        let low_pub = tskey.NodePublic.from_raw32(low)
+        assert upsert_rejects_bad_key(mut dev, PeerConfig {
+            public_key: low_pub,
+            allowed_ips: [Prefix.v4(10, 0, 0, 1, 32)],
+            preshared_key: .None,
+            persistent_keepalive: 0,
+        })
+
+        let peer_sk = tskey.NodePrivate.new()?
+        let peer_pub = peer_sk.public()?
+        let ips: Vec<Prefix> = [Prefix.v4(10, 0, 0, 1, 32), Prefix.v6([0xfd; 16], 64)]
+        dev.upsert_peer(PeerConfig {
+            public_key: peer_pub,
+            allowed_ips: ips.clone(),
+            preshared_key: .None,
+            persistent_keepalive: 0,
+        })?
+        assert dev.peer_count() == 1 && dev.has_peer(peer_pub)
+        // Upsert is idempotent for the same key.
+        dev.upsert_peer(PeerConfig {
+            public_key: peer_pub,
+            allowed_ips: ips,
+            preshared_key: .Some([3u8; 32]),
+            persistent_keepalive: 25,
+        })?
+        assert dev.peer_count() == 1
+        assert dev.peers[0].persistent_keepalive_s == 25
+        assert dev.peers[0].preshared_key == [3u8; 32]
+        assert dev.allowed.lookup_v4([10, 0, 0, 1]) == .Some(0)
+        assert dev.allowed.lookup_v6([0xfd; 16]) == .Some(0)
+        dev.remove_peer(peer_pub)
+        assert dev.peer_count() == 0 && !dev.has_peer(peer_pub)
+        assert dev.allowed.is_empty()
+        assert dev.peers[0].current_kp is .None
+    }
+}
+
+test "set private key expires sessions and removes matching peer" {
+    provide { WgRandom(53) } {
+        let a = Device.new()?
+        let b = Device.new()?
+        let ska = tskey.NodePrivate.new()?
+        let skb = tskey.NodePrivate.new()?
+        let pka = ska.public()?
+        let pkb = skb.public()?
+        a.set_private_key(ska)?
+        b.set_private_key(skb)?
+        let ips_a: Vec<Prefix> = [Prefix.v4(10, 0, 0, 2, 32)]
+        let ips_b: Vec<Prefix> = [Prefix.v4(10, 0, 0, 1, 32)]
+        a.upsert_peer(PeerConfig { public_key: pkb, allowed_ips: ips_a, preshared_key: .None, persistent_keepalive: 0 })?
+        b.upsert_peer(PeerConfig { public_key: pka, allowed_ips: ips_b, preshared_key: .None, persistent_keepalive: 0 })?
+
+        // Setting the same key is a no-op.
+        a.set_private_key(ska)?
+        assert a.peer_count() == 1
+
+        // Establish a session, then change the key: the current keypair becomes unusable for sending.
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall = 1700000000000
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+        a.encrypt(msg.view_of(), 100, wall, mut out_a)?
+        deliver_all(mut b, out_a, 101, wall + 1, mut pkts_b, mut out_b, mut ev_b)?
+        out_a.clear()
+        deliver_all(mut a, out_b, 102, wall + 2, mut pkts_a, mut out_a, mut ev_a)?
+        let kid_opt = a.peers[0].current_kp
+        let .Some(kid) = kid_opt else { fail Error.BadKey }
+        assert a.peers[0].handshake.state == HS_ZEROED
+
+        let skc = tskey.NodePrivate.new()?
+        a.set_private_key(skc)?
+        assert a.peers[0].current_kp is .Some(kid2) && kid2 == kid
+        assert a.keypairs[kid].send_nonce == REJECT_AFTER_MESSAGES
+        out_a.clear()
+        a.encrypt(msg.view_of(), 200, wall + 100, mut out_a)?
+        // No valid send keypair: packet is staged and a handshake is started.
+        assert out_a.items.len() == 1 && out_a.items[0].len == 148
+        assert a.peers[0].staged.len() == 1
+        assert a.peers[0].handshake.state == HS_INITIATION_CREATED
+
+        // Setting the peer's public key as our own private key removes that peer.
+        a.set_private_key(skb)?
+        assert a.public_key() == pkb
+        assert a.peer_count() == 0
+    }
+}
+
+test "encrypt drops malformed and unrouted packets" {
+    provide { WgRandom(54) } {
+        let p = make_pair(.None, 0)?
+        let out = DatagramArena.new()
+        // Too short, unknown version, wrong destination, oversize content.
+        let empty: [u8; 0] = b""
+        p.a.encrypt(empty, 0, 1700000000000, mut out)?
+        p.a.encrypt(b"\x60\x00"[..], 0, 1700000000000, mut out)?
+        let short_v4: [u8; 10] = [0x45, 0, 0, 10, 0, 0, 0, 0, 64, 17]
+        p.a.encrypt(short_v4, 0, 1700000000000, mut out)?
+        let short_v6: [u8; 39] = [0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        p.a.encrypt(short_v6, 0, 1700000000000, mut out)?
+        let wrong_dst = ipv4_packet([10, 0, 0, 1], [10, 9, 9, 9], 16)
+        p.a.encrypt(wrong_dst.view_of(), 0, 1700000000000, mut out)?
+        assert out.items.len() == 0
+        assert p.a.peers[0].staged.len() == 0
+    }
+}
