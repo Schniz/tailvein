@@ -1,0 +1,736 @@
+// Ported from tailscale.com/net/netcheck/netcheck_test.go (BSD-3-Clause)
+/// Probe plan tables, report history / PreferredDERP tables, and state machine
+/// tests with synthetic packets.
+namespace netcheck
+
+priv fn parse_v4(s: str) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.parse(s) ?? std.sys.Ipv4Addr.LOCALHOST
+}
+
+priv fn parse_v6(s: str) -> std.sys.Ipv6Addr {
+    std.sys.Ipv6Addr.parse(s) ?? std.sys.Ipv6Addr.LOCALHOST
+}
+
+priv fn letter(n: u64) -> str {
+    match n {
+        0 => "a",
+        1 => "b",
+        2 => "c",
+        3 => "d",
+        4 => "e",
+        _ => "f",
+    }
+}
+
+priv fn proto_text(p: ProbeProto) -> str {
+    match p {
+        ProbeProto.V4 => "v4",
+        ProbeProto.V6 => "v6",
+        ProbeProto.Https => "https",
+    }
+}
+
+/// Canonical plan rendering in insertion order; matches the Go test's
+/// probePlan.String output format (set names sorted in the Go table strings by
+/// region/family order used below).
+priv fn plan_string(plan: ProbePlan) -> str {
+    let sb: str = ""
+    for s in plan.sets {
+        sb.push("[")
+        sb.push(s.name)
+        sb.push("]")
+        for p in s.probes {
+            sb.push(" ")
+            sb.push(p.node)
+            sb.push("-")
+            sb.push(proto_text(p.proto))
+            if p.delay_ms > 0 {
+                sb.push("@")
+                std.text.push_u64(mut sb, p.delay_ms)
+                sb.push("ms")
+            }
+            if p.wait_ms > 0 {
+                sb.push("+")
+                std.text.push_u64(mut sb, p.wait_ms)
+                sb.push("ms")
+            }
+        }
+        sb.push("\n")
+    }
+    sb
+}
+
+/// basicMap: 6 regions. Each region has N nodes (region N has N nodes),
+/// names "1a", "2a", "2b", ..., and region 6 is NoMeasureNoHome.
+priv fn basic_map() -> DerpMap {
+    let dm = DerpMap.new()
+    let rid: u32 = 1
+    while rid <= 6 {
+        let reg = Region.new(rid)
+        reg.no_measure_no_home = rid == 6
+        let nid: u64 = 0
+        while nid < rid.to_u64() {
+            let n = Node.new(rid, "${rid}${letter(nid)}")
+            n.host_name = "derp${rid}-${nid}"
+            n.ipv4 = .Some(parse_v4("10.0.0.1"))
+            n.ipv6 = .Some(parse_v6("2001:db8::1"))
+            reg.nodes.push(n)
+            nid += 1
+        }
+        dm.regions.push(reg)
+        rid += 1
+    }
+    dm
+}
+
+priv fn check_probe_plan_case(dm: DerpMap, have6: bool, no4: bool, last: Option<Report>, want: str) {
+    let if_state = InterfaceState { have_v4: !no4, have_v6: have6, os_has_ipv6: false }
+    let preferred: u32 = match last {
+        .Some(r) => r.preferred_derp,
+        .None => 0,
+    }
+    let got = ProbePlan.for_report(dm.regions.view_of(), if_state, last, preferred)
+    assert plan_string(got) == want
+}
+
+test "make_probe_plan initial_v6" {
+    let last: Option<Report> = .None
+    check_probe_plan_case(basic_map(), true, false, last, "[region-1-v4] 1a-v4 1a-v4@100ms 1a-v4@200ms\n[region-1-v6] 1a-v6 1a-v6@100ms 1a-v6@200ms\n[region-2-v4] 2a-v4 2b-v4@100ms 2a-v4@200ms\n[region-2-v6] 2a-v6 2b-v6@100ms 2a-v6@200ms\n[region-3-v4] 3a-v4 3b-v4@100ms 3c-v4@200ms\n[region-3-v6] 3a-v6 3b-v6@100ms 3c-v6@200ms\n[region-4-v4] 4a-v4 4b-v4@100ms 4c-v4@200ms\n[region-4-v6] 4a-v6 4b-v6@100ms 4c-v6@200ms\n[region-5-v4] 5a-v4 5b-v4@100ms 5c-v4@200ms\n[region-5-v6] 5a-v6 5b-v6@100ms 5c-v6@200ms\n")
+}
+
+test "make_probe_plan initial_no_v6" {
+    let last: Option<Report> = .None
+    check_probe_plan_case(basic_map(), false, false, last, "[region-1-v4] 1a-v4 1a-v4@100ms 1a-v4@200ms\n[region-2-v4] 2a-v4 2b-v4@100ms 2a-v4@200ms\n[region-3-v4] 3a-v4 3b-v4@100ms 3c-v4@200ms\n[region-4-v4] 4a-v4 4b-v4@100ms 4c-v4@200ms\n[region-5-v4] 5a-v4 5b-v4@100ms 5c-v4@200ms\n")
+}
+
+test "make_probe_plan only_v6_initial" {
+    let last: Option<Report> = .None
+    check_probe_plan_case(basic_map(), true, true, last, "[region-1-v6] 1a-v6 1a-v6@100ms 1a-v6@200ms\n[region-2-v6] 2a-v6 2b-v6@100ms 2a-v6@200ms\n[region-3-v6] 3a-v6 3b-v6@100ms 3c-v6@200ms\n[region-4-v6] 4a-v6 4b-v6@100ms 4c-v6@200ms\n[region-5-v6] 5a-v6 5b-v6@100ms 5c-v6@200ms\n")
+}
+
+priv fn plan_last_1() -> Report {
+    let r = Report.new()
+    let _ = r.region_latency.put(1, 10)
+    let _ = r.region_latency.put(2, 20)
+    let _ = r.region_latency.put(3, 30)
+    let _ = r.region_latency.put(4, 40)
+    r
+}
+
+test "make_probe_plan second_v4_no_6if" {
+    let last = plan_last_1()
+    let _ = last.region_v4_latency.put(1, 10)
+    let _ = last.region_v4_latency.put(2, 20)
+    let _ = last.region_v4_latency.put(3, 30)
+    let _ = last.region_v4_latency.put(4, 40)
+    check_probe_plan_case(basic_map(), false, false, .Some(last), "[region-1-v4] 1a-v4 1a-v4@12ms\n[region-2-v4] 2a-v4 2b-v4@24ms\n[region-3-v4] 3a-v4\n")
+}
+
+test "make_probe_plan second_v4_only_with_6if" {
+    let last = plan_last_1()
+    let _ = last.region_v4_latency.put(1, 10)
+    let _ = last.region_v4_latency.put(2, 20)
+    let _ = last.region_v4_latency.put(3, 30)
+    let _ = last.region_v4_latency.put(4, 40)
+    check_probe_plan_case(basic_map(), true, false, .Some(last), "[region-1-v4] 1a-v4 1a-v4@12ms\n[region-1-v6] 1a-v6\n[region-2-v4] 2a-v4 2b-v4@24ms\n[region-2-v6] 2a-v6\n[region-3-v4] 3a-v4\n")
+}
+
+test "make_probe_plan second_mixed" {
+    let last = plan_last_1()
+    let _ = last.region_v4_latency.put(1, 10)
+    let _ = last.region_v4_latency.put(2, 20)
+    let _ = last.region_v6_latency.put(3, 30)
+    let _ = last.region_v6_latency.put(4, 40)
+    check_probe_plan_case(basic_map(), true, false, .Some(last), "[region-1-v4] 1a-v4 1a-v4@12ms\n[region-1-v6] 1a-v6 1a-v6@12ms\n[region-2-v4] 2a-v4 2b-v4@24ms\n[region-2-v6] 2a-v6 2b-v6@24ms\n[region-3-v4] 3a-v4\n")
+}
+
+test "make_probe_plan try_harder_for_preferred_derp" {
+    let last = plan_last_1()
+    let _ = last.region_v4_latency.put(1, 10)
+    let _ = last.region_v4_latency.put(2, 20)
+    let _ = last.region_v6_latency.put(3, 30)
+    let _ = last.region_v6_latency.put(4, 40)
+    last.preferred_derp = 1
+    check_probe_plan_case(basic_map(), true, false, .Some(last), "[region-1-v4] 1a-v4 1a-v4@12ms 1a-v4@124ms 1a-v4@186ms\n[region-1-v6] 1a-v6 1a-v6@12ms 1a-v6@124ms 1a-v6@186ms\n[region-2-v4] 2a-v4 2b-v4@24ms\n[region-2-v6] 2a-v6 2b-v6@24ms\n[region-3-v4] 3a-v4\n")
+}
+
+test "make_probe_plan ensure_home_region_inclusion" {
+    let last = Report.new()
+    let _ = last.region_latency.put(1, 50)
+    let _ = last.region_latency.put(2, 20)
+    let _ = last.region_latency.put(3, 30)
+    let _ = last.region_latency.put(4, 40)
+    let _ = last.region_v4_latency.put(1, 50)
+    let _ = last.region_v4_latency.put(2, 20)
+    let _ = last.region_v6_latency.put(3, 30)
+    let _ = last.region_v6_latency.put(4, 40)
+    last.preferred_derp = 1
+    check_probe_plan_case(basic_map(), true, false, .Some(last), "[region-2-v4] 2a-v4 2b-v4@24ms\n[region-2-v6] 2a-v6 2b-v6@24ms\n[region-3-v4] 3a-v4 3b-v4@36ms\n[region-3-v6] 3a-v6 3b-v6@36ms\n[region-4-v4] 4a-v4\n[region-1-v4] 1a-v4 1a-v4@60ms 1a-v4@220ms 1a-v4@330ms\n[region-1-v6] 1a-v6 1a-v6@60ms 1a-v6@220ms 1a-v6@330ms\n")
+}
+
+test "sort_regions matches Go TestSortRegions" {
+    let dm = DerpMap.new()
+    let rid: u32 = 1
+    while rid <= 5 {
+        let reg = Region.new(rid)
+        let n = Node.new(rid, "${rid}a")
+        n.host_name = "derp${rid}-1"
+        n.ipv4 = .Some(parse_v4("10.0.0.1"))
+        n.ipv6 = .Some(parse_v6("2001:db8::1"))
+        reg.nodes.push(n)
+        dm.regions.push(reg)
+        rid += 1
+    }
+    let report = Report.new()
+    let _ = report.region_latency.put(1, 5000)
+    let _ = report.region_latency.put(2, 3000)
+    let _ = report.region_latency.put(3, 6000)
+    let _ = report.region_latency.put(4, 0)
+    let _ = report.region_latency.put(5, 2000)
+    let sorted = sort_regions(dm.regions.view_of(), .Some(report), 0)
+    assert sorted.len() == 5
+    assert sorted[0] == 5 && sorted[1] == 2 && sorted[2] == 1 && sorted[3] == 3 && sorted[4] == 4
+}
+
+// --- addReportHistoryAndSetPreferredDERP table (Go netcheck_test.go) ---
+
+@derive(Copy)
+priv struct HScore {
+    priv region_id: u32
+    priv score: f64
+}
+
+priv struct HStep {
+    priv after_ms: u64
+    priv report: Report
+}
+
+priv fn hstep(after_ms: u64, move report: Report) -> HStep {
+    HStep { after_ms: after_ms, report: report }
+}
+
+priv fn r2_s(id1: u32, sec1: u64, id2: u32, sec2: u64) -> Report {
+    let r = Report.new()
+    let _ = r.region_latency.put(id1, sec1 * 1000)
+    let _ = r.region_latency.put(id2, sec2 * 1000)
+    r
+}
+
+priv fn r1_s(id: u32, sec: u64) -> Report {
+    let r = Report.new()
+    let _ = r.region_latency.put(id, sec * 1000)
+    r
+}
+
+priv fn r2_ms(id1: u32, ms1: u64, id2: u32, ms2: u64) -> Report {
+    let r = Report.new()
+    let _ = r.region_latency.put(id1, ms1)
+    let _ = r.region_latency.put(id2, ms2)
+    r
+}
+
+priv fn r0() -> Report {
+    Report.new()
+}
+
+priv fn mk_dm_ids(ids: [u32], score: Map<u32, f64>) -> DerpMap {
+    let dm = DerpMap.new()
+    for id in ids {
+        let reg = Region.new(id)
+        let n = Node.new(id, "${id}a")
+        n.host_name = "derp${id}.invalid"
+        reg.nodes.push(n)
+        dm.regions.push(reg)
+    }
+    dm.region_score = score.clone()
+    dm
+}
+
+priv fn check_history_case(
+    steps: [HStep],
+    scores: [HScore],
+    activity: [DerpActivity],
+    forced: u32,
+    want_derp: u32,
+    want_prev_len: u64,
+    last_regions: [u32],
+) {
+    let score_map = Map.new<u32, f64>()
+    for h in scores {
+        let _ = score_map.put(h.region_id, h.score)
+    }
+    let act = Vec.new<DerpActivity>()
+    for a in activity {
+        act.push(a)
+    }
+    let opts = ReportOptions {
+        only_stun: false
+        only_tcp443: false
+        last_derp_activity: act
+    }
+    let c = Client.new()
+    if forced != 0 {
+        c.set_force_preferred_derp(.Some(forced))
+    } else {
+        c.set_force_preferred_derp(.None)
+    }
+    let fake_time: u64 = 123_000
+    let last_report = Report.new()
+    for i in 0..steps.len() {
+        fake_time += steps[i].after_ms
+        let now = fake_time
+        let start = now - 100
+        let use_last = last_regions.len() > 0 && i == steps.len() - 1
+        let dm = if use_last {
+            mk_dm_ids(last_regions, score_map)
+        } else {
+            mk_dm_ids([1u32, 2, 3], score_map)
+        }
+        let rep = steps[i].report.clone()
+        last_report = c.add_report_history(dm, move rep, start, now, opts)
+    }
+    assert last_report.preferred_derp == want_derp
+    assert c.prev_len() == want_prev_len
+}
+
+test "add_report_history_and_set_preferred_derp table" {
+    // first_reading
+    check_history_case([hstep(0, move r2_s(1, 2, 2, 3))], [], [], 0, 1, 1, [])
+    // with_two
+    check_history_case([hstep(0, move r2_s(1, 2, 2, 3)), hstep(1000, move r2_s(1, 4, 2, 3))], [], [], 0, 1, 2, [])
+    // but_now_d1_gone
+    check_history_case([hstep(0, move r2_s(1, 2, 2, 3)), hstep(1000, move r2_s(1, 4, 2, 3)), hstep(2000, move r1_s(2, 3))], [], [], 0, 2, 3, [])
+    // d1_is_back
+    check_history_case([hstep(0, move r2_s(1, 2, 2, 3)), hstep(1000, move r2_s(1, 4, 2, 3)), hstep(2000, move r1_s(2, 3)), hstep(3000, move r2_s(1, 4, 2, 3))], [], [], 0, 1, 4, [])
+    // things_clean_up
+    check_history_case([hstep(0, move r2_s(1, 1, 2, 2)), hstep(1000, move r2_s(1, 1, 2, 2)), hstep(1000, move r2_s(1, 1, 2, 2)), hstep(1000, move r2_s(1, 1, 2, 2)), hstep(600_000, move r1_s(3, 3))], [], [], 0, 3, 1, [])
+    // preferred_derp_hysteresis_no_switch
+    check_history_case([hstep(0, move r2_s(1, 4, 2, 5)), hstep(1000, move r2_s(1, 4, 2, 3))], [], [], 0, 1, 2, [])
+    // preferred_derp_hysteresis_no_switch_absolute
+    check_history_case([hstep(0, move r2_ms(1, 4, 2, 5)), hstep(1000, move r2_ms(1, 4, 2, 1))], [], [], 0, 1, 2, [])
+    // preferred_derp_hysteresis_do_switch
+    check_history_case([hstep(0, move r2_s(1, 4, 2, 5)), hstep(1000, move r2_s(1, 4, 2, 1))], [], [], 0, 2, 2, [])
+    // derp_home_params
+    check_history_case([hstep(1000, move r2_s(1, 10, 2, 8))], [HScore { region_id: 1, score: 2.0 / 3.0 }], [], 0, 1, 1, [])
+    // derp_home_params_high_latency
+    check_history_case([hstep(1000, move r2_s(1, 100, 2, 10))], [HScore { region_id: 1, score: 2.0 / 3.0 }], [], 0, 2, 1, [])
+    // derp_home_params_invalid
+    check_history_case([hstep(1000, move r2_s(1, 4, 2, 5))], [HScore { region_id: 1, score: 0.0 }, HScore { region_id: 2, score: -1.0 }], [], 0, 1, 1, [])
+    // saw_derp_traffic
+    check_history_case([hstep(0, move r2_s(1, 2, 2, 3)), hstep(2000, move r2_s(1, 4, 2, 3)), hstep(2000, move r1_s(2, 3))], [], [DerpActivity { region_id: 1, at_ms: 129_000 }], 0, 1, 3, [])
+    // saw_derp_traffic_history
+    check_history_case([hstep(0, move r2_s(1, 2, 2, 3)), hstep(2000, move r2_s(1, 4, 2, 3)), hstep(2000, move r1_s(2, 3))], [], [DerpActivity { region_id: 1, at_ms: 118_999 }], 0, 2, 3, [])
+    // preferred_derp_hysteresis_no_switch_pct
+    check_history_case([hstep(0, move r2_ms(1, 34, 2, 35)), hstep(1000, move r2_ms(1, 34, 2, 23))], [], [], 0, 1, 2, [])
+    // forced_two
+    check_history_case([hstep(1000, move r2_s(1, 2, 2, 3)), hstep(2000, move r2_s(1, 4, 2, 3))], [], [], 2, 2, 2, [])
+    // forced_two_unavailable
+    check_history_case([hstep(1000, move r2_s(1, 2, 2, 1)), hstep(2000, move r1_s(1, 4))], [], [], 2, 1, 2, [])
+    // forced_two_no_probe_recent_activity
+    check_history_case([hstep(1000, move r1_s(1, 2)), hstep(2000, move r1_s(1, 4))], [], [DerpActivity { region_id: 1, at_ms: 123_000 }, DerpActivity { region_id: 2, at_ms: 124_000 }], 2, 2, 2, [])
+    // forced_two_no_probe_no_recent_activity
+    check_history_case([hstep(1000, move r1_s(1, 2)), hstep(9000, move r1_s(1, 4))], [], [DerpActivity { region_id: 1, at_ms: 123_000 }, DerpActivity { region_id: 2, at_ms: 123_000 }], 2, 1, 2, [])
+    // no_data_keep_home
+    check_history_case([hstep(0, move r2_s(1, 2, 2, 3)), hstep(30_000, move r0()), hstep(2000, move r0()), hstep(2000, move r0()), hstep(2000, move r0()), hstep(2000, move r0())], [], [DerpActivity { region_id: 1, at_ms: 123_000 }], 0, 1, 6, [])
+    // no_data_home_expires
+    check_history_case([hstep(0, move r2_s(1, 2, 2, 3)), hstep(30_000, move r0()), hstep(120_000, move r0())], [], [DerpActivity { region_id: 1, at_ms: 123_000 }], 0, 0, 3, [])
+    // removed_home_with_traffic
+    check_history_case([hstep(0, move r2_s(1, 2, 2, 3)), hstep(2000, move r1_s(2, 3))], [], [DerpActivity { region_id: 1, at_ms: 125_000 }], 0, 2, 2, [2u32, 3])
+    // removed_home_no_data
+    check_history_case([hstep(0, move r2_s(1, 2, 2, 3)), hstep(2000, move r0())], [], [DerpActivity { region_id: 1, at_ms: 125_000 }], 0, 0, 2, [2u32, 3])
+    // forced_removed
+    check_history_case([hstep(1000, move r2_s(1, 2, 2, 3)), hstep(2000, move r1_s(1, 2))], [], [DerpActivity { region_id: 2, at_ms: 126_000 }], 2, 1, 2, [1u32, 3])
+}
+
+// --- State machine tests ---
+
+priv fn sock4(ip: str, port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(parse_v4(ip), port)
+}
+
+priv fn sock6(ip: str, port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v6(parse_v6(ip), port)
+}
+
+priv fn mk_v4_map(ids: [u32]) -> DerpMap {
+    let dm = DerpMap.new()
+    for id in ids {
+        let reg = Region.new(id)
+        let n = Node.new(id, "${id}a")
+        n.host_name = "derp${id}.invalid"
+        n.ipv4 = .Some(parse_v4("10.0.0.1"))
+        reg.nodes.push(n)
+        dm.regions.push(reg)
+    }
+    dm
+}
+
+priv fn mk_v6_map(ids: [u32]) -> DerpMap {
+    let dm = DerpMap.new()
+    for id in ids {
+        let reg = Region.new(id)
+        let n = Node.new(id, "${id}a")
+        n.host_name = "derp${id}.invalid"
+        n.ipv6 = .Some(parse_v6("2001:db8::1"))
+        reg.nodes.push(n)
+        dm.regions.push(reg)
+    }
+    dm
+}
+
+priv fn parse_request_ok(b: [u8]) -> Option<stun.TxID> {
+    try { .Some(stun.parse_binding_request(b)?) } catch {
+        stun.Error.NotSTUN => .None,
+        stun.Error.NotSuccessResponse => .None,
+        stun.Error.MalformedAttrs => .None,
+        stun.Error.NotBindingRequest => .None,
+        stun.Error.WrongSoftware => .None,
+        stun.Error.NoFingerprint => .None,
+        stun.Error.WrongFingerprint => .None,
+    }
+}
+
+priv fn make_response(tx: stun.TxID, addr: std.sys.SocketAddr) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    stun.response(tx, addr, mut b)
+    b
+}
+
+priv fn start_ok(mut c: Client, now_ms: u64, dm: DerpMap, ifs: InterfaceState, opts: ReportOptions) -> bool {
+    try {
+        c.begin_report(now_ms, dm, ifs, opts)?
+        true
+    } catch {
+        Error.ConcurrentReport => false,
+        Error.InvalidOptions => false,
+    }
+}
+
+test "session full report with one v4 reply" {
+    provide { std.sys.Random.Live } {
+        let c = Client.new()
+        let dm = mk_v4_map([1u32])
+        let opts = ReportOptions.new()
+        let ifs = InterfaceState { have_v4: true, have_v6: false, os_has_ipv6: false }
+        assert start_ok(mut c, 1000, dm, ifs, opts)
+        // A second concurrent report is refused.
+        assert !start_ok(mut c, 1000, dm, ifs, opts)
+        let deadline = c.next_deadline() ?? 0
+        assert deadline == 1000
+
+        let arena = PacketArena.new()
+        let emitted = c.on_timer(1000, mut arena) ?? 0
+        assert emitted == 1
+        assert arena.packets.len() == 1
+        assert arena.bytes.len() == 40
+        assert arena.packets[0].len == 40 && arena.packets[0].off == 0
+        assert arena.packets[0].addr.port() == 3478
+        let req = arena.bytes.view_range(arena.packets[0].off, arena.packets[0].off + arena.packets[0].len)
+        let tx = arena.packets[0].tx_id
+        let parsed_req = parse_request_ok(req)
+        assert parsed_req is .Some(t) && t.bytes == tx.bytes
+
+        // Garbage and unknown transactions are ignored.
+        assert !c.on_stun_reply(1005, [0u8, 1, 2, 3])
+        let stray = make_response(stun.TxID.from_bytes([7; 12]), sock4("1.2.3.4", 1))
+        assert !c.on_stun_reply(1005, stray.view_of())
+
+        let resp = make_response(tx, sock4("1.2.3.4", 5555))
+        assert c.on_stun_reply(1010, resp.view_of())
+        assert c.is_done()
+        let rep = c.finish(1010) ?? Report.new()
+        assert rep.udp && rep.ipv4 && !rep.ipv6
+        assert rep.ipv4_can_send && !rep.ipv6_can_send
+        assert (rep.region_latency.lookup(1) ?? 0) == 10
+        assert (rep.region_v4_latency.lookup(1) ?? 0) == 10
+        assert rep.global_v4 is .Some(_)
+        if rep.global_v4 is .Some(a) { assert a == sock4("1.2.3.4", 5555) }
+        assert rep.preferred_derp == 1
+        assert rep.mapping_varies_by_dest_ip is .None
+        assert rep.now_ms == 1010
+        assert c.next_deadline() is .None
+        assert c.prev_len() == 1
+    }
+}
+
+test "session STUN response proves v6 can send" {
+    provide { std.sys.Random.Live } {
+        let c = Client.new()
+        let dm = mk_v6_map([1u32])
+        let ifs = InterfaceState { have_v4: false, have_v6: true, os_has_ipv6: true }
+        assert start_ok(mut c, 0, dm, ifs, ReportOptions.new())
+        let arena = PacketArena.new()
+        assert (c.on_timer(0, mut arena) ?? 0) == 1
+        assert arena.packets[0].addr.port() == 3478
+        let tx = arena.packets[0].tx_id
+        let resp = make_response(tx, sock6("2001:db8::9", 4444))
+        assert c.on_stun_reply(10, resp.view_of())
+        let rep = c.finish(10) ?? Report.new()
+        assert rep.ipv6_can_send && rep.ipv6 && !rep.ipv4
+        assert rep.os_has_ipv6
+        assert (rep.region_v6_latency.lookup(1) ?? 0) == 10
+        assert rep.global_v6 is .Some(_)
+        assert rep.preferred_derp == 1
+    }
+}
+
+test "session mapping varies by dest IP" {
+    provide { std.sys.Random.Live } {
+        // Different observed endpoints -> true.
+        let c = Client.new()
+        let dm = mk_v4_map([1u32, 2])
+        assert start_ok(mut c, 0, dm, InterfaceState { have_v4: true, have_v6: false, os_has_ipv6: false }, ReportOptions.new())
+        let arena = PacketArena.new()
+        assert (c.on_timer(0, mut arena) ?? 0) == 2
+        let tx1 = arena.packets[0].tx_id
+        let tx2 = arena.packets[1].tx_id
+        let a1 = sock4("1.1.1.1", 100)
+        let a2 = sock4("2.2.2.2", 200)
+        assert c.on_stun_reply(10, make_response(tx1, a1).view_of())
+        assert c.on_stun_reply(20, make_response(tx2, a2).view_of())
+        let rep = c.finish(20) ?? Report.new()
+        assert rep.mapping_varies_by_dest_ip is .Some(v) && v
+        assert rep.global_v4 is .Some(g) && g == a1
+        assert (rep.region_latency.lookup(1) ?? 0) == 10
+        assert (rep.region_latency.lookup(2) ?? 0) == 20
+        assert rep.preferred_derp == 1
+        let (g4, g6) = rep.get_global_addrs()
+        assert g4.len() == 1 && g6.len() == 0
+
+        // Same observed endpoint -> false.
+        let c2 = Client.new()
+        assert start_ok(mut c2, 0, dm, InterfaceState { have_v4: true, have_v6: false, os_has_ipv6: false }, ReportOptions.new())
+        arena.clear()
+        assert (c2.on_timer(0, mut arena) ?? 0) == 2
+        let tx1b = arena.packets[0].tx_id
+        let tx2b = arena.packets[1].tx_id
+        assert c2.on_stun_reply(10, make_response(tx1b, a1).view_of())
+        assert c2.on_stun_reply(20, make_response(tx2b, a1).view_of())
+        let rep2 = c2.finish(20) ?? Report.new()
+        assert rep2.mapping_varies_by_dest_ip is .Some(v) && !v
+        let (g4b, _) = rep2.get_global_addrs()
+        assert g4b.len() == 1
+    }
+}
+
+test "session stops early when enough regions report" {
+    provide { std.sys.Random.Live } {
+        let c = Client.new()
+        let dm = mk_v4_map([1u32, 2, 3, 4])
+        assert start_ok(mut c, 0, dm, InterfaceState { have_v4: true, have_v6: false, os_has_ipv6: false }, ReportOptions.new())
+        let arena = PacketArena.new()
+        assert (c.on_timer(0, mut arena) ?? 0) == 4
+        let tx1 = arena.packets[0].tx_id
+        let tx2 = arena.packets[1].tx_id
+        let tx3 = arena.packets[2].tx_id
+        let a = sock4("9.9.9.9", 999)
+        assert c.on_stun_reply(10, make_response(tx1, a).view_of())
+        assert c.on_stun_reply(20, make_response(tx2, a).view_of())
+        assert c.on_stun_reply(30, make_response(tx3, a).view_of())
+        // Three regions seen: stop timer is maxLatency * 2 (full report).
+        assert !c.is_done()
+        assert (c.next_deadline() ?? 0) == 90
+        arena.clear()
+        assert (c.on_timer(90, mut arena) ?? 0) == 0
+        assert c.is_done()
+        let rep = c.finish(90) ?? Report.new()
+        assert rep.region_latency.len() == 3
+        assert !rep.region_latency.contains(4)
+        assert rep.preferred_derp == 1
+    }
+}
+
+test "session UDP blocked enters HTTPS fallback" {
+    provide { std.sys.Random.Live } {
+        let c = Client.new()
+        let dm = mk_v4_map([1u32])
+        assert start_ok(mut c, 0, dm, InterfaceState { have_v4: true, have_v6: false, os_has_ipv6: false }, ReportOptions.new())
+        let arena = PacketArena.new()
+        assert (c.on_timer(0, mut arena) ?? 0) == 1
+        assert (c.next_deadline() ?? 0) == 100
+        arena.clear()
+        assert (c.on_timer(100, mut arena) ?? 0) == 1
+        assert (c.next_deadline() ?? 0) == 200
+        arena.clear()
+        assert (c.on_timer(200, mut arena) ?? 0) == 1
+        assert (c.next_deadline() ?? 0) == 3000
+        arena.clear()
+        assert (c.on_timer(3000, mut arena) ?? 0) == 0
+        assert !c.is_done()
+        let need = c.regions_needing_fallback()
+        assert need.len() == 1 && need[0] == 1
+        assert (c.next_deadline() ?? 0) == 5000
+        c.on_https_latency(1, 25)
+        assert c.regions_needing_fallback().len() == 0
+        assert c.is_done()
+        let rep = c.finish(3500) ?? Report.new()
+        assert !rep.udp && !rep.ipv4
+        assert (rep.region_latency.lookup(1) ?? 0) == 25
+        assert rep.preferred_derp == 1
+
+        // Failed HTTPS probe finishes fallback with no latency / no preferred DERP.
+        let c2 = Client.new()
+        assert start_ok(mut c2, 0, dm, InterfaceState { have_v4: true, have_v6: false, os_has_ipv6: false }, ReportOptions.new())
+        arena.clear()
+        assert (c2.on_timer(0, mut arena) ?? 0) == 1
+        assert (c2.on_timer(3000, mut arena) ?? 0) == 2
+        assert !c2.is_done()
+        assert c2.regions_needing_fallback().len() == 1
+        c2.on_https_failed(1)
+        assert c2.is_done()
+        let rep2 = c2.finish(3001) ?? Report.new()
+        assert rep2.region_latency.len() == 0
+        assert rep2.preferred_derp == 0
+
+        // OnlySTUN never enters fallback.
+        let c3 = Client.new()
+        let mut_opts = ReportOptions.new()
+        mut_opts.only_stun = true
+        assert start_ok(mut c3, 0, dm, InterfaceState { have_v4: true, have_v6: false, os_has_ipv6: false }, mut_opts)
+        arena.clear()
+        assert (c3.on_timer(0, mut arena) ?? 0) == 1
+        assert (c3.on_timer(3000, mut arena) ?? 0) == 2
+        assert c3.is_done()
+        assert c3.regions_needing_fallback().len() == 0
+        let rep3 = c3.finish(3000) ?? Report.new()
+        assert rep3.preferred_derp == 0
+
+        // ICMP latency sets RegionLatency, IPv4 and ICMPv4.
+        let c4 = Client.new()
+        assert start_ok(mut c4, 0, dm, InterfaceState { have_v4: true, have_v6: false, os_has_ipv6: false }, ReportOptions.new())
+        arena.clear()
+        assert (c4.on_timer(0, mut arena) ?? 0) == 1
+        assert (c4.on_timer(3000, mut arena) ?? 0) == 2
+        c4.on_icmp_latency(1, 17)
+        assert c4.regions_needing_fallback().len() == 1
+        c4.on_https_failed(1)
+        let rep4 = c4.finish(3000) ?? Report.new()
+        assert rep4.icmpv4 && rep4.ipv4
+        assert (rep4.region_latency.lookup(1) ?? 0) == 17
+    }
+}
+
+test "session STUNOnly region is not preferred DERP" {
+    provide { std.sys.Random.Live } {
+        let dm = mk_v4_map([1u32])
+        dm.regions[0].nodes[0].stun_only = true
+        let c = Client.new()
+        assert start_ok(mut c, 0, dm, InterfaceState { have_v4: true, have_v6: false, os_has_ipv6: false }, ReportOptions.new())
+        let arena = PacketArena.new()
+        assert (c.on_timer(0, mut arena) ?? 0) == 1
+        let tx = arena.packets[0].tx_id
+        assert c.on_stun_reply(10, make_response(tx, sock4("1.2.3.4", 5555)).view_of())
+        let rep = c.finish(10) ?? Report.new()
+        assert (rep.region_latency.lookup(1) ?? 0) == 10
+        assert rep.preferred_derp == 0
+    }
+}
+
+test "session incremental and forced full plans" {
+    provide { std.sys.Random.Live } {
+        let c = Client.new()
+        let dm = mk_v4_map([1u32])
+        let ifs = InterfaceState { have_v4: true, have_v6: false, os_has_ipv6: false }
+        let opts = ReportOptions.new()
+        assert start_ok(mut c, 0, dm, ifs, opts)
+        let arena = PacketArena.new()
+        assert (c.on_timer(0, mut arena) ?? 0) == 1
+        let tx = arena.packets[0].tx_id
+        assert c.on_stun_reply(10, make_response(tx, sock4("1.2.3.4", 5555)).view_of())
+        let rep1 = c.finish(10) ?? Report.new()
+        assert rep1.preferred_derp == 1
+
+        // Next report is incremental: home region probed up to 4 times; the
+        // first retry is at previousLatency*120/100 = 12ms.
+        assert start_ok(mut c, 1000, dm, ifs, opts)
+        arena.clear()
+        assert (c.on_timer(1000, mut arena) ?? 0) == 1
+        assert (c.next_deadline() ?? 0) == 1012
+        let tx2 = arena.packets[0].tx_id
+        assert c.on_stun_reply(1010, make_response(tx2, sock4("1.2.3.4", 5555)).view_of())
+        let _ = c.finish(1010)
+        assert c.prev_len() == 2
+
+        // Forcing a full report gives the initial retransmit schedule (100ms).
+        c.request_next_report_full()
+        assert start_ok(mut c, 2000, dm, ifs, opts)
+        arena.clear()
+        assert (c.on_timer(2000, mut arena) ?? 0) == 1
+        assert (c.next_deadline() ?? 0) == 2100
+        let tx3 = arena.packets[0].tx_id
+        assert c.on_stun_reply(2010, make_response(tx3, sock4("1.2.3.4", 5555)).view_of())
+        let _ = c.finish(2010)
+        assert c.prev_len() == 3
+    }
+}
+
+test "session on_send_result sets can-send flags" {
+    provide { std.sys.Random.Live } {
+        let c = Client.new()
+        let dm = mk_v4_map([1u32])
+        let opts = ReportOptions.new()
+        opts.only_stun = true
+        assert start_ok(mut c, 0, dm, InterfaceState { have_v4: true, have_v6: false, os_has_ipv6: false }, opts)
+        let arena = PacketArena.new()
+        assert (c.on_timer(0, mut arena) ?? 0) == 1
+        let tx = arena.packets[0].tx_id
+        assert c.on_send_result(tx, true)
+        assert !c.on_send_result(stun.TxID.from_bytes([3; 12]), true)
+        arena.clear()
+        assert (c.on_timer(100, mut arena) ?? 0) == 1
+        assert (c.on_timer(200, mut arena) ?? 0) == 1
+        assert (c.on_timer(3000, mut arena) ?? 0) == 0
+        assert c.is_done()
+        let rep = c.finish(3000) ?? Report.new()
+        assert rep.ipv4_can_send && !rep.udp
+    }
+}
+
+test "Report.get_global_addrs matches Go TestMultiGlobalAddressMapping" {
+    let r = Report.new()
+    let p1 = sock4("127.0.0.1", 1234)
+    let p2 = sock4("127.0.0.1", 2345)
+    let p3 = sock4("127.0.0.1", 3456)
+    r.global_v4 = .Some(p1)
+    let _ = r.global_v4_counters.put(p1, 1)
+    let _ = r.global_v4_counters.put(p2, 1)
+    let _ = r.global_v4_counters.put(p3, 2)
+    let (v4, v6) = r.get_global_addrs()
+    assert v4.len() == 2 && v4[0] == p1 && v4[1] == p3
+    assert v6.len() == 0
+}
+
+test "recent reports retain a full netcheck" {
+    let dm = mk_dm_ids([1u32, 2, 3], Map.new<u32, f64>())
+    let c = Client.new()
+    let opts = ReportOptions.new()
+    let start: u64 = 1_700_000_000_000
+    let last_full: u64 = 0
+    let mut_last_full_valid = false
+    let mut_last_full = last_full
+    for i in 0..60 {
+        let now = start + i * 60_000
+        let do_full = if !mut_last_full_valid {
+            true
+        } else {
+            now - mut_last_full > FULL_REPORT_INTERVAL_MS
+        }
+        let full_regions = [1u32, 2, 3]
+        let inc_regions = [1u32, 2]
+        let r = Report.new()
+        if do_full {
+            for rid in full_regions {
+                let _ = r.region_latency.put(rid, 10)
+            }
+            mut_last_full_valid = true
+            mut_last_full = now
+        } else {
+            for rid in inc_regions {
+                let _ = r.region_latency.put(rid, 10)
+            }
+        }
+        let _ = c.add_report_history(dm, move r, now, now, opts)
+        let got = c.recent_region_latency()
+        assert got.contains(1) && got.contains(2) && got.contains(3)
+    }
+}

@@ -1,2 +1,1172 @@
-/// Placeholder for the netcheck package.
+// Ported from tailscale.com/net/netcheck/netcheck.go (BSD-3-Clause)
+/// Sans-I/O network condition checks: STUN probe planning, probe scheduling,
+/// report assembly, report history and PreferredDERP selection.
+///
+/// The caller supplies already resolved DERP regions and nodes. The state
+/// machine emits STUN probe packets into a caller-owned [[PacketArena]] at
+/// deadlines from [[Client.next_deadline]], accepts replies with
+/// [[Client.on_stun_reply]], and models the HTTPS/ICMP latency fallback as
+/// caller-fed events ([[Client.regions_needing_fallback]],
+/// [[Client.on_https_latency]], [[Client.on_https_failed]]).
+///
+/// Not ported (missing): captive portal detection, UPnP/PMP/PCP port mapping,
+/// DNS resolution, socket and HTTP/ICMP I/O. Timers are driven by `now_ms`.
 namespace netcheck
+
+
+/// Maximum time netcheck spends gathering one report, in milliseconds.
+pub const REPORT_TIMEOUT_MS: u64 = 5_000
+/// Maximum time spent probing with STUN before switching to HTTPS, in ms.
+pub const STUN_PROBE_TIMEOUT_MS: u64 = 3_000
+/// Maximum time spent probing with ICMP, in ms.
+pub const ICMP_PROBE_TIMEOUT_MS: u64 = 1_000
+/// Retransmit interval for active probes when there is no previous latency.
+pub const DEFAULT_ACTIVE_RETRANSMIT_MS: u64 = 200
+/// Retransmit interval for the first report.
+pub const DEFAULT_INITIAL_RETRANSMIT_MS: u64 = 100
+/// Maximum time between full reports, in ms.
+pub const FULL_REPORT_INTERVAL_MS: u64 = 300_000
+/// Minimum absolute latency difference to switch home DERP, in ms.
+pub const PREFERRED_DERP_ABSOLUTE_DIFF_MS: u64 = 10
+/// Recent DERP traffic window for stickiness checks, in ms.
+pub const PREFERRED_DERP_FRAME_TIME_MS: u64 = 8_000
+/// 2x DERP KeepAlive (60s); keep the current home when there is no latency data.
+pub const PREFERRED_DERP_KEEP_ALIVE_TIMEOUT_MS: u64 = 120_000
+/// Number of fastest regions re-queried by incremental reports.
+pub const NUM_INCREMENTAL_REGIONS: u64 = 3
+
+/// Retention window for report history: fullReportInterval + ReportTimeout.
+priv const MAX_REPORT_AGE_MS: u64 = FULL_REPORT_INTERVAL_MS + REPORT_TIMEOUT_MS
+
+/// Caller-visible failures.
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    /// A report is already active on this client.
+    ConcurrentReport
+    /// Both `only_stun` and `only_tcp443` were set.
+    InvalidOptions
+}
+
+/// How a node is probed.
+@derive(Copy, Eq, std.Show)
+pub enum ProbeProto {
+    V4
+    V6
+    Https
+}
+
+/// A DERP node with already resolved STUN addresses.
+pub struct Node {
+    /// Region ID that owns this node.
+    pub region_id: u32
+    /// Globally unique node name, such as "1a".
+    pub name: str
+    /// Host name used for HTTPS fallback; empty for STUN-only test nodes.
+    pub host_name: str
+    /// Resolved IPv4 STUN address, if the node has one.
+    pub ipv4: Option<std.sys.Ipv4Addr>
+    /// Resolved IPv6 STUN address, if the node has one.
+    pub ipv6: Option<std.sys.Ipv6Addr>
+    /// STUN port. 0 means 3478; negative disables STUN on this node.
+    pub stun_port: i32
+    /// True when this node is only a STUN server, not a DERP home candidate.
+    pub stun_only: bool
+    /// Optional override IP for STUN probes (Go's STUNTestIP).
+    pub stun_test_ip: Option<std.sys.IpAddr>
+    /// HTTPS port for the DERP server; 0 means 443.
+    pub derp_port: u32
+}
+
+/// Convenience constructor for a node with no addresses.
+pub fn Node.new(region_id: u32, name: str) -> Node {
+    Node {
+        region_id: region_id
+        name: name.clone()
+        host_name: ""
+        ipv4: .None
+        ipv6: .None
+        stun_port: 0
+        stun_only: false
+        stun_test_ip: .None
+        derp_port: 0
+    }
+}
+
+/// Whether this node is a test node: it has a STUN test IP, or its IPv4
+/// address is 127.0.0.1. Matches Go `DERPNode.IsTestNode`.
+pub fn Node.is_test_node(n: Node) -> bool {
+    if n.stun_test_ip is .Some(_) { return true }
+    match n.ipv4 {
+        .None => false,
+        .Some(ip) => ip == std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]),
+    }
+}
+
+/// A DERP region.
+pub struct Region {
+    pub region_id: u32
+    pub region_code: str
+    pub region_name: str
+    pub nodes: Vec<Node>
+    pub avoid: bool
+    pub no_measure_no_home: bool
+}
+
+/// Convenience constructor for an empty region.
+pub fn Region.new(region_id: u32) -> Region {
+    Region {
+        region_id: region_id
+        region_code: ""
+        region_name: ""
+        nodes: Vec.new<Node>()
+        avoid: false
+        no_measure_no_home: false
+    }
+}
+
+/// Whether a region has at least one node that is not STUN-only, and so can
+/// serve as a DERP home. Matches Go `DERPRegion.CanServeDERP`.
+pub fn Region.can_serve_derp(r: Region) -> bool {
+    for n in r.nodes {
+        if !n.stun_only { return true }
+    }
+    false
+}
+
+/// DERP map input: regions and optional home-region latency scores.
+pub struct DerpMap {
+    pub regions: Vec<Region>
+    /// Region latency multipliers from DERP home params; values <= 0 are ignored.
+    pub region_score: Map<u32, f64>
+}
+
+/// Convenience constructor for an empty DERP map.
+pub fn DerpMap.new() -> DerpMap {
+    DerpMap {
+        regions: Vec.new<Region>()
+        region_score: Map.new<u32, f64>()
+    }
+}
+
+/// Interface/OS state needed to choose probe families.
+@derive(Copy, Eq)
+pub struct InterfaceState {
+    pub have_v4: bool
+    pub have_v6: bool
+    pub os_has_ipv6: bool
+}
+
+/// One past DERP protocol activity sample for hysteresis checks.
+@derive(Copy, Eq)
+pub struct DerpActivity {
+    pub region_id: u32
+    /// Monotonic time of last communication with this region, in ms.
+    pub at_ms: u64
+}
+
+/// Options for one report.
+pub struct ReportOptions {
+    /// Constrain measurements to STUN over UDP.
+    pub only_stun: bool
+    /// Constrain measurements to TCP port 443; skips STUN probing.
+    pub only_tcp443: bool
+    /// Recent DERP activity samples (Go `GetLastDERPActivity`).
+    pub last_derp_activity: Vec<DerpActivity>
+}
+
+/// Default report options.
+pub fn ReportOptions.new() -> ReportOptions {
+    ReportOptions { only_stun: false, only_tcp443: false, last_derp_activity: Vec.new<DerpActivity>() }
+}
+
+/// The result of one netcheck.
+pub struct Report {
+    /// Time the report was finalized, in ms.
+    pub now_ms: u64
+    /// A UDP STUN round trip completed.
+    pub udp: bool
+    /// An IPv6 STUN round trip completed.
+    pub ipv6: bool
+    /// An IPv4 STUN round trip completed.
+    pub ipv4: bool
+    /// An IPv6 packet could be sent.
+    pub ipv6_can_send: bool
+    /// An IPv4 packet could be sent.
+    pub ipv4_can_send: bool
+    /// The OS could bind an IPv6 socket (input flag; unmodeled bind test).
+    pub os_has_ipv6: bool
+    /// An ICMPv4 round trip completed (caller-fed event).
+    pub icmpv4: bool
+    /// Whether STUN results depend on which STUN server is used. None = unknown.
+    pub mapping_varies_by_dest_ip: Option<bool>
+    /// Preferred DERP region, or 0 for unknown.
+    pub preferred_derp: u32
+    /// Minimum STUN latency per region, in ms.
+    pub region_latency: Map<u32, u64>
+    /// Minimum IPv4 STUN latency per region, in ms.
+    pub region_v4_latency: Map<u32, u64>
+    /// Minimum IPv6 STUN latency per region, in ms.
+    pub region_v6_latency: Map<u32, u64>
+    /// Observation counts per observed IPv4 endpoint.
+    pub global_v4_counters: Map<std.sys.SocketAddr, u32>
+    /// Observation counts per observed IPv6 endpoint.
+    pub global_v6_counters: Map<std.sys.SocketAddr, u32>
+    /// Best observed IPv4 endpoint.
+    pub global_v4: Option<std.sys.SocketAddr>
+    /// Best observed IPv6 endpoint.
+    pub global_v6: Option<std.sys.SocketAddr>
+}
+
+/// An empty report with initialized maps.
+pub fn Report.new() -> Report {
+    Report {
+        now_ms: 0
+        udp: false
+        ipv6: false
+        ipv4: false
+        ipv6_can_send: false
+        ipv4_can_send: false
+        os_has_ipv6: false
+        icmpv4: false
+        mapping_varies_by_dest_ip: .None
+        preferred_derp: 0
+        region_latency: Map.new<u32, u64>()
+        region_v4_latency: Map.new<u32, u64>()
+        region_v6_latency: Map.new<u32, u64>()
+        global_v4_counters: Map.new<std.sys.SocketAddr, u32>()
+        global_v6_counters: Map.new<std.sys.SocketAddr, u32>()
+        global_v4: .None
+        global_v6: .None
+    }
+}
+
+/// Returns observed v4 and v6 endpoints: the best endpoint first, then any
+/// endpoints seen more than once. Matches Go `Report.GetGlobalAddrs`.
+pub fn Report.get_global_addrs(r: Report) -> (Vec<std.sys.SocketAddr>, Vec<std.sys.SocketAddr>) {
+    let v4 = Vec.new<std.sys.SocketAddr>()
+    let v6 = Vec.new<std.sys.SocketAddr>()
+    if r.global_v4 is .Some(a) { v4.push(a) }
+    if r.global_v6 is .Some(a) { v6.push(a) }
+    let e4 = r.global_v4_counters.entries()
+    for e in e4 {
+        if r.global_v4 is .Some(best) && e.0 == best { continue }
+        if e.1 > 1 { v4.push(e.0) }
+    }
+    let e6 = r.global_v6_counters.entries()
+    for e in e6 {
+        if r.global_v6 is .Some(best) && e.0 == best { continue }
+        if e.1 > 1 { v6.push(e.0) }
+    }
+    (v4, v6)
+}
+
+/// A scheduled probe.
+pub struct Probe {
+    /// Milliseconds after report start when the probe runs.
+    pub delay_ms: u64
+    /// Node name the probe targets.
+    pub node: str
+    /// Protocol family.
+    pub proto: ProbeProto
+    /// Wait timeout in ms; 0 means default. Always 0 in generated plans.
+    pub wait_ms: u64
+}
+
+/// Probes for one region and family, as a concurrent set.
+pub struct ProbeSet {
+    /// Descriptive name, such as "region-1-v4".
+    pub name: str
+    pub region_id: u32
+    pub probes: Vec<Probe>
+}
+
+/// A probe plan: an unordered set of probe sets.
+pub struct ProbePlan {
+    pub sets: Vec<ProbeSet>
+}
+
+/// Empty plan.
+pub fn ProbePlan.new() -> ProbePlan {
+    ProbePlan { sets: Vec.new<ProbeSet>() }
+}
+
+/// Finds a probe set by its descriptive name.
+pub fn ProbePlan.get(plan: ProbePlan, name: str) -> Option<view ProbeSet> {
+    for i in 0..plan.sets.len() {
+        if plan.sets[i].name == name {
+            return plan.sets.get_view(i)
+        }
+    }
+    .None
+}
+
+priv fn region_index(regions: [Region], id: u32) -> Option<u64> {
+    for i in 0..regions.len() {
+        if regions[i].region_id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn last_region_latency(last: Option<Report>, id: u32) -> u64 {
+    if last is .Some(r) { return r.region_latency.lookup(id) ?? 0 }
+    0
+}
+
+priv fn last_map_len(last: Option<Report>, which: u64) -> u64 {
+    if last is .Some(r) {
+        if which == 4 { return r.region_v4_latency.len() }
+        return r.region_v6_latency.len()
+    }
+    0
+}
+
+priv fn node_might4(n: Node) -> bool {
+    n.ipv4 is .Some(_)
+}
+
+priv fn node_might6(n: Node) -> bool {
+    n.ipv6 is .Some(_)
+}
+
+/// Orders `a` before `b` by last latency: non-zero before zero, lower first,
+/// ties broken by region ID (Go leaves equal-latency ties in map order).
+priv fn region_before(a_id: u32, a_lat: u64, b_id: u32, b_lat: u64) -> bool {
+    if a_lat != 0 && b_lat == 0 { return true }
+    if a_lat == 0 && b_lat != 0 { return false }
+    if a_lat != b_lat { return a_lat < b_lat }
+    a_id < b_id
+}
+
+/// Returns the region IDs to measure, fastest first, excluding
+/// NoMeasureNoHome regions and (unless it is the preferred region) Avoid regions.
+pub fn sort_regions(regions: [Region], last: Option<Report>, preferred_derp: u32) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for reg in regions {
+        if reg.no_measure_no_home { continue }
+        if reg.avoid && reg.region_id != preferred_derp { continue }
+        out.push(reg.region_id)
+    }
+    // Deterministic insertion sort.
+    let i: u64 = 1
+    while i < out.len() {
+        let x = out[i]
+        let xl = last_region_latency(last, x)
+        let j: u64 = i
+        while j > 0 {
+            let prev = out[j - 1]
+            let pl = last_region_latency(last, prev)
+            if !region_before(x, xl, prev, pl) { break }
+            out[j] = prev
+            j -= 1
+        }
+        out[j] = x
+        i += 1
+    }
+    out
+}
+
+/// Generates the probe plan for a DERP map given the most recent report.
+/// Matches Go `makeProbePlan` (initial plan when `last` is None or has no
+/// region latencies, incremental plan otherwise).
+pub fn ProbePlan.for_report(regions: [Region], if_state: InterfaceState, last: Option<Report>, preferred_derp: u32) -> ProbePlan {
+    let initial = match last {
+        .None => true,
+        .Some(r) => r.region_latency.len() == 0,
+    }
+    if initial { return initial_probe_plan(regions, if_state) }
+    incremental_probe_plan(regions, if_state, last, preferred_derp)
+}
+
+priv fn initial_probe_plan(regions: [Region], if_state: InterfaceState) -> ProbePlan {
+    let plan = ProbePlan.new()
+    for reg in regions {
+        if reg.no_measure_no_home || reg.nodes.len() == 0 { continue }
+        let p4 = Vec.new<Probe>()
+        let p6 = Vec.new<Probe>()
+        let try_i: u64 = 0
+        while try_i < 3 {
+            let n = reg.nodes[try_i % reg.nodes.len()]
+            let delay: u64 = try_i * DEFAULT_INITIAL_RETRANSMIT_MS
+            if node_might4(n) && (if_state.have_v4 || Node.is_test_node(n)) {
+                p4.push(Probe { delay_ms: delay, node: n.name.clone(), proto: ProbeProto.V4, wait_ms: 0 })
+            }
+            if node_might6(n) && (if_state.have_v6 || Node.is_test_node(n)) {
+                p6.push(Probe { delay_ms: delay, node: n.name.clone(), proto: ProbeProto.V6, wait_ms: 0 })
+            }
+            try_i += 1
+        }
+        if p4.len() > 0 {
+            plan.sets.push(ProbeSet { name: "region-${reg.region_id}-v4", region_id: reg.region_id, probes: p4 })
+        }
+        if p6.len() > 0 {
+            plan.sets.push(ProbeSet { name: "region-${reg.region_id}-v6", region_id: reg.region_id, probes: p6 })
+        }
+    }
+    plan
+}
+
+priv fn incremental_probe_plan(regions: [Region], if_state: InterfaceState, last: Option<Report>, preferred_derp: u32) -> ProbePlan {
+    let plan = ProbePlan.new()
+    let have6if = if_state.have_v6
+    let have4if = if_state.have_v4
+    let had4 = last_map_len(last, 4) > 0
+    let had6 = last_map_len(last, 6) > 0
+    let had_both = have6if && had4 && had6
+    let sorted = sort_regions(regions, last, preferred_derp)
+    let plan_contains_home = preferred_derp == 0
+
+    let ri: u64 = 0
+    while ri < sorted.len() {
+        let rid = sorted[ri]
+        let reg_is_home = rid == preferred_derp
+        if ri >= NUM_INCREMENTAL_REGIONS {
+            if plan_contains_home { break }
+            if !reg_is_home {
+                ri += 1
+                continue
+            }
+        }
+        let ridx = region_index(regions, rid) ?? 0
+        let nodes_len = regions[ridx].nodes.len()
+        let do4 = have4if
+        let do6 = have6if
+        let tries: u64 = 1
+        let is_fastest_two = ri < 2
+        if is_fastest_two || reg_is_home {
+            tries = 2
+        } else if had_both {
+            if ri % 2 == 0 {
+                do4 = true
+                do6 = false
+            } else {
+                do4 = false
+                do6 = true
+            }
+        }
+        if !reg_is_home && !is_fastest_two && !had6 { do6 = false }
+        if reg_is_home {
+            tries = 4
+            plan_contains_home = true
+        }
+        let p4 = Vec.new<Probe>()
+        let p6 = Vec.new<Probe>()
+        let try_i: u64 = 0
+        while try_i < tries {
+            if nodes_len == 0 {
+                try_i += 1
+                continue
+            }
+            if try_i != 0 && !had6 { do6 = false }
+            let n = regions[ridx].nodes[try_i % nodes_len]
+            let prev_lat = last_region_latency(last, rid)
+            let prev_latency: u64 = if prev_lat != 0 { prev_lat * 120 / 100 } else { DEFAULT_ACTIVE_RETRANSMIT_MS }
+            let delay: u64 = if try_i > 1 {
+                try_i * prev_latency + try_i * 50
+            } else {
+                try_i * prev_latency
+            }
+            if node_might4(n) && (do4 || Node.is_test_node(n)) {
+                p4.push(Probe { delay_ms: delay, node: n.name.clone(), proto: ProbeProto.V4, wait_ms: 0 })
+            }
+            if node_might6(n) && (do6 || Node.is_test_node(n)) {
+                p6.push(Probe { delay_ms: delay, node: n.name.clone(), proto: ProbeProto.V6, wait_ms: 0 })
+            }
+            try_i += 1
+        }
+        if p4.len() > 0 {
+            plan.sets.push(ProbeSet { name: "region-${rid}-v4", region_id: rid, probes: p4 })
+        }
+        if p6.len() > 0 {
+            plan.sets.push(ProbeSet { name: "region-${rid}-v6", region_id: rid, probes: p6 })
+        }
+        ri += 1
+    }
+    plan
+}
+
+priv fn update_latency(mut m: Map<u32, u64>, id: u32, d: u64) {
+    if m.lookup(id) is .Some(prev) {
+        if d < prev { let _ = m.put(id, d) }
+    } else {
+        let _ = m.put(id, d)
+    }
+}
+
+priv fn max_latency_value(m: Map<u32, u64>) -> u64 {
+    let best: u64 = 0
+    let es = m.entries()
+    for e in es {
+        if e.1 > best { best = e.1 }
+    }
+    best
+}
+
+priv fn scale_duration(d: u64, score: f64) -> u64 {
+    (d.to_f64() * score).to_u64()
+}
+
+priv fn activity_lookup(options: ReportOptions, rid: u32) -> Option<u64> {
+    for a in options.last_derp_activity {
+        if a.region_id == rid { return .Some(a.at_ms) }
+    }
+    .None
+}
+
+/// Whether a past activity sample is after `start_ms` or within the 8s frame
+/// window before `now_ms`.
+priv fn activity_recent(at: Option<u64>, start_ms: u64, now_ms: u64) -> bool {
+    let t = match at {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if t > start_ms { return true }
+    if now_ms >= PREFERRED_DERP_FRAME_TIME_MS {
+        t > now_ms - PREFERRED_DERP_FRAME_TIME_MS
+    } else {
+        true
+    }
+}
+
+/// Outgoing STUN probe packet in a [[PacketArena]].
+@derive(Copy, Eq)
+pub struct OutPacket {
+    pub addr: std.sys.SocketAddr
+    pub tx_id: stun.TxID
+    pub off: u64
+    pub len: u64
+}
+
+/// Reusable arena for outgoing probe packets.
+pub struct PacketArena {
+    pub bytes: std.bytes.Bytes
+    pub packets: Vec<OutPacket>
+}
+
+/// Empty arena.
+pub fn PacketArena.new() -> PacketArena {
+    PacketArena { bytes: std.bytes.Bytes.new(), packets: Vec.new<OutPacket>() }
+}
+
+/// Clears the arena for reuse without dropping capacity.
+pub fn PacketArena.clear(mut a: PacketArena) {
+    a.bytes.clear()
+    a.packets.clear()
+}
+
+/// Client state shared across reports: report history, home-DERP hysteresis
+/// state, and the active report session.
+pub struct Client {
+    /// Number of region latencies that count as enough to stop early.
+    pub enough_regions: u64
+    priv force_preferred_derp: Option<u32>
+    priv prev: Vec<HistoryEntry>
+    priv last: Option<Report>
+    priv last_full_ms: Option<u64>
+    priv next_full: bool
+
+    priv active: bool
+    priv phase: Phase
+    priv start_ms: u64
+    priv report: Report
+    priv incremental: bool
+    priv regions: Vec<Region>
+    priv region_score: Map<u32, f64>
+    priv options: ReportOptions
+    priv sets: Vec<SessionSet>
+    priv in_flight: Vec<InFlight>
+    priv stop_at_ms: Option<u64>
+    priv fallback_need: Vec<u32>
+    priv fallback_attempted: Vec<u32>
+    priv got_ep4: Option<std.sys.SocketAddr>
+}
+
+priv struct HistoryEntry {
+    priv at_ms: u64
+    priv report: Report
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Probing
+    Fallback
+    Done
+}
+
+@derive(Copy)
+priv struct InFlight {
+    priv tx_id: stun.TxID
+    priv region_id: u32
+    priv proto: ProbeProto
+    priv set_index: u64
+    priv sent_ms: u64
+}
+
+priv struct PlannedProbe {
+    priv probe: Probe
+    priv sent: bool
+}
+
+priv struct SessionSet {
+    priv region_id: u32
+    priv probes: Vec<PlannedProbe>
+    priv done: bool
+}
+
+/// New client with default settings and empty history.
+pub fn Client.new() -> Client {
+    Client {
+        enough_regions: 3
+        force_preferred_derp: .None
+        prev: Vec.new<HistoryEntry>()
+        last: .None
+        last_full_ms: .None
+        next_full: false
+        active: false
+        phase: Phase.Done
+        start_ms: 0
+        report: Report.new()
+        incremental: false
+        regions: Vec.new<Region>()
+        region_score: Map.new<u32, f64>()
+        options: ReportOptions.new()
+        sets: Vec.new<SessionSet>()
+        in_flight: Vec.new<InFlight>()
+        stop_at_ms: .None
+        fallback_need: Vec.new<u32>()
+        fallback_attempted: Vec.new<u32>()
+        got_ep4: .None
+    }
+}
+
+/// Forces a DERP region to be preferred when it has a latency sample or recent
+/// activity. Pass None to clear.
+pub fn Client.set_force_preferred_derp(mut c: Client, rid: Option<u32>) {
+    c.force_preferred_derp = rid
+}
+
+/// Forces the next report to be a full (non-incremental) scan.
+pub fn Client.request_next_report_full(mut c: Client) {
+    c.next_full = true
+}
+
+/// Number of reports currently retained in history.
+pub fn Client.prev_len(c: Client) -> u64 {
+    c.prev.len()
+}
+
+/// Lowest latency per region across the retained report history.
+pub fn Client.recent_region_latency(c: Client) -> Map<u32, u64> {
+    best_recent_latency(c)
+}
+
+priv fn best_recent_latency(c: Client) -> Map<u32, u64> {
+    let best = Map.new<u32, u64>()
+    for i in 0..c.prev.len() {
+        let es = c.prev[i].report.region_latency.entries()
+        for e in es {
+            if best.lookup(e.0) is .Some(prev) {
+                if e.1 < prev { best.put(e.0, e.1) }
+            } else {
+                best.put(e.0, e.1)
+            }
+        }
+    }
+    best
+}
+
+/// Adds a report to history, enforces retention, and sets `r.preferred_derp`
+/// using Go's stickiness/hysteresis rules. Returns the mutated report.
+pub fn Client.add_report_history(mut c: Client, dm: DerpMap, move r: Report, start_ms: u64, now_ms: u64, options: ReportOptions) -> Report {
+    add_report_history_impl(mut c, dm.regions.view_of(), dm.region_score, move r, start_ms, now_ms, options)
+}
+
+priv fn add_report_history_impl(mut c: Client, regions: [Region], region_score: Map<u32, f64>, move r: Report, start_ms: u64, now_ms: u64, options: ReportOptions) -> Report {
+    let report = r
+
+    // Ignore the previous preferred DERP if it has been removed from the map.
+    let prev_derp: u32 = 0
+    if c.last is .Some(last_report) {
+        if region_index(regions, last_report.preferred_derp) is .Some(_) {
+            prev_derp = last_report.preferred_derp
+        }
+    }
+
+    // Add report to history, prune, then take the lowest latency per region.
+    report.now_ms = now_ms
+    let replaced = for i in 0..c.prev.len() {
+        if c.prev[i].at_ms == now_ms {
+            c.prev[i] = HistoryEntry { at_ms: now_ms, report: report.clone() }
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        c.prev.push(HistoryEntry { at_ms: now_ms, report: report.clone() })
+    }
+    // Prune entries older than MAX_REPORT_AGE_MS.
+    let kept = Vec.new<HistoryEntry>()
+    for i in 0..c.prev.len() {
+        let age_ok = if now_ms >= c.prev[i].at_ms {
+            now_ms - c.prev[i].at_ms <= MAX_REPORT_AGE_MS
+        } else {
+            true
+        }
+        if age_ok { kept.push(HistoryEntry { at_ms: c.prev[i].at_ms, report: c.prev[i].report.clone() }) }
+    }
+    c.prev = kept
+
+    let best_recent = best_recent_latency(c)
+    // Scale best recent latencies by region scores.
+    let scored_best = Map.new<u32, u64>()
+    let best_entries = best_recent.entries()
+    for e in best_entries {
+        let score = region_score.lookup(e.0) ?? 0.0
+        let v = if score > 0.0 { scale_duration(e.1, score) } else { e.1 }
+        scored_best.put(e.0, v)
+    }
+    let best_any: u64 = 0
+    let old_region_cur_latency: u64 = 0
+    let lat_entries = report.region_latency.entries()
+    for e in lat_entries {
+        let rid = e.0
+        let d_orig = e.1
+        let score = region_score.lookup(rid) ?? 0.0
+        let d = if score > 0.0 { scale_duration(d_orig, score) } else { d_orig }
+        if !region_can_serve(regions, rid) { continue }
+        if rid == prev_derp { old_region_cur_latency = d }
+        let best = scored_best.lookup(rid) ?? 0
+        if report.preferred_derp == 0 || best < best_any {
+            best_any = best
+            report.preferred_derp = rid
+        }
+    }
+
+    let changing_preferred = prev_derp != 0 && report.preferred_derp != prev_derp
+    let prev_activity = activity_lookup(options, prev_derp)
+    let heard_from_old = false
+    if changing_preferred {
+        heard_from_old = activity_recent(prev_activity, start_ms, now_ms)
+    }
+    let old_region_accessible = old_region_cur_latency != 0 || heard_from_old
+    let keep_old = false
+    if changing_preferred && old_region_accessible {
+        let diff: i64 = old_region_cur_latency.to_i64() - best_any.to_i64()
+        if diff < PREFERRED_DERP_ABSOLUTE_DIFF_MS.to_i64() { keep_old = true }
+        if best_any > (old_region_cur_latency / 3) * 2 { keep_old = true }
+    }
+    if keep_old { report.preferred_derp = prev_derp }
+
+    if c.force_preferred_derp is .Some(forced) {
+        if region_index(regions, forced) is .Some(_) {
+            let have_latency = report.region_latency.contains(forced)
+            let last_heard = activity_lookup(options, forced)
+            let recent = activity_recent(last_heard, start_ms, now_ms)
+            if have_latency || recent { report.preferred_derp = forced }
+        }
+    }
+
+    if report.preferred_derp == 0 {
+        if prev_activity is .Some(at) {
+            let still_alive = if now_ms >= PREFERRED_DERP_KEEP_ALIVE_TIMEOUT_MS {
+                at > now_ms - PREFERRED_DERP_KEEP_ALIVE_TIMEOUT_MS
+            } else {
+                true
+            }
+            if still_alive { report.preferred_derp = prev_derp }
+        }
+    }
+    c.last = .Some(report.clone())
+    for i in 0..c.prev.len() {
+        if c.prev[i].at_ms == now_ms {
+            c.prev[i].report = report.clone()
+            break
+        }
+    }
+    report
+}
+
+priv fn region_can_serve(regions: [Region], id: u32) -> bool {
+    let idx = region_index(regions, id) ?? return false
+    Region.can_serve_derp(regions[idx])
+}
+
+/// Starts a report. Must not be called while another report is active.
+pub fn Client.begin_report(mut c: Client, now_ms: u64, dm: DerpMap, if_state: InterfaceState, options: ReportOptions) fails { Error } {
+    if options.only_stun && options.only_tcp443 { fail Error.InvalidOptions }
+    if c.active { fail Error.ConcurrentReport }
+
+    let last_plan: Option<Report> = .None
+    let preferred_derp: u32 = 0
+    if c.last is .Some(prev_report) {
+        last_plan = .Some(prev_report.clone())
+        preferred_derp = prev_report.preferred_derp
+    }
+
+    let do_full = c.next_full
+    if !do_full {
+        match c.last_full_ms {
+            .None => do_full = true,
+            .Some(t) => do_full = now_ms >= t && now_ms - t > FULL_REPORT_INTERVAL_MS,
+        }
+    }
+    if do_full {
+        last_plan = .None
+        c.next_full = false
+        c.last_full_ms = .Some(now_ms)
+    }
+
+    let plan = if options.only_tcp443 {
+        ProbePlan.new()
+    } else {
+        ProbePlan.for_report(dm.regions.view_of(), if_state, last_plan, preferred_derp)
+    }
+
+    c.active = true
+    c.start_ms = now_ms
+    c.report = Report.new()
+    c.report.os_has_ipv6 = if_state.os_has_ipv6
+    c.incremental = match last_plan {
+        .Some(_) => true,
+        .None => false,
+    }
+    c.regions = dm.regions.clone()
+    c.region_score = dm.region_score.clone()
+    c.options = options.clone()
+    c.sets = Vec.new<SessionSet>()
+    c.in_flight = Vec.new<InFlight>()
+    c.stop_at_ms = .None
+    c.fallback_need = Vec.new<u32>()
+    c.fallback_attempted = Vec.new<u32>()
+    c.got_ep4 = .None
+
+    for ps in move plan.sets {
+        let planned = Vec.new<PlannedProbe>()
+        let rid = ps.region_id
+        for pr in move ps.probes {
+            planned.push(PlannedProbe { probe: pr, sent: false })
+        }
+        c.sets.push(SessionSet { region_id: rid, probes: planned, done: false })
+    }
+
+    if c.sets.len() == 0 {
+        c.phase = Phase.Probing
+        end_stun_phase(mut c, now_ms)
+    } else {
+        c.phase = Phase.Probing
+    }
+}
+
+/// Next absolute deadline in ms when the caller must call [[Client.on_timer]].
+pub fn Client.next_deadline(c: Client) -> Option<u64> {
+    if !c.active || c.phase == Phase.Done { return .None }
+    let report_deadline = c.start_ms + REPORT_TIMEOUT_MS
+    if c.phase == Phase.Fallback { return .Some(report_deadline) }
+    let next: u64 = report_deadline
+    let stun_deadline = c.start_ms + STUN_PROBE_TIMEOUT_MS
+    if stun_deadline < next { next = stun_deadline }
+    if c.stop_at_ms is .Some(s) && s < next { next = s }
+    for si in 0..c.sets.len() {
+        if c.sets[si].done { continue }
+        for pi in 0..c.sets[si].probes.len() {
+            if c.sets[si].probes[pi].sent { continue }
+            let due = c.start_ms + c.sets[si].probes[pi].probe.delay_ms
+            if due < next { next = due }
+        }
+    }
+    .Some(next)
+}
+
+/// Whether the active report has finished and can be taken with [[Client.finish]].
+pub fn Client.is_done(c: Client) -> bool {
+    c.active && c.phase == Phase.Done
+}
+
+/// Advances timers and emits due STUN probe packets into `out`.
+/// Returns the number of packets appended.
+pub fn Client.on_timer(mut c: Client, now_ms: u64, mut out: PacketArena) -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    if !c.active || c.phase == Phase.Done { return 0 }
+    if c.phase == Phase.Fallback {
+        if now_ms >= c.start_ms + REPORT_TIMEOUT_MS { c.phase = Phase.Done }
+        return 0
+    }
+    let elapsed: u64 = if now_ms >= c.start_ms { now_ms - c.start_ms } else { 0 }
+    let emitted: u64 = 0
+
+    for si in 0..c.sets.len() {
+        if c.sets[si].done { continue }
+        let pi: u64 = 0
+        while pi < c.sets[si].probes.len() {
+            if c.sets[si].probes[pi].sent {
+                pi += 1
+                continue
+            }
+            if c.sets[si].probes[pi].probe.delay_ms > elapsed {
+                pi += 1
+                continue
+            }
+            // Check whether this probe would still provide new information.
+            let rid = c.sets[si].region_id
+            if !probe_would_help(c.report, c.sets[si].probes[pi].probe, rid) {
+                c.sets[si].done = true
+                break
+            }
+            c.sets[si].probes[pi].sent = true
+            let probe_node = c.sets[si].probes[pi].probe.node.clone()
+            let probe_proto = c.sets[si].probes[pi].probe.proto
+            let addr_opt = probe_addr(c.regions.view_of(), probe_node, probe_proto)
+            if addr_opt is .Some(addr) {
+                let raw = std.sys.Random.bytes(12)?
+                let tx = match stun.TxID.from_slice(raw.view_of()) {
+                    .Some(t) => t,
+                    .None => fail std.os.Errno { code: std.os.EIO },
+                }
+                let off = out.bytes.len()
+                stun.request(tx, mut out.bytes)
+                let len = out.bytes.len() - off
+                out.packets.push(OutPacket { addr: addr, tx_id: tx, off: off, len: len })
+                c.in_flight.push(InFlight {
+                    tx_id: tx
+                    region_id: rid
+                    proto: probe_proto
+                    set_index: si
+                    sent_ms: now_ms
+                })
+                emitted += 1
+            }
+            pi += 1
+        }
+    }
+
+    let all_done = true
+    for si in 0..c.sets.len() {
+        if !c.sets[si].done { all_done = false }
+    }
+    let stop_fired = c.stop_at_ms is .Some(s) && now_ms >= s
+    if all_done || stop_fired || now_ms >= c.start_ms + STUN_PROBE_TIMEOUT_MS || now_ms >= c.start_ms + REPORT_TIMEOUT_MS {
+        end_stun_phase(mut c, now_ms)
+    }
+    emitted
+}
+
+/// Feeds a received STUN datagram. Returns true if it matched an in-flight
+/// probe. Parse failures and stray binding requests are ignored.
+pub fn Client.on_stun_reply(mut c: Client, now_ms: u64, pkt: [u8]) -> bool {
+    if !c.active || c.phase == Phase.Done { return false }
+    let parsed = stun.parse_response(pkt) catch {
+        stun.Error.NotSTUN => return false,
+        stun.Error.NotSuccessResponse => return false,
+        stun.Error.MalformedAttrs => return false,
+        stun.Error.NotBindingRequest => return false,
+        stun.Error.WrongSoftware => return false,
+        stun.Error.NoFingerprint => return false,
+        stun.Error.WrongFingerprint => return false,
+    }
+    let found: Option<u64> = .None
+    for i in 0..c.in_flight.len() {
+        if c.in_flight[i].tx_id == parsed.tx_id {
+            found = .Some(i)
+            break
+        }
+    }
+    let idx = match found {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let entry = c.in_flight.remove(idx) catch { NotFound => return false }
+    let rtt: u64 = if now_ms >= entry.sent_ms { now_ms - entry.sent_ms } else { 0 }
+    add_node_latency(mut c, now_ms, entry.region_id, parsed.addr, rtt)
+    if entry.set_index < c.sets.len() {
+        c.sets[entry.set_index].done = true
+    }
+    let all_done = true
+    for si in 0..c.sets.len() {
+        if !c.sets[si].done { all_done = false }
+    }
+    if all_done {
+        end_stun_phase(mut c, now_ms)
+    }
+    true
+}
+
+/// Notes whether a previously emitted probe packet could be sent. Pass false
+/// for a send failure. Returns true if the transaction was still in flight.
+pub fn Client.on_send_result(mut c: Client, tx_id: stun.TxID, ok: bool) -> bool {
+    if !c.active { return false }
+    for i in 0..c.in_flight.len() {
+        if c.in_flight[i].tx_id == tx_id {
+            if ok {
+                match c.in_flight[i].proto {
+                    ProbeProto.V4 => c.report.ipv4_can_send = true,
+                    ProbeProto.V6 => c.report.ipv6_can_send = true,
+                    ProbeProto.Https => {}
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Regions that still need an HTTPS/ICMP latency sample. Only non-empty while
+/// the session is in the fallback phase.
+pub fn Client.regions_needing_fallback(c: Client) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    if !c.active || c.phase != Phase.Fallback { return out }
+    for i in 0..c.fallback_need.len() {
+        let rid = c.fallback_need[i]
+        if !c.fallback_attempted.contains(rid) { out.push(rid) }
+    }
+    out
+}
+
+/// Feeds a successful HTTPS latency measurement for `region_id`, in ms.
+/// Also marks the region's fallback probe finished.
+pub fn Client.on_https_latency(mut c: Client, region_id: u32, ms: u64) {
+    if !c.active || c.phase != Phase.Fallback { return }
+    if !c.fallback_attempted.contains(region_id) { c.fallback_attempted.push(region_id) }
+    update_latency(mut c.report.region_latency, region_id, ms)
+    maybe_finish_fallback(mut c)
+}
+
+/// Feeds a failed HTTPS probe for `region_id`, marking it finished.
+pub fn Client.on_https_failed(mut c: Client, region_id: u32) {
+    if !c.active || c.phase != Phase.Fallback { return }
+    if !c.fallback_attempted.contains(region_id) { c.fallback_attempted.push(region_id) }
+    maybe_finish_fallback(mut c)
+}
+
+/// Feeds a successful ICMPv4 latency measurement for `region_id`, in ms.
+/// Does not mark the region's HTTPS fallback probe finished.
+pub fn Client.on_icmp_latency(mut c: Client, region_id: u32, ms: u64) {
+    if !c.active { return }
+    update_latency(mut c.report.region_latency, region_id, ms)
+    c.report.ipv4 = true
+    c.report.icmpv4 = true
+}
+
+priv fn maybe_finish_fallback(mut c: Client) {
+    for i in 0..c.fallback_need.len() {
+        if !c.fallback_attempted.contains(c.fallback_need[i]) { return }
+    }
+    c.phase = Phase.Done
+}
+
+/// Takes the finished report, updates history and PreferredDERP, and clears
+/// the active session. Returns None if the report is not done.
+pub fn Client.finish(mut c: Client, now_ms: u64) -> Option<Report> {
+    if !c.active || c.phase != Phase.Done { return .None }
+    let regions = std.mem.replace(mut c.regions, Vec.new<Region>())
+    let score = std.mem.replace(mut c.region_score, Map.new<u32, f64>())
+    let options = c.options.clone()
+    let start_ms = c.start_ms
+    let report = c.report.clone()
+    let out = add_report_history_impl(mut c, regions.view_of(), score, move report, start_ms, now_ms, options)
+    c.active = false
+    c.phase = Phase.Done
+    .Some(out)
+}
+
+priv fn end_stun_phase(mut c: Client, now_ms: u64) {
+    if c.report.udp || c.options.only_stun || now_ms >= c.start_ms + REPORT_TIMEOUT_MS {
+        c.phase = Phase.Done
+        return
+    }
+    let need = Vec.new<u32>()
+    for i in 0..c.regions.len() {
+        let rid = c.regions[i].region_id
+        if c.report.region_latency.contains(rid) { continue }
+        if !Region.can_serve_derp(c.regions[i]) { continue }
+        if c.regions[i].avoid || c.regions[i].no_measure_no_home { continue }
+        need.push(rid)
+    }
+    if need.len() == 0 {
+        c.phase = Phase.Done
+        return
+    }
+    c.fallback_need = need
+    c.fallback_attempted = Vec.new<u32>()
+    c.phase = Phase.Fallback
+}
+
+priv fn probe_would_help(report: Report, probe: Probe, region_id: u32) -> bool {
+    if !report.region_latency.contains(region_id) { return true }
+    if probe.proto == ProbeProto.V6 && report.region_v6_latency.len() == 0 { return true }
+    if probe.proto == ProbeProto.V4 && report.mapping_varies_by_dest_ip is .None { return true }
+    false
+}
+
+priv fn probe_addr(regions: [Region], node_name: str, proto: ProbeProto) -> Option<std.sys.SocketAddr> {
+    for r in regions {
+        for n in r.nodes {
+            if n.name == node_name {
+                return node_addr_port(n, n.stun_port, proto)
+            }
+        }
+    }
+    .None
+}
+
+priv fn node_addr_port(n: Node, port: i32, proto: ProbeProto) -> Option<std.sys.SocketAddr> {
+    if port < 0 || port > 65535 { return .None }
+    let p: u16 = if port == 0 { 3478 } else { port.to_u16() }
+    if n.stun_test_ip is .Some(ip) {
+        let family = ip.family()
+        match proto {
+            ProbeProto.V4 => if family != std.sys.IpFamily.V4 { return .None },
+            ProbeProto.V6 => if family != std.sys.IpFamily.V6 { return .None },
+            ProbeProto.Https => return .None,
+        }
+        return .Some(std.sys.SocketAddr.from_ip(ip, p))
+    }
+    match proto {
+        ProbeProto.V4 => match n.ipv4 {
+            .Some(ip) => .Some(std.sys.SocketAddr.v4(ip, p)),
+            .None => .None,
+        },
+        ProbeProto.V6 => match n.ipv6 {
+            .Some(ip) => .Some(std.sys.SocketAddr.v6(ip, p)),
+            .None => .None,
+        },
+        ProbeProto.Https => .None,
+    }
+}
+
+priv fn add_node_latency(mut c: Client, now_ms: u64, region_id: u32, ipp: std.sys.SocketAddr, d: u64) {
+    c.report.udp = true
+    update_latency(mut c.report.region_latency, region_id, d)
+
+    if c.report.region_latency.len() == c.enough_regions {
+        let timeout = max_latency_value(c.report.region_latency)
+        if !c.incremental { timeout = timeout * 2 }
+        c.stop_at_ms = .Some(now_ms + timeout)
+    }
+
+    match ipp {
+        std.sys.SocketAddr.V6 { ip: _, port: _, scope_id: _ } => {
+            c.report.ipv6_can_send = true
+            update_latency(mut c.report.region_v6_latency, region_id, d)
+            c.report.ipv6 = true
+            c.report.global_v6 = .Some(ipp)
+            let prev = c.report.global_v6_counters.lookup(ipp) ?? 0
+            let _ = c.report.global_v6_counters.put(ipp, prev + 1)
+        }
+        std.sys.SocketAddr.V4 { ip: _, port: _ } => {
+            c.report.ipv4_can_send = true
+            update_latency(mut c.report.region_v4_latency, region_id, d)
+            c.report.ipv4 = true
+            let prev = c.report.global_v4_counters.lookup(ipp) ?? 0
+            let _ = c.report.global_v4_counters.put(ipp, prev + 1)
+            if c.got_ep4 is .None {
+                c.got_ep4 = .Some(ipp)
+                c.report.global_v4 = .Some(ipp)
+            } else if c.got_ep4 is .Some(prev_ep) {
+                if prev_ep != ipp {
+                    c.report.mapping_varies_by_dest_ip = .Some(true)
+                } else if c.report.mapping_varies_by_dest_ip is .None {
+                    c.report.mapping_varies_by_dest_ip = .Some(false)
+                }
+            }
+        }
+    }
+}
