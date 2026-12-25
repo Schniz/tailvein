@@ -21,6 +21,16 @@ pub const MAX_DERP_REGIONS: u64 = 256
 pub enum Error {
     /// The node or disco private key is zero or not a usable Curve25519 key.
     BadKey
+    /// A DERP node pinned a certificate with `sha256-raw:` and no extra PEM trust roots were
+    /// given. Blood TLS verifies certificate chains; raw certificate pinning is not supported.
+    UnsupportedCertPin
+    /// A DERP node set InsecureForTests and no extra PEM trust roots were given. Blood TLS has
+    /// no verification-off switch.
+    UnsupportedInsecureForTests
+    /// A DERP node CertName is neither a plain DNS name nor usable as a TLS server name.
+    BadCertName
+    /// Loading the system trust store or extra PEM roots failed.
+    TlsRoots
 }
 
 /// Packet classes for incoming UDP and DERP bytes.

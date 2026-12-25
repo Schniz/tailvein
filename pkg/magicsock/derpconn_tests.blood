@@ -1,0 +1,130 @@
+// Ported from tailscale.com/wgengine/magicsock/derp_test.go (BSD-3-Clause)
+/// Unit tests for DERP transport configuration, tokens and lifecycle without sockets.
+namespace magicsock
+
+priv fn dm_with_node(move n: DerpNode) -> DerpMap {
+    let dm = DerpMap.new()
+    let reg = DerpRegion.new(1)
+    reg.nodes.push(move n)
+    dm.add_region(move reg)
+    dm
+}
+
+priv fn node_for_tests() -> DerpNode {
+    let n = DerpNode.new(1, "t1", "derp.example.com")
+    n.ipv4 = "none"
+    n.ipv6 = "none"
+    n.derp_port = 443
+    n
+}
+
+priv fn base_manager_config(move n: DerpNode) -> DerpManagerConfig needs { std.sys.Random } fails { std.os.Errno } {
+    DerpManagerConfig {
+        node_private: tskey.NodePrivate.new()?
+        derp_map: dm_with_node(move n)
+        use_system_roots: false
+    }
+}
+
+priv fn new_err(move cfg: DerpManagerConfig, mut p: std.sys.Poller, mut out: DerpOutput) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.TlsRoots } {
+    let res: Option<Error> = try {
+        let m = DerpManager.new(move cfg)?
+        m.close(0, mut p, mut out)
+        assert false
+        .None
+    } catch {
+        Error.BadKey => .Some(Error.BadKey),
+        Error.UnsupportedCertPin => .Some(Error.UnsupportedCertPin),
+        Error.UnsupportedInsecureForTests => .Some(Error.UnsupportedInsecureForTests),
+        Error.BadCertName => .Some(Error.BadCertName),
+        Error.TlsRoots => .Some(Error.TlsRoots),
+    }
+    res
+}
+
+test "DERP poll tokens round-trip regions and reject foreign tokens" {
+    let t = token_for_region(7)
+    assert region_for_token(t) == .Some(7)
+    let big = token_for_region(0x1234_5678)
+    assert region_for_token(big) == .Some(0x1234_5678)
+    assert region_for_token(std.sys.Token { raw: 1u64 }) is .None
+    assert region_for_token(std.sys.Token { raw: 0xD000_0000_0000_0001u64 }) == .Some(1)
+}
+
+test "DERP node pin and InsecureForTests refuse without extra certificate roots" {
+    provide { std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Poll.Test, std.sys.Net.Live, std.sys.Clock.Live } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        let out = DerpOutput.new()
+
+        // sha256-raw pin is not supported by Blood TLS.
+        let pinned = node_for_tests()
+        pinned.cert_name = "sha256-raw:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        let cfg = base_manager_config(move pinned)?
+        assert new_err(move cfg, mut p, mut out) == .Some(Error.UnsupportedCertPin)
+
+        // InsecureForTests without extra roots is refused.
+        let insecure = node_for_tests()
+        insecure.insecure_for_tests = true
+        let cfg2 = base_manager_config(move insecure)?
+        assert new_err(move cfg2, mut p, mut out) == .Some(Error.UnsupportedInsecureForTests)
+
+        // CertName must be a plain DNS name; an IP literal is refused there.
+        let ip_cert = node_for_tests()
+        ip_cert.cert_name = "127.0.0.1"
+        let cfg3 = base_manager_config(move ip_cert)?
+        assert new_err(move cfg3, mut p, mut out) == .Some(Error.BadCertName)
+    }
+}
+
+test "DERP manager accepts a plain DNS CertName and plain-HTTP test mode" {
+    provide { std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Poll.Test, std.sys.Net.Live, std.sys.Clock.Live } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        let out = DerpOutput.new()
+
+        let n = node_for_tests()
+        n.cert_name = "host.example.com"
+        let cfg = base_manager_config(move n)?
+        let m = DerpManager.new(move cfg)?
+        assert DerpManager.home_region(m) == 0
+        assert DerpManager.connection_count(m) == 0
+        assert DerpManager.next_deadline(m, 0) is .None
+        m.close(0, mut p, mut out)
+        assert out.events.len() == 0
+
+        // Plain HTTP mode is explicit and allows InsecureForTests nodes.
+        let n2 = node_for_tests()
+        n2.insecure_for_tests = true
+        let cfg2 = DerpManagerConfig {
+            node_private: tskey.NodePrivate.new()?
+            derp_map: dm_with_node(move n2)
+            plain_http: true
+            use_system_roots: false
+        }
+        let m2 = DerpManager.new(move cfg2)?
+        let out2 = DerpOutput.new()
+        m2.close(0, mut p, mut out2)
+        assert out2.events.len() == 0
+    }
+}
+
+test "DERP ensure_region rejects a region with no DERP nodes" {
+    provide { std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Poll.Test, std.sys.Net.Live, std.sys.Clock.Live } {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        let n = node_for_tests()
+        n.stun_only = true
+        let cfg = base_manager_config(move n)?
+        let m = DerpManager.new(move cfg)?
+        let out = DerpOutput.new()
+        m.ensure_region(1000, 1, mut p, mut out)
+        assert out.events.len() == 1
+        match out.events[0] {
+            .Error { derp_region: r, error: e } => {
+                assert r == 1
+                assert e == DerpConnError.NoNodes
+            }
+            _ => assert false,
+        }
+        let out2 = DerpOutput.new()
+        m.close(0, mut p, mut out2)
+    }
+}

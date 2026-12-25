@@ -1,0 +1,2092 @@
+// Ported from tailscale.com/derp/derphttp/derphttp_client.go (BSD-3-Clause)
+// Ported from tailscale.com/wgengine/magicsock/derp.go (BSD-3-Clause)
+/// Non-blocking DERP transport: TCP -> TLS 1.3 (tls.io) -> HTTP Upgrade -> derp.Client.
+///
+/// The manager never opens a socket loop of its own. The engine owns one `std.sys.Poller`; it
+/// registers each connection's descriptor under [[token_for_region]], waits on readiness, and
+/// calls [[DerpManager.on_socket_ready]] with the readiness flags and its timer deadlines with
+/// [[DerpManager.on_timer]]. DNS is never resolved here: the manager emits
+/// [[DerpOutputEvent.ResolveNeeded]] and waits for [[DerpManager.on_resolved]].
+namespace magicsock
+
+/// Token base used by [[token_for_region]]. Tokens below this range are free for the owner.
+pub const DERP_TOKEN_BASE: u64 = 0xD000_0000_0000_0000
+
+/// Runtime connection failures reported in [[DerpOutputEvent.Error]].
+@derive(Copy, Eq, std.Show)
+pub enum DerpConnError {
+    NoNodes
+    InvalidNode
+    Network
+    Tls
+    Upgrade
+    Protocol
+    Random
+    Timeout
+    Closed
+}
+
+/// Lifecycle phase of one region connection.
+@derive(Copy, Eq, std.Show)
+pub enum ConnPhase {
+    Idle
+    Resolving
+    Connecting
+    Handshake
+    Upgrade
+    Running
+    Backoff
+}
+
+/// One queued outbound DERP packet.
+pub struct DerpWrite {
+    pub dst: tskey.NodePublic
+    pub data: Vec<u8>
+}
+
+/// Events emitted by [[DerpManager]]. Received packet bytes are copied into
+/// [[DerpOutput.bytes]] at `off..off+len`.
+pub enum DerpOutputEvent {
+    /// DNS for `host` must be resolved by the owner; call [[DerpManager.on_resolved]].
+    ResolveNeeded { host: str }
+    /// The DERP connection is ready (ServerInfo received).
+    Connected { derp_region: u32 }
+    /// A previously connected DERP connection went away.
+    Disconnected { derp_region: u32 }
+    /// One WireGuard or disco packet received from `source` on `derp_region`.
+    RecvPacket { derp_region: u32, source: tskey.NodePublic, off: u64, len: u64 }
+    /// A connection attempt or protocol failure.
+    Error { derp_region: u32, error: DerpConnError }
+    /// A queued write was dropped because the bounded queue was full.
+    WriteDropped { derp_region: u32 }
+}
+
+/// Readiness flags passed by the owner for one connection descriptor.
+@derive(Copy, Eq)
+pub struct PollReady {
+    pub readable: bool = false
+    pub writable: bool = false
+}
+
+/// Reusable output arena for DERP transport events.
+pub struct DerpOutput {
+    pub bytes: std.bytes.Bytes
+    pub events: Vec<DerpOutputEvent>
+}
+
+/// Creates an empty DERP output arena.
+pub fn DerpOutput.new() -> DerpOutput {
+    DerpOutput { bytes: std.bytes.Bytes.new(), events: Vec.new<DerpOutputEvent>() }
+}
+
+/// Clears the output arena without releasing buffers.
+pub fn DerpOutput.clear(mut o: DerpOutput) {
+    o.bytes.clear()
+    o.events.clear()
+}
+
+/// Bytes of a [[DerpOutputEvent.RecvPacket]] event.
+pub fn DerpOutput.recv_bytes(o: DerpOutput, off: u64, len: u64) -> [u8] {
+    o.bytes.view_range(off, off + len)
+}
+
+/// Options for [[DerpManager.new]].
+pub struct DerpManagerConfig {
+    pub node_private: tskey.NodePrivate
+    pub derp_map: DerpMap
+    /// Extra PEM trust anchors for tests. When present they are used as the trust store and
+    /// normal certificate verification still runs against the node's server name.
+    pub extra_roots_pem: Option<Vec<u8>> = .None
+    pub use_system_roots: bool = true
+    /// Explicit test-only flag: connect with plain HTTP and no TLS.
+    pub plain_http: bool = false
+    pub can_ack_pings: bool = true
+    pub app_name: str = "tailscale"
+    /// Idle time before a non-home connection is closed.
+    pub idle_ms: u64 = 60_000
+    /// Maximum time for DNS + TCP + TLS + HTTP upgrade + ServerInfo.
+    pub connect_timeout_ms: u64 = 10_000
+    pub initial_backoff_ms: u64 = 5_000
+    pub max_backoff_ms: u64 = 60_000
+    pub write_queue_depth: u64 = 32
+    /// High 32-bit prefix of this manager's poll tokens. Change it when several managers share
+    /// one Poller.
+    pub token_base: u64 = DERP_TOKEN_BASE
+}
+
+/// The poll token for a region's descriptor under `token_base`.
+pub fn token_for_region_base(token_base: u64, region_id: u32) -> std.sys.Token {
+    std.sys.Token { raw: (token_base & 0xffff_ffff_0000_0000u64) | region_id.to_u64() }
+}
+
+/// The default poll token for a region's descriptor.
+pub fn token_for_region(region_id: u32) -> std.sys.Token {
+    token_for_region_base(DERP_TOKEN_BASE, region_id)
+}
+
+/// Extracts the region from a poll token under `token_base`.
+pub fn region_for_token_base(token: std.sys.Token, token_base: u64) -> Option<u32> {
+    let raw = token.raw
+    let marker = raw & 0xffff_ffff_0000_0000u64
+    if marker != (token_base & 0xffff_ffff_0000_0000u64) { return .None }
+    .Some((raw & 0xffff_ffffu64).to_u32())
+}
+
+/// Extracts the region from a token in the default namespace.
+pub fn region_for_token(token: std.sys.Token) -> Option<u32> {
+    region_for_token_base(token, DERP_TOKEN_BASE)
+}
+
+/// One DERP region connection state machine.
+pub struct DerpConn {
+    pub derp_region: u32
+    priv node_index: u64,
+    priv node_private: tskey.NodePrivate
+    priv plain_http: bool
+    priv can_ack_pings: bool
+    priv app_name: str
+    priv node_host: str
+    priv node_cert: str
+    priv node_ipv4: str
+    priv node_ipv6: str
+    priv node_port: u16
+    priv node_insecure: bool
+    priv server_name: str
+    priv host_for_dns: str = ""
+    priv preferred: bool
+    priv backoff_ms: u64
+    priv backoff_initial_ms: u64
+    priv backoff_max_ms: u64
+    priv connect_timeout_ms: u64
+    priv write_queue_depth: u64
+    priv token_base: u64
+
+    priv phase: ConnPhase = .Idle
+    priv tcp_fd: Option<std.os.Fd> = .None
+    priv hs: Option<tls.io.Handshake> = .None
+    priv stream: Option<tls.io.Stream> = .None
+    priv plain_wire: Option<tls.io.Wire> = .None
+    priv parser: derp.UpgradeResponseParser
+    priv client: Option<derp.Client> = .None
+
+    priv pending_plain: std.bytes.Bytes
+    priv client_out: std.bytes.Bytes
+    priv rx_plain: std.bytes.Bytes
+    priv leftover: std.bytes.Bytes
+    priv queue: Vec<DerpWrite>
+    priv candidate_addrs: Vec<std.sys.SocketAddr>
+    priv addr_index: u64 = 0
+
+    priv connected_emitted: bool = false
+    priv note_preferred_sent: Option<bool> = .None
+    priv last_write_ms: u64 = 0
+    priv retry_at_ms: Option<u64> = .None
+    priv connect_deadline_ms: Option<u64> = .None
+    priv registered: bool = false
+    priv interest_readable: bool = false
+    priv interest_writable: bool = false
+    priv waiting_dns: bool = false
+}
+
+priv fn make_server_name(n: DerpNode) -> str {
+    if n.cert_name.starts_with("sha256-raw:") {
+        return n.host_name.clone()
+    }
+    if !n.cert_name.is_empty() {
+        return n.cert_name.clone()
+    }
+    n.host_name.clone()
+}
+
+/// Creates a connection state for one region and node.
+pub fn DerpConn.new(
+    derp_region: u32,
+    node_index: u64,
+    n: DerpNode,
+    preferred: bool,
+    config: DerpManagerConfig,
+) -> DerpConn {
+    let port: u16 = if n.derp_port == 0 {
+        if config.plain_http { 80 } else { 443 }
+    } else {
+        n.derp_port
+    }
+    let server_name = make_server_name(n)
+    DerpConn {
+        derp_region: derp_region
+        node_index: node_index
+        node_private: config.node_private
+        plain_http: config.plain_http
+        can_ack_pings: config.can_ack_pings
+        app_name: config.app_name.clone()
+        node_host: n.host_name.clone()
+        node_cert: n.cert_name.clone()
+        node_ipv4: n.ipv4.clone()
+        node_ipv6: n.ipv6.clone()
+        node_port: port
+        node_insecure: n.insecure_for_tests
+        server_name: server_name
+        preferred: preferred
+        backoff_ms: config.initial_backoff_ms
+        backoff_initial_ms: config.initial_backoff_ms
+        backoff_max_ms: config.max_backoff_ms
+        connect_timeout_ms: config.connect_timeout_ms
+        write_queue_depth: config.write_queue_depth
+        token_base: config.token_base
+        parser: derp.UpgradeResponseParser.new()
+        pending_plain: std.bytes.Bytes.new()
+        client_out: std.bytes.Bytes.new()
+        rx_plain: std.bytes.Bytes.new()
+        leftover: std.bytes.Bytes.new()
+        queue: Vec.new<DerpWrite>()
+        candidate_addrs: Vec.new<std.sys.SocketAddr>()
+    }
+}
+
+priv fn take_stream(mut slot: Option<tls.io.Stream>) -> Option<tls.io.Stream> {
+    let none: Option<tls.io.Stream> = .None
+    std.mem.replace<Option<tls.io.Stream>>(mut slot, move none)
+}
+
+priv fn take_hs(mut slot: Option<tls.io.Handshake>) -> Option<tls.io.Handshake> {
+    let none: Option<tls.io.Handshake> = .None
+    std.mem.replace<Option<tls.io.Handshake>>(mut slot, move none)
+}
+
+priv fn take_wire(mut slot: Option<tls.io.Wire>) -> Option<tls.io.Wire> {
+    let none: Option<tls.io.Wire> = .None
+    std.mem.replace<Option<tls.io.Wire>>(mut slot, move none)
+}
+
+priv fn take_fd(mut slot: Option<std.os.Fd>) -> Option<std.os.Fd> {
+    let none: Option<std.os.Fd> = .None
+    std.mem.replace<Option<std.os.Fd>>(mut slot, move none)
+}
+
+priv fn take_client(mut slot: Option<derp.Client>) -> Option<derp.Client> {
+    let none: Option<derp.Client> = .None
+    std.mem.replace<Option<derp.Client>>(mut slot, move none)
+}
+
+priv fn with_conn(mut conns: Vec<DerpConn>, idx: u64, f: |mut DerpConn| -> ()) {
+    f(mut conns[idx])
+}
+
+priv fn find_conn(m: DerpManager, derp_region: u32) -> Option<u64> {
+    for i in 0..m.conns.len_linear() {
+        if m.conns[i].derp_region == derp_region { return .Some(i) }
+    }
+    .None
+}
+
+priv fn conn_regions(m: DerpManager) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    for i in 0..m.conns.len_linear() {
+        out.push(m.conns[i].derp_region)
+    }
+    out
+}
+
+/// The manager owns one connection per DERP region and the home-region lifecycle.
+pub struct DerpManager {
+    priv node_private: tskey.NodePrivate
+    priv node_public: tskey.NodePublic
+    priv derp_map: DerpMap
+    priv extra_roots_pem: Option<Vec<u8>>
+    priv use_system_roots: bool
+    priv plain_http: bool
+    priv can_ack_pings: bool
+    priv app_name: str
+    priv idle_ms: u64
+    priv connect_timeout_ms: u64
+    priv initial_backoff_ms: u64
+    priv max_backoff_ms: u64
+    priv write_queue_depth: u64
+    priv conns: Vec<DerpConn>
+    priv resolved_cache: Map<str, Vec<std.sys.IpAddr>>
+    priv home_region: u32 = 0
+    priv token_base: u64
+}
+
+priv fn roots_failed(err: tls.Error) -> Error {
+    match err {
+        tls.Error.Cert { .. } => Error.TlsRoots,
+        tls.Error.Alert { .. } => Error.TlsRoots,
+        tls.Error.Protocol { .. } => Error.TlsRoots,
+        tls.Error.Truncated { .. } => Error.TlsRoots,
+        tls.Error.Io { .. } => Error.TlsRoots,
+    }
+}
+
+/// Validates nodes and loads TLS roots. A `sha256-raw:` pin or InsecureForTests node is refused
+/// with a typed error unless extra PEM roots make normal verification possible.
+pub fn DerpManager.new(move config: DerpManagerConfig) -> DerpManager needs { std.sys.TlsRoots } fails { Error } {
+    let node_public = try { config.node_private.public()? } catch {
+        tskey.Error.ZeroKey => fail Error.BadKey,
+        tskey.Error.LowOrderPoint => fail Error.BadKey,
+        tskey.Error.TooShort => fail Error.BadKey,
+        tskey.Error.BadTag => fail Error.BadKey,
+        tskey.Error.BadPrefix => fail Error.BadKey,
+        tskey.Error.BadLength => fail Error.BadKey,
+        tskey.Error.BadHex => fail Error.BadKey,
+    }
+    let has_extra = config.extra_roots_pem is .Some(_)
+    if config.write_queue_depth == 0 { fail Error.BadKey }
+    if !config.plain_http {
+        for reg in config.derp_map.regions {
+            for n in reg.nodes {
+                if n.stun_only { continue }
+                let pin = n.cert_name.starts_with("sha256-raw:")
+                if pin && !has_extra { fail Error.UnsupportedCertPin }
+                if n.insecure_for_tests && !has_extra { fail Error.UnsupportedInsecureForTests }
+                if !n.cert_name.is_empty() && !pin {
+                    let parsed = try { tls.ServerName.parse(n.cert_name)? } catch { tls.BadServerName => fail Error.BadCertName }
+                    match parsed {
+                        tls.ServerName.Dns { .. } => {}
+                        tls.ServerName.Ip4 { .. } => fail Error.BadCertName,
+                        tls.ServerName.Ip6 { .. } => fail Error.BadCertName,
+                    }
+                } else {
+                    let sn = make_server_name(n)
+                    let _ = try { tls.ServerName.parse(sn)?; true } catch { tls.BadServerName => fail Error.BadCertName }
+                }
+            }
+        }
+    }
+    // Load roots now so configuration errors surface from new().
+    let roots_ok = match config.extra_roots_pem {
+        .Some(pem) => try {
+            let _ = tls.TrustStore.from_pem(pem.view_of())?
+            true
+        } catch {
+            tls.Error.Cert { .. } => false,
+            tls.Error.Alert { .. } => false,
+            tls.Error.Protocol { .. } => false,
+            tls.Error.Truncated { .. } => false,
+            tls.Error.Io { .. } => false,
+        },
+        .None => if config.use_system_roots && !config.plain_http {
+            try {
+                let _ = tls.TrustStore.system()?
+                true
+            } catch {
+                tls.Error.Cert { .. } => false,
+                tls.Error.Alert { .. } => false,
+                tls.Error.Protocol { .. } => false,
+                tls.Error.Truncated { .. } => false,
+                tls.Error.Io { .. } => false,
+            }
+        } else {
+            true
+        },
+    }
+    if !roots_ok { fail Error.TlsRoots }
+
+    DerpManager {
+        node_private: config.node_private
+        node_public: node_public
+        derp_map: config.derp_map
+        extra_roots_pem: config.extra_roots_pem
+        use_system_roots: config.use_system_roots
+        plain_http: config.plain_http
+        can_ack_pings: config.can_ack_pings
+        app_name: config.app_name
+        idle_ms: config.idle_ms
+        connect_timeout_ms: config.connect_timeout_ms
+        initial_backoff_ms: config.initial_backoff_ms
+        max_backoff_ms: config.max_backoff_ms
+        write_queue_depth: config.write_queue_depth
+        conns: Vec.new_linear<DerpConn>()
+        resolved_cache: Map.new<str, Vec<std.sys.IpAddr>>()
+        token_base: config.token_base
+    }
+}
+
+/// Our node public key.
+pub fn DerpManager.node_public(m: DerpManager) -> tskey.NodePublic {
+    m.node_public
+}
+
+/// Current home DERP region, or 0.
+pub fn DerpManager.home_region(m: DerpManager) -> u32 {
+    m.home_region
+}
+
+/// Connection phase for a region.
+pub fn DerpManager.conn_phase(m: DerpManager, derp_region: u32) -> Option<ConnPhase> {
+    let idx = find_conn(m, derp_region) ?? return .None
+    .Some(m.conns[idx].phase)
+}
+
+/// Whether a region's connection completed its DERP handshake.
+pub fn DerpManager.is_connected(m: DerpManager, derp_region: u32) -> bool {
+    let idx = find_conn(m, derp_region) ?? return false
+    let c = m.conns[idx]
+    c.phase == ConnPhase.Running && c.connected_emitted
+}
+
+/// Number of tracked region connections.
+pub fn DerpManager.connection_count(m: DerpManager) -> u64 {
+    m.conns.len_linear()
+}
+
+/// The poll token this manager uses for `derp_region`.
+pub fn DerpManager.token_for_region(m: DerpManager, derp_region: u32) -> std.sys.Token {
+    token_for_region_base(m.token_base, derp_region)
+}
+
+/// Extracts `derp_region` from a token this manager registered.
+pub fn DerpManager.region_for_token(m: DerpManager, token: std.sys.Token) -> Option<u32> {
+    region_for_token_base(token, m.token_base)
+}
+
+priv fn make_roots(m: DerpManager) -> Option<tls.TrustStore> needs { std.sys.TlsRoots } {
+    if m.plain_http { return .Some(tls.TrustStore.new()) }
+    match m.extra_roots_pem {
+        .Some(pem) => {
+            let r: Option<tls.TrustStore> = try {
+                .Some(tls.TrustStore.from_pem(pem.view_of())?)
+            } catch {
+                tls.Error.Cert { .. } => .None,
+                tls.Error.Alert { .. } => .None,
+                tls.Error.Protocol { .. } => .None,
+                tls.Error.Truncated { .. } => .None,
+                tls.Error.Io { .. } => .None,
+            }
+            r
+        }
+        .None => if m.use_system_roots {
+            let r: Option<tls.TrustStore> = try {
+                .Some(tls.TrustStore.system()?)
+            } catch {
+                tls.Error.Cert { .. } => .None,
+                tls.Error.Alert { .. } => .None,
+                tls.Error.Protocol { .. } => .None,
+                tls.Error.Truncated { .. } => .None,
+                tls.Error.Io { .. } => .None,
+            }
+            r
+        } else {
+            .Some(tls.TrustStore.new())
+        },
+    }
+}
+
+priv fn interest_for(readable: bool, writable: bool) -> std.sys.Interest {
+    let i = std.sys.Interest.empty()
+    if readable { i = i.with(.Readable) }
+    if writable { i = i.with(.Writable) }
+    i
+}
+
+priv fn register_fd(
+    mut poll: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    token: std.sys.Token,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    let ok: bool = try {
+        std.sys.Poll.register_fd(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+priv fn modify_fd(
+    mut poll: std.sys.Poller,
+    fd: std.os.BorrowedFd,
+    token: std.sys.Token,
+    interest: std.sys.Interest,
+) needs { std.sys.Poll } {
+    let _ = try { std.sys.Poll.modify_fd(mut poll, fd, token, interest)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn deregister_fd(mut poll: std.sys.Poller, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    let _ = try { std.sys.Poll.deregister_fd(mut poll, fd)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn register_stream(mut poll: std.sys.Poller, s: tls.io.Stream, token: std.sys.Token, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let bf = s.borrow_fd()
+    register_fd(mut poll, bf, token, interest)
+}
+
+priv fn register_wire(mut poll: std.sys.Poller, w: tls.io.Wire, token: std.sys.Token, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let bf = w.borrow()
+    register_fd(mut poll, bf, token, interest)
+}
+
+priv fn register_hs(mut poll: std.sys.Poller, h: tls.io.Handshake, token: std.sys.Token, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let bf = h.borrow_fd()
+    register_fd(mut poll, bf, token, interest)
+}
+
+priv fn register_os_fd(mut poll: std.sys.Poller, fd: std.os.Fd, token: std.sys.Token, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let bf = fd.borrow()
+    register_fd(mut poll, bf, token, interest)
+}
+
+priv fn deregister_stream(mut poll: std.sys.Poller, s: tls.io.Stream) needs { std.sys.Poll } {
+    let bf = s.borrow_fd()
+    deregister_fd(mut poll, bf)
+}
+
+priv fn deregister_wire(mut poll: std.sys.Poller, w: tls.io.Wire) needs { std.sys.Poll } {
+    let bf = w.borrow()
+    deregister_fd(mut poll, bf)
+}
+
+priv fn deregister_hs(mut poll: std.sys.Poller, h: tls.io.Handshake) needs { std.sys.Poll } {
+    let bf = h.borrow_fd()
+    deregister_fd(mut poll, bf)
+}
+
+priv fn deregister_os_fd(mut poll: std.sys.Poller, fd: std.os.Fd) needs { std.sys.Poll } {
+    let bf = fd.borrow()
+    deregister_fd(mut poll, bf)
+}
+
+priv fn close_owned_stream(mut poll: std.sys.Poller, move s: tls.io.Stream) needs { std.sys.Net, std.sys.Poll } {
+    deregister_stream(mut poll, s)
+    s.close()
+}
+
+priv fn close_owned_wire(mut poll: std.sys.Poller, move w: tls.io.Wire) needs { std.sys.Net, std.sys.Poll } {
+    deregister_wire(mut poll, w)
+    w.close()
+}
+
+priv fn close_owned_hs(mut poll: std.sys.Poller, move h: tls.io.Handshake) needs { std.sys.Net, std.sys.Poll } {
+    deregister_hs(mut poll, h)
+    h.close()
+}
+
+priv fn put_stream(mut poll: std.sys.Poller, mut slot: Option<tls.io.Stream>, move s: tls.io.Stream) needs { std.sys.Net, std.sys.Poll } {
+    let next: Option<tls.io.Stream> = .Some(s)
+    let old = std.mem.replace<Option<tls.io.Stream>>(mut slot, move next)
+    match old {
+        .Some(o) => close_owned_stream(mut poll, move o),
+        .None => {}
+    }
+}
+
+priv fn put_hs(mut poll: std.sys.Poller, mut slot: Option<tls.io.Handshake>, move h: tls.io.Handshake) needs { std.sys.Net, std.sys.Poll } {
+    let next: Option<tls.io.Handshake> = .Some(h)
+    let old = std.mem.replace<Option<tls.io.Handshake>>(mut slot, move next)
+    match old {
+        .Some(o) => close_owned_hs(mut poll, move o),
+        .None => {}
+    }
+}
+
+priv fn put_wire(mut poll: std.sys.Poller, mut slot: Option<tls.io.Wire>, move w: tls.io.Wire) needs { std.sys.Net, std.sys.Poll } {
+    let next: Option<tls.io.Wire> = .Some(w)
+    let old = std.mem.replace<Option<tls.io.Wire>>(mut slot, move next)
+    match old {
+        .Some(o) => close_owned_wire(mut poll, move o),
+        .None => {}
+    }
+}
+
+priv fn put_fd(mut poll: std.sys.Poller, mut slot: Option<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } {
+    let next: Option<std.os.Fd> = .Some(fd)
+    let old = std.mem.replace<Option<std.os.Fd>>(mut slot, move next)
+    match old {
+        .Some(o) => {
+            deregister_os_fd(mut poll, o)
+            std.sys.Net.close_quiet(move o)
+        }
+        .None => {}
+    }
+}
+
+priv fn conn_close_resources(mut c: DerpConn, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let s = take_stream(mut c.stream)
+    match move s {
+        .Some(st) => close_owned_stream(mut poll, move st),
+        .None => {}
+    }
+    let h = take_hs(mut c.hs)
+    match h {
+        .Some(hs) => close_owned_hs(mut poll, move hs),
+        .None => {}
+    }
+    let w = take_wire(mut c.plain_wire)
+    match w {
+        .Some(wire) => close_owned_wire(mut poll, move wire),
+        .None => {}
+    }
+    let fd = take_fd(mut c.tcp_fd)
+    match fd {
+        .Some(f) => {
+            deregister_os_fd(mut poll, f)
+            std.sys.Net.close_quiet(move f)
+        }
+        .None => {}
+    }
+    c.registered = false
+    c.interest_readable = false
+    c.interest_writable = false
+}
+
+priv fn conn_fail(
+    mut c: DerpConn,
+    now_ms: u64,
+    reason: DerpConnError,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll } {
+    conn_close_resources(mut c, mut poll)
+    if c.connected_emitted {
+        c.connected_emitted = false
+        out.events.push(DerpOutputEvent.Disconnected { derp_region: c.derp_region })
+    }
+    out.events.push(DerpOutputEvent.Error { derp_region: c.derp_region, error: reason })
+    c.client = .None
+    c.pending_plain.clear()
+    c.client_out.clear()
+    c.rx_plain.clear()
+    c.leftover.clear()
+    c.note_preferred_sent = .None
+    c.waiting_dns = false
+    c.connect_deadline_ms = .None
+    c.phase = .Backoff
+    c.retry_at_ms = .Some(now_ms + c.backoff_ms)
+    c.backoff_ms = std.num.min(c.backoff_ms * 2, c.backoff_max_ms)
+}
+
+priv fn fail_conn_at(
+    mut m: DerpManager,
+    now_ms: u64,
+    derp_region: u32,
+    reason: DerpConnError,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll } {
+    let idx = find_conn(m, derp_region) ?? return
+    with_conn(mut m.conns, idx, |mut c| {
+        conn_fail(mut c, now_ms, reason, mut poll, mut out)
+    })
+}
+
+priv fn conn_sync_interest(mut c: DerpConn, mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    if !c.registered { return }
+    let readable = false
+    let writable = false
+    match c.phase {
+        .Connecting => {
+            writable = true
+        }
+        .Handshake => match c.hs {
+            .Some(hs) => {
+                if hs.wants_write() { writable = true } else { readable = true }
+            }
+            .None => {}
+        }
+        .Upgrade | .Running => {
+            readable = true
+            match c.stream {
+                .Some(s) => if s.wants_write() { writable = true },
+                .None => {}
+            }
+            match c.plain_wire {
+                .Some(w) => if w.wants_write() { writable = true },
+                .None => {}
+            }
+            if c.pending_plain.len() > 0 { writable = true }
+        }
+        _ => {}
+    }
+    if readable == c.interest_readable && writable == c.interest_writable { return }
+    c.interest_readable = readable
+    c.interest_writable = writable
+    let interest = interest_for(readable, writable)
+    if interest.is_empty() { return }
+    let token = token_for_region_base(c.token_base, c.derp_region)
+    match c.phase {
+        .Connecting => match c.tcp_fd {
+            .Some(fd) => modify_fd(mut poll, fd.borrow(), token, interest),
+            .None => {}
+        },
+        .Handshake => match c.hs {
+            .Some(hs) => modify_fd(mut poll, hs.borrow_fd(), token, interest),
+            .None => {}
+        },
+        .Upgrade | .Running => match c.stream {
+            .Some(s) => modify_fd(mut poll, s.borrow_fd(), token, interest),
+            .None => match c.plain_wire {
+                .Some(w) => modify_fd(mut poll, w.borrow(), token, interest),
+                .None => {}
+            },
+        },
+        _ => {}
+    }
+}
+
+priv fn vec_of_bytes(data: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    v.push_bytes(data)
+    v
+}
+
+priv fn conn_prepare_next_plain(mut c: DerpConn, now_ms: u64) -> bool {
+    if c.pending_plain.len() > 0 { return true }
+    if c.client_out.len() > 0 {
+        c.pending_plain.push_bytes(c.client_out.view_of())
+        c.client_out.clear()
+        return true
+    }
+    if c.phase != .Running || c.queue.len() == 0 { return false }
+    let cl_opt = take_client(mut c.client)
+    match move cl_opt {
+        .None => false,
+        .Some(cl) => {
+            if !(derp.Client.state(cl) is .Running) {
+                c.client = .Some(cl)
+                return false
+            }
+            let w = c.queue.remove(0) catch {
+                NotFound => {
+                    c.client = .Some(cl)
+                    return false
+                }
+            }
+            let ok: bool = try {
+                derp.Client.send_packet(mut cl, w.dst, w.data.view_of(), now_ms, mut c.pending_plain)?
+                true
+            } catch {
+                derp.Error.BadServerGreeting => false,
+                derp.Error.LowOrderServerKey => false,
+                derp.Error.ServerInfoTooShort => false,
+                derp.Error.ServerInfoTooLong => false,
+                derp.Error.ServerInfoOpenFailed => false,
+                derp.Error.ServerInfoBadJson => false,
+                derp.Error.FrameTooLarge => false,
+                derp.Error.PacketTooBig => false,
+                derp.Error.InvalidAppName => false,
+                derp.Error.WriteFrameTooLarge => false,
+                derp.Error.RecvTimeout => false,
+                derp.Error.NotReady => false,
+                derp.Error.Dead => false,
+                derp.Error.BadMeshKey => false,
+                derp.Error.BadJson => false,
+                derp.Error.CryptoFailed => false,
+                derp.Error.RandomFailed => false,
+                derp.Error.InvalidHeader => false,
+            }
+            c.client = .Some(cl)
+            ok
+        }
+    }
+}
+
+priv fn conn_flush(
+    mut c: DerpConn,
+    now_ms: u64,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll } {
+    if c.phase != .Running && c.phase != .Upgrade { return }
+    // NotePreferred is sent once when the DERP handshake is done, and again on home changes.
+    if c.phase == .Running && c.connected_emitted {
+        let want = c.preferred
+        let need = match c.note_preferred_sent {
+            .Some(b) => b != want,
+            .None => true,
+        }
+        if need {
+            let cl_opt = take_client(mut c.client)
+            match move cl_opt {
+                .Some(cl) => {
+                    let ok: bool = try {
+                        derp.Client.note_preferred(mut cl, want, mut c.client_out)?
+                        true
+                    } catch {
+                        derp.Error.BadServerGreeting => false,
+                        derp.Error.LowOrderServerKey => false,
+                        derp.Error.ServerInfoTooShort => false,
+                        derp.Error.ServerInfoTooLong => false,
+                        derp.Error.ServerInfoOpenFailed => false,
+                        derp.Error.ServerInfoBadJson => false,
+                        derp.Error.FrameTooLarge => false,
+                        derp.Error.PacketTooBig => false,
+                        derp.Error.InvalidAppName => false,
+                        derp.Error.WriteFrameTooLarge => false,
+                        derp.Error.RecvTimeout => false,
+                        derp.Error.NotReady => false,
+                        derp.Error.Dead => false,
+                        derp.Error.BadMeshKey => false,
+                        derp.Error.BadJson => false,
+                        derp.Error.CryptoFailed => false,
+                        derp.Error.RandomFailed => false,
+                        derp.Error.InvalidHeader => false,
+                    }
+                    c.client = .Some(cl)
+                    if ok { c.note_preferred_sent = .Some(want) }
+                }
+                .None => {}
+            }
+        }
+    }
+    if c.stream is .Some(_) {
+        let stop = false
+        while !stop {
+            if c.pending_plain.len() == 0 {
+                if !conn_prepare_next_plain(mut c, now_ms) { break }
+                if c.pending_plain.len() == 0 { continue }
+            }
+            let s_opt = take_stream(mut c.stream)
+            match move s_opt {
+                .None => break,
+                .Some(s) => {
+                    let (next, flow) = s.write(c.pending_plain.view_of())
+                    put_stream(mut poll, mut c.stream, move next)
+                    match move flow {
+                        .Moved { .. } => {
+                            c.pending_plain.clear()
+                            continue
+                        }
+                        .Blocked => break,
+                        .Ended => {
+                            let gone = take_stream(mut c.stream)
+                            match gone {
+                                .Some(st) => close_owned_stream(mut poll, move st),
+                                .None => {}
+                            }
+                            c.registered = false
+                            conn_fail(mut c, now_ms, DerpConnError.Network, mut poll, mut out)
+                            stop = true
+                            break
+                        }
+                        .Failed { error: _ } => {
+                            let gone = take_stream(mut c.stream)
+                            match gone {
+                                .Some(st) => close_owned_stream(mut poll, move st),
+                                .None => {}
+                            }
+                            c.registered = false
+                            conn_fail(mut c, now_ms, DerpConnError.Network, mut poll, mut out)
+                            stop = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    } else if c.plain_wire is .Some(_) {
+        let stop = false
+        while !stop {
+            if c.pending_plain.len() == 0 {
+                if !conn_prepare_next_plain(mut c, now_ms) { break }
+                if c.pending_plain.len() == 0 { continue }
+            }
+            let w_opt = move c.plain_wire
+            match move w_opt {
+                .None => {
+                    c.plain_wire = .None
+                    break
+                }
+                .Some(w) => {
+                    if w.wants_write() {
+                        match w.flush() {
+                            .Done => {}
+                            .Pending => {
+                                c.plain_wire = .Some(w)
+                                break
+                            }
+                            .Failed { .. } => {
+                                close_owned_wire(mut poll, move w)
+                                c.plain_wire = .None
+                                c.registered = false
+                                conn_fail(mut c, now_ms, DerpConnError.Network, mut poll, mut out)
+                                stop = true
+                                break
+                            }
+                        }
+                    }
+                    if c.pending_plain.len() > 0 {
+                        w.queue_write(c.pending_plain.view_of())
+                        c.pending_plain.clear()
+                    }
+                    match w.flush() {
+                        .Done => {
+                            c.plain_wire = .Some(w)
+                            continue
+                        }
+                        .Pending => {
+                            c.plain_wire = .Some(w)
+                            break
+                        }
+                        .Failed { .. } => {
+                            close_owned_wire(mut poll, move w)
+                            c.plain_wire = .None
+                            c.registered = false
+                            conn_fail(mut c, now_ms, DerpConnError.Network, mut poll, mut out)
+                            stop = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn conn_feed_client(
+    mut c: DerpConn,
+    now_ms: u64,
+    data: [u8],
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let cl_opt = take_client(mut c.client)
+    match move cl_opt {
+        .None => {}
+        .Some(cl) => {
+            let events = Vec.new<derp.Event>()
+            let ok: bool = try {
+                derp.Client.on_bytes(mut cl, data, now_ms, mut events, mut c.client_out)?
+                true
+            } catch {
+                derp.Error.BadServerGreeting => false,
+                derp.Error.LowOrderServerKey => false,
+                derp.Error.ServerInfoTooShort => false,
+                derp.Error.ServerInfoTooLong => false,
+                derp.Error.ServerInfoOpenFailed => false,
+                derp.Error.ServerInfoBadJson => false,
+                derp.Error.FrameTooLarge => false,
+                derp.Error.PacketTooBig => false,
+                derp.Error.InvalidAppName => false,
+                derp.Error.WriteFrameTooLarge => false,
+                derp.Error.RecvTimeout => false,
+                derp.Error.NotReady => false,
+                derp.Error.Dead => false,
+                derp.Error.BadMeshKey => false,
+                derp.Error.BadJson => false,
+                derp.Error.CryptoFailed => false,
+                derp.Error.RandomFailed => false,
+                derp.Error.InvalidHeader => false,
+            }
+            if !ok {
+                conn_fail(mut c, now_ms, DerpConnError.Protocol, mut poll, mut out)
+                return
+            }
+            for i in 0..events.len() {
+                let ev = events[i]
+                match ev {
+                    .ReceivedPacket { source, data_off, data_len } => {
+                        let payload = derp.Client.event_bytes(cl, data_off, data_len)
+                        let off = out.bytes.len()
+                        out.bytes.push_bytes(payload)
+                        out.events.push(DerpOutputEvent.RecvPacket {
+                            derp_region: c.derp_region
+                            source: source
+                            off: off
+                            len: data_len
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            let state = derp.Client.state(cl)
+            c.client = .Some(cl)
+            if state is .Running && !c.connected_emitted {
+                c.connected_emitted = true
+                c.backoff_ms = c.backoff_initial_ms
+                c.note_preferred_sent = .None
+                out.events.push(DerpOutputEvent.Connected { derp_region: c.derp_region })
+            }
+        }
+    }
+}
+
+priv fn conn_process_plain(
+    mut c: DerpConn,
+    now_ms: u64,
+    data: [u8],
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.phase == .Upgrade {
+        let res = c.parser.feed(data, mut c.leftover)
+        match move res {
+            .NeedMore => {}
+            .SwitchingProtocols => {
+                c.phase = .Running
+                let early = std.mem.replace(mut c.leftover, std.bytes.Bytes.new())
+                if early.len() > 0 {
+                    conn_feed_client(mut c, now_ms, early.view_of(), mut poll, mut out)
+                }
+                if c.phase == .Running {
+                    conn_flush(mut c, now_ms, mut poll, mut out)
+                }
+            }
+            .NotSwitchingProtocols { status: _ } => {
+                conn_fail(mut c, now_ms, DerpConnError.Upgrade, mut poll, mut out)
+            }
+            .BadResponse => {
+                conn_fail(mut c, now_ms, DerpConnError.Upgrade, mut poll, mut out)
+            }
+            .TooLarge => {
+                conn_fail(mut c, now_ms, DerpConnError.Upgrade, mut poll, mut out)
+            }
+        }
+        return
+    }
+    if c.phase == .Running {
+        conn_feed_client(mut c, now_ms, data, mut poll, mut out)
+    }
+}
+
+priv fn conn_read(
+    mut c: DerpConn,
+    now_ms: u64,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let iterations: u64 = 0
+    while iterations < 64 {
+        iterations += 1
+        if c.stream is .Some(_) {
+            let chunk = std.mem.replace(mut c.rx_plain, std.bytes.Bytes.new())
+            let s_opt = take_stream(mut c.stream)
+            match move s_opt {
+                .None => {
+                    c.rx_plain = chunk
+                    return
+                }
+                .Some(s) => {
+                    let (next, flow) = s.read(mut chunk)
+                    put_stream(mut poll, mut c.stream, move next)
+                    match move flow {
+                        .Moved { .. } => {
+                            if chunk.len() > 0 {
+                                conn_process_plain(mut c, now_ms, chunk.view_of(), mut poll, mut out)
+                            }
+                            chunk.clear()
+                            c.rx_plain = chunk
+                            if c.phase == .Backoff || c.phase == .Idle { return }
+                            continue
+                        }
+                        .Blocked => {
+                            chunk.clear()
+                            c.rx_plain = chunk
+                            return
+                        }
+                        .Ended => {
+                            chunk.clear()
+                            c.rx_plain = chunk
+                            let gone = take_stream(mut c.stream)
+                            match gone {
+                                .Some(st) => close_owned_stream(mut poll, move st),
+                                .None => {}
+                            }
+                            c.registered = false
+                            conn_fail(mut c, now_ms, DerpConnError.Network, mut poll, mut out)
+                            return
+                        }
+                        .Failed { error: _ } => {
+                            chunk.clear()
+                            c.rx_plain = chunk
+                            let gone = take_stream(mut c.stream)
+                            match gone {
+                                .Some(st) => close_owned_stream(mut poll, move st),
+                                .None => {}
+                            }
+                            c.registered = false
+                            conn_fail(mut c, now_ms, DerpConnError.Network, mut poll, mut out)
+                            return
+                        }
+                    }
+                }
+            }
+        } else if c.plain_wire is .Some(_) {
+            let chunk = std.mem.replace(mut c.rx_plain, std.bytes.Bytes.new())
+            let w_opt = take_wire(mut c.plain_wire)
+            match move w_opt {
+                .None => {
+                    c.rx_plain = chunk
+                    return
+                }
+                .Some(w) => {
+                    let flow = w.receive()
+                    match move flow {
+                        .Moved { .. } => {
+                            w.take_read(mut chunk)
+                            put_wire(mut poll, mut c.plain_wire, move w)
+                            if chunk.len() > 0 {
+                                conn_process_plain(mut c, now_ms, chunk.view_of(), mut poll, mut out)
+                            }
+                            chunk.clear()
+                            c.rx_plain = chunk
+                            if c.phase == .Backoff || c.phase == .Idle { return }
+                            continue
+                        }
+                        .Blocked => {
+                            chunk.clear()
+                            c.rx_plain = chunk
+                            put_wire(mut poll, mut c.plain_wire, move w)
+                            return
+                        }
+                        .Ended | .Failed { .. } => {
+                            chunk.clear()
+                            c.rx_plain = chunk
+                            close_owned_wire(mut poll, move w)
+                            c.registered = false
+                            conn_fail(mut c, now_ms, DerpConnError.Network, mut poll, mut out)
+                            return
+                        }
+                    }
+                }
+            }
+        } else {
+            return
+        }
+    }
+}
+
+priv fn host_header(c: DerpConn) -> str {
+    let def = if c.plain_http { 80 } else { 443 }
+    if c.node_port == def { return c.node_host.clone() }
+    let s: str = c.node_host.clone()
+    s.push(":")
+    std.text.push_u64(mut s, c.node_port.to_u64())
+    s
+}
+
+priv fn conn_begin_upgrade(
+    mut c: DerpConn,
+    now_ms: u64,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.phase = .Upgrade
+    c.parser = derp.UpgradeResponseParser.new()
+    c.pending_plain.clear()
+    c.client_out.clear()
+    c.rx_plain.clear()
+    c.leftover.clear()
+    c.note_preferred_sent = if c.preferred { .None } else { .Some(false) }
+    let cl_opt: Option<derp.Client> = try {
+        .Some(derp.Client.new(
+            c.node_private,
+            derp.ClientConfig { can_ack_pings: c.can_ack_pings, app_name: c.app_name.clone() },
+            now_ms,
+            mut c.client_out,
+        )?)
+    } catch {
+        derp.Error.BadServerGreeting => .None,
+        derp.Error.LowOrderServerKey => .None,
+        derp.Error.ServerInfoTooShort => .None,
+        derp.Error.ServerInfoTooLong => .None,
+        derp.Error.ServerInfoOpenFailed => .None,
+        derp.Error.ServerInfoBadJson => .None,
+        derp.Error.FrameTooLarge => .None,
+        derp.Error.PacketTooBig => .None,
+        derp.Error.InvalidAppName => .None,
+        derp.Error.WriteFrameTooLarge => .None,
+        derp.Error.RecvTimeout => .None,
+        derp.Error.NotReady => .None,
+        derp.Error.Dead => .None,
+        derp.Error.BadMeshKey => .None,
+        derp.Error.BadJson => .None,
+        derp.Error.CryptoFailed => .None,
+        derp.Error.RandomFailed => .None,
+        derp.Error.InvalidHeader => .None,
+    }
+    match move cl_opt {
+        .Some(cl) => c.client = .Some(cl),
+        .None => {
+            conn_fail(mut c, now_ms, DerpConnError.Protocol, mut poll, mut out)
+            return
+        }
+    }
+    let req_ok: bool = try {
+        derp.write_upgrade_request(
+            derp.UpgradeRequest { host: host_header(c), ideal_node: .None, fast_start: false },
+            mut c.pending_plain,
+        )?
+        true
+    } catch {
+        derp.Error.BadServerGreeting => false,
+        derp.Error.LowOrderServerKey => false,
+        derp.Error.ServerInfoTooShort => false,
+        derp.Error.ServerInfoTooLong => false,
+        derp.Error.ServerInfoOpenFailed => false,
+        derp.Error.ServerInfoBadJson => false,
+        derp.Error.FrameTooLarge => false,
+        derp.Error.PacketTooBig => false,
+        derp.Error.InvalidAppName => false,
+        derp.Error.WriteFrameTooLarge => false,
+        derp.Error.RecvTimeout => false,
+        derp.Error.NotReady => false,
+        derp.Error.Dead => false,
+        derp.Error.BadMeshKey => false,
+        derp.Error.BadJson => false,
+        derp.Error.CryptoFailed => false,
+        derp.Error.RandomFailed => false,
+        derp.Error.InvalidHeader => false,
+    }
+    if !req_ok {
+        conn_fail(mut c, now_ms, DerpConnError.Upgrade, mut poll, mut out)
+        return
+    }
+    conn_flush(mut c, now_ms, mut poll, mut out)
+}
+
+priv fn random_seed32() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return .None }
+    if raw.len() != 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    .Some(out)
+}
+
+priv fn conn_begin_io(
+    mut c: DerpConn,
+    now_ms: u64,
+    move fd: std.os.Fd,
+    move roots: tls.TrustStore,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let token = token_for_region_base(c.token_base, c.derp_region)
+    if c.plain_http {
+        let wire = tls.io.Wire.new(move fd)
+        let ok = register_wire(mut poll, wire, token, interest_for(true, true))
+        if !ok {
+            close_owned_wire(mut poll, move wire)
+            conn_fail(mut c, now_ms, DerpConnError.Network, mut poll, mut out)
+            return
+        }
+        c.registered = true
+        c.interest_readable = true
+        c.interest_writable = true
+        put_wire(mut poll, mut c.plain_wire, move wire)
+        conn_begin_upgrade(mut c, now_ms, mut poll, mut out)
+        conn_sync_interest(mut c, mut poll)
+        return
+    }
+    let sn_opt: Option<tls.ServerName> = try {
+        .Some(tls.ServerName.parse(c.server_name)?)
+    } catch {
+        tls.BadServerName => .None,
+    }
+    let sn = match move sn_opt {
+        .Some(s) => s,
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            conn_fail(mut c, now_ms, DerpConnError.InvalidNode, mut poll, mut out)
+            return
+        }
+    }
+    let cfg = tls.ClientConfig {
+        server_name: sn
+        roots: roots
+        alpn: ["http/1.1"]
+        sig_schemes: []
+    }
+    let seed = match random_seed32() {
+        .Some(s) => s,
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            conn_fail(mut c, now_ms, DerpConnError.Random, mut poll, mut out)
+            return
+        }
+    }
+    let wall = std.sys.Clock.wall()
+    let hs0 = tls.io.Handshake.client_manual(move cfg, move fd, seed, wall)
+    let drive_opt: Option<tls.io.Drive> = try {
+        .Some(hs0.advance()?)
+    } catch {
+        tls.Error.Cert { .. } => .None,
+        tls.Error.Alert { .. } => .None,
+        tls.Error.Protocol { .. } => .None,
+        tls.Error.Truncated { .. } => .None,
+        tls.Error.Io { .. } => .None,
+    }
+    match move drive_opt {
+        .None => {
+            conn_fail(mut c, now_ms, DerpConnError.Tls, mut poll, mut out)
+        }
+        .Some(drive) => match move drive {
+            .Waiting { hs } => {
+                let want_w = hs.wants_write()
+                let interest = interest_for(!want_w, want_w)
+                let ok = register_hs(mut poll, hs, token, interest)
+                if !ok {
+                    close_owned_hs(mut poll, move hs)
+                    conn_fail(mut c, now_ms, DerpConnError.Network, mut poll, mut out)
+                    return
+                }
+                put_hs(mut poll, mut c.hs, move hs)
+                c.phase = .Handshake
+                c.registered = true
+                c.interest_readable = !want_w
+                c.interest_writable = want_w
+            }
+            .Open { stream } => {
+                let ok = register_stream(mut poll, stream, token, interest_for(true, true))
+                if !ok {
+                    close_owned_stream(mut poll, move stream)
+                    conn_fail(mut c, now_ms, DerpConnError.Network, mut poll, mut out)
+                    return
+                }
+                c.registered = true
+                c.interest_readable = true
+                c.interest_writable = true
+                put_stream(mut poll, mut c.stream, move stream)
+                conn_begin_upgrade(mut c, now_ms, mut poll, mut out)
+                conn_sync_interest(mut c, mut poll)
+            }
+        },
+    }
+}
+
+priv fn conn_finish_tcp(
+    mut c: DerpConn,
+    now_ms: u64,
+    mut poll: std.sys.Poller,
+    move roots: tls.TrustStore,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let fd_opt = take_fd(mut c.tcp_fd)
+    match move fd_opt {
+        .None => {}
+        .Some(fd) => {
+            let ok: bool = try {
+                std.sys.Net.connect_finish(fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok {
+                deregister_os_fd(mut poll, fd)
+                std.sys.Net.close_quiet(move fd)
+                c.registered = false
+                conn_fail(mut c, now_ms, DerpConnError.Network, mut poll, mut out)
+                return
+            }
+            deregister_os_fd(mut poll, fd)
+            c.registered = false
+            c.interest_readable = false
+            c.interest_writable = false
+            conn_begin_io(mut c, now_ms, move fd, roots, mut poll, mut out)
+        }
+    }
+}
+
+priv fn conn_on_socket_ready(
+    mut c: DerpConn,
+    now_ms: u64,
+    readable: bool,
+    writable: bool,
+    move roots: tls.TrustStore,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match c.phase {
+        .Connecting => {
+            conn_finish_tcp(mut c, now_ms, mut poll, roots, mut out)
+        }
+        .Handshake => {
+            let hs_opt = take_hs(mut c.hs)
+            match move hs_opt {
+                .None => {}
+                .Some(hs) => {
+                    let drive_opt: Option<tls.io.Drive> = try {
+                        .Some(hs.advance()?)
+                    } catch {
+                        tls.Error.Cert { .. } => .None,
+                        tls.Error.Alert { .. } => .None,
+                        tls.Error.Protocol { .. } => .None,
+                        tls.Error.Truncated { .. } => .None,
+                        tls.Error.Io { .. } => .None,
+                    }
+                    match move drive_opt {
+                        .None => {
+                            // advance closed the socket on error.
+                            c.registered = false
+                            c.interest_readable = false
+                            c.interest_writable = false
+                            conn_fail(mut c, now_ms, DerpConnError.Tls, mut poll, mut out)
+                        }
+                        .Some(drive) => match move drive {
+                            .Waiting { hs: next } => {
+                                put_hs(mut poll, mut c.hs, move next)
+                            }
+                            .Open { stream } => {
+                                put_stream(mut poll, mut c.stream, move stream)
+                                conn_begin_upgrade(mut c, now_ms, mut poll, mut out)
+                            }
+                        },
+                    }
+                }
+            }
+            let _ = readable
+            let _ = writable
+        }
+        .Upgrade | .Running => {
+            let _ = readable
+            let _ = writable
+            let wait_w = false
+            match c.stream {
+                .Some(s) => wait_w = s.wants_write(),
+                .None => match c.plain_wire {
+                    .Some(w) => wait_w = w.wants_write(),
+                    .None => {}
+                },
+            }
+            if writable || wait_w {
+                conn_flush(mut c, now_ms, mut poll, mut out)
+            }
+            if readable && (c.phase == .Upgrade || c.phase == .Running) {
+                if c.stream is .Some(_) || c.plain_wire is .Some(_) {
+                    conn_read(mut c, now_ms, mut poll, mut out)
+                }
+            }
+            if c.phase == .Upgrade || c.phase == .Running {
+                conn_flush(mut c, now_ms, mut poll, mut out)
+            }
+        }
+        _ => {}
+    }
+    conn_sync_interest(mut c, mut poll)
+}
+
+priv fn ends_with_nonempty(addrs: Vec<std.sys.SocketAddr>) -> bool {
+    addrs.len() > 0
+}
+
+priv fn plan_addrs(
+    node_ipv4: str,
+    node_ipv6: str,
+    host: str,
+    port: u16,
+    resolved: Option<Vec<std.sys.IpAddr>>,
+) -> (Vec<std.sys.SocketAddr>, bool) {
+    let addrs = Vec.new<std.sys.SocketAddr>()
+    let v4_lit = parse_v4_field(node_ipv4)
+    let v6_lit = parse_v6_field(node_ipv6)
+    let v4_disabled = node_ipv4 == "none" || (!node_ipv4.is_empty() && v4_lit is .None)
+    let v6_disabled = node_ipv6 == "none" || (!node_ipv6.is_empty() && v6_lit is .None)
+    let v4_forced = v4_lit is .Some(_)
+    let v6_forced = v6_lit is .Some(_)
+    match move v4_lit {
+        .Some(ip) => addrs.push(std.sys.SocketAddr.v4(ip, port)),
+        .None => {}
+    }
+    match move v6_lit {
+        .Some(ip) => addrs.push(std.sys.SocketAddr.v6(ip, port)),
+        .None => {}
+    }
+    let host_ip = parse_ip_field(host)
+    let need_dns = false
+    let want4 = node_ipv4.is_empty() && !v4_disabled
+    let want6 = node_ipv6.is_empty() && !v6_disabled
+    match move host_ip {
+        .Some(ip) => {
+            if want4 || want6 {
+                match ip {
+                    .V4(_) => if !v4_disabled && !v4_forced {
+                        let sa = std.sys.SocketAddr.from_ip(ip, port)
+                        if !addrs.contains(sa) { addrs.push(sa) }
+                    },
+                    .V6(_) => if !v6_disabled && !v6_forced {
+                        let sa = std.sys.SocketAddr.from_ip(ip, port)
+                        if !addrs.contains(sa) { addrs.push(sa) }
+                    },
+                }
+            }
+        }
+        .None => {
+            if want4 || want6 {
+                match resolved.clone() {
+                    .Some(ips) => {
+                        for ip in ips {
+                            if addrs.len() >= 32 { break }
+                            match ip {
+                                .V4(_) => if want4 {
+                                    let sa = std.sys.SocketAddr.from_ip(ip, port)
+                                    if !addrs.contains(sa) { addrs.push(sa) }
+                                },
+                                .V6(_) => if want6 {
+                                    let sa = std.sys.SocketAddr.from_ip(ip, port)
+                                    if !addrs.contains(sa) { addrs.push(sa) }
+                                },
+                            }
+                        }
+                    }
+                    .None => need_dns = true,
+                }
+            }
+        }
+    }
+    if !ends_with_nonempty(addrs) && !need_dns && !want4 && !want6 {
+        // No literal and both families disabled by fields: no address.
+    }
+    (addrs, need_dns)
+}
+
+priv fn conn_dial_next(
+    mut c: DerpConn,
+    now_ms: u64,
+    move roots: tls.TrustStore,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if c.candidate_addrs.len() == 0 {
+        conn_fail(mut c, now_ms, DerpConnError.InvalidNode, mut poll, mut out)
+        return
+    }
+    let ai = c.addr_index % c.candidate_addrs.len()
+    let addr = c.candidate_addrs[ai]
+    c.addr_index += 1
+    let start_res: Option<std.os.TcpConnectStart> = try {
+        .Some(std.sys.Net.connect_start(addr)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move start_res {
+        .None => {
+            conn_fail(mut c, now_ms, DerpConnError.Network, mut poll, mut out)
+        }
+        .Some(start) => match start {
+            .Connected { fd } => {
+                conn_begin_io(mut c, now_ms, move fd, move roots, mut poll, mut out)
+            }
+            .InProgress { fd } => {
+                let token = token_for_region_base(c.token_base, c.derp_region)
+                let ok = register_os_fd(mut poll, fd, token, interest_for(false, true))
+                if !ok {
+                    std.sys.Net.close_quiet(move fd)
+                    conn_fail(mut c, now_ms, DerpConnError.Network, mut poll, mut out)
+                    return
+                }
+                put_fd(mut poll, mut c.tcp_fd, move fd)
+                c.phase = .Connecting
+                c.registered = true
+                c.interest_readable = false
+                c.interest_writable = true
+                c.connect_deadline_ms = .Some(now_ms + c.connect_timeout_ms)
+            }
+        },
+    }
+}
+
+priv fn dial_next(
+    mut m: DerpManager,
+    now_ms: u64,
+    derp_region: u32,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let idx = find_conn(m, derp_region) ?? return
+    let roots_opt = make_roots(m)
+    let roots = match roots_opt {
+        .Some(r) => r,
+        .None => {
+            fail_conn_at(mut m, now_ms, derp_region, DerpConnError.Tls, mut poll, mut out)
+            return
+        }
+    }
+    conn_dial_next(mut m.conns[idx], now_ms, move roots, mut poll, mut out)
+}
+
+priv fn start_connection(
+    mut m: DerpManager,
+    now_ms: u64,
+    derp_region: u32,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let idx = find_conn(m, derp_region) ?? return
+    m.conns[idx].last_write_ms = now_ms
+    let pv = m.conns[idx]
+    let host = pv.node_host.clone()
+    let ipv4 = pv.node_ipv4.clone()
+    let ipv6 = pv.node_ipv6.clone()
+    let port = pv.node_port
+    let timeout = pv.connect_timeout_ms
+    let resolved = m.resolved_cache.lookup(host)
+    let (addrs, need_dns) = plan_addrs(ipv4, ipv6, host, port, resolved)
+    if need_dns {
+        with_conn(mut m.conns, idx, |mut c| {
+            c.phase = .Resolving
+            c.waiting_dns = true
+            c.host_for_dns = host.clone()
+            c.connect_deadline_ms = .Some(now_ms + timeout)
+        })
+        out.events.push(DerpOutputEvent.ResolveNeeded { host: host.clone() })
+        return
+    }
+    if addrs.len() == 0 {
+        fail_conn_at(mut m, now_ms, derp_region, DerpConnError.InvalidNode, mut poll, mut out)
+        return
+    }
+    let plan = addrs.clone()
+    with_conn(mut m.conns, idx, |mut c| {
+        c.candidate_addrs = plan.clone()
+        c.addr_index = 0
+        c.phase = .Idle
+        c.retry_at_ms = .None
+        c.waiting_dns = false
+    })
+    dial_next(mut m, now_ms, derp_region, mut poll, mut out)
+}
+
+/// Ensures a region connection exists and starts dialing when needed.
+pub fn DerpManager.ensure_region(
+    mut m: DerpManager,
+    now_ms: u64,
+    derp_region: u32,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let existing = find_conn(m, derp_region)
+    match existing {
+        .Some(idx) => {
+            let ph = m.conns[idx].phase
+            if ph == ConnPhase.Idle {
+                start_connection(mut m, now_ms, derp_region, mut poll, mut out)
+            } else if ph == ConnPhase.Backoff {
+                let due = match m.conns[idx].retry_at_ms {
+                    .Some(t) => now_ms >= t,
+                    .None => true,
+                }
+                if due { start_connection(mut m, now_ms, derp_region, mut poll, mut out) }
+            }
+            return
+        }
+        .None => {}
+    }
+    let reg = m.derp_map.derp_region(derp_region) ?? {
+        out.events.push(DerpOutputEvent.Error { derp_region: derp_region, error: DerpConnError.NoNodes })
+        return
+    }
+    let node_idx = 0u64
+    let found = for i in 0..reg.nodes.len() {
+        if !reg.nodes[i].stun_only {
+            node_idx = i
+            break true
+        }
+    } else { false }
+    if !found {
+        out.events.push(DerpOutputEvent.Error { derp_region: derp_region, error: DerpConnError.NoNodes })
+        return
+    }
+    let node = reg.nodes[node_idx]
+    let preferred = m.home_region != 0 && m.home_region == derp_region
+    let cfg = DerpManagerConfig {
+        node_private: m.node_private
+        derp_map: DerpMap.new()
+        extra_roots_pem: m.extra_roots_pem.clone()
+        use_system_roots: m.use_system_roots
+        plain_http: m.plain_http
+        can_ack_pings: m.can_ack_pings
+        app_name: m.app_name.clone()
+        idle_ms: m.idle_ms
+        connect_timeout_ms: m.connect_timeout_ms
+        initial_backoff_ms: m.initial_backoff_ms
+        max_backoff_ms: m.max_backoff_ms
+        write_queue_depth: m.write_queue_depth
+        token_base: m.token_base
+    }
+    let c = DerpConn.new(derp_region, node_idx, node, preferred, cfg)
+    m.conns.push(move c)
+    start_connection(mut m, now_ms, derp_region, mut poll, mut out)
+}
+
+/// Sets the home DERP region. The home connection is kept connected and marked preferred.
+pub fn DerpManager.set_home(
+    mut m: DerpManager,
+    now_ms: u64,
+    derp_region: u32,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if derp_region != 0 {
+        let reg_opt = m.derp_map.derp_region(derp_region)
+        let exists = match reg_opt {
+            .Some(reg) => {
+                let any = false
+                for n in reg.nodes {
+                    if !n.stun_only { any = true }
+                }
+                any
+            }
+            .None => false,
+        }
+        if !exists {
+            out.events.push(DerpOutputEvent.Error { derp_region: derp_region, error: DerpConnError.NoNodes })
+            return
+        }
+    }
+    m.home_region = derp_region
+    let keys = conn_regions(m)
+    for r in keys {
+        let idx = find_conn(m, r) ?? continue
+        let want_pref = derp_region != 0 && r == derp_region
+        with_conn(mut m.conns, idx, |mut c| {
+            let changed = c.preferred != want_pref
+            c.preferred = want_pref
+            if changed {
+                if c.note_preferred_sent is .Some(b) && b != want_pref {
+                    c.note_preferred_sent = .None
+                }
+            }
+            if c.phase == .Running {
+                conn_flush(mut c, now_ms, mut poll, mut out)
+                conn_sync_interest(mut c, mut poll)
+            }
+        })
+    }
+    if derp_region != 0 {
+        m.ensure_region(now_ms, derp_region, mut poll, mut out)
+    }
+}
+
+/// Queues one packet for `dst` at `derp_region`, starting a connection on demand. The queue is
+/// bounded; when full, old entries are dropped first and the new packet is dropped only after
+/// three attempts, as Go's magicsock write channel policy. Returns whether the packet was
+/// queued.
+pub fn DerpManager.send_packet(
+    mut m: DerpManager,
+    now_ms: u64,
+    derp_region: u32,
+    dst: tskey.NodePublic,
+    payload: [u8],
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if payload.len() > derp.MAX_PACKET_SIZE { return false }
+    m.ensure_region(now_ms, derp_region, mut poll, mut out)
+    let idx = find_conn(m, derp_region) ?? return false
+    let depth = m.write_queue_depth
+    let queued = false
+    with_conn(mut m.conns, idx, |mut c| {
+        c.last_write_ms = now_ms
+        if c.queue.len() < depth {
+            c.queue.push(DerpWrite { dst: dst, data: vec_of_bytes(payload) })
+            queued = true
+        } else {
+            // Full: drop the oldest entry, then retry once (Go's 3-attempt send loop).
+            let _ = try { c.queue.remove(0)?; true } catch { NotFound => false }
+            if c.queue.len() < depth {
+                c.queue.push(DerpWrite { dst: dst, data: vec_of_bytes(payload) })
+                queued = true
+            }
+        }
+        if !queued {
+            out.events.push(DerpOutputEvent.WriteDropped { derp_region: derp_region })
+            return
+        }
+        if c.phase == .Running {
+            conn_flush(mut c, now_ms, mut poll, mut out)
+            conn_sync_interest(mut c, mut poll)
+        }
+    })
+    queued
+}
+
+/// Feeds resolved addresses for `host` (from an asynchronous resolver) and continues any
+/// connections waiting for it.
+pub fn DerpManager.on_resolved(
+    mut m: DerpManager,
+    now_ms: u64,
+    host: str,
+    addrs: Vec<std.sys.IpAddr>,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let capped = if addrs.len() > 32 { addrs.slice(0, 32) } else { addrs.clone() }
+    m.resolved_cache.insert(host.clone(), capped)
+    let keys = conn_regions(m)
+    for r in keys {
+        let idx = find_conn(m, r) ?? continue
+        let pv = m.conns[idx]
+        if pv.phase != ConnPhase.Resolving || !pv.waiting_dns || pv.host_for_dns != host { continue }
+        let ipv4 = pv.node_ipv4.clone()
+        let ipv6 = pv.node_ipv6.clone()
+        let port = pv.node_port
+        let (planned, need_dns) = plan_addrs(ipv4, ipv6, host, port, .Some(addrs.clone()))
+        if need_dns || planned.len() == 0 {
+            with_conn(mut m.conns, idx, |mut c| {
+                conn_fail(mut c, now_ms, DerpConnError.InvalidNode, mut poll, mut out)
+            })
+            continue
+        }
+        with_conn(mut m.conns, idx, |mut c| {
+            c.waiting_dns = false
+            c.candidate_addrs = planned.clone()
+            c.addr_index = 0
+            c.phase = .Idle
+            c.retry_at_ms = .None
+        })
+        dial_next(mut m, now_ms, r, mut poll, mut out)
+    }
+}
+
+/// Handles poll readiness for a region connection.
+pub fn DerpManager.on_socket_ready(
+    mut m: DerpManager,
+    now_ms: u64,
+    derp_region: u32,
+    ready: PollReady,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let idx = find_conn(m, derp_region) ?? return
+    let phase = m.conns[idx].phase
+    let roots: tls.TrustStore = if phase == ConnPhase.Connecting {
+        let roots_opt = make_roots(m)
+        match roots_opt {
+            .Some(r) => r,
+            .None => {
+                fail_conn_at(mut m, now_ms, derp_region, DerpConnError.Tls, mut poll, mut out)
+                return
+            }
+        }
+    } else {
+        tls.TrustStore.new()
+    }
+    conn_on_socket_ready(mut m.conns[idx], now_ms, ready.readable, ready.writable, move roots, mut poll, mut out)
+}
+
+/// Next timer deadline for reconnect backoff, connection timeouts, DERP watchdogs and idle
+/// close.
+pub fn DerpManager.next_deadline(m: DerpManager, now_ms: u64) -> Option<u64> {
+    let next: Option<u64> = .None
+    for i in 0..m.conns.len_linear() {
+        let phase = m.conns[i].phase
+        match phase {
+            .Backoff => {
+                if m.conns[i].retry_at_ms is .Some(t) { next = min_opt(next, .Some(t)) }
+            }
+            .Resolving | .Connecting | .Handshake | .Upgrade => {
+                if m.conns[i].connect_deadline_ms is .Some(t) { next = min_opt(next, .Some(t)) }
+            }
+            .Running => {
+                if m.conns[i].derp_region != m.home_region {
+                    next = min_opt(next, .Some(m.conns[i].last_write_ms + m.idle_ms))
+                }
+                match m.conns[i].client {
+                    .Some(cl) => next = min_opt(next, derp.Client.next_deadline(cl)),
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    next
+}
+
+priv fn conn_on_timer(
+    mut c: DerpConn,
+    now_ms: u64,
+    idle_ms: u64,
+    is_home: bool,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll } {
+    match c.phase {
+        .Resolving | .Connecting | .Handshake | .Upgrade => {
+            let deadline = match c.connect_deadline_ms {
+                .Some(t) => t,
+                .None => 0,
+            }
+            if c.connect_deadline_ms is .Some(_) && now_ms >= deadline {
+                conn_fail(mut c, now_ms, DerpConnError.Timeout, mut poll, mut out)
+            }
+        }
+        .Running => {
+            if !is_home && now_ms >= c.last_write_ms + idle_ms {
+                conn_close_resources(mut c, mut poll)
+                if c.connected_emitted {
+                    c.connected_emitted = false
+                    out.events.push(DerpOutputEvent.Disconnected { derp_region: c.derp_region })
+                }
+                c.client = .None
+                c.note_preferred_sent = .None
+                c.leftover.clear()
+                c.pending_plain.clear()
+                c.client_out.clear()
+                c.rx_plain.clear()
+                c.phase = .Idle
+                c.retry_at_ms = .None
+                c.connect_deadline_ms = .None
+                return
+            }
+            let cl_opt = take_client(mut c.client)
+            match move cl_opt {
+                .Some(cl) => {
+                    let dl = derp.Client.next_deadline(cl)
+                    let due = match dl {
+                        .Some(t) => now_ms >= t,
+                        .None => true,
+                    }
+                    if due {
+                        let ok: bool = try {
+                            derp.Client.on_timer(mut cl, now_ms)?
+                            true
+                        } catch {
+                            derp.Error.RecvTimeout => false,
+                            derp.Error.BadServerGreeting => false,
+                            derp.Error.LowOrderServerKey => false,
+                            derp.Error.ServerInfoTooShort => false,
+                            derp.Error.ServerInfoTooLong => false,
+                            derp.Error.ServerInfoOpenFailed => false,
+                            derp.Error.ServerInfoBadJson => false,
+                            derp.Error.FrameTooLarge => false,
+                            derp.Error.PacketTooBig => false,
+                            derp.Error.InvalidAppName => false,
+                            derp.Error.WriteFrameTooLarge => false,
+                            derp.Error.NotReady => false,
+                            derp.Error.Dead => false,
+                            derp.Error.BadMeshKey => false,
+                            derp.Error.BadJson => false,
+                            derp.Error.CryptoFailed => false,
+                            derp.Error.RandomFailed => false,
+                            derp.Error.InvalidHeader => false,
+                        }
+                        if !ok || derp.Client.is_dead(cl) {
+                            conn_fail(mut c, now_ms, DerpConnError.Timeout, mut poll, mut out)
+                        } else {
+                            c.client = .Some(cl)
+                        }
+                    } else {
+                        c.client = .Some(cl)
+                    }
+                }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Advances reconnect, connection timeout, watchdog and idle timers.
+pub fn DerpManager.on_timer(
+    mut m: DerpManager,
+    now_ms: u64,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let keys = conn_regions(m)
+    for r in keys {
+        let idx = find_conn(m, r) ?? continue
+        let pv = m.conns[idx]
+        if pv.phase == ConnPhase.Backoff {
+            let due = match pv.retry_at_ms {
+                .Some(t) => now_ms >= t,
+                .None => false,
+            }
+            if due {
+                start_connection(mut m, now_ms, r, mut poll, mut out)
+                continue
+            }
+        }
+        let is_home = r == m.home_region
+        if is_home && pv.phase == ConnPhase.Idle {
+            start_connection(mut m, now_ms, r, mut poll, mut out)
+            continue
+        }
+        let idle = m.idle_ms
+        with_conn(mut m.conns, idx, |mut c| {
+            conn_on_timer(mut c, now_ms, idle, is_home, mut poll, mut out)
+        })
+    }
+}
+
+/// Closes one region connection and forgets it.
+pub fn DerpManager.close_region(
+    mut m: DerpManager,
+    now_ms: u64,
+    derp_region: u32,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll } {
+    let idx_opt = find_conn(m, derp_region)
+    match idx_opt {
+        .Some(idx) => {
+            let was_connected = m.conns[idx].connected_emitted
+            conn_close_resources(mut m.conns[idx], mut poll)
+            if was_connected {
+                m.conns[idx].connected_emitted = false
+                out.events.push(DerpOutputEvent.Disconnected { derp_region: derp_region })
+            }
+            m.conns[idx].client = .None
+            m.conns[idx].phase = .Idle
+            m.conns[idx].retry_at_ms = .None
+            m.conns[idx].connect_deadline_ms = .None
+        }
+        .None => {}
+    }
+    let _ = now_ms
+}
+
+/// Closes all region connections.
+pub fn DerpManager.close_all(
+    mut m: DerpManager,
+    now_ms: u64,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll } {
+    let keys = conn_regions(m)
+    for r in keys {
+        m.close_region(now_ms, r, mut poll, mut out)
+    }
+}
+
+priv fn conn_consume(move c: DerpConn, mut poll: std.sys.Poller, mut out: DerpOutput) needs { std.sys.Net, std.sys.Poll } {
+    let DerpConn {
+        tcp_fd,
+        hs,
+        stream,
+        plain_wire,
+        derp_region,
+        connected_emitted,
+        ..
+    } = move c
+    match move stream {
+        .Some(s) => close_owned_stream(mut poll, move s),
+        .None => {}
+    }
+    match move hs {
+        .Some(h) => close_owned_hs(mut poll, move h),
+        .None => {}
+    }
+    match move plain_wire {
+        .Some(w) => close_owned_wire(mut poll, move w),
+        .None => {}
+    }
+    match move tcp_fd {
+        .Some(fd) => {
+            deregister_os_fd(mut poll, fd)
+            std.sys.Net.close_quiet(move fd)
+        }
+        .None => {}
+    }
+    if connected_emitted {
+        out.events.push(DerpOutputEvent.Disconnected { derp_region: derp_region })
+    }
+}
+
+/// Closes every connection and consumes the manager.
+pub fn DerpManager.close(
+    move m: DerpManager,
+    now_ms: u64,
+    mut poll: std.sys.Poller,
+    mut out: DerpOutput,
+) needs { std.sys.Net, std.sys.Poll } {
+    let conns = move m.conns
+    for c in move conns {
+        conn_consume(move c, mut poll, mut out)
+    }
+    let _ = now_ms
+}
