@@ -1414,6 +1414,8 @@ test "command budget does not starve timers: 200 queued commands with a read tim
             }
         }
         assert queued == 200u64
+        assert COMMAND_BUDGET == 64u64
+        server.waker.wake()
         // The timer fires at ~50ms even though commands are queued; budget continues without sleep.
         let timer = std.time.Timer.start()
         let read_rep: Reply = match rc.recv_timeout(2_000_000_000u64) {
