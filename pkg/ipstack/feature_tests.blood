@@ -1173,3 +1173,60 @@ test "syn-sent and syn-received timeouts release sockets" {
     assert b.tcp_accept_ready(ln) == false
     assert (try b.tcp_accept(ln)) is .Ok(.None)
 }
+
+test "window scaling negotiates and opens the window past 65535 bytes" {
+    let ca = fcfg()
+    ca.mtu = 1500
+    ca.max_recv_buf = 262144
+    ca.max_send_buf = 262144
+    ca.initial_buf = 4096
+    let cb = fcfg()
+    cb.mtu = 1500
+    cb.max_recv_buf = 262144
+    cb.max_send_buf = 262144
+    cb.initial_buf = 4096
+    let sa: [u8; 16] = [0xb1; 16]
+    let sb: [u8; 16] = [0xb2; 16]
+    let a = Stack.with_config(sa, move ca)
+    let b = Stack.with_config(sb, move cb)
+    a.add_addr(fip4("10.0.0.1")?)
+    b.add_addr(fip4("10.0.0.2")?)
+    let ln = b.listen(f4("10.0.0.2", 9610)?) ?? 0
+    let c = a.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", 9610)?) ?? 0
+    let _ = a.tcp_set_nodelay(c, true) ?? ()
+    let srv: u64 = 0
+    let steps: u64 = 0
+    while steps < 20 && srv == 0 {
+        let _ = fpump(mut a, mut b, steps + 1)
+        if b.tcp_accept(ln)? is .Some(h) { srv = h }
+        steps += 1
+    }
+    assert srv != 0
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    assert a.sockets[cidx].tcp.ws_ok
+    assert b.sockets[sidx].tcp.ws_ok
+    assert a.sockets[cidx].tcp.rcv_wscale > 0
+    assert b.sockets[sidx].tcp.rcv_wscale > 0
+    assert a.sockets[cidx].tcp.snd_wscale == b.sockets[sidx].tcp.rcv_wscale
+    assert b.sockets[sidx].tcp.snd_wscale == a.sockets[cidx].tcp.rcv_wscale
+    let data = test_pattern(120000)
+    let sent: u64 = 0
+    let got: Vec<u8> = Vec.with_capacity<u8>(120000)
+    let steps2: u64 = 0
+    while steps2 < 5000 && got.len() < 120000 {
+        if sent < 120000 {
+            let n = a.tcp_send(100 + steps2, c, data[sent..]) ?? 0
+            sent += n
+        }
+        let _ = fpump(mut a, mut b, 100 + steps2)
+        let out = std.bytes.Bytes.new()
+        let n = b.tcp_recv(100 + steps2, srv, mut out, 120000) ?? 0
+        for x in out.view_of() { got.push(x) }
+        let _ = n
+        steps2 += 1
+    }
+    assert got.len() == 120000
+    assert got == data
+    assert a.sockets[cidx].tcp.snd_wnd > 65535
+}
