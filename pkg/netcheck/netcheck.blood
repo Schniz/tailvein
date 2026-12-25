@@ -307,9 +307,9 @@ priv fn region_index(regions: [Region], id: u32) -> Option<u64> {
     .None
 }
 
-priv fn last_region_latency(last: Option<Report>, id: u32) -> u64 {
-    if last is .Some(r) { return r.region_latency.lookup(id) ?? 0 }
-    0
+priv fn last_region_latency(last: Option<Report>, id: u32) -> Option<u64> {
+    if last is .Some(r) { return r.region_latency.lookup(id) }
+    .None
 }
 
 priv fn last_map_len(last: Option<Report>, which: u64) -> u64 {
@@ -328,13 +328,27 @@ priv fn node_might6(n: Node) -> bool {
     n.ipv6 is .Some(_)
 }
 
-/// Orders `a` before `b` by last latency: non-zero before zero, lower first,
-/// ties broken by region ID (Go leaves equal-latency ties in map order).
-priv fn region_before(a_id: u32, a_lat: u64, b_id: u32, b_lat: u64) -> bool {
-    if a_lat != 0 && b_lat == 0 { return true }
-    if a_lat == 0 && b_lat != 0 { return false }
-    if a_lat != b_lat { return a_lat < b_lat }
-    a_id < b_id
+/// Orders `a` before `b` by presence and last latency: measured regions
+/// (including 0 ms) before unmeasured ones, lower latency first, ties broken
+/// by region ID (Go leaves equal-latency ties in map order).
+priv fn region_before(a_id: u32, a_lat: Option<u64>, b_id: u32, b_lat: Option<u64>) -> bool {
+    match a_lat {
+        .None => {
+            match b_lat {
+                .None => return a_id < b_id,
+                .Some(_) => return false,
+            }
+        }
+        .Some(al) => {
+            match b_lat {
+                .None => return true,
+                .Some(bl) => {
+                    if al != bl { return al < bl }
+                    return a_id < b_id
+                }
+            }
+        }
+    }
 }
 
 /// Returns the region IDs to measure, fastest first, excluding
@@ -458,7 +472,7 @@ priv fn incremental_probe_plan(regions: [Region], if_state: InterfaceState, last
             }
             if try_i != 0 && !had6 { do6 = false }
             let n = regions[ridx].nodes[try_i % nodes_len]
-            let prev_lat = last_region_latency(last, rid)
+            let prev_lat = last_region_latency(last, rid) ?? 0
             let prev_latency: u64 = if prev_lat != 0 { prev_lat * 120 / 100 } else { DEFAULT_ACTIVE_RETRANSMIT_MS }
             let delay: u64 = if try_i > 1 {
                 try_i * prev_latency + try_i * 50
@@ -727,6 +741,7 @@ priv fn add_report_history_impl(mut c: Client, regions: [Region], region_score: 
     }
     let best_any: u64 = 0
     let old_region_cur_latency: u64 = 0
+    let old_region_has_latency = false
     let lat_entries = report.region_latency.entries()
     for e in lat_entries {
         let rid = e.0
@@ -734,7 +749,10 @@ priv fn add_report_history_impl(mut c: Client, regions: [Region], region_score: 
         let score = region_score.lookup(rid) ?? 0.0
         let d = if score > 0.0 { scale_duration(d_orig, score) } else { d_orig }
         if !region_can_serve(regions, rid) { continue }
-        if rid == prev_derp { old_region_cur_latency = d }
+        if rid == prev_derp {
+            old_region_cur_latency = d
+            old_region_has_latency = true
+        }
         let best = scored_best.lookup(rid) ?? 0
         if report.preferred_derp == 0 || best < best_any {
             best_any = best
@@ -748,7 +766,7 @@ priv fn add_report_history_impl(mut c: Client, regions: [Region], region_score: 
     if changing_preferred {
         heard_from_old = activity_recent(prev_activity, start_ms, now_ms)
     }
-    let old_region_accessible = old_region_cur_latency != 0 || heard_from_old
+    let old_region_accessible = old_region_has_latency || heard_from_old
     let keep_old = false
     if changing_preferred && old_region_accessible {
         let diff: i64 = old_region_cur_latency.to_i64() - best_any.to_i64()

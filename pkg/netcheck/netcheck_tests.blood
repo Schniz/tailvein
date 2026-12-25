@@ -185,7 +185,7 @@ test "sort_regions matches Go TestSortRegions" {
     let _ = report.region_latency.put(1, 5000)
     let _ = report.region_latency.put(2, 3000)
     let _ = report.region_latency.put(3, 6000)
-    let _ = report.region_latency.put(4, 0)
+    // Go sets region 4 to 0 to mean "no data"; here missing means no data.
     let _ = report.region_latency.put(5, 2000)
     let sorted = sort_regions(dm.regions.view_of(), .Some(report), 0)
     assert sorted.len() == 5
@@ -733,4 +733,60 @@ test "recent reports retain a full netcheck" {
         let got = c.recent_region_latency()
         assert got.contains(1) && got.contains(2) && got.contains(3)
     }
+}
+
+test "session zero-ms RTT same as send counts as measured (one region)" {
+    provide { std.sys.Random.Live } {
+        let c = Client.new()
+        let dm = mk_v4_map([1u32])
+        assert start_ok(mut c, 0, dm, InterfaceState { have_v4: true, have_v6: false, os_has_ipv6: false }, ReportOptions.new())
+        let arena = PacketArena.new()
+        assert (c.on_timer(0, mut arena) ?? 0) == 1
+        let tx = arena.packets[0].tx_id
+        // Reply arrives with the same now_ms as the send: RTT = 0 ms.
+        assert c.on_stun_reply(0, make_response(tx, sock4("1.2.3.4", 5555)).view_of())
+        assert c.is_done()
+        let rep = c.finish(0) ?? Report.new()
+        assert rep.udp && rep.ipv4
+        assert rep.region_latency.contains(1)
+        assert rep.region_latency.lookup(1) is .Some(v) && v == 0
+        assert rep.region_v4_latency.lookup(1) is .Some(v) && v == 0
+        assert rep.preferred_derp == 1
+    }
+}
+
+test "session zero-ms RTT counts as measured (two regions)" {
+    provide { std.sys.Random.Live } {
+        let c = Client.new()
+        let dm = mk_v4_map([1u32, 2])
+        assert start_ok(mut c, 0, dm, InterfaceState { have_v4: true, have_v6: false, os_has_ipv6: false }, ReportOptions.new())
+        let arena = PacketArena.new()
+        assert (c.on_timer(0, mut arena) ?? 0) == 2
+        let tx1 = arena.packets[0].tx_id
+        let tx2 = arena.packets[1].tx_id
+        assert c.on_stun_reply(0, make_response(tx1, sock4("1.1.1.1", 100)).view_of())
+        assert c.on_stun_reply(0, make_response(tx2, sock4("1.1.1.1", 100)).view_of())
+        assert c.is_done()
+        let rep = c.finish(0) ?? Report.new()
+        assert rep.udp
+        assert rep.region_latency.len() == 2
+        assert rep.region_latency.lookup(1) is .Some(v) && v == 0
+        assert rep.region_latency.lookup(2) is .Some(v) && v == 0
+        assert rep.preferred_derp == 1
+        // The measured 0 ms regions count as measured in the next plan.
+        let pref = rep.preferred_derp
+        let sorted = sort_regions(dm.regions.view_of(), .Some(rep.clone()), pref)
+        assert sorted.len() == 2 && sorted[0] == 1 && sorted[1] == 2
+    }
+}
+
+test "zero-ms latency sorts first and missing regions sort last" {
+    let dm = mk_v4_map([1u32, 2, 3])
+    let last = Report.new()
+    let _ = last.region_latency.put(1, 10)
+    let _ = last.region_latency.put(2, 0)
+    // region 3 missing
+    let sorted = sort_regions(dm.regions.view_of(), .Some(last), 0)
+    assert sorted.len() == 3
+    assert sorted[0] == 2 && sorted[1] == 1 && sorted[2] == 3
 }

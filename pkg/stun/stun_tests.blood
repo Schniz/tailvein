@@ -334,3 +334,15 @@ test "seeded random bytes never trap the parsers" {
     }
     assert ran == 500 && s != 0
 }
+
+test "interop vectors from interop/vectors/stun.json" {
+    let tx = TxID.from_bytes([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])
+    let out = std.bytes.Bytes.new()
+    request(tx, mut out)
+    assert std.enc.hex_str(out.view_of()) == "000100142112a442deadbeef0102030405060708802200087461696c6e6f64658028000499d147bd"
+
+    assert expect_parse_response(hex("0101000c2112a442deadbeef010203040506070800200008000183bbe112a643"), "deadbeef0102030405060708", "192.0.2.1", 41641)
+    assert expect_parse_response(hex("0101000c2112a442deadbeef010203040506070800200008000120a9ea12d521"), "deadbeef0102030405060708", "203.0.113.99", 443)
+    assert expect_parse_response(hex("010100182112a442deadbeef010203040506070800200014000283bb0113a9fadeadbeef0102030405060709"), "deadbeef0102030405060708", "2001:db8::1", 41641)
+    assert expect_parse_response(hex("010100182112a442deadbeef0102030405060708002000140002f523df92a442deadbeef1336557c9fbad9f8"), "deadbeef0102030405060708", "fe80::1234:5678:9abc:def0", 54321)
+}
