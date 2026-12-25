@@ -1,0 +1,9 @@
+Package {
+    name: "derp"
+    version: "0.1.0"
+    caps: [.Random]
+    deps: [
+        Dep { name: "nacl", caps: [] }
+        Dep { name: "tskey", caps: [.Random] }
+    ]
+}

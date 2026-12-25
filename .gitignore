@@ -1,0 +1,9 @@
+.blood/
+.tmp.dontcommit/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

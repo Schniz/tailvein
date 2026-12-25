@@ -1,0 +1,8 @@
+Package {
+    name: "pktfilter"
+    version: "0.1.0"
+    caps: [.Random]
+    deps: [
+        Dep { name: "tailcfg", caps: [.Random] }
+    ]
+}

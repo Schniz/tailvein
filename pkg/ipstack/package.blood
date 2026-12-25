@@ -1,0 +1,5 @@
+Package {
+    name: "ipstack"
+    version: "0.1.0"
+    caps: []
+}

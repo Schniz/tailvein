@@ -1,0 +1,9 @@
+Package {
+    name: "netcheck"
+    version: "0.1.0"
+    caps: [.Random]
+    deps: [
+        Dep { name: "stun", caps: [] }
+        Dep { name: "tailcfg", caps: [.Random] }
+    ]
+}

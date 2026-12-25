@@ -1,0 +1,8 @@
+Package {
+    name: "tskey"
+    version: "0.1.0"
+    caps: [.Random]
+    deps: [
+        Dep { name: "nacl", caps: [] }
+    ]
+}
