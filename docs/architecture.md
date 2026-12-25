@@ -211,17 +211,22 @@ persistence and the DNS worker.
 
 ### Backend loop contract
 
-`Backend` stays pure (traits cannot declare `needs`). `Server.start` gives the engine thread a
-private `std.sys.Poller`, `std.sys.Clock`, `std.sys.Fs` and `std.sys.Random`; no stateful layer
-crosses the `Thread.spawn` boundary. The loop calls the backend in this order:
+Blood traits cannot declare `needs`, so the pure `Backend` trait is only the test seam. The real
+engine dispatches through `EngineBackend<F>` (`Real(Node)` or `Fake(F)`), whose inherent methods
+carry the capability rows (`Net`, `Poll`, `Random`, `Clock`, `TlsRoots`, `Dns`, `Stdio`,
+`Threads`). `Server.start(config)` builds a `Node`; `Server.start_with_backend` is the test seam.
+The engine thread owns no stateful caller layer; `Server.start` gives it a private
+`std.sys.Poller`, `std.sys.Clock`, `std.sys.Fs`, `std.sys.Random`, `std.sys.Net`, `std.sys.Dns`,
+`std.sys.TlsRoots`, `std.sys.Stdio` and `std.sys.Threads`; the poller is passed to backend calls
+as a `mut` borrow. The loop calls the backend in this order:
 
-1. `backend.start(move poller) -> poller` once, before `Startup.Ready`. The backend registers
-   its socket descriptors on this poller and returns it.
+1. `backend.start(mut poller)` once, before `Startup.Ready`. The backend registers its socket
+   descriptors on the poller.
 2. `backend.set_identity(machine_key, node_key)` once, with the persisted keys.
-3. Each turn: `backend.on_timer(now_ms, wall_ms)`, engine timers, `backend.drain_events()`.
+3. Each turn: `backend.on_timer(mut poller, now_ms, wall_ms)`, engine timers, `drain_events()`.
 4. `Poll.wait` timeout is `min(engine TimerHeap next, backend.next_deadline(now_ms) - now_ms)`.
-   Ready poll events go to `backend.on_ready(events)` before the next turn.
-5. `shutdown` then `drain_events` on exit.
+   Ready poll events go to `backend.on_ready(mut poller, events)` before the next turn.
+5. `shutdown(mut poller)` then `drain_events` on exit.
 
 Token ranges avoid std's reserved tokens (`std.sys.TIMER_TOKEN_TAG = 0xffff_fffe_0000_0000`,
 `WAKE_TOKEN = u64.max`, `WAKE_CHANNEL_TOKEN = u64.max - 255`). Backend tokens live below
@@ -266,11 +271,14 @@ never overwritten. Restart with the same store keeps the machine key and node ke
 resolves through `std.sys.Dns`, sends `DnsReply` to a results channel and calls the engine
 `Waker`. DNS uses no poller token.
 
-### Left to connect (Phase D)
+### Real Node (Phase D)
 
-- `Backend` impl over `DataPlane` + `magicsock` + `ipstack`: register control, magicsock and
-  ipstack descriptors under the token ranges above in `start`; pump `on_ready` into the sans-I/O
-  `on_udp` / `on_timer` / `on_read` inputs; feed netmap snapshots (from `control`) into
-  `DataPlane.apply_netmap`; route `DataPlane` outbound datagrams to `magicsock.send`.
-- `ipstack` is still a placeholder on `origin/schniz/ipstack`; `control` has no fetched branch.
-  The `Backend` trait is the only seam they need.
+`tsnet.Node` is the real `EngineBackend.Real` backend. It owns the UDP v4/v6 sockets, the DNS
+worker thread, `control.Client`, `magicsock.Magicsock` + `DerpManager`, `DataPlane`,
+`ipstack.Stack` and the poller registrations under the token ranges above. Control events apply
+netmaps to the data plane, peers and DERP map; magicsock events update control endpoints and
+preferred DERP; stack events map to `BackendEvent`; WireGuard cookie replies go to the source of
+the datagram over UDP or the DERP region it arrived on. `Server.start(config)` takes no backend
+argument; the fake backend stays in tests. Milestone 1 (Blood node registers with an auth key,
+gets a netmap with the Go testnet peer and dials its TCP echo) passes. Node key rotation
+(`Event.NodeKeyChanged`) and dial by MagicDNS name are still to wire.

@@ -50,7 +50,7 @@ priv fn map_control_error(e: control.Error) -> Error {
             | .NoiseFailure | .UpgradeStatus { .. } | .BadUpgradeResponse | .BadHttpResponse
             | .H2Failure { .. } | .RegisterStatus { .. } | .RateLimited { .. }
             | .MapRejected { .. } | .NodeRemoved | .MapWatchdog | .Protocol
-            | .KeyFetchStatus { .. } | .AuthUrlUnchanged => Error.Io
+            | .KeyFetchStatus { .. } | .AuthUrlUnchanged | .NodeKeyExpiredAgain => Error.Io
     }
 }
 
@@ -756,6 +756,7 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
             .PingRequest { kind: _, url: _, ip: _, payload: _, log: _ } => {}
             .PingHeadDone { ok: _, status: _ } => {}
             .EarlyNoise { node_key_challenge: _ } => {}
+            .NodeKeyChanged { public: _ } => {}
         }
     }
     let _ = now_ms
