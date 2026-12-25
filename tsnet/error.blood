@@ -1,0 +1,50 @@
+// Ported from tailscale.com/tsnet (BSD-3-Clause)
+/// The single error type of the tsnet package. Each variant names one cause so callers can
+/// match it without inspecting strings.
+namespace tsnet
+
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    /// The server stopped, the listener/packet connection closed, or the peer closed the stream.
+    Closed
+    /// A deadline passed before the operation completed.
+    Timeout
+    /// The network name is not one of tcp, tcp4, tcp6, udp, udp4, udp6 (or empty where allowed).
+    BadNetwork
+    /// The host part is not empty, an unspecified address, or an IP literal valid for the network.
+    BadAddress
+    /// The port is not a decimal 0..65535 or a supported service name (http, https).
+    BadPort
+    /// Another listener already holds the same listen key (network, host, port, funnel flag).
+    ListenerExists
+    /// No free port remained in the tsnet ephemeral listener range 10002..=19999.
+    NoFreePort
+    /// The remote side refused the connection.
+    ConnectionRefused
+    /// The server has not been started or is no longer running.
+    NotRunning
+    /// Another operation on the same connection or packet socket is already waiting.
+    Busy
+    /// A configuration value is invalid (empty where required, or out of range).
+    BadConfig
+    /// The in-memory state store was selected for a non-ephemeral server.
+    MemoryStoreNeedsEphemeral
+    /// OAuth client secret auth-key generation is not supported; set no client secret.
+    OAuthUnsupported
+    /// Workload identity federation is not supported; set no client ID, ID token or audience.
+    IdentityFederationUnsupported
+    /// The state file exists but is not valid Go FileStore JSON (map of base64 strings).
+    StoreCorrupt
+    /// Reading or writing the state file or its directory failed.
+    StoreIo
+    /// The node is logged in to a different tailnet than Config.tailnet requires.
+    TailnetMismatch
+    /// The backend does not implement this operation yet.
+    Unsupported
+    /// The backend would block now; retry later (non-blocking packet write).
+    WouldBlock
+    /// A host system call failed (poller, clock).
+    Io
+    /// The engine thread could not be spawned.
+    ThreadSpawn
+}

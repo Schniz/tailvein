@@ -1,0 +1,1185 @@
+// Test-only fake backend: an in-memory loopback network. It lives in a test file and is never
+// part of the production package paths.
+namespace tsnet
+
+priv const FAKE_RX_CAP: u64 = 4096
+
+@derive(Copy, Eq)
+priv struct FakeStats {
+    conns: u64
+    listeners: u64
+    pending_dials: u64
+    events: u64
+}
+
+priv struct FakeConn {
+    kind: NetKind
+    peer: u64
+    local: std.sys.SocketAddr
+    remote: std.sys.SocketAddr
+    rx: Vec<u8>
+    tx_closed: bool
+    closed: bool
+    udp_addr: Option<std.sys.SocketAddr>
+    inbox: Vec<(std.sys.SocketAddr, Vec<u8>)>
+}
+
+priv struct FakeListener {
+    kind: NetKind
+    ip: Option<std.sys.IpAddr>
+    port: u16
+    backlog: Vec<u64>
+    dgrams: Vec<(std.sys.SocketAddr, Vec<u8>)>
+}
+
+@derive(Copy)
+priv struct FakePendingDial {
+    id: u64
+    kind: NetKind
+    ip: std.sys.IpAddr
+    port: u16
+}
+
+priv struct FakeState {
+    next_listener: u64
+    next_conn: u64
+    next_dial: u64
+    next_udp_port: u16
+    node4: std.sys.IpAddr
+    node6: std.sys.IpAddr
+    ready: bool
+    tailnet: str
+    listeners: Map<u64, FakeListener>
+    conns: Map<u64, FakeConn>
+    pending_dials: Vec<FakePendingDial>
+    events: Vec<BackendEvent>
+}
+
+/// A test backend with an in-memory loopback. `share` mints another reference for test controls.
+pub struct FakeBackend {
+    priv state: Shared<Mutex<FakeState>>
+}
+
+pub fn FakeBackend.new(node4: std.sys.IpAddr, node6: std.sys.IpAddr, ready: bool, tailnet: str) -> FakeBackend {
+    let st = FakeState {
+        next_listener: 0u64,
+        next_conn: 0u64,
+        next_dial: 0u64,
+        next_udp_port: 41000u16,
+        node4,
+        node6,
+        ready,
+        tailnet: tailnet.clone(),
+        listeners: Map.new<u64, FakeListener>(),
+        conns: Map.new<u64, FakeConn>(),
+        pending_dials: [],
+        events: [],
+    }
+    FakeBackend { state: Shared.new_mutex<FakeState>(st) }
+}
+
+pub fn FakeBackend.share(b: FakeBackend) -> FakeBackend {
+    FakeBackend { state: Shared.share<Mutex<FakeState>>(b.state) }
+}
+
+pub fn FakeBackend.release(move b: FakeBackend) {
+    Shared.release_mutex<FakeState>(move b.state)
+}
+
+pub fn FakeBackend.set_ready(b: FakeBackend, ready: bool) {
+    Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+        s.ready = ready
+        if ready { s.events.push(BackendEvent.UpReady) }
+    })
+}
+
+pub fn FakeBackend.stats(b: FakeBackend) -> FakeStats {
+    Shared.with_mutex<FakeState, FakeStats>(b.state, |mut s: FakeState| -> FakeStats {
+        let live: u64 = 0u64
+        for k in s.conns.keys() {
+            match s.conns.get_view(k) {
+                .Some(c) => {
+                    if !c.closed { live += 1u64 }
+                }
+                .None => {}
+            }
+        }
+        FakeStats { conns: live, listeners: s.listeners.len(), pending_dials: s.pending_dials.len(), events: s.events.len() }
+    })
+}
+
+pub fn FakeBackend.conn_count(b: FakeBackend) -> u64 {
+    FakeBackend.stats(b).conns
+}
+
+priv fn fake_pair(mut s: FakeState, ip: std.sys.IpAddr, port: u16, local_port: u16) -> (u64, u64, std.sys.SocketAddr, std.sys.SocketAddr) {
+    let a_id = s.next_conn
+    s.next_conn += 1u64
+    let b_id = s.next_conn
+    s.next_conn += 1u64
+    let client_addr = std.sys.SocketAddr.from_ip(ip, local_port)
+    let server_addr = std.sys.SocketAddr.from_ip(ip, port)
+    let a = FakeConn { kind: NetKind.Tcp, peer: b_id, local: client_addr, remote: server_addr, rx: [], tx_closed: false, closed: false, udp_addr: Option.None, inbox: [] }
+    let b = FakeConn { kind: NetKind.Tcp, peer: a_id, local: server_addr, remote: client_addr, rx: [], tx_closed: false, closed: false, udp_addr: Option.None, inbox: [] }
+    s.conns.insert(a_id, move a)
+    s.conns.insert(b_id, move b)
+    (a_id, b_id, client_addr, server_addr)
+}
+
+priv fn fake_complete_pending(mut s: FakeState, lid: u64) {
+    let info: Option<(NetKind, Option<std.sys.IpAddr>, u16)> = match s.listeners.get_view(lid) {
+        .Some(l) => Option.Some((l.kind, l.ip, l.port))
+        .None => Option.None
+    }
+    let (kind, lip, lport) = match info {
+        .Some(x) => x
+        .None => return
+    }
+    let rest: Vec<FakePendingDial> = []
+    let matched: Vec<FakePendingDial> = []
+    for i in 0..s.pending_dials.len() {
+        let d = s.pending_dials[i]
+        let hit = d.kind == kind && d.port == lport && match lip {
+            .None => true
+            .Some(ip) => ip == d.ip
+        }
+        if hit { matched.push(d) } else { rest.push(d) }
+    }
+    s.pending_dials = move rest
+    for i in 0..matched.len() {
+        let d = matched[i]
+        if kind is NetKind.Tcp {
+            let lp = 45000u16 + s.next_conn.to_u16()
+            let pair = fake_pair(mut s, d.ip, lport, lp)
+            let cid = pair.0
+            let sid = pair.1
+            let local = pair.2
+            let remote = pair.3
+            match s.listeners.remove(lid) {
+                .Some(l) => {
+                    let mut_l = l
+                    mut_l.backlog.push(sid)
+                    s.listeners.insert(lid, move mut_l)
+                }
+                .None => {}
+            }
+            s.events.push(BackendEvent.Accepted { listener: lid })
+            s.events.push(BackendEvent.DialConnected { dial: d.id, conn: cid, local, remote })
+        } else {
+            let lp = s.next_udp_port
+            s.next_udp_port += 1u16
+            let cid = s.next_conn
+            s.next_conn += 1u64
+            let local = std.sys.SocketAddr.from_ip(d.ip, lp)
+            let remote = std.sys.SocketAddr.from_ip(d.ip, lport)
+            let conn = FakeConn { kind: NetKind.Udp, peer: 0u64, local, remote, rx: [], tx_closed: false, closed: false, udp_addr: Option.Some(local), inbox: [] }
+            s.conns.insert(cid, move conn)
+            s.events.push(BackendEvent.DialConnected { dial: d.id, conn: cid, local, remote })
+        }
+    }
+}
+
+priv fn fake_find_listener(s: FakeState, kind: NetKind, ip: std.sys.IpAddr, port: u16) -> Option<u64> {
+    for k in s.listeners.keys() {
+        match s.listeners.get_view(k) {
+            .Some(l) => {
+                if l.kind == kind && l.port == port {
+                    match l.ip {
+                        .None => return Option.Some(k)
+                        .Some(lip) => {
+                            if lip == ip { return Option.Some(k) }
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    Option.None
+}
+
+impl Backend for FakeBackend {
+    fn listen(b: FakeBackend, kind: NetKind, ip: Option<std.sys.IpAddr>, port: u16) -> u64 fails { Error } {
+        Shared.with_mutex<FakeState, u64>(b.state, |mut s: FakeState| -> u64 {
+            let id = s.next_listener
+            s.next_listener += 1u64
+            let l = FakeListener { kind, ip, port, backlog: [], dgrams: [] }
+            s.listeners.insert(id, move l)
+            fake_complete_pending(mut s, id)
+            id
+        })
+    }
+    fn unlisten(b: FakeBackend, listener: u64) {
+        Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+            match s.listeners.remove(listener) {
+                .Some(l) => {
+                    // close accepted-but-unread backlog conns
+                    for i in 0..l.backlog.len() {
+                        match s.conns.remove(l.backlog[i]) {
+                            .Some(_c) => {}
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        })
+    }
+    fn accept(b: FakeBackend, listener: u64) -> Option<Accepted> {
+        Shared.with_mutex<FakeState, Option<Accepted>>(b.state, |mut s: FakeState| -> Option<Accepted> {
+            let item: Option<u64> = match s.listeners.remove(listener) {
+                .Some(l) => {
+                    let has = l.backlog.len() > 0u64
+                    if has {
+                        let cid = l.backlog[0]
+                        let rest: Vec<u64> = []
+                        for i in 1..l.backlog.len() { rest.push(l.backlog[i]) }
+                        let mut_l = l
+                        mut_l.backlog = move rest
+                        s.listeners.insert(listener, move mut_l)
+                        Option.Some(cid)
+                    } else {
+                        s.listeners.insert(listener, move l)
+                        Option.None
+                    }
+                }
+                .None => Option.None
+            }
+            match item {
+                .Some(cid) => match s.conns.get_view(cid) {
+                    .Some(c) => {
+                        let addrs = (c.local, c.remote)
+                        Option.Some(Accepted { conn: cid, local: addrs.0, remote: addrs.1 })
+                    }
+                    .None => Option.None
+                }
+                .None => Option.None
+            }
+        })
+    }
+    fn dial(b: FakeBackend, kind: NetKind, ip: std.sys.IpAddr, port: u16) -> DialStart {
+        Shared.with_mutex<FakeState, DialStart>(b.state, |mut s: FakeState| -> DialStart {
+            if kind is NetKind.Udp {
+                match fake_find_listener(s, NetKind.Udp, ip, port) {
+                    .None => {
+                        let did = s.next_dial
+                        s.next_dial += 1u64
+                        s.pending_dials.push(FakePendingDial { id: did, kind, ip, port })
+                        DialStart { dial: did, state: DialState.Pending }
+                    }
+                    .Some(lid) => {
+                        let lp = s.next_udp_port
+                        s.next_udp_port += 1u16
+                        let cid = s.next_conn
+                        s.next_conn += 1u64
+                        let local = std.sys.SocketAddr.from_ip(ip, lp)
+                        let remote = std.sys.SocketAddr.from_ip(ip, port)
+                        let conn = FakeConn { kind: NetKind.Udp, peer: 0u64, local, remote, rx: [], tx_closed: false, closed: false, udp_addr: Option.Some(local), inbox: [] }
+                        s.conns.insert(cid, move conn)
+                        let _ = lid
+                        DialStart { dial: 0u64, state: DialState.Connected { conn: cid, local, remote } }
+                    }
+                }
+            } else {
+                match fake_find_listener(s, NetKind.Tcp, ip, port) {
+                    .Some(lid) => {
+                        let lp = 45000u16 + s.next_conn.to_u16()
+                        let pair = fake_pair(mut s, ip, port, lp)
+                        let cid = pair.0
+                        let sid = pair.1
+                        let local = pair.2
+                        let remote = pair.3
+                        match s.listeners.remove(lid) {
+                            .Some(l) => {
+                                let mut_l = l
+                                mut_l.backlog.push(sid)
+                                s.listeners.insert(lid, move mut_l)
+                            }
+                            .None => {}
+                        }
+                        s.events.push(BackendEvent.Accepted { listener: lid })
+                        DialStart { dial: 0u64, state: DialState.Connected { conn: cid, local, remote } }
+                    }
+                    .None => {
+                        let did = s.next_dial
+                        s.next_dial += 1u64
+                        s.pending_dials.push(FakePendingDial { id: did, kind, ip, port })
+                        DialStart { dial: did, state: DialState.Pending }
+                    }
+                }
+            }
+        })
+    }
+    fn cancel_dial(b: FakeBackend, dial: u64) {
+        Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+            let rest: Vec<FakePendingDial> = []
+            for i in 0..s.pending_dials.len() {
+                if s.pending_dials[i].id != dial { rest.push(s.pending_dials[i]) }
+            }
+            s.pending_dials = move rest
+        })
+    }
+    fn read(b: FakeBackend, conn: u64, max: u64) -> IoRead {
+        Shared.with_mutex<FakeState, IoRead>(b.state, |mut s: FakeState| -> IoRead {
+            let info: Option<(NetKind, u64, bool, bool, Option<std.sys.SocketAddr>)> = match s.conns.get_view(conn) {
+                .Some(c) => Option.Some((c.kind, c.peer, c.closed, c.rx.len() > 0u64, c.udp_addr))
+                .None => Option.None
+            }
+            let (kind, peer, closed, has_rx, udp_addr) = match info {
+                .Some(x) => x
+                .None => return IoRead.Closed
+            }
+            if closed { return IoRead.Closed }
+            if kind is NetKind.Udp {
+                let inbox_data: Option<Vec<u8>> = match s.conns.remove(conn) {
+                    .Some(c) => {
+                        let mut_c = c
+                        let out: Option<Vec<u8>> = if mut_c.inbox.len() > 0u64 {
+                            let first = mut_c.inbox[0].clone()
+                            let rest: Vec<(std.sys.SocketAddr, Vec<u8>)> = []
+                            for i in 1..mut_c.inbox.len() { rest.push(mut_c.inbox[i].clone()) }
+                            mut_c.inbox = move rest
+                            Option.Some(first.1)
+                        } else {
+                            Option.None
+                        }
+                        s.conns.insert(conn, move mut_c)
+                        out
+                    }
+                    .None => Option.None
+                }
+                match inbox_data {
+                    .Some(d) => {
+                        let n = if d.len() > max { max } else { d.len() }
+                        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+                        out.push_bytes(d[0..n])
+                        return IoRead.Data(out)
+                    }
+                    .None => {
+                        let _ = udp_addr
+                        return IoRead.WouldBlock
+                    }
+                }
+            }
+            if has_rx {
+                let res: Option<Vec<u8>> = match s.conns.remove(conn) {
+                    .Some(c) => {
+                        let mut_c = c
+                        let n = if mut_c.rx.len() < max { mut_c.rx.len() } else { max }
+                        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+                        out.push_bytes(mut_c.rx.view_of()[0..n])
+                        let rest: Vec<u8> = Vec.with_capacity<u8>(mut_c.rx.len() - n)
+                        for i in n..mut_c.rx.len() { rest.push(mut_c.rx[i]) }
+                        mut_c.rx = move rest
+                        s.conns.insert(conn, move mut_c)
+                        Option.Some(out)
+                    }
+                    .None => Option.None
+                }
+                match res {
+                    .Some(out) => {
+                        // Space opened for the writer on the other side.
+                        s.events.push(BackendEvent.Writable { conn: peer })
+                        return IoRead.Data(out)
+                    }
+                    .None => return IoRead.Closed
+                }
+            }
+            // No buffered bytes: EOF when the peer closed its write side or the whole conn.
+            let peer_state: Option<(bool, bool)> = match s.conns.get_view(peer) {
+                .Some(p) => Option.Some((p.tx_closed, p.closed))
+                .None => Option.None
+            }
+            match peer_state {
+                .Some(ps) => {
+                    if ps.0 || ps.1 { return IoRead.Eof }
+                }
+                .None => return IoRead.Eof
+            }
+            let _ = s
+            IoRead.WouldBlock
+        })
+    }
+    fn write(b: FakeBackend, conn: u64, data: [u8]) -> IoWrite {
+        Shared.with_mutex<FakeState, IoWrite>(b.state, |mut s: FakeState| -> IoWrite {
+            let info: Option<(NetKind, u64, bool, bool, Option<std.sys.SocketAddr>, std.sys.SocketAddr, std.sys.SocketAddr)> = match s.conns.get_view(conn) {
+                .Some(c) => Option.Some((c.kind, c.peer, c.closed, c.tx_closed, c.udp_addr, c.local, c.remote))
+                .None => Option.None
+            }
+            let (kind, peer, closed, tx_closed, udp_addr, local, remote) = match info {
+                .Some(x) => x
+                .None => return IoWrite.Closed
+            }
+            if closed || tx_closed { return IoWrite.Closed }
+            if kind is NetKind.Udp {
+                let from = match udp_addr {
+                    .Some(a) => a
+                    .None => local
+                }
+                let _ = fake_udp_route_raw(mut s, from, remote, data)
+                return IoWrite.Accepted(data.len())
+            }
+            let accepted: u64 = match s.conns.remove(peer) {
+                .Some(pc) => {
+                    let mut_p = pc
+                    if mut_p.closed {
+                        s.conns.insert(peer, move mut_p)
+                        return IoWrite.Closed
+                    }
+                    let space = FAKE_RX_CAP - mut_p.rx.len()
+                    let n = if data.len() < space { data.len() } else { space }
+                    if n > 0u64 {
+                        mut_p.rx.push_bytes(data[0..n])
+                        s.conns.insert(peer, move mut_p)
+                        s.events.push(BackendEvent.Readable { conn: peer })
+                        n
+                    } else {
+                        s.conns.insert(peer, move mut_p)
+                        0u64
+                    }
+                }
+                .None => return IoWrite.Closed
+            }
+            if accepted == 0u64 { IoWrite.Blocked } else { IoWrite.Accepted(accepted) }
+        })
+    }
+    fn close_write(b: FakeBackend, conn: u64) {
+        Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+            let peer = match s.conns.remove(conn) {
+                .Some(c) => {
+                    let mut_c = c
+                    mut_c.tx_closed = true
+                    let p = mut_c.peer
+                    s.conns.insert(conn, move mut_c)
+                    p
+                }
+                .None => 0u64
+            }
+            if peer != 0u64 { s.events.push(BackendEvent.Readable { conn: peer }) }
+        })
+    }
+    fn close(b: FakeBackend, conn: u64) {
+        Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+            let peer = match s.conns.remove(conn) {
+                .Some(c) => {
+                    let mut_c = c
+                    mut_c.closed = true
+                    mut_c.tx_closed = true
+                    let p = mut_c.peer
+                    s.conns.insert(conn, move mut_c)
+                    p
+                }
+                .None => 0u64
+            }
+            if peer != 0u64 {
+                s.events.push(BackendEvent.Readable { conn: peer })
+                s.events.push(BackendEvent.Writable { conn: peer })
+            }
+        })
+    }
+    fn drain_events(b: FakeBackend, mut out: Vec<BackendEvent>) {
+        let ev = Shared.with_mutex<FakeState, Vec<BackendEvent>>(b.state, |mut s: FakeState| -> Vec<BackendEvent> {
+            let e: Vec<BackendEvent> = move s.events
+            s.events = []
+            e
+        })
+        for i in 0..ev.len() { out.push(ev[i]) }
+    }
+    fn udp_send(b: FakeBackend, conn: u64, to: std.sys.SocketAddr, data: [u8]) -> SendOutcome {
+        Shared.with_mutex<FakeState, SendOutcome>(b.state, |mut s: FakeState| -> SendOutcome {
+            let local = match s.conns.get_view(conn) {
+                .Some(c) => c.local
+                .None => {
+                    // Packet sockets are stored as listeners; verify the listener exists.
+                    match s.listeners.get_view(conn) {
+                        .Some(l) => l_local_addr(l.ip, l.port)
+                        .None => return SendOutcome.Closed
+                    }
+                }
+            }
+            let _ = fake_udp_route_raw(mut s, local, to, data)
+            SendOutcome.Sent(data.len())
+        })
+    }
+    fn udp_recv(b: FakeBackend, conn: u64, max: u64) -> UdpRecv {
+        Shared.with_mutex<FakeState, UdpRecv>(b.state, |mut s: FakeState| -> UdpRecv {
+            match s.listeners.remove(conn) {
+                .Some(l) => {
+                    let mut_l = l
+                    if mut_l.dgrams.len() == 0u64 {
+                        s.listeners.insert(conn, move mut_l)
+                        return UdpRecv.WouldBlock
+                    }
+                    let first = mut_l.dgrams[0].clone()
+                    let rest: Vec<(std.sys.SocketAddr, Vec<u8>)> = []
+                    for i in 1..mut_l.dgrams.len() { rest.push(mut_l.dgrams[i].clone()) }
+                    mut_l.dgrams = move rest
+                    s.listeners.insert(conn, move mut_l)
+                    let n = if first.1.len() > max { max } else { first.1.len() }
+                    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+                    out.push_bytes(first.1[0..n])
+                    UdpRecv.Datagram { from: first.0, data: out }
+                }
+                .None => UdpRecv.Closed
+            }
+        })
+    }
+    fn whois(b: FakeBackend, ip: std.sys.IpAddr) -> Option<PeerIdentity> {
+        Shared.with_mutex<FakeState, Option<PeerIdentity>>(b.state, |mut s: FakeState| -> Option<PeerIdentity> {
+            let _ = s
+            if ip.text() == "100.64.0.2" {
+                let ips: Vec<std.sys.IpAddr> = [ip]
+                return Option.Some(PeerIdentity { user_login: "peer@example.com", node_name: "peer-node", tailscale_ips: ips })
+            }
+            Option.None
+        })
+    }
+    fn status(b: FakeBackend) -> Status {
+        Shared.with_mutex<FakeState, Status>(b.state, |mut s: FakeState| -> Status {
+            let ips: Vec<std.sys.IpAddr> = [s.node4, s.node6]
+            let state_name: str = if s.ready { "Running" } else { "NeedsLogin" }
+            Status { running: s.ready, backend_state: state_name, tailscale_ips: ips, tailnet: s.tailnet.clone() }
+        })
+    }
+    fn tailscale_ips(b: FakeBackend) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>) {
+        Shared.with_mutex<FakeState, (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>)>(b.state, |mut s: FakeState| -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>) {
+            (Option.Some(s.node4), Option.Some(s.node6))
+        })
+    }
+    fn up_now(b: FakeBackend) -> bool {
+        Shared.with_mutex<FakeState, bool>(b.state, |mut s: FakeState| -> bool { s.ready })
+    }
+    fn shutdown(move b: FakeBackend) {
+        Shared.release_mutex<FakeState>(move b.state)
+    }
+}
+
+priv fn l_local_addr(ip: Option<std.sys.IpAddr>, port: u16) -> std.sys.SocketAddr {
+    match ip {
+        .Some(v) => std.sys.SocketAddr.from_ip(v, port)
+        .None => std.sys.SocketAddr.parse("100.64.0.1:0") ?? std.sys.SocketAddr.unspecified(port)
+    }
+}
+
+/// Routes one datagram from `from` to `to`, returning `true` when delivered.
+priv fn fake_udp_route_raw(mut s: FakeState, from: std.sys.SocketAddr, to: std.sys.SocketAddr, data: [u8]) -> bool {
+    // Connected UDP conn whose local address is `to`?
+    for k in s.conns.keys() {
+        let hit = match s.conns.get_view(k) {
+            .Some(c) => match c.udp_addr {
+                .Some(a) => a == to && c.kind is NetKind.Udp
+                .None => false
+            }
+            .None => false
+        }
+        if hit {
+            match s.conns.remove(k) {
+                .Some(c) => {
+                    let mut_c = c
+                    let copy: Vec<u8> = Vec.with_capacity<u8>(data.len())
+                    copy.push_bytes(data)
+                    mut_c.inbox.push((from, copy))
+                    s.conns.insert(k, move mut_c)
+                }
+                .None => {}
+            }
+            s.events.push(BackendEvent.Readable { conn: k })
+            return true
+        }
+    }
+    // UDP listener bound at `to`?
+    for k in s.listeners.keys() {
+        let hit = match s.listeners.get_view(k) {
+            .Some(l) => l.kind is NetKind.Udp && l.port == to.port() && match l.ip {
+                .Some(ip) => ip == to.ip()
+                .None => true
+            }
+            .None => false
+        }
+        if hit {
+            match s.listeners.remove(k) {
+                .Some(l) => {
+                    let mut_l = l
+                    let copy: Vec<u8> = Vec.with_capacity<u8>(data.len())
+                    copy.push_bytes(data)
+                    mut_l.dgrams.push((from, copy))
+                    s.listeners.insert(k, move mut_l)
+                }
+                .None => {}
+            }
+            s.events.push(BackendEvent.UdpReadable { conn: k })
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Engine tests over the test fake backend
+// ---------------------------------------------------------------------------
+
+priv fn mem_config(write_chunk: u64) -> Config {
+    Config { dir: "/mem", ephemeral: true, store: StoreKind.Memory, write_buffer_bytes: write_chunk }
+}
+
+priv fn test_node4() -> std.sys.IpAddr fails { std.Malformed } { std.sys.IpAddr.parse("100.64.0.1")? }
+priv fn test_node6() -> std.sys.IpAddr fails { std.Malformed } { std.sys.IpAddr.parse("fd7a:115c:a1e0::1")? }
+
+priv fn nap(ms: i64) needs { std.tasks.Tasks } {
+    let r: Result<(), std.tasks.Cancelled> = try { std.tasks.sleep(std.time.millis(ms))? }
+    match r {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn timeout_match(move r: Result<Conn, Error>) -> bool {
+    match move r {
+        .Ok(c) => {
+            Conn.close(move c)
+            false
+        }
+        .Err(e) => e == Error.Timeout
+    }
+}
+
+test "engine stream echo, addresses, status, whois, tailscale_ips" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let node4 = test_node4()?
+        let node6 = test_node6()?
+        let backend = FakeBackend.new(node4, node6, true, "tailnet-1")
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let listener = server.listen("tcp", "100.64.0.1:8080")?
+        defer Listener.close(move listener)
+        assert listener.addr().text() == "100.64.0.1:8080"
+        assert listener.network() == "tcp"
+        let client = server.dial("tcp", "100.64.0.1:8080", 1_000_000_000u64)?
+        defer Conn.close(move client)
+        let sconn = listener.accept()?
+        defer Conn.close(move sconn)
+        assert client.remote_addr().port() == 8080u16
+        assert sconn.local_addr().port() == 8080u16
+        client.write(b"hello")?
+        let buf = std.bytes.Bytes.with_capacity(64)
+        let n = sconn.read(mut buf, 64u64)?
+        assert n == 5u64 && buf.to_str()? == "hello"
+        client.close_write()?
+        let eof = sconn.read(mut buf, 64u64)?
+        assert eof == 0u64
+        let st = server.status()?
+        assert st.running && st.backend_state == "Running" && st.tailnet == "tailnet-1"
+        assert st.tailscale_ips.len() == 2u64
+        let ips = server.tailscale_ips()?
+        assert ips.0 == Option.Some(node4) && ips.1 == Option.Some(node6)
+        let peer = server.whois(std.sys.IpAddr.parse("100.64.0.2")?)?
+        match peer {
+            .Some(id) => assert id.node_name == "peer-node" && id.user_login == "peer@example.com" && id.tailscale_ips.len() == 1u64
+            .None => assert false
+        }
+        assert ((server.whois(std.sys.IpAddr.parse("100.64.0.3")?)? is .None))
+        // A second listener on the same key conflicts.
+        let dup_r: Result<Listener, Error> = try { server.listen("tcp", "100.64.0.1:8080")? }
+        let dup = match move dup_r {
+            .Ok(l) => {
+                Listener.close(move l)
+                false
+            }
+            .Err(e) => e == Error.ListenerExists
+        }
+        assert dup
+        // Port 0 picks a port inside the tsnet ephemeral range.
+        let eph = server.listen("tcp", "100.64.0.1:0")?
+        defer Listener.close(move eph)
+        assert eph.addr().port >= EPHEMERAL_FIRST && eph.addr().port <= EPHEMERAL_LAST
+    }
+}
+
+test "engine read, accept and dial timeouts clean up pending operations" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let node4 = test_node4()?
+        let node6 = test_node6()?
+        let backend = FakeBackend.new(node4, node6, true, "t")
+        let ctl = FakeBackend.share(backend)
+        defer FakeBackend.release(move ctl)
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let listener = server.listen("tcp", "100.64.0.1:8110")?
+        defer Listener.close(move listener)
+        let client = server.dial("tcp", "100.64.0.1:8110", 1_000_000_000u64)?
+        defer Conn.close(move client)
+        let sconn = listener.accept()?
+        defer Conn.close(move sconn)
+        let buf = std.bytes.Bytes.with_capacity(16)
+        let t1 = std.time.Timer.start()
+        let rr: Result<u64, Error> = try { sconn.read_timeout(mut buf, 16u64, 50_000_000u64)? }
+        let ms = std.time.Timer.elapsed_ms(t1)
+        assert (match rr { .Err(Error.Timeout) => true, _ => false })
+        assert ms >= 35u64 && ms <= 2000u64
+        // The connection still works after a read timeout (no stale pending read).
+        client.write(b"ok")?
+        assert sconn.read(mut buf, 16u64)? == 2u64
+        // Accept timeout on an idle listener.
+        let listener2 = server.listen("tcp", "100.64.0.1:8111")?
+        defer Listener.close(move listener2)
+        let t2 = std.time.Timer.start()
+        let ar: Result<Conn, Error> = try { listener2.accept_timeout(50_000_000u64)? }
+        let ms2 = std.time.Timer.elapsed_ms(t2)
+        assert timeout_match(move ar)
+        assert ms2 >= 35u64 && ms2 <= 2000u64
+        // After the accept timeout the listener is still usable and no connection leaked.
+        let lc = server.dial("tcp", "100.64.0.1:8111", 1_000_000_000u64)?
+        defer Conn.close(move lc)
+        let la = listener2.accept_timeout(1_000_000_000u64)?
+        defer Conn.close(move la)
+        assert lc.remote_addr().port() == 8111u16 && la.local_addr().port() == 8111u16
+        // Dial timeout to a port with no listener; no connection or pending dial leaks.
+        let t3 = std.time.Timer.start()
+        let dr: Result<Conn, Error> = try { server.dial("tcp", "100.64.0.1:8112", 50_000_000u64)? }
+        let ms3 = std.time.Timer.elapsed_ms(t3)
+        assert timeout_match(move dr)
+        assert ms3 >= 35u64 && ms3 <= 2000u64
+        assert ctl.stats().pending_dials == 0u64
+        // A listener appearing later does not complete the cancelled dial.
+        let listener3 = server.listen("tcp", "100.64.0.1:8112")?
+        defer Listener.close(move listener3)
+        let late: Result<Conn, Error> = try { listener3.accept_timeout(20_000_000u64)? }
+        assert timeout_match(move late)
+        assert ctl.stats().pending_dials == 0u64
+    }
+}
+
+priv fn echo_one(listener: Listener) -> u64 fails { Error } {
+    let c = listener.accept()?
+    defer Conn.close(move c)
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let total: u64 = 0u64
+    loop {
+        buf.clear()
+        let n = c.read(mut buf, 512u64)?
+        if n == 0u64 { break }
+        c.write(buf.view_of())?
+        total += n
+    }
+    total
+}
+
+priv fn accept_echo_n(listener: Listener, n: u64) -> u64 fails { Error } {
+    let total: u64 = 0u64
+    for _i in 0..n {
+        total += echo_one(listener)?
+    }
+    total
+}
+
+priv fn client_echo(server: Server, port: u16, i: u64) -> u64 fails { Error } {
+    let c = server.dial("tcp", "100.64.0.1:$port", 2_000_000_000u64)?
+    defer Conn.close(move c)
+    let msg: Vec<u8> = std.bytes.of_str("hello-$i")
+    c.write(msg.view_of())?
+    let buf = std.bytes.Bytes.with_capacity(64)
+    loop {
+        let _ = c.read(mut buf, 64u64)?
+        if buf.len() >= msg.len() { break }
+    }
+    c.close_write()?
+    buf.len()
+}
+
+test "engine serves 8 concurrent blocking clients" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let node4 = test_node4()?
+        let node6 = test_node6()?
+        let backend = FakeBackend.new(node4, node6, true, "t")
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let listener = server.listen("tcp", "100.64.0.1:8120")?
+        defer Listener.close(move listener)
+        let res = scope {
+            let tasks: Vec<std.tasks.Task<Result<u64, Error>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<u64, Error>, std.tasks.NoError>>()
+            let expected: u64 = 0u64
+            loop (i: u64 = 0u64) {
+                if i == 8u64 { break }
+                let t = fork { try { client_echo(server, 8120u16, i)? } }
+                tasks.push_linear(move t)
+                expected += std.bytes.of_str("hello-$i").len()
+                continue(i + 1u64)
+            }
+            let served: Result<u64, Error> = try { accept_echo_n(listener, 8u64)? }
+            let sum: u64 = 0u64
+            let oks: u64 = 0u64
+            let fails: u64 = 0u64
+            std.Vec.drain_with<std.tasks.Task<Result<u64, Error>, std.tasks.NoError>>(move tasks) { move t =>
+                match std.tasks.Task.join_ok(move t) {
+                    .Ok(v) => {
+                        sum += v
+                        oks += 1u64
+                    }
+                    .Err(_) => fails += 1u64
+                }
+            }
+            let served_n = match served {
+                .Ok(v) => v
+                .Err(_) => 999_999u64
+            }
+            (sum, oks, fails, served_n, expected)
+        }
+        assert res.1 == 8u64 && res.2 == 0u64
+        assert res.0 == res.4 && res.3 == res.4
+    }
+}
+
+priv fn echo_writer(conn: Conn, wrote: std.sync.Atomic<u64>, chunk: Vec<u8>) -> Result<u64, Error> {
+    let c = Conn.share(conn)
+    defer Conn.close(move c)
+    let written: u64 = loop (i: u64 = 0u64) {
+        if i == 8u64 { break i }
+        let w: Result<(), Error> = try { c.write(chunk.view_of())? }
+        match w {
+            .Ok(()) => {
+                let _ = wrote.fetch_add(1u64, std.sync.Ordering.Acquire)
+                continue(i + 1u64)
+            }
+            .Err(e) => return Result.Err(e)
+        }
+    }
+    let cw: Result<(), Error> = try { c.close_write()? }
+    match cw {
+        .Ok(()) => Result.Ok(written)
+        .Err(e) => Result.Err(e)
+    }
+}
+
+test "engine bounded write chunks block the writer until reads free space" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let node4 = test_node4()?
+        let node6 = test_node6()?
+        let backend = FakeBackend.new(node4, node6, true, "t")
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let listener = server.listen("tcp", "100.64.0.1:8130")?
+        defer Listener.close(move listener)
+        let client = server.dial("tcp", "100.64.0.1:8130", 1_000_000_000u64)?
+        defer Conn.close(move client)
+        let sconn = listener.accept()?
+        defer Conn.close(move sconn)
+        let wrote = std.sync.Atomic.new<u64>(0u64)
+        let chunk: Vec<u8> = Vec.with_capacity<u8>(1024)
+        for j in 0..1024u64 { std.Vec.push_byte(mut chunk, (j % 251u64).to_u8()) }
+        let buf = std.bytes.Bytes.with_capacity(1024)
+        let obs = scope {
+            let t = fork { echo_writer(client, wrote, chunk) }
+            nap(80)
+            let before = wrote.load(std.sync.Ordering.Acquire)
+            let r1: Result<u64, Error> = try { sconn.read(mut buf, 1024u64)? }
+            let n1 = match r1 {
+                .Ok(v) => v
+                .Err(_) => 0u64
+            }
+            nap(80)
+            let mid = wrote.load(std.sync.Ordering.Acquire)
+            let total: u64 = loop (acc: u64 = n1, eof: bool = false) {
+                if eof { break acc }
+                buf.clear()
+                let rr: Result<u64, Error> = try { sconn.read(mut buf, 1024u64)? }
+                let k = match rr {
+                    .Ok(v) => v
+                    .Err(_) => 0u64
+                }
+                if k == 0u64 { continue(acc, true) }
+                continue(acc + k, false)
+            }
+            let jr: Result<u64, Error> = std.tasks.Task.join_ok(move t)
+            let done = match jr {
+                .Ok(v) => v
+                .Err(_) => 0u64
+            }
+            (before, mid, total, done)
+        }
+        assert obs.0 == 4u64 && obs.1 == 5u64 && obs.2 == 8192u64 && obs.3 == 8u64
+    }
+}
+
+priv fn dial_after(server: Server, port: u16) -> Result<u16, Error> {
+    let r: Result<Conn, Error> = try { server.dial("tcp", "100.64.0.1:$port", 2_000_000_000u64)? }
+    match move r {
+        .Ok(c) => {
+            let got = c.remote_addr().port()
+            Conn.close(move c)
+            Result.Ok(got)
+        }
+        .Err(e) => Result.Err(e)
+    }
+}
+
+priv fn pending_dial_run(server: Server, late: Server) -> Result<(u16, u16), Error> needs { std.tasks.Tasks } {
+    scope {
+        let t = fork { dial_after(late, 8124u16) }
+        nap(40)
+        let lr: Result<Listener, Error> = try { server.listen("tcp", "100.64.0.1:8124")? }
+        match move lr {
+            .Err(e) => {
+                std.tasks.Task.cancel(move t)
+                Result.Err(e)
+            }
+            .Ok(listener) => {
+                let ar: Result<Conn, Error> = try { listener.accept_timeout(2_000_000_000u64)? }
+                match move ar {
+                    .Err(e) => {
+                        Listener.close(move listener)
+                        std.tasks.Task.cancel(move t)
+                        Result.Err(e)
+                    }
+                    .Ok(accepted) => {
+                        let res: Result<u16, Error> = std.tasks.Task.join_ok(move t)
+                        let out: Result<(u16, u16), Error> = match res {
+                            .Ok(cport) => Result.Ok((cport, accepted.remote_addr().port()))
+                            .Err(e) => Result.Err(e)
+                        }
+                        Listener.close(move listener)
+                        Conn.close(move accepted)
+                        out
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a pending dial completes when its listener appears" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let late = server.share()
+        defer Server.close(move late)
+        let res: (u16, u16) = pending_dial_run(server, late)?
+        assert res.0 == 8124u16 && res.1 != 8124u16
+    }
+}
+
+priv fn blocked_read(conn: Conn) -> Result<u64, Error> {
+    let c = Conn.share(conn)
+    defer Conn.close(move c)
+    let buf = std.bytes.Bytes.with_capacity(16)
+    try { c.read_timeout(mut buf, 16u64, 0u64)? }
+}
+
+priv fn blocked_accept(listener: Listener) -> Result<u64, Error> {
+    let l = Listener.share(listener)
+    defer Listener.close(move l)
+    let r: Result<Conn, Error> = try { l.accept_timeout(0u64)? }
+    match move r {
+        .Ok(c) => {
+            Conn.close(move c)
+            Result.Ok(1u64)
+        }
+        .Err(e) => Result.Err(e)
+    }
+}
+
+priv fn blocked_dial(server: Server) -> Result<u64, Error> {
+    let r: Result<Conn, Error> = try { server.dial("tcp", "100.64.0.1:8150", 0u64)? }
+    match move r {
+        .Ok(c) => {
+            Conn.close(move c)
+            Result.Ok(1u64)
+        }
+        .Err(e) => Result.Err(e)
+    }
+}
+
+priv fn blocked_up(server: Server) -> Result<u64, Error> {
+    let r: Result<Status, Error> = try { server.up(0u64)? }
+    match r {
+        .Ok(_) => Result.Ok(1u64)
+        .Err(e) => Result.Err(e)
+    }
+}
+
+priv fn is_closed_u64(r: Result<u64, Error>) -> bool {
+    match r {
+        .Ok(_) => false
+        .Err(e) => e == Error.Closed
+    }
+}
+
+priv fn close_wake_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    let backend = FakeBackend.new(node4, node6, false, "t")
+    let started = Server.start(mem_config(1024u64), move backend)?
+    let (server, thread) = started
+    defer std.sys.Thread.join(move thread)
+    errdefer Server.close(move server)
+    let listener = server.listen("tcp", "100.64.0.1:8160")?
+    defer Listener.close(move listener)
+    let client = server.dial("tcp", "100.64.0.1:8160", 1_000_000_000u64)?
+    defer Conn.close(move client)
+    let sconn = listener.accept()?
+    defer Conn.close(move sconn)
+    let other = server.share()
+    defer Server.close(move other)
+    let out = scope {
+        let tr = fork { blocked_read(sconn) }
+        let ta = fork { blocked_accept(listener) }
+        let td = fork { blocked_dial(other) }
+        let tu = fork { blocked_up(other) }
+        nap(60)
+        Server.close(move server)
+        let r1: Result<u64, Error> = std.tasks.Task.join_ok(move tr)
+        let r2: Result<u64, Error> = std.tasks.Task.join_ok(move ta)
+        let r3: Result<u64, Error> = std.tasks.Task.join_ok(move td)
+        let r4: Result<u64, Error> = std.tasks.Task.join_ok(move tu)
+        (is_closed_u64(r1), is_closed_u64(r2), is_closed_u64(r3), is_closed_u64(r4))
+    }
+    out.0 && out.1 && out.2 && out.3
+}
+
+test "server close wakes blocked read, accept, dial and up with Closed and joins" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        assert close_wake_run(test_node4()?, test_node6()?)?
+    }
+}
+
+priv fn up_wait_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    let backend = FakeBackend.new(node4, node6, false, "tailnet-1")
+    let ctl = FakeBackend.share(backend)
+    defer FakeBackend.release(move ctl)
+    let started = Server.start(mem_config(1024u64), move backend)?
+    let (server, thread) = started
+    defer Server.close_join(move server, move thread)
+    let t1 = std.time.Timer.start()
+    let r1: Result<Status, Error> = try { server.up(50_000_000u64)? }
+    let ms = std.time.Timer.elapsed_ms(t1)
+    let timed = match r1 {
+        .Err(Error.Timeout) => true
+        _ => false
+    }
+    if !timed || ms < 35u64 || ms > 2000u64 { return false }
+    let out = scope {
+        let tu = fork { blocked_up(server) }
+        nap(40)
+        ctl.set_ready(true)
+        let _wake: Result<Status, Error> = try { server.status()? }
+        let r: Result<u64, Error> = std.tasks.Task.join_ok(move tu)
+        match r {
+            .Ok(v) => v == 1u64
+            .Err(_) => false
+        }
+    }
+    out
+}
+
+test "up times out then completes on UpReady; tailnet is checked" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        assert up_wait_run(test_node4()?, test_node6()?)?
+        // Tailnet mismatch: fake reports tailnet-1, config requires another.
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "tailnet-1")
+        let cfg = Config { dir: "/mem", ephemeral: true, store: StoreKind.Memory, tailnet: "other-tailnet" }
+        let started = Server.start(cfg, move backend)?
+        let (server, thread) = started
+        let r: Result<Status, Error> = try { server.up(100_000_000u64)? }
+        let mismatch = match r {
+            .Err(Error.TailnetMismatch) => true
+            _ => false
+        }
+        Server.close_join(move server, move thread)
+        assert mismatch
+        // Matching tailnet succeeds immediately.
+        let backend2 = FakeBackend.new(test_node4()?, test_node6()?, true, "tailnet-1")
+        let cfg2 = Config { dir: "/mem", ephemeral: true, store: StoreKind.Memory, tailnet: "tailnet-1" }
+        let started2 = Server.start(cfg2, move backend2)?
+        let (server2, thread2) = started2
+        let ok = match try { server2.up(100_000_000u64)? } {
+            .Ok(st) => st.running
+            .Err(_) => false
+        }
+        Server.close_join(move server2, move thread2)
+        assert ok
+    }
+}
+
+priv fn is_timeout_pc(r: Result<PacketInfo, Error>) -> bool {
+    match r {
+        .Ok(_) => false
+        .Err(e) => e == Error.Timeout
+    }
+}
+
+test "PacketConn UDP read_from, write_to, timeout and UDP dial" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let pc1 = server.listen_packet("udp", "100.64.0.1:9000")?
+        defer PacketConn.close(move pc1)
+        let pc2 = server.listen_packet("udp", "100.64.0.1:9001")?
+        defer PacketConn.close(move pc2)
+        let a1 = pc1.local_addr()
+        let a2 = pc2.local_addr()
+        assert a1.port() == 9000u16 && a2.port() == 9001u16
+        // Timeout on an empty packet socket.
+        let buf = std.bytes.Bytes.with_capacity(64)
+        let tr: Result<PacketInfo, Error> = try { pc1.read_from_timeout(mut buf, 64u64, 50_000_000u64)? }
+        assert is_timeout_pc(tr)
+        // pc2 writes to pc1; pc1 reads the datagram with its source address.
+        assert pc2.write_to(a1, b"ping")? == 4u64
+        let info = pc1.read_from_timeout(mut buf, 64u64, 1_000_000_000u64)?
+        assert info.from == a2 && info.len == 4u64 && buf.to_str()? == "ping"
+        // Duplicate listen key conflicts.
+        let dup_r: Result<PacketConn, Error> = try { server.listen_packet("udp", "100.64.0.1:9000")? }
+        let dup = match move dup_r {
+            .Ok(p) => {
+                PacketConn.close(move p)
+                false
+            }
+            .Err(e) => e == Error.ListenerExists
+        }
+        assert dup
+        // Packet ephemeral port 0 picks from the tsnet range.
+        let ep = server.listen_packet("udp", "100.64.0.1:0")?
+        defer PacketConn.close(move ep)
+        assert ep.local_addr().port() >= EPHEMERAL_FIRST && ep.local_addr().port() <= EPHEMERAL_LAST
+        // Connected UDP dial: Conn.write sends to pc1, pc1.write_to reaches Conn.read.
+        let uc = server.dial("udp", "100.64.0.1:9000", 1_000_000_000u64)?
+        defer Conn.close(move uc)
+        uc.write(b"dgram")?
+        buf.clear()
+        let dinfo = pc1.read_from_timeout(mut buf, 64u64, 1_000_000_000u64)?
+        assert dinfo.from == uc.local_addr() && buf.to_str()? == "dgram"
+        buf.clear()
+        assert pc1.write_to(uc.local_addr(), b"back")? == 4u64
+        let n = uc.read_timeout(mut buf, 64u64, 1_000_000_000u64)?
+        assert n == 4u64 && buf.to_str()? == "back"
+    }
+}
+
+test "Server.start surfaces a corrupt state file as StoreCorrupt" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("tsnet-corrupt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.join(td, "state")?
+        std.sys.Fs.make_dir_all(dir)?
+        let path = std.path.join(dir, "tailscaled.state")
+        let bad = "not json"
+        std.sys.Fs.write(path, std.bytes.of_str(bad))?
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
+        let cfg = Config { dir, store: StoreKind.File }
+        let started: Result<(Server, std.sys.Thread<()>), Error> = try { Server.start(cfg, move backend)? }
+        let code = match move started {
+            .Ok(pair) => {
+                let (server, thread) = pair
+                Server.close_join(move server, move thread)
+                0u64
+            }
+            .Err(e) => if e == Error.StoreCorrupt { 1u64 } else { 2u64 }
+        }
+        assert code == 1u64
+        assert std.sys.Fs.read_text(path)? == bad
+    }
+}

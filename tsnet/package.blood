@@ -1,7 +1,7 @@
 Package {
     name: "tsnet"
     version: "0.1.0"
-    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "nacl", caps: [] }
         Dep { name: "tskey", caps: [.Random] }
@@ -14,9 +14,9 @@ Package {
         Dep { name: "ipstack", caps: [] }
         Dep { name: "pktfilter", caps: [.Random] }
         Dep { name: "netcheck", caps: [.Random] }
-        Dep { name: "control", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "control", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "magicsock", caps: [.Clock, .Fs, .Net, .Random] }
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
     ]

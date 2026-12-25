@@ -1,0 +1,255 @@
+// Ported from tailscale.com/tsnet/tsnet.go (BSD-3-Clause)
+/// Server configuration. The exported fields mirror the Go `tsnet.Server` fields that apply to
+/// Blood; the remaining Go fields are described in `config_notes`.
+namespace tsnet
+
+@derive(Copy, Eq, std.Show)
+pub enum LogChoice {
+    /// Discard the log.
+    Silent
+    /// Write to stderr.
+    Stderr
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum StoreKind {
+    /// `Dir/tailscaled.state`, Go FileStore JSON format.
+    File
+    /// In-memory store; only valid with `ephemeral: true` (as in Go).
+    Memory
+}
+
+/// Configuration for one embedded Tailscale node. `Server.start` resolves it against
+/// [[EnvValues]] (the process environment or a test value) and validates it.
+pub struct Config {
+    /// State directory. Empty means `<user config dir>/tsnet-<prog>` (dir 0700).
+    pub dir: str = ""
+    /// Hostname sent to control. Empty means the lowercase binary name (no `.exe`).
+    pub hostname: str = ""
+    /// Preferred auth key; empty falls back to TS_AUTHKEY, then TS_AUTH_KEY.
+    pub auth_key: str = ""
+    /// Preferred control URL; empty falls back to TS_CONTROL_URL, then the control default.
+    pub control_url: str = ""
+    /// Register as an ephemeral node (required for `StoreKind.Memory`, as in Go).
+    pub ephemeral: bool = false
+    /// UDP port for WireGuard peer traffic; 0 lets the backend choose.
+    pub port: u16 = 0
+    /// Tags advertised to control (ACL tags). Empty advertises none.
+    pub advertise_tags: Vec<str> = []
+    /// Required tailnet stable ID. Empty accepts any tailnet.
+    pub tailnet: str = ""
+    /// User-facing log destination (login URL, status updates).
+    pub user_log: LogChoice = LogChoice.Stderr
+    /// Verbose backend debug log destination.
+    pub debug_log: LogChoice = LogChoice.Silent
+    /// Extra PEM trust roots for tests and private control servers.
+    pub extra_trust_roots_pem: Vec<u8> = []
+    /// Receive buffer bound for one stream read request, and write chunk size.
+    pub read_buffer_bytes: u64 = 65536
+    /// Upper bound for one in-flight write chunk and the engine write queue per connection.
+    pub write_buffer_bytes: u64 = 65536
+    /// Receive buffer bound for one UDP datagram.
+    pub udp_buffer_bytes: u64 = 65535
+    /// Bounded number of accepted-but-not-yet-Accepted connections per listener.
+    pub accept_backlog: u64 = 128
+    /// State store choice. Go's `Store` field is modeled by this choice plus [[EnvValues]].
+    pub store: StoreKind = StoreKind.File
+    /// OAuth client secret. Out of scope: must be empty (or TS_CLIENT_SECRET unset).
+    pub client_secret: str = ""
+    /// Workload identity federation client ID. Out of scope: must be empty.
+    pub client_id: str = ""
+    /// Workload identity federation ID token. Out of scope: must be empty.
+    pub id_token: str = ""
+    /// Workload identity federation audience. Out of scope: must be empty.
+    pub audience: str = ""
+}
+
+/// Environment values used to resolve a [[Config]]. Tests build this directly; production uses
+/// [[EnvValues.from_env]]. Field names match the Go environment variables without the prefix.
+pub struct EnvValues {
+    pub auth_key: str = ""
+    pub auth_key_alt: str = ""
+    pub control_url: str = ""
+    pub force_login: str = ""
+    pub client_secret: str = ""
+    pub client_id: str = ""
+    pub id_token: str = ""
+    pub audience: str = ""
+    /// Base user configuration directory (for the default `dir`).
+    pub config_dir: str = ""
+    /// Program name (binary basename without directory or `.exe`) for default hostname/dir.
+    pub prog: str = "tsnet"
+}
+
+/// Resolved configuration handed to the engine.
+pub struct Resolved {
+    pub root_path: str
+    pub hostname: str
+    pub auth_key: str
+    pub control_url: str
+    pub force_login: bool
+    pub ephemeral: bool
+    pub tailnet: str
+    pub user_log: LogChoice
+    pub debug_log: LogChoice
+    pub store: StoreKind
+    pub port: u16
+    pub read_buffer_bytes: u64
+    pub write_buffer_bytes: u64
+    pub udp_buffer_bytes: u64
+    pub accept_backlog: u64
+}
+
+priv fn get_opt(opt: Option<str>) -> str {
+    match opt {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+}
+
+/// Reads the Go environment variables from the process environment.
+pub fn EnvValues.from_env() -> EnvValues needs { std.sys.Env } {
+    let prog: str = "tsnet"
+    match std.sys.Env.arg(0u64) {
+        .Some(a) => {
+            prog = base_name_lower(a)
+        }
+        .None => {}
+    }
+    let xdg = get_opt(std.sys.Env.var("XDG_CONFIG_HOME"))
+    let home = get_opt(std.sys.Env.var("HOME"))
+    let cfg_dir: str = ""
+    if xdg.len() > 0 {
+        cfg_dir.push(xdg)
+    } else if home.len() > 0 {
+        cfg_dir.push(home)
+        cfg_dir.push("/.config")
+    }
+    EnvValues {
+        auth_key: get_opt(std.sys.Env.var("TS_AUTHKEY")),
+        auth_key_alt: get_opt(std.sys.Env.var("TS_AUTH_KEY")),
+        control_url: get_opt(std.sys.Env.var("TS_CONTROL_URL")),
+        force_login: get_opt(std.sys.Env.var("TSNET_FORCE_LOGIN")),
+        client_secret: get_opt(std.sys.Env.var("TS_CLIENT_SECRET")),
+        client_id: get_opt(std.sys.Env.var("TS_CLIENT_ID")),
+        id_token: get_opt(std.sys.Env.var("TS_ID_TOKEN")),
+        audience: get_opt(std.sys.Env.var("TS_AUDIENCE")),
+        config_dir: cfg_dir,
+        prog,
+    }
+}
+
+/// Lowercase ASCII, strip directories and a trailing `.exe`: Go's default hostname rule.
+priv fn base_name_lower(path: str) -> str {
+    let start: u64 = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == '/' || path.byte(i) == '\\' { start = i + 1u64 }
+    }
+    let end = path.len()
+    if end - start >= 4u64 {
+        let tail = path[end - 4u64..end]
+        if ascii_eq_lower(tail, ".exe") { end = end - 4u64 }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(end - start)
+    for i in start..end {
+        let c = path.byte(i)
+        let lower: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        std.Vec.push_byte(mut out, lower)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ascii_eq_lower(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la: u8 = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+/// Go's `strconv.ParseBool`, as used by `envknob.Bool`.
+pub fn parse_go_bool(v: str) -> bool {
+    if v == "1" || v == "t" || v == "T" || v == "TRUE" || v == "true" || v == "True" { return true }
+    false
+}
+
+/// Ordered auth key lookup: `Config.auth_key`, `TS_AUTHKEY`, `TS_AUTH_KEY`.
+pub fn resolve_auth_key(config: Config, env: EnvValues) -> str {
+    if config.auth_key.len() > 0 { return config.auth_key.clone() }
+    if env.auth_key.len() > 0 { return env.auth_key.clone() }
+    env.auth_key_alt.clone()
+}
+
+/// Ordered control URL lookup: `Config.control_url`, `TS_CONTROL_URL`; empty means default.
+pub fn control_url_or_env(config: Config, env: EnvValues) -> str {
+    if config.control_url.len() > 0 { return config.control_url.clone() }
+    env.control_url.clone()
+}
+
+/// Returns `(user_id, ok)` when a field or environment value is set outside what this build
+/// implements. OAuth and workload identity federation are deliberately typed errors, never
+/// ignored.
+pub fn unsupported_auth_mode(config: Config, env: EnvValues) -> Option<Error> {
+    if config.client_secret.len() > 0 || env.client_secret.len() > 0 {
+        return Option.Some(Error.OAuthUnsupported)
+    }
+    if config.client_id.len() > 0 || config.id_token.len() > 0 || config.audience.len() > 0
+        || env.client_id.len() > 0 || env.id_token.len() > 0 || env.audience.len() > 0 {
+        return Option.Some(Error.IdentityFederationUnsupported)
+    }
+    Option.None
+}
+
+/// Applies the Go defaults and checks every constraint Phase A can check without a backend.
+pub fn Config.resolve(config: Config, env: EnvValues) -> Resolved fails { Error } {
+    match unsupported_auth_mode(config, env) {
+        .Some(err) => fail err
+        .None => {}
+    }
+    if config.store is StoreKind.Memory && !config.ephemeral {
+        fail Error.MemoryStoreNeedsEphemeral
+    }
+    if config.read_buffer_bytes == 0u64 || config.write_buffer_bytes == 0u64 || config.udp_buffer_bytes == 0u64 || config.accept_backlog == 0u64 {
+        fail Error.BadConfig
+    }
+    let prog = if env.prog.len() > 0 { env.prog.clone() } else { "tsnet" }
+    let hostname = if config.hostname.len() > 0 { config.hostname.clone() } else { prog.clone() }
+    if hostname.len() == 0 { fail Error.BadConfig }
+    let root: str = ""
+    if config.dir.len() > 0 {
+        root.push(config.dir)
+    } else {
+        if env.config_dir.len() == 0 { fail Error.BadConfig }
+        root.push(env.config_dir)
+        root.push("/tsnet-")
+        root.push(prog)
+    }
+    Resolved {
+        root_path: root,
+        hostname,
+        auth_key: resolve_auth_key(config, env),
+        control_url: control_url_or_env(config, env),
+        force_login: parse_go_bool(env.force_login),
+        ephemeral: config.ephemeral,
+        tailnet: config.tailnet.clone(),
+        user_log: config.user_log,
+        debug_log: config.debug_log,
+        store: config.store,
+        port: config.port,
+        read_buffer_bytes: config.read_buffer_bytes,
+        write_buffer_bytes: config.write_buffer_bytes,
+        udp_buffer_bytes: config.udp_buffer_bytes,
+        accept_backlog: config.accept_backlog,
+    }
+}
+
+/// Path answer for `Config.dir` without a server: the state file path Go's FileStore uses.
+pub fn Resolved.state_path(r: Resolved) -> str {
+    let p: str = r.root_path.clone()
+    p.push("/tailscaled.state")
+    p
+}

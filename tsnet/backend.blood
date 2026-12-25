@@ -1,0 +1,135 @@
+// Ported from tailscale.com/tsnet/tsnet.go (UserspaceEngine + netstack boundary) (BSD-3-Clause)
+/// The engine's view of the Tailscale stack. One trait, pure methods (no `needs`): the engine
+/// calls it synchronously on its own thread. Phase B implements this on top of ipstack,
+/// control and magicsock; Phase A tests implement it with an in-memory loopback in a test file.
+///
+/// Connections are backend-assigned ids (`u64`), 0 is never a valid id. `listen` binds a TCP
+/// listener or a UDP packet socket (both use `unlisten` to release). `drain_events` moves queued
+/// completions to the caller: the engine indexes each event by listener/conn/dial id, so one
+/// loop turn is O(events), never O(all pending operations).
+namespace tsnet
+
+@derive(Copy, Eq, std.Show)
+pub enum NetKind {
+    Tcp
+    Udp
+}
+
+/// A connection accepted or dialed: backend conn id and the two endpoint addresses.
+@derive(Eq)
+pub struct Accepted {
+    pub conn: u64
+    pub local: std.sys.SocketAddr
+    pub remote: std.sys.SocketAddr
+}
+
+@derive(Copy, Eq)
+pub enum DialState {
+    Connected { conn: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr }
+    Pending
+    Refused
+}
+
+@derive(Eq)
+pub struct DialStart {
+    pub dial: u64
+    pub state: DialState
+}
+
+pub enum IoRead {
+    Data(Vec<u8>)
+    Eof
+    Closed
+    WouldBlock
+}
+
+@derive(Copy)
+pub enum IoWrite {
+    Accepted(u64)
+    Blocked
+    Closed
+}
+
+pub enum UdpRecv {
+    Datagram { from: std.sys.SocketAddr, data: Vec<u8> }
+    WouldBlock
+    Closed
+}
+
+@derive(Copy, Eq)
+pub enum SendOutcome {
+    Sent(u64)
+    Blocked
+    Closed
+}
+
+/// Asynchronous backend completions. Small and Copy; the engine drains them into a reusable Vec.
+@derive(Copy, Eq)
+pub enum BackendEvent {
+    /// Listener `listener` has at least one queued inbound connection ready for `accept`.
+    Accepted { listener: u64 }
+    /// Connection `conn` has bytes or EOF ready for `read`.
+    Readable { conn: u64 }
+    /// Connection `conn` accepted space after a `Blocked` write.
+    Writable { conn: u64 }
+    /// Pending dial `dial` connected.
+    DialConnected { dial: u64, conn: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr }
+    /// Pending dial `dial` refused.
+    DialFailed { dial: u64 }
+    /// Packet socket `conn` has a datagram ready for `udp_recv`.
+    UdpReadable { conn: u64 }
+    /// Backend state became running (completes pending `Up` calls).
+    UpReady
+}
+
+/// Peer identity returned by WhoIs.
+pub struct PeerIdentity {
+    pub user_login: str
+    pub node_name: str
+    pub tailscale_ips: Vec<std.sys.IpAddr>
+}
+
+/// Backend status reported by `Status` and `Up`.
+pub struct Status {
+    pub running: bool
+    pub backend_state: str
+    pub tailscale_ips: Vec<std.sys.IpAddr>
+    pub tailnet: str
+}
+
+pub trait Backend {
+    /// Binds a TCP listener or UDP packet socket on `ip` (None = wildcard) and `port`.
+    fn listen(b: Self, kind: NetKind, ip: Option<std.sys.IpAddr>, port: u16) -> u64 fails { Error };
+    /// Releases a listener or packet socket bound by `listen`.
+    fn unlisten(b: Self, listener: u64);
+    /// Pops one inbound TCP connection on `listener` when one is queued.
+    fn accept(b: Self, listener: u64) -> Option<Accepted>;
+    /// Starts a TCP or UDP dial. May complete inline (`Connected`, `Refused`) or return `Pending`.
+    fn dial(b: Self, kind: NetKind, ip: std.sys.IpAddr, port: u16) -> DialStart;
+    /// Abandons a pending dial; a later completion for it must be discarded by the backend.
+    fn cancel_dial(b: Self, dial: u64);
+    /// Non-blocking stream read (also serves a connected UDP dial as one datagram payload).
+    fn read(b: Self, conn: u64, max: u64) -> IoRead;
+    /// Non-blocking stream write; `Accepted(n)` may be a partial count (including 0).
+    fn write(b: Self, conn: u64, data: [u8]) -> IoWrite;
+    /// Half-closes the write side; the peer reads EOF after buffered bytes.
+    fn close_write(b: Self, conn: u64);
+    /// Closes both directions and frees the connection.
+    fn close(b: Self, conn: u64);
+    /// Moves queued events into `out` (appends) and clears the backend queue.
+    fn drain_events(b: Self, mut out: Vec<BackendEvent>);
+    /// Sends one datagram on a packet socket bound with `listen(.Udp, ...)`.
+    fn udp_send(b: Self, conn: u64, to: std.sys.SocketAddr, data: [u8]) -> SendOutcome;
+    /// Pops one datagram from a packet socket.
+    fn udp_recv(b: Self, conn: u64, max: u64) -> UdpRecv;
+    /// Maps a peer tailnet IP to its identity.
+    fn whois(b: Self, ip: std.sys.IpAddr) -> Option<PeerIdentity>;
+    /// Current node status.
+    fn status(b: Self) -> Status;
+    /// `(ip4, ip6)` addresses assigned to this node, when known.
+    fn tailscale_ips(b: Self) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>);
+    /// True when the node is logged in and running.
+    fn up_now(b: Self) -> bool;
+    /// Consumes the backend when the engine thread exits.
+    fn shutdown(move b: Self);
+}

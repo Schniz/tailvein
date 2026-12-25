@@ -1,0 +1,401 @@
+// Ported from tailscale.com/tsnet/tsnet_test.go, tailscale.com/ipn/store/stores_test.go (BSD-3-Clause)
+namespace tsnet
+
+priv fn config_err(c: Config, env: EnvValues) -> Option<Error> {
+    let got: Result<Resolved, Error> = try { c.resolve(env)? }
+    match got {
+        .Ok(_) => Option.None
+        .Err(e) => Option.Some(e)
+    }
+}
+
+priv fn resolved_ok(c: Config, env: EnvValues) -> Resolved fails { Error } {
+    c.resolve(env)?
+}
+
+test "auth key and control URL resolution order matches Go" {
+    let env = EnvValues {
+        auth_key: "tskey-env1",
+        auth_key_alt: "tskey-env2",
+        control_url: "https://env-control.example",
+        config_dir: "/cfg",
+        prog: "myprog",
+    }
+    let c0 = Config {}
+    let r0 = resolved_ok(c0, env)?
+    assert r0.auth_key == "tskey-env1"
+    assert r0.control_url == "https://env-control.example"
+
+    let c1 = Config { auth_key: "tskey-field", control_url: "https://field.example" }
+    let r1 = resolved_ok(c1, env)?
+    assert r1.auth_key == "tskey-field"
+    assert r1.control_url == "https://field.example"
+
+    let env2 = EnvValues { auth_key: "", auth_key_alt: "tskey-env2", control_url: "", config_dir: "/cfg", prog: "myprog" }
+    let r2 = resolved_ok(Config {}, env2)?
+    assert r2.auth_key == "tskey-env2"
+    assert r2.control_url == ""
+}
+
+test "default dir, hostname, and TSNET_FORCE_LOGIN" {
+    let env = EnvValues { config_dir: "/home/u/.config", prog: "MyTool" }
+    let r = resolved_ok(Config {}, env)?
+    assert r.root_path == "/home/u/.config/tsnet-MyTool"
+    assert r.hostname == "MyTool"
+    assert r.state_path() == "/home/u/.config/tsnet-MyTool/tailscaled.state"
+    assert !r.force_login
+    let r2 = resolved_ok(Config { hostname: "node1", dir: "/var/lib/node1" }, EnvValues { force_login: "1", config_dir: "/x", prog: "ignored" })?
+    assert r2.hostname == "node1" && r2.root_path == "/var/lib/node1"
+    assert r2.force_login
+    assert parse_go_bool("true") && parse_go_bool("T") && !parse_go_bool("yes") && !parse_go_bool("0")
+}
+
+test "OAuth and workload identity federation are typed errors, never ignored" {
+    let env = EnvValues { config_dir: "/cfg", prog: "p" }
+    let ce = config_err(Config { client_secret: "secret" }, env) ?? Error.Closed
+    assert ce == Error.OAuthUnsupported
+    let ce2 = config_err(Config {}, EnvValues { client_secret: "env-secret", config_dir: "/cfg", prog: "p" }) ?? Error.Closed
+    assert ce2 == Error.OAuthUnsupported
+    let e1 = config_err(Config { client_id: "cid" }, env) ?? Error.Closed
+    assert e1 == Error.IdentityFederationUnsupported
+    let e2 = config_err(Config {}, EnvValues { id_token: "tok", config_dir: "/cfg", prog: "p" }) ?? Error.Closed
+    assert e2 == Error.IdentityFederationUnsupported
+    let e3 = config_err(Config { audience: "aud" }, env) ?? Error.Closed
+    assert e3 == Error.IdentityFederationUnsupported
+}
+
+test "memory store requires an ephemeral node; buffer sizes must be non-zero" {
+    let env = EnvValues { config_dir: "/cfg", prog: "p" }
+    assert (config_err(Config { store: StoreKind.Memory }, env) ?? Error.Closed) == Error.MemoryStoreNeedsEphemeral
+    assert (config_err(Config { store: StoreKind.Memory, ephemeral: true }, env) ?? Error.Closed) != Error.MemoryStoreNeedsEphemeral
+    assert (config_err(Config { read_buffer_bytes: 0 }, env) ?? Error.Closed) == Error.BadConfig
+    assert (config_err(Config { write_buffer_bytes: 0 }, env) ?? Error.Closed) == Error.BadConfig
+    assert (config_err(Config { accept_backlog: 0 }, env) ?? Error.Closed) == Error.BadConfig
+}
+
+// ---------------------------------------------------------------------------
+// Address parsing and listener table (Go TestListenerPort, TestResolveListenAddrUnspecified,
+// TestAllocEphemeral and listenerForDstAddr)
+// ---------------------------------------------------------------------------
+
+priv fn listen_accepts_case(network: str, addr: str) -> bool {
+    let net = listen_network(network) catch {
+        Error.BadNetwork => return false
+        Error.BadAddress => return false
+        Error.BadPort => return false
+        Error.ListenerExists => return false
+        Error.NoFreePort => return false
+        Error.ConnectionRefused => return false
+        Error.NotRunning => return false
+        Error.Busy => return false
+        Error.BadConfig => return false
+        Error.MemoryStoreNeedsEphemeral => return false
+        Error.OAuthUnsupported => return false
+        Error.IdentityFederationUnsupported => return false
+        Error.StoreCorrupt => return false
+        Error.StoreIo => return false
+        Error.TailnetMismatch => return false
+        Error.Unsupported => return false
+        Error.WouldBlock => return false
+        Error.Io => return false
+        Error.ThreadSpawn => return false
+        Error.Closed => return false
+        Error.Timeout => return false
+    }
+    let r = resolve_listen_addr(net, addr) catch {
+        Error.BadNetwork => return false
+        Error.BadAddress => return false
+        Error.BadPort => return false
+        Error.ListenerExists => return false
+        Error.NoFreePort => return false
+        Error.ConnectionRefused => return false
+        Error.NotRunning => return false
+        Error.Busy => return false
+        Error.BadConfig => return false
+        Error.MemoryStoreNeedsEphemeral => return false
+        Error.OAuthUnsupported => return false
+        Error.IdentityFederationUnsupported => return false
+        Error.StoreCorrupt => return false
+        Error.StoreIo => return false
+        Error.TailnetMismatch => return false
+        Error.Unsupported => return false
+        Error.WouldBlock => return false
+        Error.Io => return false
+        Error.ThreadSpawn => return false
+        Error.Closed => return false
+        Error.Timeout => return false
+    }
+    let _ = r
+    true
+}
+
+test "TestListenerPort: network and listen address validation table" {
+    assert listen_accepts_case("tcp", ":80")
+    assert !listen_accepts_case("foo", ":80")
+    assert listen_accepts_case("tcp", ":http")
+    assert listen_accepts_case("tcp", ":https")
+    assert !listen_accepts_case("tcp", ":gibberishsdlkfj")
+    assert !listen_accepts_case("tcp", ":%!d(string=80)")
+    assert listen_accepts_case("udp", ":80")
+    assert listen_accepts_case("udp", "100.102.104.108:80")
+    assert !listen_accepts_case("udp", "not-an-ip:80")
+    assert listen_accepts_case("udp4", ":80")
+    assert listen_accepts_case("udp4", "100.102.104.108:80")
+    assert !listen_accepts_case("udp4", "not-an-ip:80")
+    assert listen_accepts_case("tcp4", "1.2.3.4:80")
+    assert !listen_accepts_case("tcp6", "1.2.3.4:80")
+    assert !listen_accepts_case("tcp4", "[12::34]:80")
+    assert listen_accepts_case("tcp6", "[12::34]:80")
+    assert listen_accepts_case("", ":80")
+    assert !listen_accepts_case("tcp", ":80:90")
+    assert !listen_accepts_case("tcp", "1.2.3.4")
+    assert !listen_accepts_case("tcp", ":65536")
+    assert listen_accepts_case("tcp", ":0")
+}
+
+test "TestResolveListenAddrUnspecified: wildcard hosts normalize to no host" {
+    let a = resolve_listen_addr("tcp", ":80")?
+    assert a.host is .None && a.port == 80u16
+    assert a.text() == ":80"
+    let b = resolve_listen_addr("tcp", "0.0.0.0:80")?
+    assert b.host is .None && b.port == 80u16
+    let c = resolve_listen_addr("tcp", "[::]:80")?
+    assert c.host is .None && c.port == 80u16
+    let d = resolve_listen_addr("tcp", "100.64.0.1:80")?
+    assert d.host == Option.Some(std.sys.IpAddr.parse("100.64.0.1")?) && d.port == 80u16
+    assert d.text() == "100.64.0.1:80"
+    let e = resolve_listen_addr("tcp6", "[fd7a:115c:a1e0::1]:80")?
+    assert e.host == Option.Some(std.sys.IpAddr.parse("fd7a:115c:a1e0::1")?)
+    assert e.text() == "[fd7a:115c:a1e0::1]:80"
+    let f = resolve_listen_addr("tcp", "example.com:80") catch {
+        Error.BadAddress => ListenAddr { host: Option.None, port: 0u16 }
+        Error.BadPort => ListenAddr { host: Option.None, port: 0u16 }
+        Error.BadNetwork => ListenAddr { host: Option.None, port: 0u16 }
+        Error.ListenerExists => ListenAddr { host: Option.None, port: 0u16 }
+        Error.NoFreePort => ListenAddr { host: Option.None, port: 0u16 }
+        Error.ConnectionRefused => ListenAddr { host: Option.None, port: 0u16 }
+        Error.NotRunning => ListenAddr { host: Option.None, port: 0u16 }
+        Error.Busy => ListenAddr { host: Option.None, port: 0u16 }
+        Error.BadConfig => ListenAddr { host: Option.None, port: 0u16 }
+        Error.MemoryStoreNeedsEphemeral => ListenAddr { host: Option.None, port: 0u16 }
+        Error.OAuthUnsupported => ListenAddr { host: Option.None, port: 0u16 }
+        Error.IdentityFederationUnsupported => ListenAddr { host: Option.None, port: 0u16 }
+        Error.StoreCorrupt => ListenAddr { host: Option.None, port: 0u16 }
+        Error.StoreIo => ListenAddr { host: Option.None, port: 0u16 }
+        Error.TailnetMismatch => ListenAddr { host: Option.None, port: 0u16 }
+        Error.Unsupported => ListenAddr { host: Option.None, port: 0u16 }
+        Error.WouldBlock => ListenAddr { host: Option.None, port: 0u16 }
+        Error.Io => ListenAddr { host: Option.None, port: 0u16 }
+        Error.ThreadSpawn => ListenAddr { host: Option.None, port: 0u16 }
+        Error.Closed => ListenAddr { host: Option.None, port: 0u16 }
+        Error.Timeout => ListenAddr { host: Option.None, port: 0u16 }
+    }
+    assert f.port == 0u16
+}
+
+priv fn packet_err(network: str, addr: str) -> Option<Error> {
+    let r: Result<(str, ListenAddr), Error> = try { resolve_packet_addr(network, addr)? }
+    match r {
+        .Ok(_) => Option.None
+        .Err(e) => Option.Some(e)
+    }
+}
+
+test "ListenPacket requires an explicit IP and narrows udp to udp4/udp6" {
+    let (n4, a4) = resolve_packet_addr("udp", "100.64.0.9:5353")?
+    assert n4 == "udp4" && a4.port == 5353u16
+    let (n6, _a6) = resolve_packet_addr("udp", "[fd7a:115c:a1e0::2]:5353")?
+    assert n6 == "udp6"
+    assert packet_err("tcp", "1.2.3.4:1") == Option.Some(Error.BadNetwork)
+    assert packet_err("udp", ":5353") == Option.Some(Error.BadAddress)
+    assert packet_err("udp", "0.0.0.0:5353") == Option.Some(Error.BadAddress)
+}
+
+test "TestAllocEphemeral: sequential, skip occupied, wrap around" {
+    let t = ListenerTable.new()
+    let ports: Vec<u16> = []
+    for i in 0..5u64 {
+        let p = t.alloc_ephemeral("tcp", Option.None, ListenOn.Tailnet)?
+        assert p >= EPHEMERAL_FIRST && p <= EPHEMERAL_LAST
+        for j in 0..ports.len() {
+            assert ports[j] != p
+        }
+        ports.push(p)
+        let id = i + 1u64
+        let assigned = t.reserve("tcp", Option.None, p, ListenOn.Tailnet, id)?
+        assert assigned.port == p
+    }
+    // Skip the next occupied port.
+    let next = t.next_ephemeral_port()
+    t.reserve("tcp", Option.None, next, ListenOn.Tailnet, 99u64)?
+    let after = t.alloc_ephemeral("tcp", Option.None, ListenOn.Tailnet)?
+    assert after != next && after >= EPHEMERAL_FIRST && after <= EPHEMERAL_LAST
+    // Wrap around from the last port.
+    t.seed_next_ephemeral(EPHEMERAL_LAST)
+    let wrapped = t.alloc_ephemeral("tcp", Option.None, ListenOn.Tailnet)?
+    assert wrapped >= EPHEMERAL_FIRST && wrapped <= EPHEMERAL_LAST
+}
+
+test "listener key conflicts and release" {
+    let t = ListenerTable.new()
+    let l1 = t.reserve("tcp", Option.None, 8080u16, ListenOn.Tailnet, 1u64)?
+    assert l1.port == 8080u16
+    let dup_r: Result<ListenAddr, Error> = try { t.reserve("tcp", Option.None, 8080u16, ListenOn.Tailnet, 2u64)? }
+    assert (match dup_r { .Ok(_) => false, .Err(e) => e == Error.ListenerExists })
+    // A different network, host or funnel flag is a different key.
+    let l2 = t.reserve("tcp4", Option.None, 8080u16, ListenOn.Tailnet, 2u64)?
+    assert l2.port == 8080u16
+    let l3 = t.reserve("tcp", Option.None, 8080u16, ListenOn.Funnel, 3u64)?
+    assert l3.port == 8080u16
+    let l4 = t.reserve("tcp", Option.Some(std.sys.IpAddr.parse("100.64.0.1")?), 8080u16, ListenOn.Tailnet, 4u64)?
+    assert l4.port == 8080u16
+    // FunnelBoth takes both keys and conflicts if either exists.
+    let both_r: Result<ListenAddr, Error> = try { t.reserve("tcp", Option.None, 8080u16, ListenOn.Both, 5u64)? }
+    assert (match both_r { .Ok(_) => false, .Err(e) => e == Error.ListenerExists })
+    // Release only removes keys owned by the id.
+    t.release("tcp", Option.None, 8080u16, ListenOn.Tailnet, 9u64)
+    assert t.key_count() == 4u64
+    t.release("tcp", Option.None, 8080u16, ListenOn.Tailnet, 1u64)
+    assert t.key_count() == 3u64
+    let re = t.reserve("tcp", Option.None, 8080u16, ListenOn.Tailnet, 6u64)?
+    assert re.port == 8080u16
+}
+
+test "listenerForDstAddr lookup order: specific host, family, then node wildcard" {
+    let t = ListenerTable.new()
+    let node4 = std.sys.IpAddr.parse("100.64.0.1")?
+    let node6 = std.sys.IpAddr.parse("fd7a:115c:a1e0::1")?
+    let dst4 = std.sys.SocketAddr.parse("100.64.0.1:80")?
+    let other4 = std.sys.SocketAddr.parse("100.64.0.2:80")?
+    let dst6 = std.sys.SocketAddr.parse("[fd7a:115c:a1e0::1]:80")?
+    // Wildcard listeners for both families.
+    let w4 = t.reserve("tcp", Option.None, 80u16, ListenOn.Tailnet, 10u64)?
+    let _ = w4
+    let w6 = t.reserve("tcp6", Option.None, 80u16, ListenOn.Tailnet, 11u64)?
+    let _ = w6
+    assert t.lookup("tcp", dst4, false, Option.Some(node4), Option.Some(node6)) == Option.Some(10u64)
+    assert t.lookup("tcp", dst6, false, Option.Some(node4), Option.Some(node6)) == Option.Some(11u64)
+    // A destination that is not one of our IPs never matches a wildcard listener.
+    assert t.lookup("tcp", other4, false, Option.Some(node4), Option.Some(node6)) is .None
+    // Specific-host listener matches before wildcard, and family-specific before base network.
+    let _ = t.reserve("tcp", Option.Some(node4), 80u16, ListenOn.Tailnet, 12u64)?
+    assert t.lookup("tcp", dst4, false, Option.Some(node4), Option.Some(node6)) == Option.Some(12u64)
+    let _ = t.reserve("tcp4", Option.Some(node4), 80u16, ListenOn.Tailnet, 13u64)?
+    assert t.lookup("tcp", dst4, false, Option.Some(node4), Option.Some(node6)) == Option.Some(13u64)
+    // Funnel uses its own key space.
+    assert t.lookup("tcp", dst4, true, Option.Some(node4), Option.Some(node6)) is .None
+    let _ = t.reserve("tcp", Option.None, 80u16, ListenOn.Funnel, 14u64)?
+    assert t.lookup("tcp", dst4, true, Option.Some(node4), Option.Some(node6)) == Option.Some(14u64)
+}
+
+// ---------------------------------------------------------------------------
+// State store: service with memory and file layers, Go FileStore JSON
+// ---------------------------------------------------------------------------
+
+test "memory store read, write, delete, keys" {
+    provide { StateStore.Memory } {
+        StateStore.open()?
+        assert !StateStore.persistent()
+        assert (StateStore.read("_machinekey")? is .None)
+        StateStore.write("_machinekey", Option.Some(std.bytes.of_str("mkey")))?
+        assert StateStore.keys()?.len() == 1u64
+        let got: Vec<u8> = StateStore.read("_machinekey")? ?? []
+        assert got.len() == 4u64
+        StateStore.write("_machinekey", Option.None)?
+        assert (StateStore.read("_machinekey")? is .None)
+        assert StateStore.keys()?.len() == 0u64
+    }
+}
+
+test "file store creates Go FileStore JSON and round-trips keys" {
+    provide { std.sys.MemFs, StateStore.File("/state/tailscaled.state") } {
+        StateStore.open()?
+        assert StateStore.persistent()
+        assert (StateStore.read("_machinekey")? is .None)
+        StateStore.write("_machinekey", Option.Some(std.bytes.of_str("hello")))?
+        StateStore.write("_current-profile", Option.Some(std.bytes.of_str("profile-1")))?
+        let text = std.sys.Fs.read_text("/state/tailscaled.state")?
+        assert text.contains("_machinekey") && text.contains("aGVsbG8=")
+        let got: Vec<u8> = StateStore.read("_machinekey")? ?? []
+        assert std.bytes.eq(got.view_of(), std.bytes.of_str("hello").view_of())
+        assert StateStore.keys()?.len() == 2u64
+        StateStore.write("_machinekey", Option.None)?
+        assert (StateStore.read("_machinekey")? is .None)
+        assert StateStore.keys()?.len() == 1u64
+    }
+}
+
+test "file store reads a Go-written fixture and treats empty file as missing" {
+    provide { std.sys.MemFs, StateStore.File("/fixture/tailscaled.state") } {
+        std.sys.Fs.create_dir_mode("/fixture", 0o700)?
+        let fixture = "{\n  \"_machinekey\": \"AAEC\",\n  \"_profiles\": \"cHJvZmlsZXM=\",\n  \"_current-profile\": \"cHJvZmlsZS0x\"\n}"
+        std.sys.Fs.write("/fixture/tailscaled.state", std.bytes.of_str(fixture))?
+        StateStore.open()?
+        let mk: Vec<u8> = StateStore.read("_machinekey")? ?? []
+        assert mk.len() == 3u64 && mk[0] == 0u8 && mk[1] == 1u8 && mk[2] == 2u8
+        let profs: Vec<u8> = StateStore.read("_profiles")? ?? []
+        assert std.text.from_utf8_slice(profs.view_of())? == "profiles"
+        // Empty file is treated like a missing file, not corruption.
+        std.sys.Fs.write("/fixture/empty.state", [])?
+        let _ = std.sys.Fs.remove("/fixture/tailscaled.state") ?? ()
+    }
+    provide { std.sys.MemFs, StateStore.File("/empty/tailscaled.state") } {
+        std.sys.Fs.create_dir_mode("/empty", 0o700)?
+        std.sys.Fs.write("/empty/tailscaled.state", [])?
+        StateStore.open()?
+        assert (StateStore.read("_machinekey")? is .None)
+        let text = std.sys.Fs.read_text("/empty/tailscaled.state")?
+        assert text == "{}"
+    }
+}
+
+test "corrupt file store fails StoreCorrupt and is never overwritten" {
+    let bad = "{\"_machinekey\": \"not base64!!\"}"
+    let first = provide { std.sys.MemFs, StateStore.File("/bad/tailscaled.state") } {
+        std.sys.Fs.create_dir_mode("/bad", 0o700)?
+        std.sys.Fs.write("/bad/tailscaled.state", std.bytes.of_str(bad))?
+        let r: Result<(), Error> = try { StateStore.open()? }
+        let code: u64 = match r {
+            .Ok(()) => 0u64
+            .Err(e) => if e == Error.StoreCorrupt { 1u64 } else { 2u64 }
+        }
+        let text = std.sys.Fs.read_text("/bad/tailscaled.state")?
+        (code, text == bad)
+    }
+    assert first.0 == 1u64 && first.1
+    // Truncated JSON, wrong value type, trailing garbage and a non-object are corrupt too.
+    let cases = ["{\"_machinekey\": ", "{\"_machinekey\": 1}", "{\"_machinekey\": \"AA==\"} x", "[]", "{\"_machinekey\": \"AA==\",}"]
+    for i in 0..cases.len() {
+        let path: str = "/corrupt/c$i.state"
+        let r = try {
+            provide { std.sys.MemFs, StateStore.File(path.clone()) } {
+                std.sys.Fs.create_dir_mode("/corrupt", 0o700)?
+                std.sys.Fs.write(path, std.bytes.of_str(cases[i]))?
+                StateStore.open()?
+            }
+            0u64
+        } catch {
+            Error.StoreCorrupt => 1u64
+            Error.StoreIo => 2u64
+            _ => ?
+        }
+        assert r == 1u64
+    }
+}
+
+test "file store uses 0700 directory and 0600 file modes on the host" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tsnet-store")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.join(td, "state")?
+        let path = std.path.join(dir, "tailscaled.state")
+        provide { StateStore.File(path.clone()) } {
+            StateStore.open()?
+            StateStore.write("_machinekey", Option.Some(std.bytes.of_str("k")))?
+            let dst = std.sys.Fs.stat(dir)?
+            let fst = std.sys.Fs.stat(path)?
+            assert (dst.mode & 0o777) == 0o700
+            assert (fst.mode & 0o777) == 0o600
+        }
+    }
+}

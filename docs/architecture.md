@@ -130,3 +130,76 @@ failure.
 `~/.blood/toolchains/v0.0.23` before it loads the workspace. The global compiler default stays
 0.0.20. `package.lock` pins Blood's own packages (`http`, `tls`, `tls.io`, `schedule`) to the
 matching `v0.0.23` tag.
+
+## The tsnet engine and handles (Phase A findings)
+
+`tsnet` follows the one-engine rule above with one concrete shape. The engine runs on its own
+dedicated `std.sys.Thread` (not a `PoolTasks` carrier). `Server.start` takes a `Backend` value by
+move; the engine thread owns it and calls `Backend.shutdown` when it exits. The backend trait is
+pure: Phase B implements it on `ipstack`, `control` and `magicsock`; tests implement it with an
+in-memory loopback declared only in a `*_tests.blood` file.
+
+### Handles and commands
+
+- Every public handle (`Server`, `Listener`, `Conn`, `PacketConn`) is linear and holds a
+  `std.sync.Sink<Cmd>` plus a `std.sys.Waker`. Copying a handle is `Handle.share()`, called
+  inside a `fork` body; `share()` adds one `Sink` and one `Waker` reference.
+- A blocking API call creates an unbounded `Channel<Reply>`, sends one `Cmd { ..., reply }`
+  through the shared `Sink`, calls `Waker.wake()`, and blocks on `reply.recv()`. The engine
+  always sends exactly one reply or rejects the command with `Error.Closed`.
+- The engine owns the command `Channel<Cmd>` itself. On `Shutdown` it closes the channel,
+  rejects queued commands, replies `Closed` to every pending operation, replies `Done` to the
+  `Shutdown` caller, then consumes the channel with `Channel.close_drain`.
+- Handles never touch engine state. They cache only `id`, local/remote addresses and the write
+  chunk size returned by the engine.
+
+### Capacity and bounds
+
+- Pending operations are kept in dense slot vectors indexed by connection, listener, packet
+  socket, dial or up id (`Vec<Option<Slot>>` with a free list). A command or backend event is
+  O(1) by id. Deadlines live in one `std.sys.TimerHeap` keyed by slot; `TimerHeap.next()` drives
+  the `Poll.wait` timeout, so an idle engine blocks in the poller until the earliest deadline or
+  a command wake.
+- A large `Conn.write` is split by the handle into chunks of at most `write_buffer_bytes`. The
+  engine holds at most one pending write chunk per connection; a slow reader fills the backend
+  receive buffer and leaves the writer blocked with bounded memory.
+- `Listener` has a bounded `accept_backlog`; an extra inbound connection when the backlog is full
+  is closed, not queued. A timed-out `accept` removes its waiter; later arrivals go to the
+  backlog. A timed-out `dial` calls `Backend.cancel_dial`; a late `DialConnected` event for a
+  cancelled dial closes the backend connection instead of leaking it.
+- The command channel itself is unbounded in count (one entry per in-flight API call); only
+  write payload bytes are bounded. Callers must keep concurrent calls bounded.
+
+### Linear sinks and slots
+
+- `Sink`, `Channel` and `Waker` are linear (non-`Discard`). Every command must be consumed on
+  every path: it is either delivered to the engine or matched by `reject_cmd` and its reply
+  sink released. Every engine slot that owns a reply `Sink` is a linear struct consumed by a
+  `drain_with` at shutdown or reconstructed after a field move.
+- A `Map` value must be `Discard`, so reply `Sink`s are never stored in a `Map`. `Map` holds only
+  scalar indexes (`backend conn id -> engine id`); linear slots live in `Vec<Option<Slot>>`
+  linear vectors, moved in and out with `std.mem.replace`/`Vec.take` or whole-struct
+  destructuring.
+- Moving a linear field out of a `mut` parameter borrows the parameter for the rest of the
+  scope (`view_escapes`). Pass the slot by `move`, destructure the whole struct, and rebuild it
+  before returning.
+- `fork` cannot move a linear local into the task (`worker_violation`). Share the handle by view
+  and call `.share()` inside the fork, or move the handle through a `Channel<Conn>`; do not
+  capture loop-local handles by view (`live_view`/`view_escapes`).
+
+### Hosting measurements (macOS arm64 host, Blood 0.0.23, release)
+
+- One engine thread, 64 MiB transfer in 64 KiB chunks with SHA-256 over the data: 765–906 MiB/s.
+  An in-process shared-mutex ring buffer plus `Shared<WaitFlag>` data path measured 944–1428
+  MiB/s but cannot carry real sockets or engine deadlines; it was rejected as the production
+  shape.
+- Idle server over 3 s: 0.00 s user, 0.00 s system, about 2.3 MB maximum RSS; the engine was
+  blocked in `Poll.wait(None)`. Timers use `TimerHeap` deadlines, never a spin loop.
+- `PoolTasks` on this host: `width() = 10`, `carrier_limit() = 254`; **253** forked tasks can be
+  parked at once (the caller holds one carrier). `BLOOD_THREADS` changes `width()` only. A
+  dedicated engine thread never competes for a carrier; an engine hosted on `PoolTasks` would
+  starve once blocked clients exhaust the carrier limit. More than 253 simultaneously blocked
+  tasks queue; they complete as parked tasks wake, but a design where >253 tasks must all park
+  before any queued task can release them will wedge. Measured: 400 blocked tasks completed after
+  release; 100 and 250 concurrent echo connections passed; 253 parked before release.
+- TSAN: the Phase A engine and fake-backend tests pass under `blood test --tsan`.

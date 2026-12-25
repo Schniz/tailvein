@@ -1,0 +1,2132 @@
+// Ported from tailscale.com/tsnet/tsnet.go (Server, listener, Dial, ListenPacket) (BSD-3-Clause)
+/// One engine thread owns all mutable state. Public handles are linear: they hold a command
+/// channel `Sink<Cmd>` and a `std.sys.Waker`; every blocking call sends one command, wakes the
+/// engine, and blocks on its own reply channel. Pending operations live in dense slot vectors
+/// indexed by connection/listener/dial id, and deadlines live in a `std.sys.TimerHeap`, so one
+/// engine turn costs O(commands + backend events + due timers), never O(all pending ops).
+namespace tsnet
+
+@derive(Copy, Eq, std.Show)
+pub enum TimerKind {
+    ConnRead
+    Accept
+    Dial
+    PacketRead
+    Up
+}
+
+@derive(Copy, Eq)
+pub struct TimerOwner {
+    pub kind: TimerKind
+    pub id: u64
+}
+
+priv enum Startup {
+    Ready { waker: std.sys.Waker }
+    Failed { err: Error }
+}
+
+/// One reply from the engine. Every blocked call owns a `Channel<Reply>` and consumes exactly
+/// one reply; linear payloads in commands are always consumed (sent to a reply or rejected).
+pub enum Reply {
+    Listener { id: u64, addr: ListenAddr, network: str }
+    Conn { id: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr, chunk: u64 }
+    Packet { id: u64, local: std.sys.SocketAddr }
+    Data(Vec<u8>)
+    Eof
+    Done
+    Datagram { from: std.sys.SocketAddr, data: Vec<u8> }
+    Sent(u64)
+    Status(Status)
+    IPs { v4: Option<std.sys.IpAddr>, v6: Option<std.sys.IpAddr> }
+    WhoIs(Option<PeerIdentity>)
+    Err(Error)
+}
+
+priv enum Cmd {
+    Listen { network: str, host: Option<std.sys.IpAddr>, port: u16, reply: std.sync.Sink<Reply> }
+    ListenPacket { network: str, ip: std.sys.IpAddr, port: u16, reply: std.sync.Sink<Reply> }
+    Accept { listener: u64, timeout_ns: u64, reply: std.sync.Sink<Reply> }
+    Dial { kind: NetKind, ip: std.sys.IpAddr, port: u16, timeout_ns: u64, reply: std.sync.Sink<Reply> }
+    Read { conn: u64, max: u64, timeout_ns: u64, reply: std.sync.Sink<Reply> }
+    Write { conn: u64, data: Vec<u8>, reply: std.sync.Sink<Reply> }
+    CloseWrite { conn: u64, reply: std.sync.Sink<Reply> }
+    CloseConn { conn: u64, reply: std.sync.Sink<Reply> }
+    CloseListener { listener: u64, reply: std.sync.Sink<Reply> }
+    ClosePacket { conn: u64, reply: std.sync.Sink<Reply> }
+    PacketRead { conn: u64, max: u64, timeout_ns: u64, reply: std.sync.Sink<Reply> }
+    PacketWrite { conn: u64, to: std.sys.SocketAddr, data: Vec<u8>, reply: std.sync.Sink<Reply> }
+    Status { reply: std.sync.Sink<Reply> }
+    Up { timeout_ns: u64, reply: std.sync.Sink<Reply> }
+    TailscaleIPs { reply: std.sync.Sink<Reply> }
+    WhoIs { ip: std.sys.IpAddr, reply: std.sync.Sink<Reply> }
+    Shutdown { reply: std.sync.Sink<Reply> }
+}
+
+// ---------------------------------------------------------------------------
+// Reply helpers and command rejection
+// ---------------------------------------------------------------------------
+
+priv fn reply_msg(move sink: std.sync.Sink<Reply>, move msg: Reply) {
+    let _ = std.sync.Sink.try_send<Reply>(sink, move msg)
+    std.sync.Sink.release<Reply>(move sink)
+}
+
+priv fn reply_err(move sink: std.sync.Sink<Reply>, err: Error) {
+    reply_msg(move sink, Reply.Err(err))
+}
+
+priv fn reply_done(move sink: std.sync.Sink<Reply>) {
+    reply_msg(move sink, Reply.Done)
+}
+
+priv fn reject_cmd(move cmd: Cmd) {
+    match move cmd {
+        .Listen { network: _, host: _, port: _, reply } => reply_err(move reply, Error.Closed)
+        .ListenPacket { network: _, ip: _, port: _, reply } => reply_err(move reply, Error.Closed)
+        .Accept { listener: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
+        .Dial { kind: _, ip: _, port: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
+        .Read { conn: _, max: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
+        .Write { conn: _, data: _, reply } => reply_err(move reply, Error.Closed)
+        .CloseWrite { conn: _, reply } => reply_err(move reply, Error.Closed)
+        .CloseConn { conn: _, reply } => reply_err(move reply, Error.Closed)
+        .CloseListener { listener: _, reply } => reply_err(move reply, Error.Closed)
+        .ClosePacket { conn: _, reply } => reply_err(move reply, Error.Closed)
+        .PacketRead { conn: _, max: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
+        .PacketWrite { conn: _, to: _, data: _, reply } => reply_err(move reply, Error.Closed)
+        .Status { reply } => reply_err(move reply, Error.Closed)
+        .Up { timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
+        .TailscaleIPs { reply } => reply_err(move reply, Error.Closed)
+        .WhoIs { ip: _, reply } => reply_err(move reply, Error.Closed)
+        .Shutdown { reply } => reply_err(move reply, Error.Closed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine slots
+// ---------------------------------------------------------------------------
+
+priv struct PendingReadSlot {
+    reply: std.sync.Sink<Reply>
+    timer: u64
+    max: u64
+}
+
+priv struct PendingWriteSlot {
+    reply: std.sync.Sink<Reply>
+    data: Vec<u8>
+    offset: u64
+}
+
+priv struct PendingAcceptSlot {
+    reply: std.sync.Sink<Reply>
+    timer: u64
+}
+
+priv struct PendingPacketReadSlot {
+    reply: std.sync.Sink<Reply>
+    timer: u64
+    max: u64
+}
+
+priv struct ConnSlot {
+    backend_conn: u64
+    kind: NetKind
+    local: std.sys.SocketAddr
+    remote: std.sys.SocketAddr
+    pending_read: Option<PendingReadSlot>
+    pending_write: Option<PendingWriteSlot>
+    pending_close_write: Option<std.sync.Sink<Reply>>
+    closed: bool
+    write_closed: bool
+}
+
+priv struct ConnRef {
+    id: u64
+    local: std.sys.SocketAddr
+    remote: std.sys.SocketAddr
+}
+
+priv struct ListenerSlot {
+    network: str
+    host: Option<std.sys.IpAddr>
+    port: u16
+    ln_on: ListenOn
+    kind: NetKind
+    backend_id: u64
+    backlog: Vec<ConnRef>
+    pending_accept: Option<PendingAcceptSlot>
+    closed: bool
+}
+
+priv struct PacketSlot {
+    backend_id: u64
+    local: std.sys.SocketAddr
+    pending_read: Option<PendingPacketReadSlot>
+    closed: bool
+}
+
+priv struct PendingDialSlot {
+    backend_dial: u64
+    reply: std.sync.Sink<Reply>
+    timer: u64
+}
+
+priv struct PendingUpSlot {
+    reply: std.sync.Sink<Reply>
+    timer: u64
+}
+
+priv struct EngineState {
+    next_conn: u64
+    free_conns: Vec<u64>
+    conns: Vec<Option<ConnSlot>>
+    backend_conns: Map<u64, u64>
+    next_listener: u64
+    free_listeners: Vec<u64>
+    listeners: Vec<Option<ListenerSlot>>
+    backend_listeners: Map<u64, u64>
+    next_packet: u64
+    free_packets: Vec<u64>
+    packets: Vec<Option<PacketSlot>>
+    backend_packets: Map<u64, u64>
+    next_dial: u64
+    free_dials: Vec<u64>
+    dials: Vec<Option<PendingDialSlot>>
+    pending_dials: Map<u64, u64>
+    next_up: u64
+    free_ups: Vec<u64>
+    ups: Vec<Option<PendingUpSlot>>
+    table: ListenerTable
+    timers: std.sys.TimerHeap
+    timer_owner: Map<u64, TimerOwner>
+    next_timer: u64
+}
+
+priv fn EngineState.new() -> EngineState {
+    EngineState {
+        next_conn: 0u64,
+        free_conns: [],
+        conns: Vec.new_linear<Option<ConnSlot>>(),
+        backend_conns: Map.new<u64, u64>(),
+        next_listener: 0u64,
+        free_listeners: [],
+        listeners: Vec.new_linear<Option<ListenerSlot>>(),
+        backend_listeners: Map.new<u64, u64>(),
+        next_packet: 0u64,
+        free_packets: [],
+        packets: Vec.new_linear<Option<PacketSlot>>(),
+        backend_packets: Map.new<u64, u64>(),
+        next_dial: 0u64,
+        free_dials: [],
+        dials: Vec.new_linear<Option<PendingDialSlot>>(),
+        pending_dials: Map.new<u64, u64>(),
+        next_up: 0u64,
+        free_ups: [],
+        ups: Vec.new_linear<Option<PendingUpSlot>>(),
+        table: ListenerTable.new(),
+        timers: std.sys.TimerHeap.new(),
+        timer_owner: Map.new<u64, TimerOwner>(),
+        next_timer: 0u64,
+    }
+}
+
+// --- timers ----------------------------------------------------------------
+
+priv fn arm_timer(mut st: EngineState, kind: TimerKind, id: u64, timeout_ns: u64, now: u64) -> u64 {
+    if timeout_ns == 0u64 { return 0u64 }
+    st.next_timer += 1u64
+    let slot = st.next_timer
+    let due = now + timeout_ns
+    std.sys.TimerHeap.set(mut st.timers, slot, Option.Some(due))
+    st.timer_owner.insert(slot, TimerOwner { kind, id })
+    slot
+}
+
+priv fn disarm_timer(mut st: EngineState, timer: u64) {
+    if timer == 0u64 { return }
+    std.sys.TimerHeap.set(mut st.timers, timer, Option.None)
+    let _ = st.timer_owner.remove(timer)
+}
+
+// --- slot allocation -------------------------------------------------------
+
+priv fn pop_free(mut v: Vec<u64>) -> Option<u64> {
+    let got: Result<u64, std.NotFound> = try { v.pop()? }
+    match got {
+        .Ok(x) => Option.Some(x)
+        .Err(_) => Option.None
+    }
+}
+
+priv fn ensure_conn_len(mut st: EngineState, id: u64) {
+    if st.conns.len() <= id {
+        st.conns.reserve(id + 1u64 - st.conns.len())
+        while st.conns.len() <= id { st.conns.push_linear(Option.None) }
+    }
+}
+
+priv fn put_conn(mut st: EngineState, id: u64, move slot: ConnSlot) {
+    let old = std.mem.replace<Option<ConnSlot>>(mut st.conns[id], Option.Some(slot))
+    free_conn_opt(move old)
+}
+
+priv fn take_conn(mut st: EngineState, id: u64) -> Option<ConnSlot> {
+    if id >= st.conns.len() { return Option.None }
+    std.mem.replace<Option<ConnSlot>>(mut st.conns[id], Option.None)
+}
+
+/// Allocates an engine id for a conn already built, registering the backend mapping.
+priv fn alloc_conn_with(mut st: EngineState, backend_conn: u64, move slot: ConnSlot) -> u64 {
+    let id: u64 = match pop_free(mut st.free_conns) {
+        .Some(v) => v
+        .None => {
+            let got = st.next_conn
+            st.next_conn += 1u64
+            got
+        }
+    }
+    ensure_conn_len(mut st, id)
+    put_conn(mut st, id, move slot)
+    st.backend_conns.insert(backend_conn, id)
+    id
+}
+
+priv fn free_conn_id(mut st: EngineState, id: u64) {
+    st.free_conns.push(id)
+}
+
+priv fn ensure_listener_len(mut st: EngineState, id: u64) {
+    if st.listeners.len() <= id {
+        st.listeners.reserve(id + 1u64 - st.listeners.len())
+        while st.listeners.len() <= id { st.listeners.push_linear(Option.None) }
+    }
+}
+
+priv fn put_listener(mut st: EngineState, id: u64, move slot: ListenerSlot) {
+    let old = std.mem.replace<Option<ListenerSlot>>(mut st.listeners[id], Option.Some(slot))
+    free_listener_opt(move old)
+}
+
+priv fn take_listener(mut st: EngineState, id: u64) -> Option<ListenerSlot> {
+    if id >= st.listeners.len() { return Option.None }
+    std.mem.replace<Option<ListenerSlot>>(mut st.listeners[id], Option.None)
+}
+
+priv fn alloc_listener_id(mut st: EngineState) -> u64 {
+    match pop_free(mut st.free_listeners) {
+        .Some(v) => {
+            ensure_listener_len(mut st, v)
+            return v
+        }
+        .None => {}
+    }
+    let id = st.next_listener
+    st.next_listener += 1u64
+    ensure_listener_len(mut st, id)
+    id
+}
+
+priv fn ensure_packet_len(mut st: EngineState, id: u64) {
+    if st.packets.len() <= id {
+        st.packets.reserve(id + 1u64 - st.packets.len())
+        while st.packets.len() <= id { st.packets.push_linear(Option.None) }
+    }
+}
+
+priv fn put_packet(mut st: EngineState, id: u64, move slot: PacketSlot) {
+    let old = std.mem.replace<Option<PacketSlot>>(mut st.packets[id], Option.Some(slot))
+    free_packet_opt(move old)
+}
+
+priv fn take_packet(mut st: EngineState, id: u64) -> Option<PacketSlot> {
+    if id >= st.packets.len() { return Option.None }
+    std.mem.replace<Option<PacketSlot>>(mut st.packets[id], Option.None)
+}
+
+priv fn alloc_packet_id(mut st: EngineState) -> u64 {
+    match pop_free(mut st.free_packets) {
+        .Some(v) => {
+            ensure_packet_len(mut st, v)
+            return v
+        }
+        .None => {}
+    }
+    let id = st.next_packet
+    st.next_packet += 1u64
+    ensure_packet_len(mut st, id)
+    id
+}
+
+priv fn ensure_dial_len(mut st: EngineState, id: u64) {
+    if st.dials.len() <= id {
+        st.dials.reserve(id + 1u64 - st.dials.len())
+        while st.dials.len() <= id { st.dials.push_linear(Option.None) }
+    }
+}
+
+priv fn put_dial(mut st: EngineState, id: u64, move slot: PendingDialSlot) {
+    let old = std.mem.replace<Option<PendingDialSlot>>(mut st.dials[id], Option.Some(slot))
+    free_dial_opt(move old)
+}
+
+priv fn take_dial(mut st: EngineState, id: u64) -> Option<PendingDialSlot> {
+    if id >= st.dials.len() { return Option.None }
+    std.mem.replace<Option<PendingDialSlot>>(mut st.dials[id], Option.None)
+}
+
+priv fn alloc_dial_id(mut st: EngineState) -> u64 {
+    match pop_free(mut st.free_dials) {
+        .Some(v) => {
+            ensure_dial_len(mut st, v)
+            return v
+        }
+        .None => {}
+    }
+    let id = st.next_dial
+    st.next_dial += 1u64
+    ensure_dial_len(mut st, id)
+    id
+}
+
+priv fn ensure_up_len(mut st: EngineState, id: u64) {
+    if st.ups.len() <= id {
+        st.ups.reserve(id + 1u64 - st.ups.len())
+        while st.ups.len() <= id { st.ups.push_linear(Option.None) }
+    }
+}
+
+priv fn put_up(mut st: EngineState, id: u64, move slot: PendingUpSlot) {
+    let old = std.mem.replace<Option<PendingUpSlot>>(mut st.ups[id], Option.Some(slot))
+    free_up_opt(move old)
+}
+
+priv fn take_up(mut st: EngineState, id: u64) -> Option<PendingUpSlot> {
+    if id >= st.ups.len() { return Option.None }
+    std.mem.replace<Option<PendingUpSlot>>(mut st.ups[id], Option.None)
+}
+
+priv fn alloc_up_id(mut st: EngineState) -> u64 {
+    match pop_free(mut st.free_ups) {
+        .Some(v) => {
+            ensure_up_len(mut st, v)
+            return v
+        }
+        .None => {}
+    }
+    let id = st.next_up
+    st.next_up += 1u64
+    ensure_up_len(mut st, id)
+    id
+}
+
+// --- consume linear slot options on the floor ------------------------------
+
+priv fn read_slot_err(move r: PendingReadSlot, err: Error) {
+    let PendingReadSlot { reply, timer: _, max: _ } = move r
+    reply_err(move reply, err)
+}
+
+priv fn write_slot_err(move w: PendingWriteSlot, err: Error) {
+    let PendingWriteSlot { reply, data: _, offset: _ } = move w
+    reply_err(move reply, err)
+}
+
+priv fn accept_slot_err(move a: PendingAcceptSlot, err: Error) {
+    let PendingAcceptSlot { reply, timer: _ } = move a
+    reply_err(move reply, err)
+}
+
+priv fn packet_read_slot_err(move r: PendingPacketReadSlot, err: Error) {
+    let PendingPacketReadSlot { reply, timer: _, max: _ } = move r
+    reply_err(move reply, err)
+}
+
+priv fn dial_slot_err(move d: PendingDialSlot, err: Error) {
+    let PendingDialSlot { backend_dial: _, reply, timer: _ } = move d
+    reply_err(move reply, err)
+}
+
+priv fn up_slot_err(move u: PendingUpSlot, err: Error) {
+    let PendingUpSlot { reply, timer: _ } = move u
+    reply_err(move reply, err)
+}
+
+priv fn free_conn_opt(move o: Option<ConnSlot>) {
+    match move o {
+        .Some(c) => reply_conn_closed(move c)
+        .None => {}
+    }
+}
+
+priv fn free_listener_opt(move o: Option<ListenerSlot>) {
+    match move o {
+        .Some(l) => reply_listener_closed(move l)
+        .None => {}
+    }
+}
+
+priv fn free_packet_opt(move o: Option<PacketSlot>) {
+    match move o {
+        .Some(p) => reply_packet_closed(move p)
+        .None => {}
+    }
+}
+
+priv fn free_dial_opt(move o: Option<PendingDialSlot>) {
+    match move o {
+        .Some(d) => reply_dial_slot_closed(move d)
+        .None => {}
+    }
+}
+
+priv fn free_up_opt(move o: Option<PendingUpSlot>) {
+    match move o {
+        .Some(u) => reply_up_slot_closed(move u)
+        .None => {}
+    }
+}
+
+/// Consumes a conn slot, replying `Closed` to every pending operation it holds.
+priv fn reply_conn_closed(move c: ConnSlot) {
+    let ConnSlot { backend_conn: _, kind: _, local: _, remote: _, pending_read, pending_write, pending_close_write, closed: _, write_closed: _ } = move c
+    match move pending_read {
+        .Some(r) => read_slot_err(move r, Error.Closed)
+        .None => {}
+    }
+    match move pending_write {
+        .Some(w) => write_slot_err(move w, Error.Closed)
+        .None => {}
+    }
+    match move pending_close_write {
+        .Some(s) => reply_err(move s, Error.Closed)
+        .None => {}
+    }
+}
+
+priv fn reply_listener_closed(move l: ListenerSlot) {
+    let ListenerSlot { network: _, host: _, port: _, ln_on: _, kind: _, backend_id: _, backlog: _, pending_accept, closed: _ } = move l
+    match move pending_accept {
+        .Some(a) => accept_slot_err(move a, Error.Closed)
+        .None => {}
+    }
+}
+
+priv fn reply_packet_closed(move p: PacketSlot) {
+    let PacketSlot { backend_id: _, local: _, pending_read, closed: _ } = move p
+    match move pending_read {
+        .Some(r) => packet_read_slot_err(move r, Error.Closed)
+        .None => {}
+    }
+}
+
+priv fn reply_dial_slot_closed(move d: PendingDialSlot) {
+    let PendingDialSlot { backend_dial: _, reply, timer: _ } = move d
+    reply_err(move reply, Error.Closed)
+}
+
+priv fn reply_up_slot_closed(move u: PendingUpSlot) {
+    let PendingUpSlot { reply, timer: _ } = move u
+    reply_err(move reply, Error.Closed)
+}
+
+// ---------------------------------------------------------------------------
+// Engine thread entry and loop
+// ---------------------------------------------------------------------------
+
+priv struct EngineArgs<B: std.Portable> {
+    cmds: std.sync.Channel<Cmd>
+    startup: std.sync.Sink<Startup>
+    resolved: Resolved
+    backend: B
+}
+
+priv fn discard_startup(move s: Startup) {
+    match move s {
+        .Ready { waker } => waker.release()
+        .Failed { err: _ } => ()
+    }
+}
+
+priv fn startup_send(move sink: std.sync.Sink<Startup>, move msg: Startup) {
+    match std.sync.Sink.try_send<Startup>(sink, move msg) {
+        .Ok(()) => {}
+        .Err(.Closed { item }) => discard_startup(move item)
+        .Err(.Full { item }) => discard_startup(move item)
+    }
+    std.sync.Sink.release<Startup>(move sink)
+}
+
+priv fn close_cmds_quiet(move cmds: std.sync.Channel<Cmd>) {
+    std.sync.Channel.close_drain<Cmd>(move cmds, |move c: Cmd| reject_cmd(move c))
+}
+
+priv fn close_poll_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = std.sys.Poll.close(mut p) ?? ()
+}
+
+priv fn engine_thread_entry<B: Backend + ?Discard + std.Portable>(move a: EngineArgs<B>) needs { std.sys.Poll, std.sys.Clock } {
+    let EngineArgs { cmds, startup, resolved, backend } = move a
+    engine_main(move cmds, move startup, resolved, move backend)
+}
+
+priv fn engine_main<B: Backend + ?Discard + std.Portable>(move cmds: std.sync.Channel<Cmd>, move startup: std.sync.Sink<Startup>, resolved: Resolved, move backend: B)
+    needs { std.sys.Poll, std.sys.Clock } {
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
+    let .Ok(poll0) = poll_res else {
+        startup_send(move startup, Startup.Failed { err: Error.Io })
+        close_cmds_quiet(move cmds)
+        backend.shutdown()
+        return
+    }
+    let waker_res: Result<std.sys.Waker, std.sys.IoError> = try { poll0.waker(std.sys.WAKE_TOKEN)? }
+    let .Ok(engine_waker) = waker_res else {
+        close_poll_quiet(mut poll0)
+        startup_send(move startup, Startup.Failed { err: Error.Io })
+        close_cmds_quiet(move cmds)
+        backend.shutdown()
+        return
+    }
+    startup_send(move startup, Startup.Ready { waker: engine_waker.share() })
+
+    let st = EngineState.new()
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let events: Vec<BackendEvent> = []
+    let shutdown: bool = false
+    let done: Vec<std.sync.Sink<Reply>> = Vec.new_linear<std.sync.Sink<Reply>>()
+    loop {
+        loop {
+            let got: Result<Cmd, std.sync.TryRecvError> = try { cmds.try_recv()? }
+            match got {
+                .Ok(cmd) => {
+                    let stop = handle_cmd(mut st, backend, resolved, move cmd)
+                    match stop {
+                        .Some(sink) => {
+                            done.push_linear(sink)
+                            shutdown = true
+                            break
+                        }
+                        .None => {}
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        if shutdown { break }
+        loop {
+            events.clear()
+            backend.drain_events(mut events)
+            if events.len() == 0u64 { break }
+            for i in 0..events.len() {
+                let ev = events[i]
+                handle_event(mut st, backend, resolved, ev)
+            }
+        }
+        let now = std.sys.Clock.now()
+        expire_timers(mut st, backend, resolved, now)
+        let timeout: Option<u64> = match std.sys.TimerHeap.next(st.timers) {
+            .Some(due) => if due > now { Option.Some(due - now) } else { Option.Some(0u64) }
+            .None => Option.None
+        }
+        if timeout is .Some(0u64) { continue }
+        let waited: Result<u64, std.sys.IoError> = try { std.sys.Poll.wait(mut poll0, mut ready, timeout)? }
+        if waited is .Err(_) { break }
+    }
+
+    std.sync.Channel.close<Cmd>(cmds)
+    loop {
+        let got: Result<Cmd, std.sync.TryRecvError> = try { cmds.try_recv()? }
+        match got {
+            .Ok(cmd) => reject_cmd(move cmd)
+            .Err(_) => break
+        }
+    }
+    shutdown_engine(move st, move backend)
+    std.Vec.drain_with<std.sync.Sink<Reply>>(move done) { move sink =>
+        reply_done(move sink)
+    }
+    std.sync.Channel.close_drain<Cmd>(move cmds, |move c: Cmd| reject_cmd(move c))
+    engine_waker.release()
+    close_poll_quiet(mut poll0)
+}
+
+/// Replies Closed to every pending operation and frees every slot, then shuts the backend down.
+priv fn shutdown_engine<B: Backend + ?Discard + std.Portable>(move st: EngineState, move backend: B) {
+    std.Vec.drain_with<Option<ConnSlot>>(move st.conns) { move o =>
+        free_conn_opt(move o)
+    }
+    std.Vec.drain_with<Option<ListenerSlot>>(move st.listeners) { move o =>
+        free_listener_opt(move o)
+    }
+    std.Vec.drain_with<Option<PacketSlot>>(move st.packets) { move o =>
+        free_packet_opt(move o)
+    }
+    std.Vec.drain_with<Option<PendingDialSlot>>(move st.dials) { move o =>
+        free_dial_opt(move o)
+    }
+    std.Vec.drain_with<Option<PendingUpSlot>>(move st.ups) { move o =>
+        free_up_opt(move o)
+    }
+    backend.shutdown()
+}
+
+// ---------------------------------------------------------------------------
+// Command handling
+// ---------------------------------------------------------------------------
+
+priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, resolved: Resolved, move cmd: Cmd) -> Option<std.sync.Sink<Reply>> needs { std.sys.Clock } {
+    match move cmd {
+        .Listen { network, host, port, reply } => {
+            handle_listen(mut st, backend, resolved, network, host, port, move reply)
+            Option.None
+        }
+        .ListenPacket { network, ip, port, reply } => {
+            handle_listen_packet(mut st, backend, resolved, network, ip, port, move reply)
+            Option.None
+        }
+        .Accept { listener, timeout_ns, reply } => {
+            handle_accept(mut st, resolved, timeout_ns, listener, move reply)
+            Option.None
+        }
+        .Dial { kind, ip, port, timeout_ns, reply } => {
+            handle_dial(mut st, backend, resolved, kind, ip, port, timeout_ns, move reply)
+            Option.None
+        }
+        .Read { conn, max, timeout_ns, reply } => {
+            handle_read(mut st, backend, conn, max, timeout_ns, move reply)
+            Option.None
+        }
+        .Write { conn, data, reply } => {
+            handle_write(mut st, backend, conn, move data, move reply)
+            Option.None
+        }
+        .CloseWrite { conn, reply } => {
+            handle_close_write(mut st, backend, conn, move reply)
+            Option.None
+        }
+        .CloseConn { conn, reply } => {
+            handle_close_conn(mut st, backend, conn, move reply)
+            Option.None
+        }
+        .CloseListener { listener, reply } => {
+            handle_close_listener(mut st, backend, listener, move reply)
+            Option.None
+        }
+        .ClosePacket { conn, reply } => {
+            handle_close_packet(mut st, backend, conn, move reply)
+            Option.None
+        }
+        .PacketRead { conn, max, timeout_ns, reply } => {
+            handle_packet_read(mut st, backend, conn, max, timeout_ns, move reply)
+            Option.None
+        }
+        .PacketWrite { conn, to, data, reply } => {
+            handle_packet_write(mut st, backend, conn, to, move data, move reply)
+            Option.None
+        }
+        .Status { reply } => {
+            reply_msg(move reply, Reply.Status(backend.status()))
+            Option.None
+        }
+        .Up { timeout_ns, reply } => {
+            handle_up(mut st, backend, resolved, timeout_ns, move reply)
+            Option.None
+        }
+        .TailscaleIPs { reply } => {
+            let (v4, v6) = backend.tailscale_ips()
+            reply_msg(move reply, Reply.IPs { v4, v6 })
+            Option.None
+        }
+        .WhoIs { ip, reply } => {
+            reply_msg(move reply, Reply.WhoIs(backend.whois(ip)))
+            Option.None
+        }
+        .Shutdown { reply } => Option.Some(reply)
+    }
+}
+
+priv fn handle_listen<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, resolved: Resolved, network: str, host: Option<std.sys.IpAddr>, port: u16, move reply: std.sync.Sink<Reply>) {
+    let id = alloc_listener_id(mut st)
+    let assigned = st.table.reserve(network, host, port, ListenOn.Tailnet, id) catch {
+        Error.ListenerExists => {
+            st.free_listeners.push(id)
+            reply_err(move reply, Error.ListenerExists)
+            return
+        }
+        Error.NoFreePort => {
+            st.free_listeners.push(id)
+            reply_err(move reply, Error.NoFreePort)
+            return
+        }
+        e => {
+            st.free_listeners.push(id)
+            reply_err(move reply, e)
+            return
+        }
+    }
+    let kind = if network.len() >= 3u64 && network.byte(0) == 'u' { NetKind.Udp } else { NetKind.Tcp }
+    let backend_res: Result<u64, Error> = try { backend.listen(kind, host, assigned.port)? }
+    let backend_id = match backend_res {
+        .Ok(v) => v
+        .Err(e) => {
+            st.table.release(network, host, assigned.port, ListenOn.Tailnet, id)
+            st.free_listeners.push(id)
+            reply_err(move reply, e)
+            return
+        }
+    }
+    let slot = ListenerSlot {
+        network: network.clone(),
+        host,
+        port: assigned.port,
+        ln_on: ListenOn.Tailnet,
+        kind,
+        backend_id,
+        backlog: [],
+        pending_accept: Option.None,
+        closed: false,
+    }
+    put_listener(mut st, id, move slot)
+    st.backend_listeners.insert(backend_id, id)
+    reply_msg(move reply, Reply.Listener { id, addr: assigned, network: network.clone() })
+}
+
+priv fn handle_listen_packet<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, resolved: Resolved, network: str, ip: std.sys.IpAddr, port: u16, move reply: std.sync.Sink<Reply>) {
+    let id = alloc_packet_id(mut st)
+    let assigned = st.table.reserve(network, Option.Some(ip), port, ListenOn.Tailnet, id) catch {
+        Error.ListenerExists => {
+            st.free_packets.push(id)
+            reply_err(move reply, Error.ListenerExists)
+            return
+        }
+        Error.NoFreePort => {
+            st.free_packets.push(id)
+            reply_err(move reply, Error.NoFreePort)
+            return
+        }
+        e => {
+            st.free_packets.push(id)
+            reply_err(move reply, e)
+            return
+        }
+    }
+    let backend_res: Result<u64, Error> = try { backend.listen(NetKind.Udp, Option.Some(ip), assigned.port)? }
+    let backend_id = match backend_res {
+        .Ok(v) => v
+        .Err(e) => {
+            st.table.release(network, Option.Some(ip), assigned.port, ListenOn.Tailnet, id)
+            st.free_packets.push(id)
+            reply_err(move reply, e)
+            return
+        }
+    }
+    let local = std.sys.SocketAddr.from_ip(ip, assigned.port)
+    let slot = PacketSlot { backend_id, local, pending_read: Option.None, closed: false }
+    put_packet(mut st, id, move slot)
+    st.backend_packets.insert(backend_id, id)
+    reply_msg(move reply, Reply.Packet { id, local })
+}
+
+priv fn handle_accept(mut st: EngineState, resolved: Resolved, timeout_ns: u64, listener: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Clock } {
+    let got = take_listener(mut st, listener)
+    match move got {
+        .None => reply_err(move reply, Error.Closed)
+        .Some(state) => {
+            let l = state
+            if l.closed {
+                put_listener(mut st, listener, move l)
+                reply_err(move reply, Error.Closed)
+                return
+            }
+            if l.backlog.len() > 0u64 {
+                let first = l.backlog[0].clone()
+                let rest: Vec<ConnRef> = Vec.with_capacity<ConnRef>(l.backlog.len() - 1u64)
+                for i in 1..l.backlog.len() { rest.push(l.backlog[i].clone()) }
+                l.backlog = move rest
+                put_listener(mut st, listener, move l)
+                reply_msg(move reply, Reply.Conn { id: first.id, local: first.local, remote: first.remote, chunk: resolved.write_buffer_bytes })
+                return
+            }
+            let prev: Option<PendingAcceptSlot> = move l.pending_accept
+            match move prev {
+                .Some(old) => {
+                    l.pending_accept = Option.Some(old)
+                    put_listener(mut st, listener, move l)
+                    reply_err(move reply, Error.Busy)
+                }
+                .None => {
+                    let now = std.sys.Clock.now()
+                    let timer = arm_timer(mut st, TimerKind.Accept, listener, timeout_ns, now)
+                    l.pending_accept = Option.Some(PendingAcceptSlot { reply, timer })
+                    put_listener(mut st, listener, move l)
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_dial<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, resolved: Resolved, kind: NetKind, ip: std.sys.IpAddr, port: u16, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Clock } {
+    let start = backend.dial(kind, ip, port)
+    let DialStart { dial: bdial, state: dstate } = start
+    match dstate {
+        .Connected { conn, local, remote } => {
+            let slot = ConnSlot {
+                backend_conn: conn,
+                kind,
+                local,
+                remote,
+                pending_read: Option.None,
+                pending_write: Option.None,
+                pending_close_write: Option.None,
+                closed: false,
+                write_closed: false,
+            }
+            let id = alloc_conn_with(mut st, conn, move slot)
+            reply_msg(move reply, Reply.Conn { id, local, remote, chunk: resolved.write_buffer_bytes })
+        }
+        .Refused => reply_err(move reply, Error.ConnectionRefused)
+        .Pending => {
+            let did = alloc_dial_id(mut st)
+            let now = std.sys.Clock.now()
+            let timer = arm_timer(mut st, TimerKind.Dial, did, timeout_ns, now)
+            st.pending_dials.insert(bdial, did)
+            put_dial(mut st, did, PendingDialSlot { backend_dial: bdial, reply, timer })
+        }
+    }
+}
+
+priv fn handle_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, conn: u64, max: u64, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Clock } {
+    let got = take_conn(mut st, conn)
+    match move got {
+        .None => reply_err(move reply, Error.Closed)
+        .Some(state) => {
+            let c = state
+            if c.closed {
+                put_conn(mut st, conn, move c)
+                reply_err(move reply, Error.Closed)
+                return
+            }
+            let prev: Option<PendingReadSlot> = move c.pending_read
+            match move prev {
+                .Some(old) => {
+                    c.pending_read = Option.Some(old)
+                    put_conn(mut st, conn, move c)
+                    reply_err(move reply, Error.Busy)
+                    return
+                }
+                .None => {
+                    let r = backend.read(c.backend_conn, max)
+                    match move r {
+                        .Data(data) => {
+                            c.pending_read = Option.None
+                            put_conn(mut st, conn, move c)
+                            reply_msg(move reply, Reply.Data(data))
+                        }
+                        .Eof => {
+                            c.pending_read = Option.None
+                            put_conn(mut st, conn, move c)
+                            reply_msg(move reply, Reply.Eof)
+                        }
+                        .Closed => {
+                            c.pending_read = Option.None
+                            put_conn(mut st, conn, move c)
+                            reply_err(move reply, Error.Closed)
+                        }
+                        .WouldBlock => {
+                            let now = std.sys.Clock.now()
+                            let timer = arm_timer(mut st, TimerKind.ConnRead, conn, timeout_ns, now)
+                            c.pending_read = Option.Some(PendingReadSlot { reply, timer, max })
+                            put_conn(mut st, conn, move c)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_write<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, conn: u64, move data: Vec<u8>, move reply: std.sync.Sink<Reply>) {
+    let got = take_conn(mut st, conn)
+    match move got {
+        .None => reply_err(move reply, Error.Closed)
+        .Some(state) => {
+            let c = state
+            if c.closed {
+                put_conn(mut st, conn, move c)
+                reply_err(move reply, Error.Closed)
+                return
+            }
+            let prev: Option<PendingWriteSlot> = move c.pending_write
+            match move prev {
+                .Some(old) => {
+                    c.pending_write = Option.Some(old)
+                    put_conn(mut st, conn, move c)
+                    reply_err(move reply, Error.Busy)
+                    return
+                }
+                .None => {
+                    c.pending_write = Option.Some(PendingWriteSlot { reply, data, offset: 0u64 })
+                    let updated = pump_write(backend, move c)
+                    put_conn(mut st, conn, move updated)
+                }
+            }
+        }
+    }
+}
+
+/// Drains one conn's pending write into the backend. Replies Done (and flushes a queued
+/// close_write) when every byte is accepted; clears the pending write on Closed.
+priv fn pump_write<B: Backend + ?Discard + std.Portable>(backend: B, move c: ConnSlot) -> ConnSlot {
+    let ConnSlot { backend_conn, kind, local, remote, pending_read, pending_write, pending_close_write, closed, write_closed } = move c
+    let mut_wc = write_closed
+    let mut_pre = pending_read
+    let mut_pcw = pending_close_write
+    match move pending_write {
+        .None => {}
+        .Some(w) => {
+            let mut_w = w
+            let data_len = mut_w.data.len()
+            let finished: bool = loop {
+                if mut_w.offset >= data_len { break true }
+                let res = backend.write(backend_conn, mut_w.data.view_of()[mut_w.offset..])
+                match res {
+                    .Accepted(n) => {
+                        if n == 0u64 { break false }
+                        mut_w.offset += n
+                        if mut_w.offset >= data_len { break true }
+                        continue
+                    }
+                    .Blocked => break false
+                    .Closed => {
+                        reply_err(move mut_w.reply, Error.Closed)
+                        return ConnSlot { backend_conn, kind, local, remote, pending_read: mut_pre, pending_write: Option.None, pending_close_write: mut_pcw, closed, write_closed: mut_wc }
+                    }
+                }
+            }
+            if finished {
+                reply_done(move mut_w.reply)
+                match move mut_pcw {
+                    .Some(s) => {
+                        backend.close_write(backend_conn)
+                        mut_wc = true
+                        reply_done(move s)
+                    }
+                    .None => {}
+                }
+                mut_pcw = Option.None
+            } else {
+                return ConnSlot { backend_conn, kind, local, remote, pending_read: mut_pre, pending_write: Option.Some(mut_w), pending_close_write: mut_pcw, closed, write_closed: mut_wc }
+            }
+        }
+    }
+    ConnSlot { backend_conn, kind, local, remote, pending_read: mut_pre, pending_write: Option.None, pending_close_write: mut_pcw, closed, write_closed: mut_wc }
+}
+
+priv fn handle_close_write<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, conn: u64, move reply: std.sync.Sink<Reply>) {
+    let got = take_conn(mut st, conn)
+    match move got {
+        .None => reply_err(move reply, Error.Closed)
+        .Some(state) => {
+            let c = state
+            if c.closed {
+                put_conn(mut st, conn, move c)
+                reply_err(move reply, Error.Closed)
+                return
+            }
+            let has_pending_write = match c.pending_write {
+                .Some(_) => true
+                .None => false
+            }
+            if has_pending_write {
+                let oldcw: Option<std.sync.Sink<Reply>> = move c.pending_close_write
+                match move oldcw {
+                    .Some(old) => reply_err(move old, Error.Busy)
+                    .None => {}
+                }
+                c.pending_close_write = Option.Some(reply)
+                put_conn(mut st, conn, move c)
+            } else {
+                backend.close_write(c.backend_conn)
+                c.write_closed = true
+                put_conn(mut st, conn, move c)
+                reply_done(move reply)
+            }
+        }
+    }
+}
+
+priv fn handle_close_conn<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, conn: u64, move reply: std.sync.Sink<Reply>) {
+    let got = take_conn(mut st, conn)
+    match move got {
+        .None => reply_done(move reply)
+        .Some(state) => {
+            let c = state
+            let backend_conn = c.backend_conn
+            let pcw: Option<std.sync.Sink<Reply>> = move c.pending_close_write
+            c.pending_close_write = Option.None
+            let pr: Option<PendingReadSlot> = move c.pending_read
+            c.pending_read = Option.None
+            let pw: Option<PendingWriteSlot> = move c.pending_write
+            c.pending_write = Option.None
+            match move pcw {
+                .Some(s) => reply_err(move s, Error.Closed)
+                .None => {}
+            }
+            match move pr {
+                .Some(r) => {
+                    disarm_timer(mut st, r.timer)
+                    read_slot_err(move r, Error.Closed)
+                }
+                .None => {}
+            }
+            match move pw {
+                .Some(w) => write_slot_err(move w, Error.Closed)
+                .None => {}
+            }
+            backend.close(backend_conn)
+            let _ = st.backend_conns.remove(backend_conn)
+            free_conn_id(mut st, conn)
+            reply_conn_closed(move c)
+            reply_done(move reply)
+        }
+    }
+}
+
+priv fn handle_close_listener<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, listener: u64, move reply: std.sync.Sink<Reply>) {
+    let got = take_listener(mut st, listener)
+    match move got {
+        .None => reply_done(move reply)
+        .Some(state) => {
+            let l = state
+            let backend_id = l.backend_id
+            let pr: Option<PendingAcceptSlot> = move l.pending_accept
+            l.pending_accept = Option.None
+            match move pr {
+                .Some(a) => {
+                    disarm_timer(mut st, a.timer)
+                    accept_slot_err(move a, Error.Closed)
+                }
+                .None => {}
+            }
+            let backlog = l.backlog
+            for i in 0..backlog.len() {
+                close_backend_conn_by_id(mut st, backend, backlog[i].id)
+            }
+            backend.unlisten(backend_id)
+            let _ = st.backend_listeners.remove(backend_id)
+            st.table.release(l.network, l.host, l.port, l.ln_on, listener)
+            st.free_listeners.push(listener)
+            reply_listener_closed(move l)
+            reply_done(move reply)
+        }
+    }
+}
+
+priv fn close_backend_conn_by_id<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, conn: u64) {
+    let got = take_conn(mut st, conn)
+    match move got {
+        .None => {}
+        .Some(state) => {
+            let c = state
+            let backend_conn = c.backend_conn
+            let pr: Option<PendingReadSlot> = move c.pending_read
+            c.pending_read = Option.None
+            let pw: Option<PendingWriteSlot> = move c.pending_write
+            c.pending_write = Option.None
+            let pcw: Option<std.sync.Sink<Reply>> = move c.pending_close_write
+            c.pending_close_write = Option.None
+            match move pr {
+                .Some(r) => {
+                    disarm_timer(mut st, r.timer)
+                    read_slot_err(move r, Error.Closed)
+                }
+                .None => {}
+            }
+            match move pw {
+                .Some(w) => write_slot_err(move w, Error.Closed)
+                .None => {}
+            }
+            match move pcw {
+                .Some(s) => reply_err(move s, Error.Closed)
+                .None => {}
+            }
+            backend.close(backend_conn)
+            let _ = st.backend_conns.remove(backend_conn)
+            free_conn_id(mut st, conn)
+            reply_conn_closed(move c)
+        }
+    }
+}
+
+priv fn handle_close_packet<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, conn: u64, move reply: std.sync.Sink<Reply>) {
+    let got = take_packet(mut st, conn)
+    match move got {
+        .None => reply_done(move reply)
+        .Some(state) => {
+            let p = state
+            let backend_id = p.backend_id
+            let pending: Option<PendingPacketReadSlot> = move p.pending_read
+            p.pending_read = Option.None
+            match move pending {
+                .Some(r) => {
+                    disarm_timer(mut st, r.timer)
+                    packet_read_slot_err(move r, Error.Closed)
+                }
+                .None => {}
+            }
+            backend.unlisten(backend_id)
+            let _ = st.backend_packets.remove(backend_id)
+            st.free_packets.push(conn)
+            reply_packet_closed(move p)
+            reply_done(move reply)
+        }
+    }
+}
+
+priv fn handle_packet_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, conn: u64, max: u64, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Clock } {
+    let got = take_packet(mut st, conn)
+    match move got {
+        .None => reply_err(move reply, Error.Closed)
+        .Some(state) => {
+            let p = state
+            if p.closed {
+                put_packet(mut st, conn, move p)
+                reply_err(move reply, Error.Closed)
+                return
+            }
+            let prev: Option<PendingPacketReadSlot> = move p.pending_read
+            match move prev {
+                .Some(old) => {
+                    p.pending_read = Option.Some(old)
+                    put_packet(mut st, conn, move p)
+                    reply_err(move reply, Error.Busy)
+                    return
+                }
+                .None => {
+                    let r = backend.udp_recv(p.backend_id, max)
+                    match move r {
+                        .Datagram { from, data } => {
+                            p.pending_read = Option.None
+                            put_packet(mut st, conn, move p)
+                            reply_msg(move reply, Reply.Datagram { from, data })
+                        }
+                        .WouldBlock => {
+                            let now = std.sys.Clock.now()
+                            let timer = arm_timer(mut st, TimerKind.PacketRead, conn, timeout_ns, now)
+                            p.pending_read = Option.Some(PendingPacketReadSlot { reply, timer, max })
+                            put_packet(mut st, conn, move p)
+                        }
+                        .Closed => {
+                            p.pending_read = Option.None
+                            put_packet(mut st, conn, move p)
+                            reply_err(move reply, Error.Closed)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_packet_write<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, conn: u64, to: std.sys.SocketAddr, move data: Vec<u8>, move reply: std.sync.Sink<Reply>) {
+    let got = take_packet(mut st, conn)
+    match move got {
+        .None => reply_err(move reply, Error.Closed)
+        .Some(state) => {
+            let p = state
+            if p.closed {
+                put_packet(mut st, conn, move p)
+                reply_err(move reply, Error.Closed)
+                return
+            }
+            let res = backend.udp_send(p.backend_id, to, data.view_of())
+            put_packet(mut st, conn, move p)
+            match res {
+                .Sent(n) => reply_msg(move reply, Reply.Sent(n)),
+                .Blocked => reply_err(move reply, Error.WouldBlock),
+                .Closed => reply_err(move reply, Error.Closed),
+            }
+        }
+    }
+}
+
+priv fn complete_up<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, resolved: Resolved, up_id: u64) {
+    let got = take_up(mut st, up_id)
+    match move got {
+        .None => {}
+        .Some(u) => {
+            let slot = u
+            disarm_timer(mut st, slot.timer)
+            let status = backend.status()
+            if resolved.tailnet.len() > 0 && status.tailnet != resolved.tailnet {
+                reply_err(move slot.reply, Error.TailnetMismatch)
+            } else if resolved.tailnet.len() > 0 && status.tailnet.len() == 0 {
+                reply_err(move slot.reply, Error.TailnetMismatch)
+            } else {
+                reply_msg(move slot.reply, Reply.Status(status))
+            }
+        }
+    }
+}
+
+priv fn handle_up<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, resolved: Resolved, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Clock } {
+    if backend.up_now() {
+        let status = backend.status()
+        if resolved.tailnet.len() > 0 && status.tailnet != resolved.tailnet {
+            reply_err(move reply, Error.TailnetMismatch)
+            return
+        }
+        reply_msg(move reply, Reply.Status(status))
+        return
+    }
+    let id = alloc_up_id(mut st)
+    let now = std.sys.Clock.now()
+    let timer = arm_timer(mut st, TimerKind.Up, id, timeout_ns, now)
+    put_up(mut st, id, PendingUpSlot { reply, timer })
+}
+
+priv fn handle_event<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, resolved: Resolved, ev: BackendEvent) {
+    match ev {
+        .Accepted { listener } => {
+            let engine_id = match st.backend_listeners.get_cloned(listener) {
+                .Some(v) => v
+                .None => return
+            }
+            pump_accepts(mut st, backend, resolved, engine_id)
+        }
+        .Readable { conn } => {
+            let engine_id = match st.backend_conns.get_cloned(conn) {
+                .Some(v) => v
+                .None => return
+            }
+            satisfy_read(mut st, backend, engine_id)
+        }
+        .Writable { conn } => {
+            let engine_id = match st.backend_conns.get_cloned(conn) {
+                .Some(v) => v
+                .None => return
+            }
+            let got = take_conn(mut st, engine_id)
+            match move got {
+                .None => {}
+                .Some(state) => {
+                    let c = state
+                    let updated = pump_write(backend, move c)
+                    put_conn(mut st, engine_id, move updated)
+                }
+            }
+        }
+        .DialConnected { dial, conn, local, remote } => {
+            let slot_id = match st.pending_dials.remove(dial) {
+                .Some(v) => v
+                .None => {
+                    backend.close(conn)
+                    return
+                }
+            }
+            let got = take_dial(mut st, slot_id)
+            match move got {
+                .None => {
+                    backend.close(conn)
+                }
+                .Some(state) => {
+                    let d = state
+                    disarm_timer(mut st, d.timer)
+                    st.free_dials.push(slot_id)
+                    let slot = ConnSlot {
+                        backend_conn: conn,
+                        kind: NetKind.Tcp,
+                        local,
+                        remote,
+                        pending_read: Option.None,
+                        pending_write: Option.None,
+                        pending_close_write: Option.None,
+                        closed: false,
+                        write_closed: false,
+                    }
+                    let id = alloc_conn_with(mut st, conn, move slot)
+                    reply_msg(move d.reply, Reply.Conn { id, local, remote, chunk: resolved.write_buffer_bytes })
+                }
+            }
+        }
+        .DialFailed { dial } => {
+            let slot_id = match st.pending_dials.remove(dial) {
+                .Some(v) => v
+                .None => return
+            }
+            let got = take_dial(mut st, slot_id)
+            match move got {
+                .None => {}
+                .Some(state) => {
+                    let d = state
+                    disarm_timer(mut st, d.timer)
+                    st.free_dials.push(slot_id)
+                    dial_slot_err(move d, Error.ConnectionRefused)
+                }
+            }
+        }
+        .UdpReadable { conn } => {
+            let engine_id = match st.backend_packets.get_cloned(conn) {
+                .Some(v) => v
+                .None => return
+            }
+            satisfy_packet_read(mut st, backend, engine_id)
+        }
+        .UpReady => {
+            let n = st.ups.len()
+            for i in 0..n {
+                let has = match st.ups[i] {
+                    .Some(_) => true
+                    .None => false
+                }
+                if has { complete_up(mut st, backend, resolved, i) }
+            }
+        }
+    }
+}
+
+priv fn pump_accepts<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, resolved: Resolved, listener_id: u64) {
+    let got = take_listener(mut st, listener_id)
+    match move got {
+        .None => {
+            // Listener closed: drain and close any queued inbound connections.
+            let backend_id = match st.backend_listeners.get_cloned(listener_id) {
+                .Some(v) => v
+                .None => return
+            }
+            loop {
+                match backend.accept(backend_id) {
+                    .Some(acc) => backend.close(acc.conn)
+                    .None => break
+                }
+            }
+        }
+        .Some(state) => {
+            let l = state
+            if l.closed {
+                put_listener(mut st, listener_id, move l)
+                return
+            }
+            let backend_id = l.backend_id
+            let mut_l = l
+            loop {
+                let acc_opt = backend.accept(backend_id)
+                match acc_opt {
+                    .None => break
+                    .Some(acc) => {
+                        let acc_conn = acc.conn
+                        let acc_local = acc.local
+                        let acc_remote = acc.remote
+                        let slot = ConnSlot {
+                            backend_conn: acc_conn,
+                            kind: NetKind.Tcp,
+                            local: acc_local,
+                            remote: acc_remote,
+                            pending_read: Option.None,
+                            pending_write: Option.None,
+                            pending_close_write: Option.None,
+                            closed: false,
+                            write_closed: false,
+                        }
+                        let wa: Option<PendingAcceptSlot> = move mut_l.pending_accept
+                        mut_l.pending_accept = Option.None
+                        match move wa {
+                            .Some(w) => {
+                                let conn = alloc_conn_with(mut st, acc_conn, move slot)
+                                let PendingAcceptSlot { reply: wrep, timer: wtimer } = move w
+                                disarm_timer(mut st, wtimer)
+                                reply_msg(move wrep, Reply.Conn { id: conn, local: acc_local, remote: acc_remote, chunk: resolved.write_buffer_bytes })
+                            }
+                            .None => {
+                                if mut_l.backlog.len() < resolved.accept_backlog {
+                                    let conn = alloc_conn_with(mut st, acc_conn, move slot)
+                                    mut_l.backlog.push(ConnRef { id: conn, local: acc_local, remote: acc_remote })
+                                } else {
+                                    backend.close(acc_conn)
+                                    reply_conn_closed(move slot)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            put_listener(mut st, listener_id, move mut_l)
+        }
+    }
+}
+
+priv fn satisfy_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, conn: u64) {
+    let got = take_conn(mut st, conn)
+    match move got {
+        .None => {}
+        .Some(state) => {
+            let c = state
+            let pending: Option<PendingReadSlot> = move c.pending_read
+            match move pending {
+                .None => {
+                    c.pending_read = Option.None
+                    put_conn(mut st, conn, move c)
+                }
+                .Some(r) => {
+                    let res = backend.read(c.backend_conn, r.max)
+                    match move res {
+                        .Data(data) => {
+                            c.pending_read = Option.None
+                            disarm_timer(mut st, r.timer)
+                            reply_msg(move r.reply, Reply.Data(data))
+                            put_conn(mut st, conn, move c)
+                        }
+                        .Eof => {
+                            c.pending_read = Option.None
+                            disarm_timer(mut st, r.timer)
+                            reply_msg(move r.reply, Reply.Eof)
+                            put_conn(mut st, conn, move c)
+                        }
+                        .Closed => {
+                            c.pending_read = Option.None
+                            disarm_timer(mut st, r.timer)
+                            reply_err(move r.reply, Error.Closed)
+                            put_conn(mut st, conn, move c)
+                        }
+                        .WouldBlock => {
+                            c.pending_read = Option.Some(r)
+                            put_conn(mut st, conn, move c)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn satisfy_packet_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, conn: u64) {
+    let got = take_packet(mut st, conn)
+    match move got {
+        .None => {}
+        .Some(state) => {
+            let p = state
+            let pending: Option<PendingPacketReadSlot> = move p.pending_read
+            match move pending {
+                .None => {
+                    p.pending_read = Option.None
+                    put_packet(mut st, conn, move p)
+                }
+                .Some(r) => {
+                    let res = backend.udp_recv(p.backend_id, r.max)
+                    match move res {
+                        .Datagram { from, data } => {
+                            p.pending_read = Option.None
+                            disarm_timer(mut st, r.timer)
+                            reply_msg(move r.reply, Reply.Datagram { from, data })
+                            put_packet(mut st, conn, move p)
+                        }
+                        .WouldBlock => {
+                            p.pending_read = Option.Some(r)
+                            put_packet(mut st, conn, move p)
+                        }
+                        .Closed => {
+                            p.pending_read = Option.None
+                            disarm_timer(mut st, r.timer)
+                            reply_err(move r.reply, Error.Closed)
+                            put_packet(mut st, conn, move p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn expire_timers<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, resolved: Resolved, now: u64) {
+    loop {
+        let due = std.sys.TimerHeap.pop_due(mut st.timers, now)
+        match due {
+            .None => break
+            .Some(slot) => {
+                let owner = st.timer_owner.remove(slot)
+                match owner {
+                    .None => {}
+                    .Some(o) => expire_one(mut st, backend, o),
+                }
+            }
+        }
+    }
+}
+
+priv fn expire_one<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: B, o: TimerOwner) {
+    match o.kind {
+        .ConnRead => {
+            let got = take_conn(mut st, o.id)
+            match move got {
+                .None => {}
+                .Some(state) => {
+                    let c = state
+                    let pr: Option<PendingReadSlot> = move c.pending_read
+                    c.pending_read = Option.None
+                    put_conn(mut st, o.id, move c)
+                    match move pr {
+                        .Some(r) => read_slot_err(move r, Error.Timeout)
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .Accept => {
+            let got = take_listener(mut st, o.id)
+            match move got {
+                .None => {}
+                .Some(state) => {
+                    let l = state
+                    let pa: Option<PendingAcceptSlot> = move l.pending_accept
+                    l.pending_accept = Option.None
+                    put_listener(mut st, o.id, move l)
+                    match move pa {
+                        .Some(a) => accept_slot_err(move a, Error.Timeout)
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .Dial => {
+            let got = take_dial(mut st, o.id)
+            match move got {
+                .None => {}
+                .Some(state) => {
+                    let d = state
+                    backend.cancel_dial(d.backend_dial)
+                    let _ = st.pending_dials.remove(d.backend_dial)
+                    st.free_dials.push(o.id)
+                    dial_slot_err(move d, Error.Timeout)
+                }
+            }
+        }
+        .PacketRead => {
+            let got = take_packet(mut st, o.id)
+            match move got {
+                .None => {}
+                .Some(state) => {
+                    let p = state
+                    let pr: Option<PendingPacketReadSlot> = move p.pending_read
+                    p.pending_read = Option.None
+                    put_packet(mut st, o.id, move p)
+                    match move pr {
+                        .Some(r) => packet_read_slot_err(move r, Error.Timeout)
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .Up => {
+            let got = take_up(mut st, o.id)
+            match move got {
+                .Some(u) => {
+                    st.free_ups.push(o.id)
+                    up_slot_err(move u, Error.Timeout)
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handles and public API
+// ---------------------------------------------------------------------------
+
+pub struct Server {
+    priv sink: std.sync.Sink<Cmd>
+    priv waker: std.sys.Waker
+}
+
+pub struct Listener {
+    priv id: u64
+    priv addr: ListenAddr
+    priv network: str
+    priv sink: std.sync.Sink<Cmd>
+    priv waker: std.sys.Waker
+}
+
+pub struct Conn {
+    priv id: u64
+    priv local: std.sys.SocketAddr
+    priv remote: std.sys.SocketAddr
+    priv chunk: u64
+    priv sink: std.sync.Sink<Cmd>
+    priv waker: std.sys.Waker
+}
+
+pub struct PacketConn {
+    priv id: u64
+    priv local: std.sys.SocketAddr
+    priv sink: std.sync.Sink<Cmd>
+    priv waker: std.sys.Waker
+}
+
+@derive(Copy, Eq)
+pub struct PacketInfo {
+    pub from: std.sys.SocketAddr
+    pub len: u64
+}
+
+pub fn Server.share(server: Server) -> Server {
+    Server { sink: std.sync.Sink.share<Cmd>(server.sink), waker: server.waker.share() }
+}
+
+pub fn Listener.share(listener: Listener) -> Listener {
+    Listener {
+        id: listener.id,
+        addr: listener.addr,
+        network: listener.network.clone(),
+        sink: std.sync.Sink.share<Cmd>(listener.sink),
+        waker: listener.waker.share(),
+    }
+}
+
+pub fn Conn.share(conn: Conn) -> Conn {
+    Conn {
+        id: conn.id,
+        local: conn.local,
+        remote: conn.remote,
+        chunk: conn.chunk,
+        sink: std.sync.Sink.share<Cmd>(conn.sink),
+        waker: conn.waker.share(),
+    }
+}
+
+pub fn PacketConn.share(pc: PacketConn) -> PacketConn {
+    PacketConn {
+        id: pc.id,
+        local: pc.local,
+        sink: std.sync.Sink.share<Cmd>(pc.sink),
+        waker: pc.waker.share(),
+    }
+}
+
+pub fn Conn.local_addr(conn: Conn) -> std.sys.SocketAddr { conn.local }
+pub fn Conn.remote_addr(conn: Conn) -> std.sys.SocketAddr { conn.remote }
+pub fn Listener.addr(listener: Listener) -> ListenAddr { listener.addr }
+pub fn Listener.network(listener: Listener) -> str { listener.network.clone() }
+pub fn PacketConn.local_addr(pc: PacketConn) -> std.sys.SocketAddr { pc.local }
+
+priv fn submit(sink: std.sync.Sink<Cmd>, waker: std.sys.Waker, move cmd: Cmd, move ch: std.sync.Channel<Reply>) -> Reply fails { Error } {
+    match std.sync.Sink.try_send<Cmd>(sink, move cmd) {
+        .Ok(()) => {
+            waker.wake()
+            let got: Result<Reply, std.sync.ChannelClosed> = try { ch.recv()? }
+            std.sync.Channel.release<Reply>(move ch)
+            match got {
+                .Ok(rep) => rep
+                .Err(_) => fail Error.Closed
+            }
+        }
+        .Err(.Closed { item }) => {
+            reject_cmd(move item)
+            std.sync.Channel.release<Reply>(move ch)
+            fail Error.Closed
+        }
+        .Err(.Full { item }) => {
+            reject_cmd(move item)
+            std.sync.Channel.release<Reply>(move ch)
+            fail Error.Busy
+        }
+    }
+}
+
+pub fn Server.start<B: Backend + ?Discard + std.Portable>(config: Config, move backend: B) -> (Server, std.sys.Thread<()>)
+    needs { std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    let env = EnvValues.from_env()
+    let resolved = match try { config.resolve(env)? } {
+        .Ok(r) => r
+        .Err(e) => {
+            backend.shutdown()
+            fail e
+        }
+    }
+    if resolved.store is StoreKind.File {
+        let path = resolved.state_path()
+        match try { open_state_file(path)? } {
+            .Ok(()) => {}
+            .Err(e) => {
+                backend.shutdown()
+                fail e
+            }
+        }
+    }
+    let cmds = std.sync.Channel.unbounded<Cmd>()
+    let sink = cmds.sink()
+    let startup = std.sync.Channel.new<Startup>(1)
+    let start_sink = startup.sink()
+    let args = EngineArgs { cmds, startup: start_sink, resolved, backend }
+    let spawned = std.sys.Thread.spawn<EngineArgs<B>, ()>(move args, std.sys.Thread.Options {}, { move a => engine_thread_entry(move a) })
+    let thread = match spawned {
+        .Ok(t) => t
+        .Err(e) => {
+            let EngineArgs { cmds: c, startup: s, resolved: _, backend: b } = move e.arg
+            std.sync.Sink.release<Startup>(move s)
+            close_cmds_quiet(move c)
+            std.sync.Channel.close_drain<Startup>(move startup, |move x: Startup| discard_startup(move x))
+            std.sync.Sink.release<Cmd>(move sink)
+            b.shutdown()
+            fail Error.ThreadSpawn
+        }
+    }
+    let start_res: Result<Startup, std.sync.ChannelClosed> = try { startup.recv()? }
+    std.sync.Channel.close_drain<Startup>(move startup, |move x: Startup| discard_startup(move x))
+    match start_res {
+        .Err(_) => {
+            let _ = std.sys.Thread.join(move thread)
+            std.sync.Sink.release<Cmd>(move sink)
+            fail Error.Io
+        }
+        .Ok(start) => match move start {
+            .Failed { err } => {
+                let _ = std.sys.Thread.join(move thread)
+                std.sync.Sink.release<Cmd>(move sink)
+                fail err
+            }
+            .Ready { waker } => {
+                let server = Server { sink, waker }
+                (server, thread)
+            }
+        }
+    }
+}
+
+priv fn server_shutdown(move server: Server) {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    match std.sync.Sink.try_send<Cmd>(server.sink, Cmd.Shutdown { reply }) {
+        .Ok(()) => {
+            server.waker.wake()
+            let _ = std.sync.Channel.recv_timeout<Reply>(ch, 5_000_000_000u64)
+            std.sync.Channel.release<Reply>(move ch)
+        }
+        .Err(.Closed { item }) => {
+            reject_cmd(move item)
+            std.sync.Channel.release<Reply>(move ch)
+        }
+        .Err(.Full { item }) => {
+            reject_cmd(move item)
+            std.sync.Channel.release<Reply>(move ch)
+        }
+    }
+    std.sync.Sink.release<Cmd>(move server.sink)
+    server.waker.release()
+}
+
+pub fn Server.close(move server: Server) {
+    server_shutdown(move server)
+}
+
+pub fn Server.close_join(move server: Server, move thread: std.sys.Thread<()>) {
+    server_shutdown(move server)
+    let _ = std.sys.Thread.join(move thread)
+}
+
+pub fn Server.listen(server: Server, network: str, address: str) -> Listener fails { Error } {
+    let net = listen_network(network)?
+    let resolved = resolve_listen_addr(net, address)?
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(server.sink, server.waker, Cmd.Listen { network: net.clone(), host: resolved.host, port: resolved.port, reply }, move ch)?
+    match rep {
+        .Listener { id, addr, network: got_net } => Listener {
+            id,
+            addr,
+            network: got_net,
+            sink: std.sync.Sink.share<Cmd>(server.sink),
+            waker: server.waker.share(),
+        }
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn Server.listen_packet(server: Server, network: str, address: str) -> PacketConn fails { Error } {
+    let (net_out, resolved) = resolve_packet_addr(network, address)?
+    let ip = match resolved.host {
+        .Some(v) => v
+        .None => fail Error.BadAddress
+    }
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(server.sink, server.waker, Cmd.ListenPacket { network: net_out, ip, port: resolved.port, reply }, move ch)?
+    match rep {
+        .Packet { id, local } => PacketConn {
+            id,
+            local,
+            sink: std.sync.Sink.share<Cmd>(server.sink),
+            waker: server.waker.share(),
+        }
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+priv fn dial_kind(network: str) -> NetKind fails { Error } {
+    if network == "tcp" || network == "tcp4" || network == "tcp6" { return NetKind.Tcp }
+    if network == "udp" || network == "udp4" || network == "udp6" { return NetKind.Udp }
+    fail Error.BadNetwork
+}
+
+priv fn resolve_dial_addr(network: str, address: str) -> (NetKind, std.sys.SocketAddr) fails { Error } {
+    let kind = dial_kind(network)?
+    let resolved = resolve_listen_addr(network, address)?
+    let ip = match resolved.host {
+        .Some(v) => v
+        .None => fail Error.BadAddress
+    }
+    (kind, std.sys.SocketAddr.from_ip(ip, resolved.port))
+}
+
+pub fn Server.dial(server: Server, network: str, address: str, timeout_ns: u64) -> Conn fails { Error } {
+    let (kind, dst) = resolve_dial_addr(network, address)?
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(server.sink, server.waker, Cmd.Dial { kind, ip: dst.ip(), port: dst.port(), timeout_ns, reply }, move ch)?
+    match rep {
+        .Conn { id, local, remote, chunk } => Conn {
+            id,
+            local,
+            remote,
+            chunk,
+            sink: std.sync.Sink.share<Cmd>(server.sink),
+            waker: server.waker.share(),
+        }
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn Server.status(server: Server) -> Status fails { Error } {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(server.sink, server.waker, Cmd.Status { reply }, move ch)?
+    match rep {
+        .Status(st) => st
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn Server.up(server: Server, timeout_ns: u64) -> Status fails { Error } {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(server.sink, server.waker, Cmd.Up { timeout_ns, reply }, move ch)?
+    match rep {
+        .Status(st) => st
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn Server.tailscale_ips(server: Server) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>) fails { Error } {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(server.sink, server.waker, Cmd.TailscaleIPs { reply }, move ch)?
+    match rep {
+        .IPs { v4, v6 } => (v4, v6)
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn Server.whois(server: Server, ip: std.sys.IpAddr) -> Option<PeerIdentity> fails { Error } {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(server.sink, server.waker, Cmd.WhoIs { ip, reply }, move ch)?
+    match rep {
+        .WhoIs(id) => id
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn Listener.accept(listener: Listener) -> Conn fails { Error } {
+    listener_accept(listener, 0u64)?
+}
+
+pub fn Listener.accept_timeout(listener: Listener, timeout_ns: u64) -> Conn fails { Error } {
+    listener_accept(listener, timeout_ns)?
+}
+
+priv fn listener_accept(listener: Listener, timeout_ns: u64) -> Conn fails { Error } {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(listener.sink, listener.waker, Cmd.Accept { listener: listener.id, timeout_ns, reply }, move ch)?
+    match rep {
+        .Conn { id, local, remote, chunk } => Conn {
+            id,
+            local,
+            remote,
+            chunk,
+            sink: std.sync.Sink.share<Cmd>(listener.sink),
+            waker: listener.waker.share(),
+        }
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn Listener.close(move listener: Listener) {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    match std.sync.Sink.try_send<Cmd>(listener.sink, Cmd.CloseListener { listener: listener.id, reply }) {
+        .Ok(()) => {
+            listener.waker.wake()
+            let _ = std.sync.Channel.recv_timeout<Reply>(ch, 5_000_000_000u64)
+            std.sync.Channel.release<Reply>(move ch)
+        }
+        .Err(.Closed { item }) => {
+            reject_cmd(move item)
+            std.sync.Channel.release<Reply>(move ch)
+        }
+        .Err(.Full { item }) => {
+            reject_cmd(move item)
+            std.sync.Channel.release<Reply>(move ch)
+        }
+    }
+    std.sync.Sink.release<Cmd>(move listener.sink)
+    listener.waker.release()
+}
+
+pub fn Conn.read(conn: Conn, mut buf: std.bytes.Bytes, max: u64) -> u64 fails { Error } {
+    conn_read(conn, mut buf, max, 0u64, 0u64)?
+}
+
+pub fn Conn.read_timeout(conn: Conn, mut buf: std.bytes.Bytes, max: u64, timeout_ns: u64) -> u64 fails { Error } {
+    conn_read(conn, mut buf, max, timeout_ns, 0u64)?
+}
+
+priv fn conn_read(conn: Conn, mut buf: std.bytes.Bytes, max: u64, timeout_ns: u64, read_cap: u64) -> u64 fails { Error } {
+    let want = if max == 0u64 { 1u64 } else { max }
+    let cap_used = if read_cap == 0u64 { 65536u64 } else { read_cap }
+    let capped = if want < cap_used { want } else { cap_used }
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(conn.sink, conn.waker, Cmd.Read { conn: conn.id, max: capped, timeout_ns, reply }, move ch)?
+    match rep {
+        .Data(data) => {
+            let n = data.len()
+            buf.push_bytes(data)
+            n
+        }
+        .Eof => 0u64
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+/// Writes every byte, splitting into chunks of at most the resolved `write_buffer_bytes` so the
+/// command and the engine's one pending write per connection carry bounded memory.
+pub fn Conn.write(conn: Conn, data: [u8]) -> () fails { Error } {
+    let len = data.len()
+    if len == 0u64 { return () }
+    let chunk_len = if conn.chunk == 0u64 { 65536u64 } else { conn.chunk }
+    let off: u64 = 0u64
+    while off < len {
+        let n = if len - off < chunk_len { len - off } else { chunk_len }
+        let copy: Vec<u8> = data[off..off + n].to_vec()
+        let ch = std.sync.Channel.unbounded<Reply>()
+        let reply = ch.sink()
+        let rep = submit(conn.sink, conn.waker, Cmd.Write { conn: conn.id, data: copy, reply }, move ch)?
+        match rep {
+            .Done => {}
+            .Err(err) => fail err
+            _ => fail Error.Unsupported
+        }
+        off += n
+    }
+}
+
+pub fn Conn.close_write(conn: Conn) -> () fails { Error } {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(conn.sink, conn.waker, Cmd.CloseWrite { conn: conn.id, reply }, move ch)?
+    match rep {
+        .Done => ()
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn Conn.close(move conn: Conn) {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    match std.sync.Sink.try_send<Cmd>(conn.sink, Cmd.CloseConn { conn: conn.id, reply }) {
+        .Ok(()) => {
+            conn.waker.wake()
+            let _ = std.sync.Channel.recv_timeout<Reply>(ch, 5_000_000_000u64)
+            std.sync.Channel.release<Reply>(move ch)
+        }
+        .Err(.Closed { item }) => {
+            reject_cmd(move item)
+            std.sync.Channel.release<Reply>(move ch)
+        }
+        .Err(.Full { item }) => {
+            reject_cmd(move item)
+            std.sync.Channel.release<Reply>(move ch)
+        }
+    }
+    std.sync.Sink.release<Cmd>(move conn.sink)
+    conn.waker.release()
+}
+
+pub fn PacketConn.read_from(pc: PacketConn, mut buf: std.bytes.Bytes, max: u64) -> PacketInfo fails { Error } {
+    packet_read(pc, mut buf, max, 0u64, false)?
+}
+
+pub fn PacketConn.read_from_timeout(pc: PacketConn, mut buf: std.bytes.Bytes, max: u64, timeout_ns: u64) -> PacketInfo fails { Error } {
+    packet_read(pc, mut buf, max, timeout_ns, true)?
+}
+
+priv fn packet_read(pc: PacketConn, mut buf: std.bytes.Bytes, max: u64, timeout_ns: u64, with_timeout: bool) -> PacketInfo fails { Error } {
+    let _ = with_timeout
+    let want = if max == 0u64 { 1u64 } else { max }
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(pc.sink, pc.waker, Cmd.PacketRead { conn: pc.id, max: want, timeout_ns, reply }, move ch)?
+    match rep {
+        .Datagram { from, data } => {
+            let n = data.len()
+            buf.push_bytes(data)
+            PacketInfo { from, len: n }
+        }
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn PacketConn.write_to(pc: PacketConn, to: std.sys.SocketAddr, data: [u8]) -> u64 fails { Error } {
+    let copy: Vec<u8> = data.to_vec()
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(pc.sink, pc.waker, Cmd.PacketWrite { conn: pc.id, to, data: copy, reply }, move ch)?
+    match rep {
+        .Sent(n) => n
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn PacketConn.close(move pc: PacketConn) {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    match std.sync.Sink.try_send<Cmd>(pc.sink, Cmd.ClosePacket { conn: pc.id, reply }) {
+        .Ok(()) => {
+            pc.waker.wake()
+            let _ = std.sync.Channel.recv_timeout<Reply>(ch, 5_000_000_000u64)
+            std.sync.Channel.release<Reply>(move ch)
+        }
+        .Err(.Closed { item }) => {
+            reject_cmd(move item)
+            std.sync.Channel.release<Reply>(move ch)
+        }
+        .Err(.Full { item }) => {
+            reject_cmd(move item)
+            std.sync.Channel.release<Reply>(move ch)
+        }
+    }
+    std.sync.Sink.release<Cmd>(move pc.sink)
+    pc.waker.release()
+}

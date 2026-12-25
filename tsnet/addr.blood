@@ -1,0 +1,296 @@
+// Ported from tailscale.com/tsnet/tsnet.go (resolveListenAddr, listenKey, registerListener,
+// allocEphemeralLocked, listenerForDstAddr) (BSD-3-Clause)
+/// Listen address parsing, listener-key conflict rules, ephemeral port allocation and
+/// most-specific-first listener lookup. Pure code: no sockets live here.
+namespace tsnet
+
+/// Parsed listen address. `host` is `None` for an empty host, `0.0.0.0`, or `::`.
+@derive(std.Eq, Copy)
+pub struct ListenAddr {
+    pub host: Option<std.sys.IpAddr>
+    pub port: u16
+}
+
+/// Go `listenOn`: which key space a listener occupies.
+@derive(Copy, Eq, std.Show)
+pub enum ListenOn {
+    Tailnet
+    Funnel
+    Both
+}
+
+/// Go `listenKey`: network string exactly as Go stores it, normalized host, port and funnel.
+@derive(std.Eq, std.Hash)
+pub struct ListenKey {
+    pub network: str
+    pub host: Option<std.sys.IpAddr>
+    pub port: u16
+    pub funnel: bool
+}
+
+/// The tsnet ephemeral listener range: 10002..=19999 (Go ephemeralPortFirst/Last).
+pub const EPHEMERAL_FIRST: u16 = 10002
+pub const EPHEMERAL_LAST: u16 = 19999
+
+/// Splits `host:port` the way Go's `net.SplitHostPort` does for the forms tsnet accepts:
+/// `:port`, `ipv4:port`, `[ipv6]:port`. Returns `(host_without_brackets, port_text)`.
+priv fn split_host_port(addr: str) -> (str, str) fails { Error } {
+    let n = addr.len()
+    if n == 0u64 { fail Error.BadAddress }
+    if addr.byte(0) == '[' {
+        let close: u64 = n
+        for i in 1..n {
+            if addr.byte(i) == ']' { close = i; break }
+        }
+        if close == n { fail Error.BadAddress }
+        if close + 1u64 >= n || addr.byte(close + 1u64) != ':' { fail Error.BadAddress }
+        return (addr[1..close].clone(), addr[close + 2u64..].clone())
+    }
+    let colon: u64 = n
+    for i in 0..n {
+        if addr.byte(i) == ':' { colon = i; break }
+    }
+    if colon == n { fail Error.BadAddress }
+    if addr[colon + 1u64..].contains(":") { fail Error.BadAddress }
+    if addr[0..colon].contains(":") { fail Error.BadAddress }
+    (addr[0..colon].clone(), addr[colon + 1u64..].clone())
+}
+
+/// Go `net.LookupPort` port of the built-in names (http=80, https=443) and decimal ports.
+priv fn lookup_port(network: str, port_text: str) -> u16 fails { Error } {
+    if port_text.len() == 0u64 { fail Error.BadPort }
+    if port_text == "http" {
+        let _ = network
+        return 80u16
+    }
+    if port_text == "https" {
+        let _ = network
+        return 443u16
+    }
+    let value: u64 = 0u64
+    for i in 0..port_text.len() {
+        let c = port_text.byte(i)
+        if c < '0' || c > '9' { fail Error.BadPort }
+        value = value * 10u64 + (c - '0').to_u64()
+        if value > 65535u64 { fail Error.BadPort }
+    }
+    value.to_u16()
+}
+
+/// True when `network` is one of "", tcp, tcp4, tcp6, udp, udp4, udp6 (Listen's set).
+pub fn valid_listen_network(network: str) -> bool {
+    if network == "" || network == "tcp" || network == "tcp4" || network == "tcp6" { return true }
+    network == "udp" || network == "udp4" || network == "udp6"
+}
+
+/// Go's `listen()` network switch: returns the network key to store. Empty becomes "tcp".
+pub fn listen_network(network: str) -> str fails { Error } {
+    if !valid_listen_network(network) { fail Error.BadNetwork }
+    if network == "" { return "tcp" }
+    network.clone()
+}
+
+fn is_unspecified(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => v4.bits() == 0u32
+        .V6(v6) => v6.octets() == [0u8; 16]
+    }
+}
+
+/// Go `resolveListenAddr`: host must be empty, unspecified (normalized to None), or an IP
+/// literal matching the network's 4/6 suffix; port is a decimal or well-known service name.
+pub fn resolve_listen_addr(network: str, addr: str) -> ListenAddr fails { Error } {
+    let (host_text, port_text) = split_host_port(addr)?
+    let port = lookup_port(network, port_text)?
+    if host_text.len() == 0u64 { return ListenAddr { host: Option.None, port } }
+    let ip = std.sys.IpAddr.parse(host_text) catch {
+        std.Malformed { at: _ } => fail Error.BadAddress
+    }
+    if is_unspecified(ip) { return ListenAddr { host: Option.None, port } }
+    let want_family: u8 = if network.len() >= 1u64 && network.byte(network.len() - 1u64) == '4' { 4u8 } else if network.len() >= 1u64 && network.byte(network.len() - 1u64) == '6' { 6u8 } else { 0u8 }
+    let is4 = ip is .V4(_)
+    if want_family == 4u8 && !is4 { fail Error.BadAddress }
+    if want_family == 6u8 && is4 { fail Error.BadAddress }
+    ListenAddr { host: Option.Some(ip), port }
+}
+
+/// Formats a ListenAddr like Go's `listenAddr`: `:port` when the host is unspecified.
+pub fn ListenAddr.text(a: ListenAddr) -> str {
+    match a.host {
+        .None => {
+            let s: str = ":"
+            std.text.push_u64(mut s, a.port.to_u64())
+            s
+        }
+        .Some(ip) => {
+            let s: str = if ip is .V6(_) { "[" } else { "" }
+            s.push(ip.text())
+            if ip is .V6(_) { s.push("]") }
+            s.push(":")
+            std.text.push_u64(mut s, a.port.to_u64())
+            s
+        }
+    }
+}
+
+/// Go `ListenPacket` network/address validation: network must be udp/udp4/udp6, address must
+/// carry an explicit IP (not empty and not wildcard), and "udp" narrows to udp4 or udp6.
+pub fn resolve_packet_addr(network: str, addr: str) -> (str, ListenAddr) fails { Error } {
+    if !(network == "udp" || network == "udp4" || network == "udp6") { fail Error.BadNetwork }
+    let resolved = resolve_listen_addr(network, addr)?
+    let ip = match resolved.host {
+        .Some(ip) => ip
+        .None => fail Error.BadAddress
+    }
+    let net_out: str = if network == "udp" {
+        if ip is .V4(_) { "udp4" } else { "udp6" }
+    } else {
+        network.clone()
+    }
+    (net_out, ListenAddr { host: .Some(ip), port: resolved.port })
+}
+
+priv fn key_for(network: str, host: Option<std.sys.IpAddr>, port: u16, funnel: bool) -> ListenKey {
+    ListenKey { network: network.clone(), host, port, funnel }
+}
+
+priv fn keys_for(network: str, host: Option<std.sys.IpAddr>, port: u16, ln_on: ListenOn) -> Vec<ListenKey> {
+    let out: Vec<ListenKey> = []
+    match ln_on {
+        .Tailnet => out.push(key_for(network, host, port, false))
+        .Funnel => out.push(key_for(network, host, port, true))
+        .Both => {
+            out.push(key_for(network, host, port, false))
+            out.push(key_for(network, host, port, true))
+        }
+    }
+    out
+}
+
+/// The listener-key table owned by the engine. Port allocation and conflict checks are O(1)
+/// hash operations; each listener owns one key (Tailnet/Funnel) or two (Both).
+pub struct ListenerTable {
+    priv keys: Map<ListenKey, u64>
+    priv next_ephemeral: u16
+}
+
+pub fn ListenerTable.new() -> ListenerTable {
+    ListenerTable { keys: Map.new<ListenKey, u64>(), next_ephemeral: 0u16 }
+}
+
+priv fn port_in_use(t: ListenerTable, network: str, host: Option<std.sys.IpAddr>, port: u16, ln_on: ListenOn) -> bool {
+    let ks = keys_for(network, host, port, ln_on)
+    for i in 0..ks.len() {
+        if t.keys.contains(ks[i]) { return true }
+    }
+    false
+}
+
+/// Go `allocEphemeralLocked`: next unused port in 10002..=19999 for the same network, host
+/// and listenOn key space, wrapping around; fails NoFreePort when the range is full.
+pub fn ListenerTable.alloc_ephemeral(mut t: ListenerTable, network: str, host: Option<std.sys.IpAddr>, ln_on: ListenOn) -> u16 fails { Error } {
+    if t.next_ephemeral < EPHEMERAL_FIRST || t.next_ephemeral > EPHEMERAL_LAST {
+        t.next_ephemeral = EPHEMERAL_FIRST
+    }
+    let start = t.next_ephemeral
+    loop {
+        let p = t.next_ephemeral
+        t.next_ephemeral += 1u16
+        if t.next_ephemeral > EPHEMERAL_LAST { t.next_ephemeral = EPHEMERAL_FIRST }
+        if !port_in_use(t, network, host, p, ln_on) { return p }
+        if t.next_ephemeral == start { fail Error.NoFreePort }
+    }
+}
+
+/// Reserves a listener key set for `id`. Port 0 allocates from the ephemeral range first, as
+/// Go's `registerListener` does for non-TUN listeners. Fails ListenerExists when any key of
+/// the set is held, even by the same id.
+pub fn ListenerTable.reserve(mut t: ListenerTable, network: str, host: Option<std.sys.IpAddr>, port: u16, ln_on: ListenOn, id: u64) -> ListenAddr fails { Error } {
+    let assigned = if port == 0u16 { t.alloc_ephemeral(network, host, ln_on)? } else { port }
+    let ks = keys_for(network, host, assigned, ln_on)
+    for i in 0..ks.len() {
+        if t.keys.contains(ks[i]) { fail Error.ListenerExists }
+    }
+    for i in 0..ks.len() {
+        t.keys.insert(ks[i].clone(), id)
+    }
+    ListenAddr { host, port: assigned }
+}
+
+/// Removes the keys for `id`; keys owned by another listener are left untouched.
+pub fn ListenerTable.release(mut t: ListenerTable, network: str, host: Option<std.sys.IpAddr>, port: u16, ln_on: ListenOn, id: u64) {
+    let ks = keys_for(network, host, port, ln_on)
+    for i in 0..ks.len() {
+        match t.keys.get_cloned(ks[i]) {
+            .Some(owner) => {
+                if owner == id {
+                    let _ = t.keys.remove(ks[i])
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Go `networkForFamily` for tcp/udp base names.
+priv fn network_for_family(base: str, is6: bool) -> str {
+    if is6 {
+        let s: str = base.clone()
+        s.push("6")
+        s
+    } else {
+        let s: str = base.clone()
+        s.push("4")
+        s
+    }
+}
+
+/// Go `listenerForDstAddr` lookup order, most specific first:
+/// 1. (family-specific network, dst IP, dst port)
+/// 2. (base network, dst IP, dst port)
+/// 3. only when dst IP is one of this node's own IPs:
+///    (family-specific network, wildcard host, dst port), then (base network, wildcard, port).
+pub fn ListenerTable.lookup(t: ListenerTable, net_base: str, dst: std.sys.SocketAddr, funnel: bool, node_ip4: Option<std.sys.IpAddr>, node_ip6: Option<std.sys.IpAddr>) -> Option<u64> {
+    let dst_ip = dst.ip()
+    let is6 = dst_ip is .V6(_)
+    let port = dst.port()
+    let fam = network_for_family(net_base, is6)
+    match t.keys.get_cloned(ListenKey { network: fam.clone(), host: Option.Some(dst_ip), port, funnel }) {
+        .Some(owner) => return Option.Some(owner)
+        .None => {}
+    }
+    match t.keys.get_cloned(ListenKey { network: net_base.clone(), host: Option.Some(dst_ip), port, funnel }) {
+        .Some(owner) => return Option.Some(owner)
+        .None => {}
+    }
+    let own = match node_ip4 {
+        .Some(ip) => ip == dst_ip
+        .None => false
+    }
+    let own6 = match node_ip6 {
+        .Some(ip) => ip == dst_ip
+        .None => false
+    }
+    if own || own6 {
+        match t.keys.get_cloned(ListenKey { network: fam, host: Option.None, port, funnel }) {
+            .Some(owner) => return Option.Some(owner)
+            .None => {}
+        }
+        match t.keys.get_cloned(ListenKey { network: net_base.clone(), host: Option.None, port, funnel }) {
+            .Some(owner) => return Option.Some(owner)
+            .None => {}
+        }
+    }
+    Option.None
+}
+
+/// Number of registered keys (Tailnet or Funnel listeners count one; Both counts two).
+pub fn ListenerTable.key_count(t: ListenerTable) -> u64 {
+    t.keys.len()
+}
+
+/// Next ephemeral port the table would try (for allocation tests).
+pub fn ListenerTable.next_ephemeral_port(t: ListenerTable) -> u16 { t.next_ephemeral }
+
+/// Overrides the next ephemeral port (for wrap-around tests).
+pub fn ListenerTable.seed_next_ephemeral(mut t: ListenerTable, port: u16) { t.next_ephemeral = port }
