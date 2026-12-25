@@ -591,3 +591,84 @@ test "data plane: restart with the same persisted state keeps the identity" {
     }
 }
 
+
+test "data plane: bad filter rule reports FilterError and keeps the rules that parsed" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let p = make_pair(now)?
+        let bad: tailcfg.FilterRule = std.Default.default()
+        bad.src_ips.push("not-an-ip")
+        bad.ip_proto.push(1i64)
+        let d: tailcfg.NetPortRange = std.Default.default()
+        d.ip = "100.64.0.2/32"
+        d.ports = tailcfg.PORT_RANGE_ANY
+        bad.dst_ports.push(d)
+        let na = mk_node(1i64, [100, 64, 0, 1], p.a.node_public_key(), "a")
+        let nb = mk_node(2i64, [100, 64, 0, 2], p.b.node_public_key(), "b")
+        let sb = mk_state(nb, [na], [bad, rule("100.64.0.1/32", "100.64.0.2/32", 1i64, 0u16, 65535u16)])
+        let evs = p.b.apply_netmap(sb, now)?
+        assert evs.contains(DataEvent.FilterError(pktfilter.Error.BadIPSet))
+        // The valid rule is still installed (no shields-up switch).
+        let ping = icmp_echo([100, 64, 0, 1], [100, 64, 0, 2], false)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, ping.view_of(), 1000u64, now.to_u64())? == 1u64
+        p.a.wipe()
+        p.b.wipe()
+    }
+}
+
+test "data plane: inbound source check uses longest-prefix match on AllowedIPs" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let ska = tskey.NodePrivate.new()?
+        let skb = tskey.NodePrivate.new()?
+        let skc = tskey.NodePrivate.new()?
+        let pka = ska.public()?
+        let pkb = skb.public()?
+        let pkc = skc.public()?
+        let a: DataPlane = DataPlane.new(ska)?
+        let b: DataPlane = DataPlane.new(skb)?
+        let c: DataPlane = DataPlane.new(skc)?
+        let na = mk_node(1i64, [100, 64, 0, 1], pka, "a")
+        // B owns a /24 route; C owns a more specific /32 inside it.
+        let nb = mk_node(2i64, [100, 64, 0, 2], pkb, "b")
+        let b_allowed: Vec<tailcfg.Prefix> = [v4([100, 64, 0, 0], 24u8)]
+        nb.allowed_ips = Option.Some(b_allowed)
+        let nc = mk_node(3i64, [100, 64, 0, 50], pkc, "c")
+        let rules_a: Vec<tailcfg.FilterRule> = [rule("100.64.0.0/16", "100.64.0.1/32", 1i64, 0u16, 65535u16)]
+        let sa = mk_state(na.clone(), [nb, nc], rules_a)
+        let _ = a.apply_netmap(sa, now)?
+        let sb = mk_state(mk_node(2i64, [100, 64, 0, 2], pkb, "b"), [na.clone()], [])
+        let sc = mk_state(mk_node(3i64, [100, 64, 0, 50], pkc, "c"), [na.clone()], [])
+        let _ = b.apply_netmap(sb, now)?
+        let _ = c.apply_netmap(sc, now)?
+        assert a.active_peer_count() == 2u64
+        // Whois resolves the /24 and the more specific /32 to different peers.
+        let w7 = a.whois(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([100, 64, 0, 7])))
+        match w7 {
+            .Some(id) => assert id.node_name == "b"
+            .None => assert false
+        }
+        let w50 = a.whois(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([100, 64, 0, 50])))
+        match w50 {
+            .Some(id) => assert id.node_name == "c"
+            .None => assert false
+        }
+        let w = Wire.new()
+        // Source in B's /24 with no more specific route: accepted.
+        let b7 = icmp_echo([100, 64, 0, 7], [100, 64, 0, 1], false)
+        assert w.exchange_b_a(mut b, mut a, b7.view_of(), 1000u64, now.to_u64())? == 1u64
+        // B spoofs C's /32 address: wg accepts it (inside B's /24), the route lookup picks C's
+        // /32 whose key is not B's, so the data plane drops it.
+        let b50 = icmp_echo([100, 64, 0, 50], [100, 64, 0, 1], false)
+        assert w.exchange_b_a(mut b, mut a, b50.view_of(), 1010u64, now.to_u64() + 10u64)? == 0u64
+        // C using its own /32 is accepted.
+        let c50 = icmp_echo([100, 64, 0, 50], [100, 64, 0, 1], false)
+        assert w.exchange_b_a(mut c, mut a, c50.view_of(), 1020u64, now.to_u64() + 20u64)? == 1u64
+        // Source outside B's /24: wg's allowed-IP check drops it.
+        let b99 = icmp_echo([100, 64, 1, 99], [100, 64, 0, 1], false)
+        assert w.exchange_b_a(mut b, mut a, b99.view_of(), 1030u64, now.to_u64() + 30u64)? == 0u64
+        a.wipe()
+        b.wipe()
+        c.wipe()
+    }
+}

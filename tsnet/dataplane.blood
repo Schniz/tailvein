@@ -13,6 +13,9 @@ pub enum DataEvent {
     PeerAdded(i64)
     PeerChanged(i64)
     PeerRemoved(i64)
+    /// `MatchesFromFilterRules` rejected a rule; Go logs it and keeps the matches that parsed
+    /// (matches only ever allow, so partial rules are safe).
+    FilterError(pktfilter.Error)
 }
 
 priv struct ActivePeer {
@@ -163,6 +166,7 @@ priv fn self_addrs(node: tailcfg.Node) -> (Option<std.sys.IpAddr>, Option<std.sy
 /// key are treated like Go's flagExpiredPeers / keyExpired checks.
 pub fn DataPlane.apply_netmap(mut dp: DataPlane, state: tailcfg.NetmapState, now_wall_ms: i64) -> Vec<DataEvent> fails { Error } {
     dp.wall_now_ms = now_wall_ms
+    let events: Vec<DataEvent> = []
     // Self node and filter.
     let self_opt: Option<tailcfg.Node> = state.self_node.clone()
     match move self_opt {
@@ -186,10 +190,12 @@ pub fn DataPlane.apply_netmap(mut dp: DataPlane, state: tailcfg.NetmapState, now
             if filter_changed {
                 let flow = pktfilter.Filter.state_copy(dp.filter)
                 let mr = pktfilter.matches_from_filter_rules(new_rules)
-                let next_filter: pktfilter.Filter = match mr.error {
-                    .Some(_) => pktfilter.Filter.new_shields_up_with_state(local, flow),
-                    .None => pktfilter.Filter.with_state(mr.matches, local, flow)
+                match mr.error {
+                    .Some(err) => events.push(DataEvent.FilterError(err))
+                    .None => {}
                 }
+                // Keep the matches that parsed (Go controlclient/map.go): matches only allow.
+                let next_filter: pktfilter.Filter = pktfilter.Filter.with_state(mr.matches, local, flow)
                 dp.filter = move next_filter
                 dp.rules = move new_rules
                 dp.local_prefixes = move local
@@ -223,7 +229,9 @@ pub fn DataPlane.apply_netmap(mut dp: DataPlane, state: tailcfg.NetmapState, now
         }
     }
     dp.caps = move caps
-    sync_peers(mut dp, now_wall_ms)?
+    let peer_events = sync_peers(mut dp, now_wall_ms)?
+    for e in peer_events { events.push(e) }
+    events
 }
 
 /// Re-evaluates peer and self expiry at a later wall-clock time without a new netmap.
