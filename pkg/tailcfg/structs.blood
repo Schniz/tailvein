@@ -1,0 +1,594 @@
+// Ported from tailscale.com/tailcfg (BSD-3-Clause)
+/// Tailscale control plane wire structs (Go `tailcfg`). JSON keys and omission rules match Go.
+namespace tailcfg
+
+/// Tailscale user, Go `tailcfg.User`.
+@derive(Eq, std.Default)
+pub struct User {
+    pub id: i64,
+    pub display_name: str,
+    pub profile_pic_url: str,
+    pub created: Time,
+}
+
+/// Login identity provider record, Go `tailcfg.Login`.
+@derive(Eq, std.Default)
+pub struct Login {
+    pub id: i64,
+    pub provider: str,
+    pub login_name: str,
+    pub display_name: str,
+    pub profile_pic_url: str,
+}
+
+/// Display-friendly user data, Go `tailcfg.UserProfile`.
+@derive(Eq, std.Default)
+pub struct UserProfile {
+    pub id: i64,
+    pub login_name: str,
+    pub display_name: str,
+    pub profile_pic_url: str,
+    pub groups: Vec<str>,
+}
+
+/// Tailnet key authority info, Go `tailcfg.TKAInfo`.
+@derive(Eq, std.Default)
+pub struct TKAInfo {
+    pub head: str,
+    pub disabled: bool,
+}
+
+/// Health message action, Go `tailcfg.DisplayMessageAction`.
+@derive(Eq, std.Default)
+pub struct DisplayMessageAction {
+    pub url: str,
+    pub label: str,
+}
+
+/// Structured health message, Go `tailcfg.DisplayMessage`.
+@derive(Eq, std.Default)
+pub struct DisplayMessage {
+    pub title: str,
+    pub text: str,
+    pub severity: str,
+    pub impacts_connectivity: bool,
+    pub primary_action: Option<DisplayMessageAction>,
+}
+
+/// Client version info, Go `tailcfg.ClientVersion`.
+@derive(Eq, std.Default)
+pub struct ClientVersion {
+    pub running_latest: bool,
+    pub latest_version: str,
+    pub urgent_security_update: bool,
+    pub notify: bool,
+    pub notify_url: str,
+    pub notify_text: str,
+}
+
+/// Dial candidate, Go `tailcfg.ControlIPCandidate`.
+@derive(Eq, std.Default)
+pub struct ControlIPCandidate {
+    pub ip: Option<std.sys.IpAddr>,
+    pub ace_host: str,
+    pub dial_start_delay_sec: f64,
+    pub dial_timeout_sec: f64,
+    pub priority: i64,
+}
+
+/// Control dial plan, Go `tailcfg.ControlDialPlan`.
+@derive(Eq, std.Default)
+pub struct ControlDialPlan {
+    pub candidates: Vec<ControlIPCandidate>,
+}
+
+/// Debug settings, Go `tailcfg.Debug`.
+@derive(Copy, Eq, std.Default)
+pub struct Debug {
+    pub sleep_seconds: f64,
+    pub disable_log_tail: bool,
+    pub exit: Option<i64>,
+}
+
+/// OAuth2 token, Go `tailcfg.Oauth2Token`.
+@derive(Eq, std.Default)
+pub struct Oauth2Token {
+    pub access_token: str,
+    pub token_type: str,
+    pub refresh_token: str,
+    pub expiry: Time,
+}
+
+/// Service advertised in Hostinfo, Go `tailcfg.Service`.
+@derive(Eq, std.Default)
+pub struct Service {
+    pub proto: str,
+    pub port: u16,
+    pub description: str,
+}
+
+/// Geographic location, Go `tailcfg.Location`.
+@derive(Eq, std.Default)
+pub struct Location {
+    pub country: str,
+    pub country_code: str,
+    pub city: str,
+    pub city_code: str,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub priority: i64,
+}
+
+/// TPM metadata, Go `tailcfg.TPMInfo`.
+@derive(Eq, std.Default)
+pub struct TPMInfo {
+    pub manufacturer: str,
+    pub vendor: str,
+    pub model: i64,
+    pub firmware_version: u64,
+    pub spec_revision: i64,
+    pub family_indicator: str,
+}
+
+/// Host network info, Go `tailcfg.NetInfo`.
+@derive(Eq, std.Default)
+pub struct NetInfo {
+    pub mapping_varies_by_dest_ip: Option<bool>,
+    pub working_ipv6: Option<bool>,
+    pub os_has_ipv6: Option<bool>,
+    pub working_udp: Option<bool>,
+    pub working_icmpv4: Option<bool>,
+    pub have_port_map: bool,
+    pub upnp: Option<bool>,
+    pub pmp: Option<bool>,
+    pub pcp: Option<bool>,
+    pub preferred_derp: i64,
+    pub link_type: str,
+    pub derp_latency: Map<str, f64>,
+    pub firewall_mode: str,
+}
+
+/// Client host information, Go `tailcfg.Hostinfo`.
+@derive(Eq, std.Default)
+pub struct Hostinfo {
+    pub ipn_version: str,
+    pub frontend_log_id: str,
+    pub backend_log_id: str,
+    pub os: str,
+    pub os_version: str,
+    pub container: Option<bool>,
+    pub env: str,
+    pub distro: str,
+    pub distro_version: str,
+    pub distro_code_name: str,
+    pub app: str,
+    pub desktop: Option<bool>,
+    pub package: str,
+    pub device_model: str,
+    pub push_device_token: str,
+    pub hostname: str,
+    pub shields_up: bool,
+    pub sharee_node: bool,
+    pub no_logs_no_support: bool,
+    pub remote_config: bool,
+    pub wire_ingress: bool,
+    pub ingress_enabled: bool,
+    pub allows_update: bool,
+    pub machine: str,
+    pub go_arch: str,
+    pub go_arch_var: str,
+    pub go_version: str,
+    pub routable_ips: Vec<Prefix>,
+    pub request_tags: Vec<str>,
+    pub wol_macs: Vec<str>,
+    pub services: Vec<Service>,
+    pub net_info: Option<NetInfo>,
+    pub ssh_host_keys: Vec<str>,
+    pub cloud: str,
+    pub userspace: Option<bool>,
+    pub userspace_router: Option<bool>,
+    pub app_connector: Option<bool>,
+    pub services_hash: str,
+    pub peer_relay: bool,
+    pub exit_node_id: str,
+    pub location: Option<Location>,
+    pub tpm: Option<TPMInfo>,
+    pub state_encrypted: Option<bool>,
+}
+
+/// Register auth, Go `tailcfg.RegisterResponseAuth`.
+@derive(Eq, std.Default)
+pub struct RegisterResponseAuth {
+    pub oauth2_token: Option<Oauth2Token>,
+    pub auth_key: str,
+}
+
+/// Register request, Go `tailcfg.RegisterRequest`.
+@derive(Eq)
+pub struct RegisterRequest {
+    pub version: i64,
+    pub node_key: tskey.NodePublic,
+    pub old_node_key: tskey.NodePublic,
+    pub nl_key: TLPublic,
+    pub auth: Option<RegisterResponseAuth>,
+    pub expiry: Time,
+    pub followup: str,
+    pub hostinfo: Option<Hostinfo>,
+    pub ephemeral: bool,
+    pub node_key_signature: Option<Vec<u8>>,
+    pub signature_type: str,
+    pub timestamp: Option<Time>,
+    pub device_cert: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub tailnet: str,
+    pub machine_key_set: Map<str, str>,
+}
+
+/// Register response, Go `tailcfg.RegisterResponse`.
+@derive(Eq, std.Default)
+pub struct RegisterResponse {
+    pub user: User,
+    pub login: Login,
+    pub node_key_expired: bool,
+    pub machine_authorized: bool,
+    pub auth_url: str,
+    pub node_key_signature: Option<Vec<u8>>,
+    pub error: str,
+}
+
+/// Map request, Go `tailcfg.MapRequest`.
+@derive(Eq)
+pub struct MapRequest {
+    pub version: i64,
+    pub compress: str,
+    pub keep_alive: bool,
+    pub node_key: tskey.NodePublic,
+    pub disco_key: tskey.DiscoPublic,
+    pub hardware_attestation_key: str,
+    pub hardware_attestation_key_signature: Vec<u8>,
+    pub hardware_attestation_key_signature_timestamp: Time,
+    pub stream: bool,
+    pub hostinfo: Option<Hostinfo>,
+    pub map_session_handle: str,
+    pub map_session_seq: i64,
+    pub endpoints: Vec<AddrPort>,
+    pub endpoint_types: Vec<i64>,
+    pub tka_head: str,
+    pub read_only: bool,
+    pub omit_peers: bool,
+    pub debug_flags: Vec<str>,
+    pub connection_handle_for_test: str,
+}
+
+/// Port range, Go `tailcfg.PortRange`.
+@derive(Copy, Eq, Ord, Hash, std.Default)
+pub struct PortRange {
+    pub first: u16,
+    pub last: u16,
+}
+
+pub const PORT_RANGE_ANY: PortRange = PortRange { first: 0u16, last: 65535u16 }
+
+pub fn PortRange.contains(pr: PortRange, port: u16) -> bool {
+    port >= pr.first && port <= pr.last
+}
+
+/// Destination IP range and ports, Go `tailcfg.NetPortRange`.
+@derive(Eq, std.Default)
+pub struct NetPortRange {
+    pub ip: str,
+    pub bits: Option<i64>,
+    pub ports: PortRange,
+}
+
+/// Capability grant, Go `tailcfg.CapGrant`.
+@derive(Eq, std.Default)
+pub struct CapGrant {
+    pub dsts: Vec<Prefix>,
+    pub caps: Vec<str>,
+    pub cap_map: Map<str, Vec<RawMessage>>,
+}
+
+/// Filter rule, Go `tailcfg.FilterRule`.
+@derive(Eq, std.Default)
+pub struct FilterRule {
+    pub src_ips: Vec<str>,
+    pub src_bits: Vec<i64>,
+    pub dst_ports: Vec<NetPortRange>,
+    pub ip_proto: Vec<i64>,
+    pub cap_grant: Vec<CapGrant>,
+}
+
+/// DNS resolver, Go `dnstype.Resolver`.
+@derive(Eq, std.Default)
+pub struct Resolver {
+    pub addr: str,
+    pub bootstrap_resolution: Vec<std.sys.IpAddr>,
+    pub use_with_exit_node: bool,
+}
+
+/// Extra DNS record, Go `tailcfg.DNSRecord`.
+@derive(Eq, std.Default)
+pub struct DNSRecord {
+    pub name: str,
+    pub record_type: str,
+    pub value: str,
+}
+
+/// DNS configuration, Go `tailcfg.DNSConfig`.
+@derive(Eq, std.Default)
+pub struct DNSConfig {
+    pub resolvers: Vec<Resolver>,
+    pub routes: Map<str, Vec<Resolver>>,
+    pub fallback_resolvers: Vec<Resolver>,
+    pub domains: Vec<str>,
+    pub proxied: bool,
+    pub nameservers: Vec<std.sys.IpAddr>,
+    pub cert_domains: Vec<str>,
+    pub extra_records: Vec<DNSRecord>,
+    pub exit_node_filtered_set: Vec<str>,
+    pub temp_corp_issue_13969: str,
+}
+
+/// Ping request, Go `tailcfg.PingRequest`.
+@derive(Eq, std.Default)
+pub struct PingRequest {
+    pub url: str,
+    pub url_is_noise: bool,
+    pub log: bool,
+    pub types: str,
+    pub ip: Option<std.sys.IpAddr>,
+    pub payload: Vec<u8>,
+}
+
+/// Peer delta patch, Go `tailcfg.PeerChange`.
+@derive(Eq, std.Default)
+pub struct PeerChange {
+    pub node_id: i64,
+    pub derp_region: i64,
+    pub cap: i64,
+    pub cap_map: Option<Map<str, Vec<RawMessage>>>,
+    pub endpoints: Option<Vec<AddrPort>>,
+    pub key: Option<tskey.NodePublic>,
+    pub key_signature: Option<Vec<u8>>,
+    pub disco_key: Option<tskey.DiscoPublic>,
+    pub online: Option<bool>,
+    pub last_seen: Option<Time>,
+    pub key_expiry: Option<Time>,
+}
+
+/// DERP home parameters, Go `tailcfg.DERPHomeParams`.
+@derive(Eq, std.Default)
+pub struct DERPHomeParams {
+    pub region_score: Option<Map<i64, f64>>,
+}
+
+/// DERP node, Go `tailcfg.DERPNode`.
+@derive(Eq, std.Default)
+pub struct DERPNode {
+    pub name: str,
+    pub region_id: i64,
+    pub host_name: str,
+    pub cert_name: str,
+    pub ipv4: str,
+    pub ipv6: str,
+    pub stun_port: i64,
+    pub stun_only: bool,
+    pub derp_port: i64,
+    pub insecure_for_tests: bool,
+    pub stun_test_ip: str,
+    pub can_port_80: bool,
+}
+
+/// DERP region, Go `tailcfg.DERPRegion`.
+@derive(Eq, std.Default)
+pub struct DERPRegion {
+    pub region_id: i64,
+    pub region_code: str,
+    pub region_name: str,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub avoid: bool,
+    pub no_measure_no_home: bool,
+    pub nodes: Vec<DERPNode>,
+}
+
+/// DERP map, Go `tailcfg.DERPMap`.
+@derive(Eq, std.Default)
+pub struct DERPMap {
+    pub home_params: Option<DERPHomeParams>,
+    /// Present (`Some`) means the Regions key was sent; absent/null is `.None` (unchanged).
+    pub regions: Option<Map<i64, DERPRegion>>,
+    pub omit_default_regions: bool,
+}
+
+/// Device in a tailnet, Go `tailcfg.Node`.
+@derive(Eq)
+pub struct Node {
+    pub id: i64,
+    pub stable_id: str,
+    pub name: str,
+    pub user: i64,
+    pub sharer: i64,
+    pub key: tskey.NodePublic,
+    pub key_expiry: Time,
+    pub key_signature: Option<Vec<u8>>,
+    pub machine: tskey.MachinePublic,
+    pub disco_key: tskey.DiscoPublic,
+    pub addresses: Vec<Prefix>,
+    /// `.None` is Go nil: as of capver 112 it means the same as Addresses.
+    pub allowed_ips: Option<Vec<Prefix>>,
+    pub endpoints: Vec<AddrPort>,
+    pub legacy_derp_string: str,
+    pub home_derp: i64,
+    pub hostinfo: Option<Hostinfo>,
+    pub created: Time,
+    pub cap: i64,
+    pub tags: Vec<str>,
+    pub primary_routes: Vec<Prefix>,
+    pub last_seen: Option<Time>,
+    pub online: Option<bool>,
+    pub machine_authorized: bool,
+    pub capabilities: Vec<str>,
+    pub cap_map: Map<str, Vec<RawMessage>>,
+    pub unsigned_peer_api_only: bool,
+    pub computed_name: str,
+    pub computed_name_with_host: str,
+    pub data_plane_audit_log_id: str,
+    pub expired: bool,
+    pub self_node_v4_masq_addr_for_this_peer: Option<std.sys.IpAddr>,
+    pub self_node_v6_masq_addr_for_this_peer: Option<std.sys.IpAddr>,
+    pub is_wireguard_only: bool,
+    pub is_jailed: bool,
+    pub exit_node_dns_resolvers: Vec<Resolver>,
+    pub stable_tailnet_id: str,
+}
+
+/// Map response, Go `tailcfg.MapResponse`. Optional fields keep absent/null vs empty.
+@derive(Eq, std.Default)
+pub struct MapResponse {
+    pub map_session_handle: str,
+    pub seq: i64,
+    pub keep_alive: bool,
+    pub ping_request: Option<PingRequest>,
+    pub pop_browser_url: str,
+    pub node: Option<Node>,
+    pub derp_map: Option<DERPMap>,
+    pub peers: Vec<Node>,
+    pub peers_changed: Vec<Node>,
+    pub peers_removed: Vec<i64>,
+    pub peers_changed_patch: Vec<PeerChange>,
+    pub peer_seen_change: Map<i64, bool>,
+    pub online_change: Map<i64, bool>,
+    pub dns_config: Option<DNSConfig>,
+    pub domain: str,
+    pub collect_services: Option<bool>,
+    /// `.None` unchanged, `.Some(empty)` block everything.
+    pub packet_filter: Option<Vec<FilterRule>>,
+    /// `.None` unchanged; map value `.None` deletes, `.Some(empty)` sets empty.
+    pub packet_filters: Option<Map<str, Option<Vec<FilterRule>>>>,
+    pub user_profiles: Vec<UserProfile>,
+    /// `.None` unchanged, `.Some(empty)` restores good health.
+    pub health: Option<Vec<str>>,
+    /// Values `.None` delete a message; key `*` with `.None` clears all.
+    pub display_messages: Option<Map<str, Option<DisplayMessage>>>,
+    pub ssh_policy: Option<RawMessage>,
+    pub control_time: Option<Time>,
+    pub tka_info: Option<TKAInfo>,
+    pub domain_data_plane_audit_log_id: str,
+    pub debug: Option<Debug>,
+    pub control_dial_plan: Option<ControlDialPlan>,
+    pub client_version: Option<ClientVersion>,
+    pub default_auto_update: Option<bool>,
+}
+
+/// Early Noise payload, Go `tailcfg.EarlyNoise`.
+@derive(Copy, Eq)
+pub struct EarlyNoise {
+    pub node_key_challenge: tskey.ChallengePublic,
+}
+
+/// Over-TLS public key response, Go `tailcfg.OverTLSPublicKeyResponse`.
+@derive(Copy, Eq)
+pub struct OverTLSPublicKeyResponse {
+    pub legacy_public_key: tskey.MachinePublic,
+    pub public_key: tskey.MachinePublic,
+}
+
+/// Zero value helpers for structs holding foreign key types (no `std.Default` impl there).
+pub fn Node.zero() -> Node {
+    Node {
+        id: 0i64,
+        stable_id: "",
+        name: "",
+        user: 0i64,
+        sharer: 0i64,
+        key: tskey.NodePublic.from_raw32([0u8; 32]),
+        key_expiry: Time.zero(),
+        key_signature: .None,
+        machine: tskey.MachinePublic.from_raw32([0u8; 32]),
+        disco_key: tskey.DiscoPublic.from_raw32([0u8; 32]),
+        addresses: [],
+        allowed_ips: .None,
+        endpoints: [],
+        legacy_derp_string: "",
+        home_derp: 0i64,
+        hostinfo: .None,
+        created: Time.zero(),
+        cap: 0i64,
+        tags: [],
+        primary_routes: [],
+        last_seen: .None,
+        online: .None,
+        machine_authorized: false,
+        capabilities: [],
+        cap_map: Map.new<str, Vec<RawMessage>>(),
+        unsigned_peer_api_only: false,
+        computed_name: "",
+        computed_name_with_host: "",
+        data_plane_audit_log_id: "",
+        expired: false,
+        self_node_v4_masq_addr_for_this_peer: .None,
+        self_node_v6_masq_addr_for_this_peer: .None,
+        is_wireguard_only: false,
+        is_jailed: false,
+        exit_node_dns_resolvers: [],
+        stable_tailnet_id: "",
+    }
+}
+
+pub fn RegisterRequest.zero() -> RegisterRequest {
+    RegisterRequest {
+        version: 0i64,
+        node_key: tskey.NodePublic.from_raw32([0u8; 32]),
+        old_node_key: tskey.NodePublic.from_raw32([0u8; 32]),
+        nl_key: TLPublic.zero(),
+        auth: .None,
+        expiry: Time.zero(),
+        followup: "",
+        hostinfo: .None,
+        ephemeral: false,
+        node_key_signature: .None,
+        signature_type: "",
+        timestamp: .None,
+        device_cert: [],
+        signature: [],
+        tailnet: "",
+        machine_key_set: Map.new<str, str>(),
+    }
+}
+
+pub fn MapRequest.zero() -> MapRequest {
+    MapRequest {
+        version: 0i64,
+        compress: "",
+        keep_alive: false,
+        node_key: tskey.NodePublic.from_raw32([0u8; 32]),
+        disco_key: tskey.DiscoPublic.from_raw32([0u8; 32]),
+        hardware_attestation_key: "",
+        hardware_attestation_key_signature: [],
+        hardware_attestation_key_signature_timestamp: Time.zero(),
+        stream: false,
+        hostinfo: .None,
+        map_session_handle: "",
+        map_session_seq: 0i64,
+        endpoints: [],
+        endpoint_types: [],
+        tka_head: "",
+        read_only: false,
+        omit_peers: false,
+        debug_flags: [],
+        connection_handle_for_test: "",
+    }
+}
+
+pub fn EarlyNoise.zero() -> EarlyNoise {
+    EarlyNoise { node_key_challenge: tskey.ChallengePublic.from_raw32([0u8; 32]) }
+}
+
+pub fn OverTLSPublicKeyResponse.zero() -> OverTLSPublicKeyResponse {
+    OverTLSPublicKeyResponse {
+        legacy_public_key: tskey.MachinePublic.from_raw32([0u8; 32]),
+        public_key: tskey.MachinePublic.from_raw32([0u8; 32]),
+    }
+}

@@ -1,0 +1,27 @@
+namespace tailcfg
+
+test "perf: 10k peers decode" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6_000_000u64)
+    buf.push_str("{\"KeepAlive\":false,\"Seq\":7,\"Peers\":[")
+    for i in 1..=10000u64 {
+        if i > 1u64 { buf.push_byte(',') }
+        buf.push_str("{\"ID\":")
+        buf.push_u64(i)
+        buf.push_str(",\"StableID\":\"n")
+        buf.push_u64(i)
+        buf.push_str("\",\"Name\":\"host")
+        buf.push_u64(i)
+        buf.push_str(".tail-scale.ts.net.\",\"User\":12345,\"Key\":\"nodekey:3155cb85ad78e4e5e4f3ae4d526ff60e75e589f172d75292b1abe00c0cf4d214\",\"Machine\":\"mkey:663a2c86ca43a4690c6019af9eacd01767ce65524964ac5e290e35bd8e8d6b55\",\"DiscoKey\":\"discokey:643ec578a3431fe94829fa8332288042223060af85d9aea9a8a266132f3be647\",\"Addresses\":[\"100.64.1.")
+        buf.push_u64(i % 250u64)
+        buf.push_str("/32\",\"fd7a:115c:a1e0::1/128\"],\"AllowedIPs\":[\"100.64.1.1/32\",\"10.0.0.0/8\"],\"Endpoints\":[\"1.2.3.4:41641\",\"5.6.7.8:41641\"],\"HomeDERP\":1,\"Cap\":115,\"Created\":\"2024-01-02T03:04:05Z\",\"Tags\":[\"tag:server\"],\"PrimaryRoutes\":[\"10.0.0.0/8\"],\"LastSeen\":\"2026-12-25T17:00:00Z\",\"Online\":true,\"MachineAuthorized\":true,\"Capabilities\":[\"https://tailscale.com/cap/test\",\"https://tailscale.com/cap/other\"],\"CapMap\":{\"https://tailscale.com/cap/test\":[{\"a\":1}],\"https://tailscale.com/cap/other\":null},\"Hostinfo\":{\"OS\":\"linux\",\"Hostname\":\"host")
+        buf.push_u64(i)
+        buf.push_str("\",\"ShieldsUp\":true,\"NetInfo\":{\"WorkingUDP\":true,\"PreferredDERP\":1}},\"IsWireGuardOnly\":false,\"Expired\":false}")
+    }
+    buf.push_str("],\"UserProfiles\":[{\"ID\":12345,\"LoginName\":\"alice@example.com\",\"DisplayName\":\"Alice\"}]}")
+    let t0: u64 = std.perf.now_ns()
+    let m: MapResponse = std.json.decode_bytes<MapResponse>(buf.view_of())?
+    let dt: u64 = std.perf.now_ns() - t0
+    assert m.peers.len() == 10000u64
+    assert m.peers[9999].id == 10000i64
+    assert dt < 1_000_000_000u64
+}

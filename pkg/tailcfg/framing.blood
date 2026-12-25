@@ -1,0 +1,128 @@
+// Ported from tailscale.com/control/controlclient/direct.go readMapResponseMessage/decodeMsg (BSD-3-Clause)
+/// Incremental MapResponse stream framing: 4-byte little-endian length prefix plus either a zstd
+/// frame (Tailscale's normal wire form) or plain JSON bytes.
+///
+/// Sizes are bounded before any allocation or decompression: the encoded prefix must be at most
+/// [[MAX_COMPRESSED_FRAME_SIZE]] and the decompressed JSON at most [[MAX_DECODED_FRAME_SIZE]],
+/// matching Go's `maxCompressedMapResponseSize` and `maxDecodedMapResponseSize`.
+namespace tailcfg
+
+/// Go `maxCompressedMapResponseSize` (256 MiB).
+pub const MAX_COMPRESSED_FRAME_SIZE: u64 = 256u64 << 20u64
+
+/// Go `maxDecodedMapResponseSize` (1 GiB).
+pub const MAX_DECODED_FRAME_SIZE: u64 = 1u64 << 30u64
+
+/// Framing failures. Sticky on the framer after the first one.
+@derive(Copy, Eq, std.Show)
+pub enum FrameError {
+    /// The 4-byte length prefix exceeds the configured cap.
+    FrameTooLarge
+    /// A zstd frame failed to decode or expanded past the configured cap.
+    BadCompression
+    /// The payload starts with neither zstd magic nor plain JSON (`{` or whitespace).
+    UnknownPayload
+}
+
+/// One step of [[MapStreamFramer.next_frame]].
+@derive(Copy, Eq, std.Show)
+pub enum NextFrame {
+    /// Not enough bytes yet; feed more and call again.
+    NeedMore
+    /// A complete frame was written to the caller's output buffer.
+    Frame { compressed: bool }
+}
+
+/// Incremental, resumable frame decoder. Feed bytes with [[push_bytes]]; call [[next_frame]]
+/// until it returns `.NeedMore`. Output goes to the caller-owned `std.bytes.Bytes`.
+pub struct MapStreamFramer {
+    priv buf: std.bytes.Bytes,
+    priv failed: Option<FrameError>,
+    priv max_encoded: u64,
+    priv max_decoded: u64,
+}
+
+pub fn MapStreamFramer.new() -> MapStreamFramer {
+    MapStreamFramer {
+        buf: std.bytes.Bytes.new(),
+        failed: .None,
+        max_encoded: MAX_COMPRESSED_FRAME_SIZE,
+        max_decoded: MAX_DECODED_FRAME_SIZE,
+    }
+}
+
+pub fn MapStreamFramer.with_limits(max_encoded: u64, max_decoded: u64) -> MapStreamFramer {
+    MapStreamFramer {
+        buf: std.bytes.Bytes.new(),
+        failed: .None,
+        max_encoded,
+        max_decoded,
+    }
+}
+
+/// Appends received bytes. Does not allocate per call beyond buffer growth.
+pub fn MapStreamFramer.push_bytes(mut f: MapStreamFramer, chunk: [u8]) fails { FrameError } {
+    if f.failed is .Some(e) { fail e }
+    f.buf.push_bytes(chunk)
+}
+
+/// Bytes currently buffered waiting for a complete frame.
+pub fn MapStreamFramer.buffered_len(f: MapStreamFramer) -> u64 {
+    f.buf.len()
+}
+
+priv fn frame_zstd_error(e: std.compress.zstd.Error) -> FrameError {
+    match e {
+        std.compress.zstd.Error.BadMagic => FrameError.BadCompression,
+        std.compress.zstd.Error.Corrupt => FrameError.BadCompression,
+        std.compress.zstd.Error.OutputTooLarge => FrameError.BadCompression,
+        std.compress.zstd.Error.UnsupportedDict => FrameError.BadCompression,
+        std.compress.zstd.Error.DictMismatch => FrameError.BadCompression,
+        std.compress.zstd.Error.WindowTooLarge => FrameError.BadCompression,
+        std.compress.zstd.Error.ChecksumMismatch => FrameError.BadCompression,
+        std.compress.zstd.Error.Truncated => FrameError.BadCompression,
+    }
+}
+
+/// Decodes at most one frame from the buffer into `out` (cleared first on success).
+pub fn MapStreamFramer.next_frame(mut f: MapStreamFramer, mut out: std.bytes.Bytes) -> NextFrame fails { FrameError } {
+    if f.failed is .Some(e) { fail e }
+    if f.buf.len() < 4u64 { return NextFrame.NeedMore }
+    let size: u64 = std.bytes.load_u32_le(f.buf.view_of(), 0u64).to_u64()
+    if size > f.max_encoded {
+        f.failed = .Some(FrameError.FrameTooLarge)
+        fail FrameError.FrameTooLarge
+    }
+    if f.buf.len() < 4u64 + size { return NextFrame.NeedMore }
+    let payload: [u8] = f.buf.view_range(4u64, 4u64 + size)
+    if payload.len() == 0 {
+        f.failed = .Some(FrameError.UnknownPayload)
+        fail FrameError.UnknownPayload
+    }
+    let magic: u64 = if payload.len() >= 4u64 {
+        std.bytes.load_u32_le(payload, 0u64).to_u64()
+    } else {
+        0u64
+    }
+    let is_zstd: bool = magic == std.compress.zstd.FRAME_MAGIC || std.compress.zstd.is_skippable_magic(magic)
+    if is_zstd {
+        let decoded: Vec<u8> = std.compress.zstd.decompress(payload, f.max_decoded) catch {
+            e => {
+                f.failed = .Some(FrameError.BadCompression)
+                fail frame_zstd_error(e)
+            },
+        }
+        out.clear()
+        out.push_bytes(decoded)
+        f.buf.consume(4u64 + size)
+        NextFrame.Frame { compressed: true }
+    } else if payload[0] == '{' || payload[0] == ' ' || payload[0] == '\n' || payload[0] == '\r' || payload[0] == '\t' {
+        out.clear()
+        out.push_bytes(payload)
+        f.buf.consume(4u64 + size)
+        NextFrame.Frame { compressed: false }
+    } else {
+        f.failed = .Some(FrameError.UnknownPayload)
+        fail FrameError.UnknownPayload
+    }
+}

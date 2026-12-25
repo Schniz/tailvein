@@ -1,0 +1,352 @@
+// Ported from tailscale.com/control/controlclient/map_test.go scenarios (BSD-3-Clause)
+/// Pure NetmapState tests: full/delta application order, peer patches, named packet filters,
+/// DERP inheritance, health/display message patches, keep-alive, upgradeNode and outputs.
+namespace tailcfg
+
+priv fn node_of(id: i64) -> Node {
+    let n: Node = Node.zero()
+    n.id = id
+    let raw: [u8; 32] = [0u8; 32]
+    raw[31] = (id & 0xffi64).to_u8()
+    n.key = tskey.NodePublic.from_raw32(raw)
+    let s: str = "node-"
+    std.text.push_i64(mut s, id)
+    n.name = s
+    return n
+}
+
+priv fn rule_for(src: str) -> FilterRule {
+    let r: FilterRule = std.Default.default()
+    r.src_ips.push(src.clone())
+    let d: NetPortRange = std.Default.default()
+    d.ip = "*"
+    d.ports = PortRange { first: 22u16, last: 22u16 }
+    r.dst_ports.push(d)
+    r
+}
+
+priv fn rule_srcs(rules: Vec<FilterRule>) -> str {
+    let s: str = ""
+    for i in 0..rules.len() {
+        if i > 0u64 { s.push(",") }
+        s.push(rules[i].src_ips[0])
+    }
+    s
+}
+
+test "full map then deltas: peers, patches, profiles, sorted output" {
+    let st: NetmapState = NetmapState.new()
+    assert st.peers_len() == 0
+    assert st.self_node.is_none()
+
+    let full: MapResponse = std.Default.default()
+    let me: Node = node_of(1)
+    me.cap_map.insert("cap:admin", [])
+    full.node = .Some(me)
+    let p2: Node = node_of(2)
+    let p3: Node = node_of(3)
+    p2.addresses.push(Prefix.parse("100.64.0.2/32") ?? std.Default.default())
+    p3.addresses.push(Prefix.parse("100.64.0.3/32") ?? std.Default.default())
+    full.peers = [p3, p2]
+    full.domain = "example.com"
+    full.dns_config = .Some(std.Default.default())
+    full.health = .Some(["bad thing"])
+    full.packet_filter = .Some([rule_for("base")])
+    full.user_profiles.push(UserProfile { id: 9, login_name: "a@b", display_name: "A", profile_pic_url: "", groups: [] })
+    full.derp_map = .Some(DERPMap {
+        home_params: .Some(DERPHomeParams { region_score: .Some(region_scores(1, 0.5f64)) }),
+        regions: .Some(regions_of([1i64, 2i64])),
+        omit_default_regions: true,
+    })
+    full.display_messages = .Some(display_map([("m1", .Some(dm_of("one")))]))
+
+    let ch: Vec<Change> = st.apply(move full, 1000u64)
+    assert ch.contains(Change.SelfNode)
+    assert ch.contains(Change.PeerAdded(2))
+    assert ch.contains(Change.PeerAdded(3))
+    assert ch.contains(Change.Domain)
+    assert ch.contains(Change.DNSConfig)
+    assert ch.contains(Change.Health)
+    assert ch.contains(Change.PacketFilter)
+    assert ch.contains(Change.UserProfiles)
+    assert ch.contains(Change.DERPMap)
+    assert ch.contains(Change.DisplayMessages)
+
+    assert st.domain == "example.com"
+    assert st.health.len() == 1 && st.health[0] == "bad thing"
+    assert st.self_has_cap("cap:admin")
+    assert st.sorted_peer_ids() == [2i64, 3i64]
+    let sorted: Vec<Node> = st.sorted_peers()
+    assert sorted[0].id == 2i64 && sorted[1].id == 3i64
+    assert st.peer_by_ip(std.sys.IpAddr.parse("100.64.0.3")?) == .Some(3i64)
+    assert st.derp_region_ids() == [1i64, 2i64]
+    assert rule_srcs(st.packet_filter_rules) == "base"
+    assert st.display_messages.len() == 1
+    assert (st.display_messages.lookup("m1") ?? std.Default.default()).title == "one"
+    assert st.user_profiles.len() == 1
+
+    // Delta: peer seen + online + patch + remove.
+    let delta: MapResponse = std.Default.default()
+    delta.peers_removed = [3i64]
+    let changed: Node = node_of(2)
+    changed.name = "renamed"
+    delta.peers_changed = [changed]
+    delta.peer_seen_change.insert(2i64, true)
+    delta.online_change.insert(2i64, false)
+    let pc: PeerChange = std.Default.default()
+    pc.node_id = 2i64
+    pc.derp_region = 7i64
+    pc.cap = 120i64
+    pc.endpoints = .Some([])
+    pc.online = .Some(true)
+    pc.key_expiry = .Some(Time.parse("2027-01-01T00:00:00Z") ?? Time.zero())
+    delta.peers_changed_patch.push(pc)
+    delta.health = .Some([]) // clear health
+    let ch2: Vec<Change> = st.apply(move delta, 5000u64)
+    assert ch2.contains(Change.PeerRemoved(3))
+    assert ch2.contains(Change.PeerChanged(2))
+    assert ch2.contains(Change.Health)
+    assert st.health.len() == 0
+    assert st.peers_len() == 1
+    let p: Node = st.peer(2i64) ?? Node.zero()
+    assert p.name == "renamed"
+    assert p.home_derp == 7i64
+    assert p.cap == 120i64
+    assert p.online == .Some(true)
+    assert !p.key_expiry.is_zero()
+    assert p.last_seen.is_some()
+    let ls: Time = p.last_seen ?? Time.zero()
+    assert ls.unix() == .Some((5i64, 0u32))
+    assert p.endpoints.len() == 0
+
+    // Unknown peer patch is ignored.
+    let ghost: MapResponse = std.Default.default()
+    let gp: PeerChange = std.Default.default()
+    gp.node_id = 999i64
+    ghost.peers_changed_patch.push(gp)
+    let ch3: Vec<Change> = st.apply(move ghost, 6000u64)
+    assert ch3.len() == 0
+
+    // Full Peers list replaces and removes anything absent.
+    let replace: MapResponse = std.Default.default()
+    replace.peers = [node_of(4), node_of(5)]
+    let ch4: Vec<Change> = st.apply(move replace, 7000u64)
+    assert ch4.contains(Change.PeerAdded(4))
+    assert ch4.contains(Change.PeerAdded(5))
+    assert ch4.contains(Change.PeerRemoved(2))
+    assert st.sorted_peer_ids() == [4i64, 5i64]
+}
+
+priv fn region_scores(id: i64, score: f64) -> Map<i64, f64> {
+    let m: Map<i64, f64> = Map.new<i64, f64>()
+    m.insert(id, score)
+    m
+}
+
+priv fn region_of(id: i64) -> DERPRegion {
+    let r: DERPRegion = std.Default.default()
+    r.region_id = id
+    r.region_code = "code"
+    r
+}
+
+priv fn regions_of(ids: [i64]) -> Map<i64, DERPRegion> {
+    let m: Map<i64, DERPRegion> = Map.new<i64, DERPRegion>()
+    for id in ids { m.insert(id, region_of(id)) }
+    m
+}
+
+priv fn dm_of(title: str) -> DisplayMessage {
+    let d: DisplayMessage = std.Default.default()
+    d.title = title.clone()
+    d
+}
+
+priv fn display_map(xs: [(str, Option<DisplayMessage>)]) -> Map<str, Option<DisplayMessage>> {
+    let m: Map<str, Option<DisplayMessage>> = Map.new<str, Option<DisplayMessage>>()
+    for (k, v) in xs { m.insert(k.clone(), v.clone()) }
+    m
+}
+
+test "named packet filters concatenate sorted and support clear/delete" {
+    let st: NetmapState = NetmapState.new()
+    let r1: MapResponse = std.Default.default()
+    r1.packet_filter = .Some([rule_for("base")])
+    let _ = st.apply(move r1, 0u64)
+    assert rule_srcs(st.packet_filter_rules) == "base"
+
+    let r2: MapResponse = std.Default.default()
+    let m: Map<str, Option<Vec<FilterRule>>> = Map.new<str, Option<Vec<FilterRule>>>()
+    m.insert("zeta", .Some([rule_for("z")]))
+    m.insert("alpha", .Some([rule_for("a")]))
+    r2.packet_filters = .Some(m)
+    let ch: Vec<Change> = st.apply(move r2, 0u64)
+    assert ch.contains(Change.PacketFilter)
+    // Sorted by key: alpha, base, zeta
+    assert rule_srcs(st.packet_filter_rules) == "a,base,z"
+    assert st.packet_filter_rules.len() == 3
+
+    // null deletes one key; [] sets empty
+    let r3: MapResponse = std.Default.default()
+    let m3: Map<str, Option<Vec<FilterRule>>> = Map.new<str, Option<Vec<FilterRule>>>()
+    m3.insert("alpha", .None)
+    m3.insert("zeta", .Some([]))
+    r3.packet_filters = .Some(m3)
+    let _ = st.apply(move r3, 0u64)
+    assert rule_srcs(st.packet_filter_rules) == "base"
+
+    // "*" null clears all prior named filters before other entries
+    let r4: MapResponse = std.Default.default()
+    let m4: Map<str, Option<Vec<FilterRule>>> = Map.new<str, Option<Vec<FilterRule>>>()
+    m4.insert("*", .None)
+    m4.insert("fresh", .Some([rule_for("f")]))
+    r4.packet_filters = .Some(m4)
+    let _ = st.apply(move r4, 0u64)
+    assert rule_srcs(st.packet_filter_rules) == "f"
+}
+
+test "DERPMap delta inherits regions, omitDefaultRegions and home params" {
+    let st: NetmapState = NetmapState.new()
+    let r1: MapResponse = std.Default.default()
+    r1.derp_map = .Some(DERPMap {
+        home_params: .Some(DERPHomeParams { region_score: .Some(region_scores(1, 0.25f64)) }),
+        regions: .Some(regions_of([1i64, 2i64])),
+        omit_default_regions: true,
+    })
+    let _ = st.apply(move r1, 0u64)
+    assert st.derp_region_ids() == [1i64, 2i64]
+
+    // Delta with only omitDefaultRegions=false: Regions and HomeParams stay.
+    let r2: MapResponse = std.Default.default()
+    r2.derp_map = .Some(DERPMap {
+        home_params: .None,
+        regions: .None,
+        omit_default_regions: false,
+    })
+    let _ = st.apply(move r2, 0u64)
+    assert st.derp_map.is_some()
+    let dm2: DERPMap = st.derp_map ?? std.Default.default()
+    assert dm2.regions.is_some()
+    assert (dm2.regions ?? Map.new<i64, DERPRegion>()).len() == 2
+    assert dm2.home_params.is_some()
+    let hp2: DERPHomeParams = dm2.home_params ?? std.Default.default()
+    assert (hp2.region_score ?? Map.new<i64, f64>()).lookup(1) == .Some(0.25f64)
+
+    // New HomeParams with nil RegionScore inherits the old score.
+    let r3: MapResponse = std.Default.default()
+    r3.derp_map = .Some(DERPMap {
+        home_params: .Some(DERPHomeParams { region_score: .None }),
+        regions: .Some(regions_of([3i64])),
+        omit_default_regions: true,
+    })
+    let _ = st.apply(move r3, 0u64)
+    let dm3: DERPMap = st.derp_map ?? std.Default.default()
+    assert st.derp_region_ids() == [3i64]
+    assert dm3.omit_default_regions
+    assert dm3.home_params.is_some()
+    let hp3: DERPHomeParams = dm3.home_params ?? std.Default.default()
+    assert (hp3.region_score ?? Map.new<i64, f64>()).lookup(1) == .Some(0.25f64)
+
+    // Empty HomeParams RegionScore Some(empty) resets scores (no inheritance).
+    let r4: MapResponse = std.Default.default()
+    r4.derp_map = .Some(DERPMap {
+        home_params: .Some(DERPHomeParams { region_score: .Some(Map.new<i64, f64>()) }),
+        regions: .None,
+        omit_default_regions: true,
+    })
+    let _ = st.apply(move r4, 0u64)
+    let dm4: DERPMap = st.derp_map ?? std.Default.default()
+    assert dm4.home_params.is_some()
+    let hp4: DERPHomeParams = dm4.home_params ?? std.Default.default()
+    assert (hp4.region_score ?? region_scores(0, 1.0f64)).len() == 0
+}
+
+test "health None means unchanged, display messages patch and clear" {
+    let st: NetmapState = NetmapState.new()
+    let r1: MapResponse = std.Default.default()
+    r1.health = .Some(["a", "b"])
+    r1.display_messages = .Some(display_map([("m1", .Some(dm_of("one"))), ("m2", .Some(dm_of("two")))]))
+    let _ = st.apply(move r1, 0u64)
+    assert st.health.len() == 2
+    assert st.display_messages.len() == 2
+
+    // Health absent leaves it alone; display message null deletes one.
+    let r2: MapResponse = std.Default.default()
+    r2.display_messages = .Some(display_map([("m1", .None)]))
+    let _ = st.apply(move r2, 0u64)
+    assert st.health.len() == 2
+    assert st.display_messages.len() == 1
+    assert st.display_messages.contains("m2")
+
+    // "*" null clears all, then applies remaining entries.
+    let r3: MapResponse = std.Default.default()
+    r3.display_messages = .Some(display_map([("*", .None), ("m3", .Some(dm_of("three")))]))
+    let _ = st.apply(move r3, 0u64)
+    assert st.display_messages.len() == 1
+    assert st.display_messages.contains("m3")
+
+    // Health Some(empty) clears.
+    let r4: MapResponse = std.Default.default()
+    r4.health = .Some([])
+    let _ = st.apply(move r4, 0u64)
+    assert st.health.len() == 0
+}
+
+test "keep-alive ignores other fields but keeps ping/time/pop URL" {
+    let st: NetmapState = NetmapState.new()
+    let r1: MapResponse = std.Default.default()
+    r1.domain = "before"
+    let _ = st.apply(move r1, 0u64)
+    let ka: MapResponse = std.Default.default()
+    ka.keep_alive = true
+    ka.domain = "ignored"
+    ka.peers = [node_of(5)]
+    ka.node = .Some(node_of(9))
+    ka.ping_request = .Some(PingRequest { url: "https://ping", url_is_noise: false, log: false, types: "", ip: .None, payload: [] })
+    ka.control_time = .Some(Time.parse("2026-01-01T00:00:00Z") ?? Time.zero())
+    ka.pop_browser_url = "https://pop"
+    let ch: Vec<Change> = st.apply(move ka, 0u64)
+    assert ch.contains(Change.KeepAlive)
+    assert ch.contains(Change.PingRequest)
+    assert ch.contains(Change.ControlTime)
+    assert ch.contains(Change.PopBrowserURL)
+    assert !ch.contains(Change.SelfNode)
+    assert !ch.contains(Change.PeerAdded(5))
+    assert st.domain == "before"
+    assert st.peers_len() == 0
+    assert st.self_node.is_none()
+    assert (st.ping_request ?? std.Default.default()).url == "https://ping"
+    assert st.pop_browser_url == "https://pop"
+    assert st.control_time.is_some()
+}
+
+test "upgrade_node canonicalises legacy DERP and AllowedIPs" {
+    let n: Node = node_of(1)
+    n.legacy_derp_string = "127.3.3.40:900"
+    n.addresses.push(Prefix.parse("100.64.0.1/32") ?? std.Default.default())
+    let up: Node = upgrade_node(move n)
+    assert up.home_derp == 900i64
+    assert up.legacy_derp_string == ""
+    assert up.allowed_ips.is_some()
+    let aips: Vec<Prefix> = up.allowed_ips ?? []
+    assert aips.len() == 1 && aips[0].text() == "100.64.0.1/32"
+
+    // Explicit empty AllowedIPs is preserved; unsigned peer API only strips extra routes.
+    let n2: Node = node_of(2)
+    n2.addresses.push(Prefix.parse("100.64.0.2/32") ?? std.Default.default())
+    let aips: Vec<Prefix> = []
+    aips.push(Prefix.parse("10.0.0.0/8") ?? std.Default.default())
+    n2.allowed_ips = .Some(aips)
+    n2.unsigned_peer_api_only = true
+    let up2: Node = upgrade_node(move n2)
+    assert up2.allowed_ips.is_some()
+    let a2: Vec<Prefix> = up2.allowed_ips ?? []
+    assert a2[0].text() == "100.64.0.2/32"
+
+    // Legacy DERP with a different host is cleared but not parsed.
+    let n3: Node = node_of(3)
+    n3.legacy_derp_string = "127.3.3.41:900"
+    let up3: Node = upgrade_node(move n3)
+    assert up3.home_derp == 0i64
+    assert up3.legacy_derp_string == ""
+}

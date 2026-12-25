@@ -1,2 +1,638 @@
-/// Placeholder for the tailcfg protocol types package.
+// Ported from tailscale.com/tailcfg and tailscale.com/types/ipproto (BSD-3-Clause)
+/// Tailscale control protocol types, tailcfg JSON wire compatibility and the pure netmap state.
+///
+/// Wire compatibility with Go `encoding/json`:
+/// - Unknown object keys are ignored, duplicate recognised keys take the last value.
+/// - JSON `null` clears slices, maps and Option fields (Go nil semantics).
+/// - Absent vs null vs empty is kept where deltas care: [[MapResponse.packet_filter]],
+///   [[MapResponse.packet_filters]], [[MapResponse.health]], [[Node.allowed_ips]],
+///   [[PeerChange.endpoints]], [[PeerChange.key_signature]], [[PeerChange.cap_map]] and
+///   [[DERPMap.regions]].
+/// - Integer map keys are JSON object strings; int64 and uint64 numbers keep full precision.
+/// - Times are RFC 3339 strings, keeping the parsed numeric offset for re-encoding.
 namespace tailcfg
+
+/// The Tailscale capability version this port's node should advertise in MapRequest.Version
+/// and RegisterRequest.Version.
+///
+/// It is 119 (before peer relay). Reasons for not advertising higher:
+/// - 120/121: peer relay disco messages, peer client and relay server, and relay endpoint
+///   allocation. Peers that see >= 120 may use us as a relay or send peer relay messages we do
+///   not speak (`disco`/`magicsock` here have no peer relay). Not safely ignorable.
+/// - 126: seamless key renewal (control-side lifecycle we do not implement).
+/// - 130: hardware attestation key and signature in MapRequest.
+/// - 144: TSMP disco key advertisement around WireGuard handshakes (peers rely on it).
+/// - 150/153: conn25 app connectors and prefix grant enforcement.
+/// - 152: hybrid post-quantum WireGuard handshakes. Go peers with `Cap() >= 152` switch to
+///   ML-KEM hybrid handshakes (`ipn/ipnlocal/node_backend.go peerUsesHybridHandshakes`), while
+///   `pkg/wg` supports only the classic handshake. This is also why the absolute ceiling is 151.
+/// - 154: tsdns OS resolver fallback for unrouted non-local queries.
+///
+/// Promises up to 119 that this port keeps: delta maps (5), nil PacketFilter/DNSConfig unchanged
+/// (6, 15), IPv6 and SrcIPs ranges (7, 11), PingRequest/TSMP/disco (12, 31), FilterRule.IPProto
+/// (13), DNSConfig Routes/Resolvers (14), Online/OnlineChange (16), empty Domain/nil Node (17/18),
+/// Health (24), PeersChangedPatch fields (33, 36), Register NodeKeySignature (47), EarlyNoise (49),
+/// Node.Cap/patch Cap (54), PeerCapMap (67), Stream (68), named PacketFilters (81), SrcCaps and
+/// `cap:` filter sources (100, 109), HomeDERP (111), nil AllowedIPs means Addresses (112),
+/// Hostinfo.IngressEnabled (113), CapMap attributes such as MaxKeyDuration (114), DERPMap
+/// NoMeasureNoHome (115, parser/state here; netcheck must honour it), optional MagicDNS AAAA
+/// attribute (116, safely ignored if DNS omits it), DisplayMessages (117, parsed and exposed),
+/// Hostinfo.StateEncrypted (118, encoded truthfully as false unless set), Location.Priority
+/// (119, optional route preference we can ignore).
+///
+/// If the DERP client does not honour NoMeasureNoHome, 114 is safe; if DisplayMessages are not
+/// exposed to the app, 116 is safe. Versions through 119 otherwise only enable optional features
+/// that degrade gracefully when ignored.
+pub const CAPABILITY_VERSION: i64 = 119
+
+/// The reference source's current capability version (`tailcfg.CurrentCapabilityVersion`), 154.
+/// Kept for wire constants and tests; do not advertise it from a tsnet node (see above).
+pub const REFERENCE_CAPABILITY_VERSION: i64 = 154
+
+/// Tailscale's fake DERP endpoint IP.
+pub const DERP_MAGIC_IP: str = "127.3.3.40"
+
+/// Raw JSON text, Go `tailcfg.RawMessage`.
+@derive(Eq)
+pub struct RawMessage {
+    pub text: str
+}
+
+pub fn RawMessage.empty() -> RawMessage {
+    RawMessage { text: "" }
+}
+
+pub fn RawMessage.from_text(text: str) -> RawMessage {
+    RawMessage { text: text.clone() }
+}
+
+pub fn RawMessage.is_empty(m: RawMessage) -> bool {
+    m.text.len() == 0
+}
+
+/// Parse, format and capability failures for wire values (not JSON syntax errors).
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    BadPrefix
+    BadAddr
+    BadAddrPort
+    BadTime
+    BadKey
+    BadBase64
+    BadFrameSize
+    BadCompression
+}
+
+priv fn from_hex_char(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+// --- IP prefix ---
+
+/// An IP address prefix, Go `netip.Prefix`. The address keeps any host bits, like Go.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Prefix {
+    pub addr: std.sys.IpAddr
+    pub bits: u8
+}
+
+/// Invalid prefix sentinel (Go zero `netip.Prefix`): bits = 255.
+pub const PREFIX_INVALID_BITS: u8 = 255u8
+
+impl std.Default for Prefix {
+    fn default() -> Prefix {
+        Prefix { addr: .V4(std.sys.Ipv4Addr.UNSPECIFIED), bits: PREFIX_INVALID_BITS }
+    }
+}
+
+/// Parses `addr/bits` (RFC 4632 CIDR), rejecting out-of-range bits and zones.
+pub fn Prefix.parse(s: str) -> Prefix fails { Error } {
+    let slash: u64 = s.find("/") catch { NotFound { .. } => fail Error.BadPrefix }
+    if slash == 0 || slash + 1 >= s.len { fail Error.BadPrefix }
+    let addr_text: view str = s[..slash]
+    let bits_text: view str = s[slash + 1 ..]
+    let addr: std.sys.IpAddr = std.sys.IpAddr.parse(addr_text) catch { std.Malformed { .. } => fail Error.BadAddr }
+    let bits_u64: u64 = std.num.parse_u64(bits_text) catch {
+        std.Malformed { .. } => fail Error.BadPrefix,
+        std.Overflow { .. } => fail Error.BadPrefix,
+    }
+    let max_bits: u64 = match addr { .V4(_) => 32, .V6(_) => 128 }
+    if bits_u64 > max_bits { fail Error.BadPrefix }
+    Prefix { addr, bits: bits_u64.to_u8() }
+}
+
+/// Whether `p` is not the invalid zero sentinel.
+pub fn Prefix.is_valid(p: Prefix) -> bool {
+    match p.addr {
+        .V4(_) => p.bits <= 32u8,
+        .V6(_) => p.bits <= 128u8,
+    }
+}
+
+/// `addr/bits` text, keeping host bits as Go `netip.Prefix.String` ("" when invalid, like
+/// Go `netip.Prefix.MarshalText`).
+pub fn Prefix.text(p: Prefix) -> str {
+    if !p.is_valid() { return "" }
+    let s: str = p.addr.text()
+    s.push("/")
+    std.text.push_u64(mut s, p.bits.to_u64())
+    s
+}
+
+/// Whether `p` has no host bits set.
+pub fn Prefix.is_masked(p: Prefix) -> bool {
+    let q: Prefix = p.masked()
+    q.addr == p.addr
+}
+
+@overflow(wrap)
+priv fn v4_mask(p: Prefix) -> u32 {
+    if p.bits == 0u8 { return 0u32 }
+    let shift: u32 = 32u32 - p.bits.to_u32()
+    0xFFFF_FFFFu32 << shift
+}
+
+@overflow(wrap)
+priv fn v6_last_mask(rem: u64) -> u8 {
+    let shift: u8 = (8u64 - rem).to_u8()
+    0xFFu8 << shift
+}
+
+/// The network address for the same bit length.
+pub fn Prefix.masked(p: Prefix) -> Prefix {
+    if !p.is_valid() { return p }
+    match p.addr {
+        .V4(a) => {
+            let v: u32 = a.bits()
+            let mask: u32 = v4_mask(p)
+            let m: u32 = v & mask
+            let out: [u8; 4] = [
+                ((m >> 24u32) & 0xFFu32).to_u8(),
+                ((m >> 16u32) & 0xFFu32).to_u8(),
+                ((m >> 8u32) & 0xFFu32).to_u8(),
+                (m & 0xFFu32).to_u8(),
+            ]
+            Prefix { addr: .V4(std.sys.Ipv4Addr.from_octets(out)), bits: p.bits }
+        },
+        .V6(a) => {
+            let oct: [u8; 16] = a.octets()
+            let out: [u8; 16] = [0u8; 16]
+            let full: u64 = p.bits.to_u64() / 8u64
+            let rem: u64 = p.bits.to_u64() % 8u64
+            for i in 0..full { out[i] = oct[i] }
+            if rem > 0u64 && full < 16u64 {
+                let byte_mask: u8 = v6_last_mask(rem)
+                out[full] = oct[full] & byte_mask
+            }
+            Prefix { addr: .V6(std.sys.Ipv6Addr.from_octets(out)), bits: p.bits }
+        },
+    }
+}
+
+/// Whether `ip` is inside `p`. Family mismatch or an invalid prefix is false.
+pub fn Prefix.contains(p: Prefix, ip: std.sys.IpAddr) -> bool {
+    if !p.is_valid() { return false }
+    match (p.addr, ip) {
+        (.V4(pa), .V4(ia)) => {
+            let m: Prefix = Prefix { addr: .V4(ia), bits: p.bits }.masked()
+            let n: Prefix = Prefix { addr: .V4(pa), bits: p.bits }.masked()
+            m.addr == n.addr
+        },
+        (.V6(pa), .V6(ia)) => {
+            let m: Prefix = Prefix { addr: .V6(ia), bits: p.bits }.masked()
+            let n: Prefix = Prefix { addr: .V6(pa), bits: p.bits }.masked()
+            m.addr == n.addr
+        },
+        _ => false,
+    }
+}
+
+/// Whether `a` and `b` share any address (same family).
+pub fn Prefix.overlaps(a: Prefix, b: Prefix) -> bool {
+    if !a.is_valid() || !b.is_valid() { return false }
+    match (a.addr, b.addr) {
+        (.V4(_), .V4(_)) | (.V6(_), .V6(_)) => {
+            let am: Prefix = a.masked()
+            let bm: Prefix = b.masked()
+            let (short, long): (Prefix, Prefix) = if a.bits <= b.bits { (am, bm) } else { (bm, am) }
+            short.contains(long.addr)
+        },
+        _ => false,
+    }
+}
+
+pub fn Prefix.is_single_ip(p: Prefix) -> bool {
+    if !p.is_valid() { return false }
+    match p.addr {
+        .V4(_) => p.bits == 32,
+        .V6(_) => p.bits == 128,
+    }
+}
+
+pub fn Prefix.addr_family_bits(addr: std.sys.IpAddr) -> u8 {
+    match addr {
+        .V4(_) => 32,
+        .V6(_) => 128,
+    }
+}
+
+// --- IP:port ---
+
+/// An IP address and port, Go `netip.AddrPort`. Formats IPv6 with brackets.
+@derive(Copy, Eq, Ord, Hash)
+pub struct AddrPort {
+    pub addr: std.sys.IpAddr,
+    pub port: u16,
+}
+
+pub fn AddrPort.text(ap: AddrPort) -> str {
+    let s: str = ""
+    match ap.addr {
+        .V4(_) => {
+            s.push(ap.addr.text())
+            s.push(":")
+        },
+        .V6(_) => {
+            s.push("[")
+            s.push(ap.addr.text())
+            s.push("]:")
+        },
+    }
+    std.text.push_u64(mut s, ap.port.to_u64())
+    s
+}
+
+pub fn AddrPort.parse(s: str) -> AddrPort fails { Error } {
+    let host_end: u64 = 0
+    let port_at: u64 = 0
+    if s.len > 0 && s.byte(0) == '[' {
+        let close: u64 = std.bytes.find_byte(s, 1, s.len, ']')
+        if close >= s.len || close + 2 >= s.len || s.byte(close + 1) != ':' { fail Error.BadAddrPort }
+        host_end = close
+        port_at = close + 2
+    } else {
+        let colon: u64 = 0
+        let i: u64 = 0
+        while i < s.len {
+            if s.byte(i) == ':' { colon = i }
+            i += 1
+        }
+        let first_colon: u64 = s.find(":") catch { NotFound { .. } => 0 }
+        if colon == 0 || first_colon != colon { fail Error.BadAddrPort }
+        host_end = colon
+        port_at = colon + 1
+    }
+    let host_start: u64 = if s.byte(0) == '[' { 1u64 } else { 0u64 }
+    let host: view str = s[host_start..host_end]
+    let port_text: view str = s[port_at..]
+    if port_text.len == 0 { fail Error.BadAddrPort }
+    let port: u64 = std.num.parse_u64(port_text) catch {
+        std.Malformed { .. } => fail Error.BadAddrPort,
+        std.Overflow { .. } => fail Error.BadAddrPort,
+    }
+    if port > std.u16.MAX.to_u64() { fail Error.BadAddrPort }
+    let addr: std.sys.IpAddr = std.sys.IpAddr.parse(host) catch { std.Malformed { .. } => fail Error.BadAddr } 
+    AddrPort { addr, port: port.to_u16() }
+}
+
+// --- RFC3339 time ---
+
+/// A wall-clock time, Go `time.Time` wire form (RFC 3339 with kept numeric offset).
+/// `valid == false` is the Go zero time (year 1).
+@derive(Copy, Eq)
+pub struct Time {
+    priv secs: i64,
+    priv nanos: u32,
+    priv offset: i32,
+    priv valid: bool,
+}
+
+impl std.Default for Time {
+    fn default() -> Time { Time.zero() }
+}
+
+/// The Go zero time.
+pub fn Time.zero() -> Time {
+    Time { secs: -62135596800i64, nanos: 0u32, offset: 0i32, valid: false }
+}
+
+pub fn Time.is_zero(t: Time) -> bool {
+    (!t.valid) || (t.secs == -62135596800i64 && t.nanos == 0u32)
+}
+
+pub fn Time.is_valid(t: Time) -> bool {
+    t.valid
+}
+
+/// Unix seconds and nanoseconds since the epoch (UTC instant), `.None` for an unset Time.
+pub fn Time.unix(t: Time) -> Option<(i64, u32)> {
+    if !t.valid { return .None }
+    .Some((t.secs, t.nanos))
+}
+
+/// Builds a UTC Time from Unix milliseconds (for PeerSeenChange "now").
+@overflow(wrap)
+pub fn Time.from_unix_ms(ms: i64) -> Time {
+    let secs: i64 = std.i64.div_floor(ms, 1000i64)
+    let rem: i64 = ms - secs * 1000i64
+    Time { secs, nanos: (rem * 1_000_000i64).to_u32(), offset: 0i32, valid: true }
+}
+
+@overflow(wrap)
+pub fn Time.from_unix_nanos(ns: i64) -> Time {
+    let secs: i64 = std.i64.div_floor(ns, 1_000_000_000i64)
+    let rem: i64 = ns - secs * 1_000_000_000i64
+    Time { secs, nanos: rem.to_u32(), offset: 0i32, valid: true }
+}
+
+pub fn Time.unix_nanos(t: Time) -> Option<i64> {
+    if !t.valid { return .None }
+    .Some(t.secs * 1_000_000_000i64 + t.nanos.to_i64())
+}
+
+priv fn parse_2d(s: str, at: u64) -> Option<u64> {
+    if at + 2 > s.len { return .None }
+    let a: u8 = s.byte(at)
+    let b: u8 = s.byte(at + 1)
+    if a < '0' || a > '9' || b < '0' || b > '9' { return .None }
+    .Some((a - '0').to_u64() * 10u64 + (b - '0').to_u64())
+}
+
+priv fn parse_4d(s: str, at: u64) -> Option<u64> {
+    let a: Option<u64> = parse_2d(s, at)
+    let b: Option<u64> = parse_2d(s, at + 2)
+    match (a, b) {
+        (.Some(hi), .Some(lo)) => .Some(hi * 100u64 + lo),
+        _ => .None,
+    }
+}
+
+/// Parses strict RFC 3339 like Go `time.Time.UnmarshalJSON` (capital `T`, `Z` or `±hh:mm`).
+pub fn Time.parse(s: str) -> Time fails { Error } {
+    if s.len < 20 { fail Error.BadTime }
+    if s.byte(10) != 'T' { fail Error.BadTime }
+    let .Some(year) = parse_4d(s, 0) else { fail Error.BadTime }
+    if s.byte(4) != '-' || s.byte(7) != '-' || s.byte(13) != ':' || s.byte(16) != ':' { fail Error.BadTime }
+    let .Some(month) = parse_2d(s, 5) else { fail Error.BadTime }
+    let .Some(day) = parse_2d(s, 8) else { fail Error.BadTime }
+    let .Some(hour) = parse_2d(s, 11) else { fail Error.BadTime }
+    let .Some(minute) = parse_2d(s, 14) else { fail Error.BadTime }
+    let .Some(second) = parse_2d(s, 17) else { fail Error.BadTime }
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59 { fail Error.BadTime }
+    let date: std.time.Date = std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8())) catch { std.Malformed { .. } => fail Error.BadTime }
+    let days: i64 = std.time.days_from_civil(date)
+    let at: u64 = 19
+    let nanos: u32 = 0u32
+    let next: u64 = at
+    if at < s.len && s.byte(at) == '.' {
+        let i: u64 = at + 1
+        let digits: u64 = 0u64
+        let val: u64 = 0u64
+        while i < s.len {
+            let c: u8 = s.byte(i)
+            if c < '0' || c > '9' { break }
+            if digits < 9u64 {
+                val = val * 10u64 + (c - '0').to_u64()
+                digits += 1u64
+            }
+            i += 1u64
+        }
+        if digits == 0u64 { fail Error.BadTime }
+        let scale: u32 = match digits {
+            0 => 1_000_000_000u32,
+            1 => 100_000_000u32,
+            2 => 10_000_000u32,
+            3 => 1_000_000u32,
+            4 => 100_000u32,
+            5 => 10_000u32,
+            6 => 1_000u32,
+            7 => 100u32,
+            8 => 10u32,
+            _ => 1u32,
+        }
+        nanos = (val * scale.to_u64()).to_u32()
+        next = i
+    }
+    if next >= s.len { fail Error.BadTime }
+    let z: u8 = s.byte(next)
+    let offset: i64 = 0i64
+    if z == 'Z' {
+        if next + 1 != s.len { fail Error.BadTime }
+    } else if z == '+' || z == '-' {
+        if next + 6 != s.len || s.byte(next + 3) != ':' { fail Error.BadTime }
+        let .Some(oh) = parse_2d(s, next + 1) else { fail Error.BadTime }
+        let .Some(om) = parse_2d(s, next + 4) else { fail Error.BadTime }
+        if oh > 23 || om > 59 { fail Error.BadTime }
+        let off: i64 = (oh * 3600u64 + om * 60u64).to_i64()
+        offset = if z == '-' { -off } else { off }
+    } else {
+        fail Error.BadTime
+    }
+    let secs: i64 = days * 86400i64 + (hour * 3600u64 + minute * 60u64 + second).to_i64() - offset
+    Time { secs, nanos, offset: offset.to_i32(), valid: true }
+}
+
+priv fn fmt_digits2(mut out: std.bytes.Bytes, v: u64) {
+    let zero: u8 = '0'
+    out.push_byte(zero + ((v / 10u64) % 10u64).to_u8())
+    out.push_byte(zero + (v % 10u64).to_u8())
+}
+
+/// Formats like Go `time.Time.MarshalJSON` (RFC3339Nano, trimmed fractional zeros, kept offset).
+pub fn Time.text(t: Time) -> str {
+    let secs: i64 = if t.valid { t.secs } else { -62135596800i64 }
+    let nanos: u32 = if t.valid { t.nanos } else { 0u32 }
+    let off: i64 = if t.valid { t.offset.to_i64() } else { 0i64 }
+    let local_secs: i64 = secs + off
+    let days: i64 = std.i64.div_floor(local_secs, 86400i64)
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY {
+        return "0001-01-01T00:00:00Z"
+    }
+    let rem: i64 = local_secs - days * 86400i64
+    let date: std.time.Date = std.time.civil_from_days(days)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40)
+    out.push_str(std.time.format_date(date))
+    out.push_byte('T')
+    let h: u64 = (rem / 3600i64).to_u64()
+    let m: u64 = ((rem % 3600i64) / 60i64).to_u64()
+    let sec: u64 = (rem % 60i64).to_u64()
+    fmt_digits2(mut out, h)
+    out.push_byte(':')
+    fmt_digits2(mut out, m)
+    out.push_byte(':')
+    fmt_digits2(mut out, sec)
+    if nanos > 0u32 {
+        out.push_byte('.')
+        let div: u64 = 100_000_000u64
+        let n: u64 = nanos.to_u64()
+        let digits: [u8; 9] = [0u8; 9]
+        for i in 0..9 {
+            let zero: u8 = '0'
+            digits[i] = zero + ((n / div) % 10u64).to_u8()
+            div = div / 10u64
+        }
+        // trim trailing zeros
+        let end: u64 = 9u64
+        while end > 0u64 && digits[end - 1u64] == '0' {
+            end -= 1u64
+        }
+        for i in 0..end { out.push_byte(digits[i]) }
+    }
+    if off == 0i64 {
+        out.push_byte('Z')
+    } else {
+        let sign: u8 = if off < 0i64 { '-' } else { '+' }
+        let a: i64 = if off < 0i64 { -off } else { off }
+        out.push_byte(sign)
+        fmt_digits2(mut out, (a / 3600i64).to_u64())
+        out.push_byte(':')
+        fmt_digits2(mut out, ((a % 3600i64) / 60i64).to_u64())
+    }
+    out.to_str() ?? ""
+}
+
+// --- Tailnet Lock public key (Go key.TLPublic text form) ---
+
+/// Tailnet Lock public key text (`nlpub:<64 hex>`), Go `key.TLPublic`.
+@derive(Copy, Eq, Hash)
+pub struct TLPublic {
+    priv k: [u8; 32]
+}
+
+pub fn TLPublic.zero() -> TLPublic {
+    TLPublic { k: [0u8; 32] }
+}
+
+pub fn TLPublic.to_text(k: TLPublic) -> str {
+    let s: str = "nlpub:"
+    std.enc.push_hex(mut s, k.k, 32)
+    s
+}
+
+pub fn TLPublic.from_text(s: str) -> TLPublic fails { Error } {
+    let hex_at: u64 = if s.starts_with("nlpub:") { 6u64 } else if s.starts_with("tlpub:") { 6u64 } else { fail Error.BadPrefix }
+    if s.len != hex_at + 64u64 { fail Error.BadKey }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        let .Some(hi) = from_hex_char(s.byte(hex_at + 2 * i)) else { fail Error.BadKey }
+        let .Some(lo) = from_hex_char(s.byte(hex_at + 2 * i + 1)) else { fail Error.BadKey }
+        out[i] = (hi << 4) | lo
+    }
+    TLPublic { k: out }
+}
+
+// --- JSON helpers shared by the wire codecs ---
+
+impl std.Json for RawMessage {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x.text.len() == 0 {
+            std.json.put(mut out, mut at, "null")
+        } else {
+            std.json.put_raw_or_null(mut out, mut at, x.text)
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RawMessage fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> RawMessage fails { std.json.Bad } {
+        let start: u64 = at
+        std.json.skip_value_at(bytes, mut at, depth)?
+        let end: u64 = at
+        if !std.bytes.is_valid_utf8(bytes[start..end]) {
+            fail std.json.Bad { at: start, field: .None, expected: "raw JSON", found: .Str }
+        }
+        RawMessage { text: bytes[start..end].to_str() ?? "" }
+    }
+    fn absent() -> RawMessage fails { std.json.Bad } {
+        RawMessage { text: "" }
+    }
+}
+
+impl std.Json for Prefix {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.text())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Prefix fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Prefix fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        if start + 4u64 <= bytes.len() && bytes[start] == 'n' && bytes[start + 1u64] == 'u' && bytes[start + 2u64] == 'l' && bytes[start + 3u64] == 'l' {
+            at = start + 4u64
+            return std.Default.default()
+        }
+        let s: str = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        if s.len() == 0 { return std.Default.default() }
+        Prefix.parse(s) catch { _ => fail std.json.Bad { at, field: .None, expected: "Prefix", found: .Str } }
+    }
+    fn absent() -> Prefix fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "Prefix", found: .Missing }
+    }
+}
+
+impl std.Json for AddrPort {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x.addr == .V4(std.sys.Ipv4Addr.UNSPECIFIED) && x.port == 0u16 {
+            std.json.put_str(mut out, mut at, "")
+        } else {
+            std.json.put_str(mut out, mut at, x.text())
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> AddrPort fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> AddrPort fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        if start + 4u64 <= bytes.len() && bytes[start] == 'n' && bytes[start + 1u64] == 'u' && bytes[start + 2u64] == 'l' && bytes[start + 3u64] == 'l' {
+            at = start + 4u64
+            return AddrPort { addr: .V4(std.sys.Ipv4Addr.UNSPECIFIED), port: 0u16 }
+        }
+        let s: str = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        if s.len() == 0 { return AddrPort { addr: .V4(std.sys.Ipv4Addr.UNSPECIFIED), port: 0u16 } }
+        AddrPort.parse(s) catch { _ => fail std.json.Bad { at, field: .None, expected: "IP:port", found: .Str } }
+    }
+    fn absent() -> AddrPort fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "IP:port", found: .Missing }
+    }
+}
+
+impl std.Json for Time {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.text())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Time fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Time fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        // Go time.Time.UnmarshalJSON accepts null and leaves the zero value.
+        if start + 4 <= bytes.len && bytes[start] == 'n' && bytes[start + 1] == 'u' && bytes[start + 2] == 'l' && bytes[start + 3] == 'l' {
+            at = start + 4
+            return Time.zero()
+        }
+        let s: str = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        Time.parse(s) catch { _ => fail std.json.Bad { at, field: .None, expected: "RFC3339 time", found: .Str } }
+    }
+    fn absent() -> Time fails { std.json.Bad } {
+        Time.zero()
+    }
+}
+
+impl std.Json for TLPublic {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.to_text())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TLPublic fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TLPublic fails { std.json.Bad } {
+        let s: str = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        TLPublic.from_text(s) catch { _ => fail std.json.Bad { at, field: .None, expected: "nlpub key", found: .Str } }
+    }
+    fn absent() -> TLPublic fails { std.json.Bad } {
+        TLPublic.zero()
+    }
+}

@@ -1,0 +1,2458 @@
+// Ported from tailscale.com/tailcfg (BSD-3-Clause)
+/// Hand-written `std.Json` codecs matching Go `encoding/json` for tailcfg types.
+///
+/// Decoding uses `std.json.Pull` (one in-place pass, no child rescans), keeps last-key-wins,
+/// skips unknown keys and validates truncated input without trapping. Encoding uses
+/// `std.json.Writer` and mirrors Go's `omitempty` / `omitzero` tags.
+namespace tailcfg
+
+priv fn jbad(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: expected.clone(), found: .Other }
+}
+
+priv fn fmt_i64(k: i64) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, k)
+    s
+}
+
+priv fn fmt_u64(k: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, k)
+    s
+}
+
+priv fn parse_i64_str(s: str, at: u64) -> i64 fails { std.json.Bad } {
+    std.num.parse_i64(s) catch {
+        std.Malformed { .. } => fail jbad(at, "integer map key"),
+        std.Overflow { .. } => fail jbad(at, "integer map key"),
+    }
+}
+
+priv fn read_bytes_b64(mut p: std.json.Pull) -> Vec<u8> fails { std.json.Bad } {
+    let kind: std.json.Kind = p.peek_kind()?
+    if kind is .Null {
+        p.read_null()?
+        return []
+    }
+    let s: str = p.read_str()?
+    std.enc.base64_decode_vec(s, .Standard) catch {
+        std.Malformed { .. } => fail jbad(0u64, "base64"),
+    }
+}
+
+priv fn read_opt_bytes(mut p: std.json.Pull) -> Option<Vec<u8>> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    .Some(read_bytes_b64(mut p)?)
+}
+
+priv fn write_b64(mut w: std.json.Writer, v: Vec<u8>) {
+    w.str(std.enc.base64_str(v, .Standard))
+}
+
+priv fn read_str_vec(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return []
+    }
+    p.enter_array()?
+    let out: Vec<str> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) {
+            if kind is .Null {
+                p.read_null()?
+                out.push("")
+            } else {
+                out.push(p.read_str()?)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_i64_vec(mut p: std.json.Pull) -> Vec<i64> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return []
+    }
+    p.enter_array()?
+    let out: Vec<i64> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) {
+            if kind is .Null {
+                p.read_null()?
+                out.push(0i64)
+            } else {
+                out.push(p.read_i64()?)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_prefix_vec(mut p: std.json.Pull) -> Vec<Prefix> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return []
+    }
+    p.enter_array()?
+    let out: Vec<Prefix> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) {
+            if kind is .Null {
+                p.read_null()?
+                out.push(std.Default.default())
+            } else {
+                let s: str = p.read_str()?
+                if s.len() == 0 {
+                    out.push(std.Default.default())
+                } else {
+                    out.push(parse_prefix(s)?)
+                }
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_addr_vec(mut p: std.json.Pull) -> Vec<std.sys.IpAddr> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return []
+    }
+    p.enter_array()?
+    let out: Vec<std.sys.IpAddr> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) {
+            if kind is .Null {
+                p.read_null()?
+            } else {
+                let s: str = p.read_str()?
+                if s.len() > 0 {
+                    let addr: std.sys.IpAddr = std.sys.IpAddr.parse(s) catch { std.Malformed { .. } => fail jbad(0u64, "IP address") }
+                    out.push(addr)
+                }
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn write_addrs(mut w: std.json.Writer, addrs: Vec<std.sys.IpAddr>) {
+    w.begin_array()
+    for a in addrs { w.str(a.text()) }
+    w.end_array()
+}
+
+priv fn read_addrport_vec(mut p: std.json.Pull) -> Vec<AddrPort> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return []
+    }
+    p.enter_array()?
+    let out: Vec<AddrPort> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) {
+            if kind is .Null {
+                p.read_null()?
+            } else {
+                let s: str = p.read_str()?
+                if s.len() > 0 {
+                    out.push(AddrPort.parse(s) catch {
+                        tailcfg.Error.BadPrefix => fail jbad(0u64, "IP:port"),
+                        tailcfg.Error.BadAddr => fail jbad(0u64, "IP:port"),
+                        tailcfg.Error.BadAddrPort => fail jbad(0u64, "IP:port"),
+                        tailcfg.Error.BadTime => fail jbad(0u64, "IP:port"),
+                        tailcfg.Error.BadKey => fail jbad(0u64, "IP:port"),
+                        tailcfg.Error.BadBase64 => fail jbad(0u64, "IP:port"),
+                        tailcfg.Error.BadFrameSize => fail jbad(0u64, "IP:port"),
+                        tailcfg.Error.BadCompression => fail jbad(0u64, "IP:port"),
+                    })
+                }
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_node_vec(mut p: std.json.Pull) -> Vec<Node> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return []
+    }
+    p.enter_array()?
+    let out: Vec<Node> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) {
+            if kind is .Null {
+                p.read_null()?
+            } else {
+                out.push(p.decode<Node>()?)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_map_i64_bool(mut p: std.json.Pull) -> Map<i64, bool> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return Map.new<i64, bool>()
+    }
+    p.enter_object()?
+    let out: Map<i64, bool> = Map.new<i64, bool>()
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            let ks: str = std.json.key_str(raw)?
+            let id: i64 = parse_i64_str(ks, 0u64)?
+            let v: bool = if p.peek_kind()? is .Null { p.read_null()?; false } else { p.read_bool()? }
+            out.insert(id, v)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_map_str_str(mut p: std.json.Pull) -> Map<str, str> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return Map.new<str, str>()
+    }
+    p.enter_object()?
+    let out: Map<str, str> = Map.new<str, str>()
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            let ks: str = std.json.key_str(raw)?
+            let v: str = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? }
+            out.insert(ks, v)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_map_str_f64(mut p: std.json.Pull) -> Map<str, f64> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return Map.new<str, f64>()
+    }
+    p.enter_object()?
+    let out: Map<str, f64> = Map.new<str, f64>()
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            let ks: str = std.json.key_str(raw)?
+            let v: f64 = if p.peek_kind()? is .Null { p.read_null()?; 0.0f64 } else { p.read_f64()? }
+            out.insert(ks, v)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_map_i64_f64(mut p: std.json.Pull) -> Map<i64, f64> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return Map.new<i64, f64>()
+    }
+    p.enter_object()?
+    let out: Map<i64, f64> = Map.new<i64, f64>()
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            let ks: str = std.json.key_str(raw)?
+            let id: i64 = parse_i64_str(ks, 0u64)?
+            let v: f64 = if p.peek_kind()? is .Null { p.read_null()?; 0.0f64 } else { p.read_f64()? }
+            out.insert(id, v)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_map_str_capmap(mut p: std.json.Pull) -> Map<str, Vec<RawMessage>> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return Map.new<str, Vec<RawMessage>>()
+    }
+    p.enter_object()?
+    let out: Map<str, Vec<RawMessage>> = Map.new<str, Vec<RawMessage>>()
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            let ks: str = std.json.key_str(raw)?
+            let vals: Vec<RawMessage> = []
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+            } else {
+                p.enter_array()?
+                loop {
+                    let next: Option<std.json.Kind> = p.next_elem_kind()?
+                    if next is .Some(_) {
+                        let r: [u8] = p.read_raw()?
+                        vals.push(RawMessage { text: r.to_str() ?? "" })
+                    } else {
+                        break
+                    }
+                }
+            }
+            out.insert(ks, vals)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_resolver_vec(mut p: std.json.Pull) -> Vec<Resolver> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return []
+    }
+    p.enter_array()?
+    let out: Vec<Resolver> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) {
+            if kind is .Null {
+                p.read_null()?
+            } else {
+                out.push(p.decode<Resolver>()?)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_map_str_resolvers(mut p: std.json.Pull) -> Map<str, Vec<Resolver>> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return Map.new<str, Vec<Resolver>>()
+    }
+    p.enter_object()?
+    let out: Map<str, Vec<Resolver>> = Map.new<str, Vec<Resolver>>()
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            let ks: str = std.json.key_str(raw)?
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+                out.insert(ks, [])
+            } else {
+                let v: Vec<Resolver> = read_resolver_vec(mut p)?
+                out.insert(ks, v)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_filter_rule_vec(mut p: std.json.Pull) -> Vec<FilterRule> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return []
+    }
+    p.enter_array()?
+    let out: Vec<FilterRule> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) {
+            if kind is .Null {
+                p.read_null()?
+            } else {
+                out.push(p.decode<FilterRule>()?)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_named_filters(mut p: std.json.Pull) -> Map<str, Option<Vec<FilterRule>>> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return Map.new<str, Option<Vec<FilterRule>>>()
+    }
+    p.enter_object()?
+    let out: Map<str, Option<Vec<FilterRule>>> = Map.new<str, Option<Vec<FilterRule>>>()
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            let ks: str = std.json.key_str(raw)?
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+                out.insert(ks, .None)
+            } else {
+                let v: Vec<FilterRule> = read_filter_rule_vec(mut p)?
+                out.insert(ks, .Some(v))
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_display_messages(mut p: std.json.Pull) -> Map<str, Option<DisplayMessage>> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return Map.new<str, Option<DisplayMessage>>()
+    }
+    p.enter_object()?
+    let out: Map<str, Option<DisplayMessage>> = Map.new<str, Option<DisplayMessage>>()
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            let ks: str = std.json.key_str(raw)?
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+                out.insert(ks, .None)
+            } else {
+                let v: DisplayMessage = p.decode<DisplayMessage>()?
+                out.insert(ks, .Some(v))
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_map_i64_region(mut p: std.json.Pull) -> Map<i64, DERPRegion> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return Map.new<i64, DERPRegion>()
+    }
+    p.enter_object()?
+    let out: Map<i64, DERPRegion> = Map.new<i64, DERPRegion>()
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            let ks: str = std.json.key_str(raw)?
+            let id: i64 = parse_i64_str(ks, 0u64)?
+            if p.peek_kind()? is .Null {
+                p.read_null()?
+            } else {
+                let reg: DERPRegion = p.decode<DERPRegion>()?
+                out.insert(id, reg)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+// --- writers for maps ---
+
+priv fn write_map_i64_bool(mut w: std.json.Writer, m: Map<i64, bool>) {
+    w.begin_object()
+    for (k, v) in m.entries() {
+        w.key(fmt_i64(k))
+        w.bool(v)
+    }
+    w.end_object()
+}
+
+priv fn write_map_str_f64(mut w: std.json.Writer, m: Map<str, f64>) {
+    w.begin_object()
+    for (k, v) in m.entries() {
+        w.key(k)
+        w.f64(v)
+    }
+    w.end_object()
+}
+
+priv fn write_map_i64_f64(mut w: std.json.Writer, m: Map<i64, f64>) {
+    w.begin_object()
+    for (k, v) in m.entries() {
+        w.key(fmt_i64(k))
+        w.f64(v)
+    }
+    w.end_object()
+}
+
+priv fn write_map_str_str(mut w: std.json.Writer, m: Map<str, str>) {
+    w.begin_object()
+    for (k, v) in m.entries() {
+        w.key(k)
+        w.str(v)
+    }
+    w.end_object()
+}
+
+priv fn write_cap_map(mut w: std.json.Writer, m: Map<str, Vec<RawMessage>>) {
+    w.begin_object()
+    for (k, vs) in m.entries() {
+        w.key(k)
+        w.begin_array()
+        for v in vs { w.value(v) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn write_resolver_vec(mut w: std.json.Writer, rs: Vec<Resolver>) {
+    w.begin_array()
+    for r in rs { w.value(r) }
+    w.end_array()
+}
+
+priv fn write_resolver_map(mut w: std.json.Writer, m: Map<str, Vec<Resolver>>) {
+    w.begin_object()
+    for (k, vs) in m.entries() {
+        w.key(k)
+        write_resolver_vec(mut w, vs)
+    }
+    w.end_object()
+}
+
+priv fn write_filter_rule_vec(mut w: std.json.Writer, rules: Vec<FilterRule>) {
+    w.begin_array()
+    for r in rules { w.value(r) }
+    w.end_array()
+}
+
+priv fn write_named_filters(mut w: std.json.Writer, m: Map<str, Option<Vec<FilterRule>>>) {
+    w.begin_object()
+    for (k, v) in m.entries() {
+        w.key(k)
+        match v {
+            .Some(rules) => write_filter_rule_vec(mut w, rules),
+            .None => w.null(),
+        }
+    }
+    w.end_object()
+}
+
+priv fn write_display_messages(mut w: std.json.Writer, m: Map<str, Option<DisplayMessage>>) {
+    w.begin_object()
+    for (k, v) in m.entries() {
+        w.key(k)
+        match v {
+            .Some(msg) => w.value(msg),
+            .None => w.null(),
+        }
+    }
+    w.end_object()
+}
+
+priv fn write_derp_regions(mut w: std.json.Writer, m: Map<i64, DERPRegion>) {
+    w.begin_object()
+    for (k, r) in m.entries() {
+        w.key(fmt_i64(k))
+        w.value(r)
+    }
+    w.end_object()
+}
+
+priv fn write_prefix_vec(mut w: std.json.Writer, ps: Vec<Prefix>) {
+    w.begin_array()
+    for p in ps { w.value(p) }
+    w.end_array()
+}
+
+priv fn write_addrport_vec(mut w: std.json.Writer, ps: Vec<AddrPort>) {
+    w.begin_array()
+    for p in ps { w.value(p) }
+    w.end_array()
+}
+
+priv fn write_str_vec(mut w: std.json.Writer, xs: Vec<str>) {
+    w.begin_array()
+    for s in xs { w.str(s) }
+    w.end_array()
+}
+
+priv fn write_i64_vec(mut w: std.json.Writer, xs: Vec<i64>) {
+    w.begin_array()
+    for n in xs { w.i64(n) }
+    w.end_array()
+}
+
+priv fn parse_node_key(s: str) -> tskey.NodePublic fails { std.json.Bad } {
+    tskey.NodePublic.from_text(s) catch {
+        tskey.Error.ZeroKey | tskey.Error.LowOrderPoint | tskey.Error.TooShort | tskey.Error.BadTag | tskey.Error.BadPrefix | tskey.Error.BadLength | tskey.Error.BadHex => fail jbad(0u64, "node key"),
+    }
+}
+
+priv fn parse_machine_key(s: str) -> tskey.MachinePublic fails { std.json.Bad } {
+    tskey.MachinePublic.from_text(s) catch {
+        tskey.Error.ZeroKey | tskey.Error.LowOrderPoint | tskey.Error.TooShort | tskey.Error.BadTag | tskey.Error.BadPrefix | tskey.Error.BadLength | tskey.Error.BadHex => fail jbad(0u64, "machine key"),
+    }
+}
+
+priv fn parse_disco_key(s: str) -> tskey.DiscoPublic fails { std.json.Bad } {
+    tskey.DiscoPublic.from_text(s) catch {
+        tskey.Error.ZeroKey | tskey.Error.LowOrderPoint | tskey.Error.TooShort | tskey.Error.BadTag | tskey.Error.BadPrefix | tskey.Error.BadLength | tskey.Error.BadHex => fail jbad(0u64, "disco key"),
+    }
+}
+
+priv fn parse_challenge_key(s: str) -> tskey.ChallengePublic fails { std.json.Bad } {
+    tskey.ChallengePublic.from_text(s) catch {
+        tskey.Error.ZeroKey | tskey.Error.LowOrderPoint | tskey.Error.TooShort | tskey.Error.BadTag | tskey.Error.BadPrefix | tskey.Error.BadLength | tskey.Error.BadHex => fail jbad(0u64, "challenge key"),
+    }
+}
+
+priv fn parse_tl_key(s: str) -> TLPublic fails { std.json.Bad } {
+    TLPublic.from_text(s) catch {
+        Error.BadPrefix | Error.BadAddr | Error.BadAddrPort | Error.BadTime | Error.BadKey | Error.BadBase64 | Error.BadFrameSize | Error.BadCompression => fail jbad(0u64, "nlpub key"),
+    }
+}
+
+priv fn parse_time(s: str) -> Time fails { std.json.Bad } {
+    Time.parse(s) catch {
+        Error.BadPrefix | Error.BadAddr | Error.BadAddrPort | Error.BadTime | Error.BadKey | Error.BadBase64 | Error.BadFrameSize | Error.BadCompression => fail jbad(0u64, "RFC3339 time"),
+    }
+}
+
+priv fn parse_prefix(s: str) -> Prefix fails { std.json.Bad } {
+    Prefix.parse(s) catch {
+        Error.BadPrefix | Error.BadAddr | Error.BadAddrPort | Error.BadTime | Error.BadKey | Error.BadBase64 | Error.BadFrameSize | Error.BadCompression => fail jbad(0u64, "prefix"),
+    }
+}
+
+priv fn parse_addr(s: str) -> std.sys.IpAddr fails { std.json.Bad } {
+    std.sys.IpAddr.parse(s) catch { std.Malformed { .. } => fail jbad(0u64, "IP address") }
+}
+
+priv fn parse_addrport(s: str) -> AddrPort fails { std.json.Bad } {
+    AddrPort.parse(s) catch {
+        Error.BadPrefix | Error.BadAddr | Error.BadAddrPort | Error.BadTime | Error.BadKey | Error.BadBase64 | Error.BadFrameSize | Error.BadCompression => fail jbad(0u64, "IP:port"),
+    }
+}
+
+priv fn read_opt_time(mut p: std.json.Pull) -> Option<Time> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    .Some(parse_time(p.read_str()?)?)
+}
+
+priv fn read_opt_addr(mut p: std.json.Pull) -> Option<std.sys.IpAddr> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    let s: str = p.read_str()?
+    if s.len() == 0 { return .None }
+    .Some(parse_addr(s)?)
+}
+
+priv fn read_opt_bool(mut p: std.json.Pull) -> Option<bool> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    .Some(p.read_bool()?)
+}
+
+priv fn write_time(mut w: std.json.Writer, t: Time) {
+    w.str(t.text())
+}
+
+// --- User / Login / UserProfile / small types ---
+
+impl std.Json for User {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("ID", x.id)
+        w.field_str("DisplayName", x.display_name)
+        if x.profile_pic_url.len() > 0 { w.field_str("ProfilePicURL", x.profile_pic_url) }
+        if !x.created.is_zero() { w.key("Created"); write_time(mut w, x.created) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> User fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> User fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: User = std.Default.default()
+        if p.peek_kind()? is .Null {
+            p.read_null()?
+            at = start + p.offset()
+            return out
+        }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "ID") { out.id = if p.peek_kind()? is .Null { p.read_null()?; 0i64 } else { p.read_i64()? } }
+                else if std.json.key_eq(raw, "DisplayName") { out.display_name = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "ProfilePicURL") { out.profile_pic_url = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "Created") { out.created = match read_opt_time(mut p)? { .Some(t) => t, .None => Time.zero() } }
+                else { p.skip_value()? }
+            } else {
+                break
+            }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> User fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for Login {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("ID", x.id)
+        w.field_str("Provider", x.provider)
+        w.field_str("LoginName", x.login_name)
+        w.field_str("DisplayName", x.display_name)
+        if x.profile_pic_url.len() > 0 { w.field_str("ProfilePicURL", x.profile_pic_url) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Login fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Login fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: Login = std.Default.default()
+        if p.peek_kind()? is .Null {
+            p.read_null()?
+            at = start + p.offset()
+            return out
+        }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "ID") { out.id = if p.peek_kind()? is .Null { p.read_null()?; 0i64 } else { p.read_i64()? } }
+                else if std.json.key_eq(raw, "Provider") { out.provider = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "LoginName") { out.login_name = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "DisplayName") { out.display_name = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "ProfilePicURL") { out.profile_pic_url = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else { p.skip_value()? }
+            } else {
+                break
+            }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> Login fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for UserProfile {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("ID", x.id)
+        w.field_str("LoginName", x.login_name)
+        w.field_str("DisplayName", x.display_name)
+        if x.profile_pic_url.len() > 0 { w.field_str("ProfilePicURL", x.profile_pic_url) }
+        if x.groups.len() > 0 { w.key("Groups"); write_str_vec(mut w, x.groups) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> UserProfile fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> UserProfile fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: UserProfile = std.Default.default()
+        if p.peek_kind()? is .Null {
+            p.read_null()?
+            at = start + p.offset()
+            return out
+        }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "ID") { out.id = if p.peek_kind()? is .Null { p.read_null()?; 0i64 } else { p.read_i64()? } }
+                else if std.json.key_eq(raw, "LoginName") { out.login_name = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "DisplayName") { out.display_name = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "ProfilePicURL") { out.profile_pic_url = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "Groups") { out.groups = read_str_vec(mut p)? }
+                else { p.skip_value()? }
+            } else {
+                break
+            }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> UserProfile fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for TKAInfo {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.head.len() > 0 { w.field_str("Head", x.head) }
+        if x.disabled { w.field_bool("Disabled", true) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TKAInfo fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TKAInfo fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: TKAInfo = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Head") { out.head = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "Disabled") { out.disabled = if p.peek_kind()? is .Null { p.read_null()?; false } else { p.read_bool()? } }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> TKAInfo fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for DisplayMessageAction {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("URL", x.url)
+        w.field_str("Label", x.label)
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> DisplayMessageAction fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> DisplayMessageAction fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: DisplayMessageAction = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "URL") { out.url = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "Label") { out.label = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> DisplayMessageAction fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for DisplayMessage {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("Title", x.title)
+        w.field_str("Text", x.text)
+        w.field_str("Severity", x.severity)
+        if x.impacts_connectivity { w.field_bool("ImpactsConnectivity", true) }
+        if x.primary_action is .Some(a) { w.field("PrimaryAction", a) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> DisplayMessage fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> DisplayMessage fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: DisplayMessage = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Title") { out.title = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "Text") { out.text = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "Severity") { out.severity = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "ImpactsConnectivity") { out.impacts_connectivity = if p.peek_kind()? is .Null { p.read_null()?; false } else { p.read_bool()? } }
+                else if std.json.key_eq(raw, "PrimaryAction") { out.primary_action = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<DisplayMessageAction>()?) } }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> DisplayMessage fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for ClientVersion {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.running_latest { w.field_bool("RunningLatest", true) }
+        if x.latest_version.len() > 0 { w.field_str("LatestVersion", x.latest_version) }
+        if x.urgent_security_update { w.field_bool("UrgentSecurityUpdate", true) }
+        if x.notify { w.field_bool("Notify", true) }
+        if x.notify_url.len() > 0 { w.field_str("NotifyURL", x.notify_url) }
+        if x.notify_text.len() > 0 { w.field_str("NotifyText", x.notify_text) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ClientVersion fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ClientVersion fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: ClientVersion = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "RunningLatest") { out.running_latest = if p.peek_kind()? is .Null { p.read_null()?; false } else { p.read_bool()? } }
+                else if std.json.key_eq(raw, "LatestVersion") { out.latest_version = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "UrgentSecurityUpdate") { out.urgent_security_update = if p.peek_kind()? is .Null { p.read_null()?; false } else { p.read_bool()? } }
+                else if std.json.key_eq(raw, "Notify") { out.notify = if p.peek_kind()? is .Null { p.read_null()?; false } else { p.read_bool()? } }
+                else if std.json.key_eq(raw, "NotifyURL") { out.notify_url = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "NotifyText") { out.notify_text = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> ClientVersion fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for ControlIPCandidate {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.ip is .Some(ip) { w.field_str("IP", ip.text()) }
+        if x.ace_host.len() > 0 { w.field_str("ACEHost", x.ace_host) }
+        if x.dial_start_delay_sec != 0.0f64 { w.field_f64("DialStartDelaySec", x.dial_start_delay_sec) }
+        if x.dial_timeout_sec != 0.0f64 { w.field_f64("DialTimeoutSec", x.dial_timeout_sec) }
+        if x.priority != 0i64 { w.field_i64("Priority", x.priority) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ControlIPCandidate fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ControlIPCandidate fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: ControlIPCandidate = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "IP") { out.ip = read_opt_addr(mut p)? }
+                else if std.json.key_eq(raw, "ACEHost") { out.ace_host = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "DialStartDelaySec") { out.dial_start_delay_sec = if p.peek_kind()? is .Null { p.read_null()?; 0.0f64 } else { p.read_f64()? } }
+                else if std.json.key_eq(raw, "DialTimeoutSec") { out.dial_timeout_sec = if p.peek_kind()? is .Null { p.read_null()?; 0.0f64 } else { p.read_f64()? } }
+                else if std.json.key_eq(raw, "Priority") { out.priority = if p.peek_kind()? is .Null { p.read_null()?; 0i64 } else { p.read_i64()? } }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> ControlIPCandidate fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for ControlDialPlan {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.key("Candidates")
+        w.begin_array()
+        for c in x.candidates { w.value(c) }
+        w.end_array()
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ControlDialPlan fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ControlDialPlan fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: ControlDialPlan = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Candidates") {
+                    let cs: Vec<ControlIPCandidate> = []
+                    if p.peek_kind()? is .Null { p.read_null()? } else {
+                        p.enter_array()?
+                        loop {
+                            let next: Option<std.json.Kind> = p.next_elem_kind()?
+                            if next is .Some(kind) {
+                                if kind is .Null { p.read_null()? } else { cs.push(p.decode<ControlIPCandidate>()?) }
+                            } else { break }
+                        }
+                    }
+                    out.candidates = cs
+                } else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> ControlDialPlan fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for Debug {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.sleep_seconds != 0.0f64 { w.field_f64("SleepSeconds", x.sleep_seconds) }
+        if x.disable_log_tail { w.field_bool("DisableLogTail", true) }
+        if x.exit is .Some(v) { w.field_i64("Exit", v) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Debug fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Debug fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: Debug = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "SleepSeconds") { out.sleep_seconds = if p.peek_kind()? is .Null { p.read_null()?; 0.0f64 } else { p.read_f64()? } }
+                else if std.json.key_eq(raw, "DisableLogTail") { out.disable_log_tail = if p.peek_kind()? is .Null { p.read_null()?; false } else { p.read_bool()? } }
+                else if std.json.key_eq(raw, "Exit") { out.exit = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.read_i64()?) } }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> Debug fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for Oauth2Token {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("access_token", x.access_token)
+        if x.token_type.len() > 0 { w.field_str("token_type", x.token_type) }
+        if x.refresh_token.len() > 0 { w.field_str("refresh_token", x.refresh_token) }
+        if !x.expiry.is_zero() { w.key("expiry"); write_time(mut w, x.expiry) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Oauth2Token fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Oauth2Token fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: Oauth2Token = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "access_token") { out.access_token = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "token_type") { out.token_type = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "refresh_token") { out.refresh_token = if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? } }
+                else if std.json.key_eq(raw, "expiry") { out.expiry = match read_opt_time(mut p)? { .Some(t) => t, .None => Time.zero() } }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> Oauth2Token fails { std.json.Bad } { std.Default.default() }
+}
+
+priv fn read_str0(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    if p.peek_kind()? is .Null { p.read_null()?; "" } else { p.read_str()? }
+}
+
+priv fn read_i64_0(mut p: std.json.Pull) -> i64 fails { std.json.Bad } {
+    if p.peek_kind()? is .Null { p.read_null()?; 0i64 } else { p.read_i64()? }
+}
+
+priv fn read_u64_0(mut p: std.json.Pull) -> u64 fails { std.json.Bad } {
+    if p.peek_kind()? is .Null { p.read_null()?; 0u64 } else { p.read_u64()? }
+}
+
+priv fn read_f64_0(mut p: std.json.Pull) -> f64 fails { std.json.Bad } {
+    if p.peek_kind()? is .Null { p.read_null()?; 0.0f64 } else { p.read_f64()? }
+}
+
+priv fn read_bool_0(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if p.peek_kind()? is .Null { p.read_null()?; false } else { p.read_bool()? }
+}
+
+impl std.Json for Service {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("Proto", x.proto)
+        w.field_u64("Port", x.port.to_u64())
+        if x.description.len() > 0 { w.field_str("Description", x.description) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Service fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Service fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: Service = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Proto") { out.proto = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Port") { out.port = read_i64_0(mut p)?.to_u16() }
+                else if std.json.key_eq(raw, "Description") { out.description = read_str0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> Service fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for Location {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.country.len() > 0 { w.field_str("Country", x.country) }
+        if x.country_code.len() > 0 { w.field_str("CountryCode", x.country_code) }
+        if x.city.len() > 0 { w.field_str("City", x.city) }
+        if x.city_code.len() > 0 { w.field_str("CityCode", x.city_code) }
+        if x.latitude != 0.0f64 { w.field_f64("Latitude", x.latitude) }
+        if x.longitude != 0.0f64 { w.field_f64("Longitude", x.longitude) }
+        if x.priority != 0i64 { w.field_i64("Priority", x.priority) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Location fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Location fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: Location = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Country") { out.country = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "CountryCode") { out.country_code = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "City") { out.city = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "CityCode") { out.city_code = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Latitude") { out.latitude = read_f64_0(mut p)? }
+                else if std.json.key_eq(raw, "Longitude") { out.longitude = read_f64_0(mut p)? }
+                else if std.json.key_eq(raw, "Priority") { out.priority = read_i64_0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> Location fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for TPMInfo {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.manufacturer.len() > 0 { w.field_str("Manufacturer", x.manufacturer) }
+        if x.vendor.len() > 0 { w.field_str("Vendor", x.vendor) }
+        if x.model != 0i64 { w.field_i64("Model", x.model) }
+        if x.firmware_version != 0u64 { w.field_u64("FirmwareVersion", x.firmware_version) }
+        if x.spec_revision != 0i64 { w.field_i64("SpecRevision", x.spec_revision) }
+        if x.family_indicator.len() > 0 { w.field_str("FamilyIndicator", x.family_indicator) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TPMInfo fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TPMInfo fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: TPMInfo = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Manufacturer") { out.manufacturer = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Vendor") { out.vendor = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Model") { out.model = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "FirmwareVersion") { out.firmware_version = read_u64_0(mut p)? }
+                else if std.json.key_eq(raw, "SpecRevision") { out.spec_revision = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "FamilyIndicator") { out.family_indicator = read_str0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> TPMInfo fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for NetInfo {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.mapping_varies_by_dest_ip is .Some(v) { w.field_bool("MappingVariesByDestIP", v) }
+        if x.working_ipv6 is .Some(v) { w.field_bool("WorkingIPv6", v) }
+        if x.os_has_ipv6 is .Some(v) { w.field_bool("OSHasIPv6", v) }
+        if x.working_udp is .Some(v) { w.field_bool("WorkingUDP", v) }
+        if x.working_icmpv4 is .Some(v) { w.field_bool("WorkingICMPv4", v) }
+        if x.have_port_map { w.field_bool("HavePortMap", true) }
+        if x.upnp is .Some(v) { w.field_bool("UPnP", v) }
+        if x.pmp is .Some(v) { w.field_bool("PMP", v) }
+        if x.pcp is .Some(v) { w.field_bool("PCP", v) }
+        if x.preferred_derp != 0i64 { w.field_i64("PreferredDERP", x.preferred_derp) }
+        if x.link_type.len() > 0 { w.field_str("LinkType", x.link_type) }
+        if x.derp_latency.len() > 0 { w.key("DERPLatency"); write_map_str_f64(mut w, x.derp_latency) }
+        if x.firewall_mode.len() > 0 { w.field_str("FirewallMode", x.firewall_mode) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> NetInfo fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> NetInfo fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: NetInfo = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "MappingVariesByDestIP") { out.mapping_varies_by_dest_ip = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "WorkingIPv6") { out.working_ipv6 = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "OSHasIPv6") { out.os_has_ipv6 = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "WorkingUDP") { out.working_udp = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "WorkingICMPv4") { out.working_icmpv4 = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "HavePortMap") { out.have_port_map = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "UPnP") { out.upnp = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "PMP") { out.pmp = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "PCP") { out.pcp = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "PreferredDERP") { out.preferred_derp = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "LinkType") { out.link_type = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "DERPLatency") { out.derp_latency = read_map_str_f64(mut p)? }
+                else if std.json.key_eq(raw, "FirewallMode") { out.firewall_mode = read_str0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> NetInfo fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for Hostinfo {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.ipn_version.len() > 0 { w.field_str("IPNVersion", x.ipn_version) }
+        if x.frontend_log_id.len() > 0 { w.field_str("FrontendLogID", x.frontend_log_id) }
+        if x.backend_log_id.len() > 0 { w.field_str("BackendLogID", x.backend_log_id) }
+        if x.os.len() > 0 { w.field_str("OS", x.os) }
+        if x.os_version.len() > 0 { w.field_str("OSVersion", x.os_version) }
+        if x.container is .Some(v) { w.field_bool("Container", v) }
+        if x.env.len() > 0 { w.field_str("Env", x.env) }
+        if x.distro.len() > 0 { w.field_str("Distro", x.distro) }
+        if x.distro_version.len() > 0 { w.field_str("DistroVersion", x.distro_version) }
+        if x.distro_code_name.len() > 0 { w.field_str("DistroCodeName", x.distro_code_name) }
+        if x.app.len() > 0 { w.field_str("App", x.app) }
+        if x.desktop is .Some(v) { w.field_bool("Desktop", v) }
+        if x.package.len() > 0 { w.field_str("Package", x.package) }
+        if x.device_model.len() > 0 { w.field_str("DeviceModel", x.device_model) }
+        if x.push_device_token.len() > 0 { w.field_str("PushDeviceToken", x.push_device_token) }
+        if x.hostname.len() > 0 { w.field_str("Hostname", x.hostname) }
+        if x.shields_up { w.field_bool("ShieldsUp", true) }
+        if x.sharee_node { w.field_bool("ShareeNode", true) }
+        if x.no_logs_no_support { w.field_bool("NoLogsNoSupport", true) }
+        if x.remote_config { w.field_bool("RemoteConfig", true) }
+        if x.wire_ingress { w.field_bool("WireIngress", true) }
+        if x.ingress_enabled { w.field_bool("IngressEnabled", true) }
+        if x.allows_update { w.field_bool("AllowsUpdate", true) }
+        if x.machine.len() > 0 { w.field_str("Machine", x.machine) }
+        if x.go_arch.len() > 0 { w.field_str("GoArch", x.go_arch) }
+        if x.go_arch_var.len() > 0 { w.field_str("GoArchVar", x.go_arch_var) }
+        if x.go_version.len() > 0 { w.field_str("GoVersion", x.go_version) }
+        if x.routable_ips.len() > 0 { w.key("RoutableIPs"); write_prefix_vec(mut w, x.routable_ips) }
+        if x.request_tags.len() > 0 { w.key("RequestTags"); write_str_vec(mut w, x.request_tags) }
+        if x.wol_macs.len() > 0 { w.key("WoLMACs"); write_str_vec(mut w, x.wol_macs) }
+        if x.services.len() > 0 {
+            w.key("Services")
+            w.begin_array()
+            for s in x.services { w.value(s) }
+            w.end_array()
+        }
+        if x.net_info is .Some(ni) { w.field("NetInfo", ni) }
+        if x.ssh_host_keys.len() > 0 { w.key("sshHostKeys"); write_str_vec(mut w, x.ssh_host_keys) }
+        if x.cloud.len() > 0 { w.field_str("Cloud", x.cloud) }
+        if x.userspace is .Some(v) { w.field_bool("Userspace", v) }
+        if x.userspace_router is .Some(v) { w.field_bool("UserspaceRouter", v) }
+        if x.app_connector is .Some(v) { w.field_bool("AppConnector", v) }
+        if x.services_hash.len() > 0 { w.field_str("ServicesHash", x.services_hash) }
+        if x.peer_relay { w.field_bool("PeerRelay", true) }
+        if x.exit_node_id.len() > 0 { w.field_str("ExitNodeID", x.exit_node_id) }
+        if x.location is .Some(l) { w.field("Location", l) }
+        if x.tpm is .Some(t) { w.field("TPM", t) }
+        if x.state_encrypted is .Some(v) { w.field_bool("StateEncrypted", v) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Hostinfo fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Hostinfo fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: Hostinfo = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "IPNVersion") { out.ipn_version = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "FrontendLogID") { out.frontend_log_id = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "BackendLogID") { out.backend_log_id = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "OS") { out.os = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "OSVersion") { out.os_version = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Container") { out.container = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "Env") { out.env = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Distro") { out.distro = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "DistroVersion") { out.distro_version = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "DistroCodeName") { out.distro_code_name = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "App") { out.app = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Desktop") { out.desktop = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "Package") { out.package = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "DeviceModel") { out.device_model = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "PushDeviceToken") { out.push_device_token = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Hostname") { out.hostname = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "ShieldsUp") { out.shields_up = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "ShareeNode") { out.sharee_node = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "NoLogsNoSupport") { out.no_logs_no_support = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "RemoteConfig") { out.remote_config = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "WireIngress") { out.wire_ingress = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "IngressEnabled") { out.ingress_enabled = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "AllowsUpdate") { out.allows_update = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "Machine") { out.machine = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "GoArch") { out.go_arch = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "GoArchVar") { out.go_arch_var = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "GoVersion") { out.go_version = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "RoutableIPs") { out.routable_ips = read_prefix_vec(mut p)? }
+                else if std.json.key_eq(raw, "RequestTags") { out.request_tags = read_str_vec(mut p)? }
+                else if std.json.key_eq(raw, "WoLMACs") { out.wol_macs = read_str_vec(mut p)? }
+                else if std.json.key_eq(raw, "Services") {
+                    let ss: Vec<Service> = []
+                    if p.peek_kind()? is .Null { p.read_null()? } else {
+                        p.enter_array()?
+                        loop {
+                            let next: Option<std.json.Kind> = p.next_elem_kind()?
+                            if next is .Some(kind) { if kind is .Null { p.read_null()? } else { ss.push(p.decode<Service>()?) } } else { break }
+                        }
+                    }
+                    out.services = ss
+                }
+                else if std.json.key_eq(raw, "NetInfo") { out.net_info = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<NetInfo>()?) } }
+                else if std.json.key_eq(raw, "sshHostKeys") { out.ssh_host_keys = read_str_vec(mut p)? }
+                else if std.json.key_eq(raw, "Cloud") { out.cloud = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Userspace") { out.userspace = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "UserspaceRouter") { out.userspace_router = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "AppConnector") { out.app_connector = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "ServicesHash") { out.services_hash = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "PeerRelay") { out.peer_relay = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "ExitNodeID") { out.exit_node_id = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Location") { out.location = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<Location>()?) } }
+                else if std.json.key_eq(raw, "TPM") { out.tpm = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<TPMInfo>()?) } }
+                else if std.json.key_eq(raw, "StateEncrypted") { out.state_encrypted = read_opt_bool(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> Hostinfo fails { std.json.Bad } { std.Default.default() }
+}
+
+priv fn read_node_key(mut p: std.json.Pull) -> tskey.NodePublic fails { std.json.Bad } {
+    if p.peek_kind()? is .Null { p.read_null()?; return tskey.NodePublic.from_raw32([0u8; 32]) }
+    parse_node_key(p.read_str()?)?
+}
+
+priv fn read_machine_key(mut p: std.json.Pull) -> tskey.MachinePublic fails { std.json.Bad } {
+    if p.peek_kind()? is .Null { p.read_null()?; return tskey.MachinePublic.from_raw32([0u8; 32]) }
+    parse_machine_key(p.read_str()?)?
+}
+
+priv fn read_disco_key(mut p: std.json.Pull) -> tskey.DiscoPublic fails { std.json.Bad } {
+    if p.peek_kind()? is .Null { p.read_null()?; return tskey.DiscoPublic.from_raw32([0u8; 32]) }
+    parse_disco_key(p.read_str()?)?
+}
+
+priv fn read_challenge_key(mut p: std.json.Pull) -> tskey.ChallengePublic fails { std.json.Bad } {
+    if p.peek_kind()? is .Null { p.read_null()?; return tskey.ChallengePublic.from_raw32([0u8; 32]) }
+    parse_challenge_key(p.read_str()?)?
+}
+
+priv fn read_tl_key(mut p: std.json.Pull) -> TLPublic fails { std.json.Bad } {
+    if p.peek_kind()? is .Null { p.read_null()?; return TLPublic.zero() }
+    parse_tl_key(p.read_str()?)?
+}
+
+impl std.Json for RegisterResponseAuth {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.oauth2_token is .Some(t) { w.field("Oauth2Token", t) }
+        if x.auth_key.len() > 0 { w.field_str("AuthKey", x.auth_key) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RegisterResponseAuth fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> RegisterResponseAuth fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: RegisterResponseAuth = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Oauth2Token") { out.oauth2_token = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<Oauth2Token>()?) } }
+                else if std.json.key_eq(raw, "AuthKey") { out.auth_key = read_str0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> RegisterResponseAuth fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for RegisterRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("Version", x.version)
+        w.field_str("NodeKey", x.node_key.to_text())
+        w.field_str("OldNodeKey", x.old_node_key.to_text())
+        w.field_str("NLKey", x.nl_key.to_text())
+        if x.auth is .Some(a) { w.field("Auth", a) }
+        w.key("Expiry")
+        write_time(mut w, x.expiry)
+        w.field_str("Followup", x.followup)
+        if x.hostinfo is .Some(h) { w.field("Hostinfo", h) } else { w.field_null("Hostinfo") }
+        if x.ephemeral { w.field_bool("Ephemeral", true) }
+        w.key("NodeKeySignature")
+        match x.node_key_signature {
+            .Some(b) => write_b64(mut w, b),
+            .None => w.null(),
+        }
+        if x.signature_type.len() > 0 { w.field_str("SignatureType", x.signature_type) }
+        if x.timestamp is .Some(t) { w.key("Timestamp"); write_time(mut w, t) }
+        if x.device_cert.len() > 0 { w.key("DeviceCert"); write_b64(mut w, x.device_cert) }
+        if x.signature.len() > 0 { w.key("Signature"); write_b64(mut w, x.signature) }
+        if x.tailnet.len() > 0 { w.field_str("Tailnet", x.tailnet) }
+        if x.machine_key_set.len() > 0 { w.key("MachineKeySet"); write_map_str_str(mut w, x.machine_key_set) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RegisterRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> RegisterRequest fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: RegisterRequest = RegisterRequest.zero()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Version") { out.version = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "NodeKey") { out.node_key = read_node_key(mut p)? }
+                else if std.json.key_eq(raw, "OldNodeKey") { out.old_node_key = read_node_key(mut p)? }
+                else if std.json.key_eq(raw, "NLKey") { out.nl_key = read_tl_key(mut p)? }
+                else if std.json.key_eq(raw, "Auth") { out.auth = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<RegisterResponseAuth>()?) } }
+                else if std.json.key_eq(raw, "Expiry") { out.expiry = match read_opt_time(mut p)? { .Some(t) => t, .None => Time.zero() } }
+                else if std.json.key_eq(raw, "Followup") { out.followup = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Hostinfo") { out.hostinfo = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<Hostinfo>()?) } }
+                else if std.json.key_eq(raw, "Ephemeral") { out.ephemeral = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "NodeKeySignature") { out.node_key_signature = read_opt_bytes(mut p)? }
+                else if std.json.key_eq(raw, "SignatureType") { out.signature_type = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Timestamp") { out.timestamp = read_opt_time(mut p)? }
+                else if std.json.key_eq(raw, "DeviceCert") { out.device_cert = read_bytes_b64(mut p)? }
+                else if std.json.key_eq(raw, "Signature") { out.signature = read_bytes_b64(mut p)? }
+                else if std.json.key_eq(raw, "Tailnet") { out.tailnet = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "MachineKeySet") { out.machine_key_set = read_map_str_str(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> RegisterRequest fails { std.json.Bad } { RegisterRequest.zero() }
+}
+
+impl std.Json for RegisterResponse {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field("User", x.user)
+        w.field("Login", x.login)
+        w.field_bool("NodeKeyExpired", x.node_key_expired)
+        w.field_bool("MachineAuthorized", x.machine_authorized)
+        w.field_str("AuthURL", x.auth_url)
+        w.key("NodeKeySignature")
+        match x.node_key_signature {
+            .Some(b) => write_b64(mut w, b),
+            .None => w.null(),
+        }
+        w.field_str("Error", x.error)
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RegisterResponse fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> RegisterResponse fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: RegisterResponse = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "User") { out.user = if p.peek_kind()? is .Null { p.read_null()?; std.Default.default() } else { p.decode<User>()? } }
+                else if std.json.key_eq(raw, "Login") { out.login = if p.peek_kind()? is .Null { p.read_null()?; std.Default.default() } else { p.decode<Login>()? } }
+                else if std.json.key_eq(raw, "NodeKeyExpired") { out.node_key_expired = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "MachineAuthorized") { out.machine_authorized = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "AuthURL") { out.auth_url = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "NodeKeySignature") { out.node_key_signature = read_opt_bytes(mut p)? }
+                else if std.json.key_eq(raw, "Error") { out.error = read_str0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> RegisterResponse fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for MapRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("Version", x.version)
+        if x.compress.len() > 0 { w.field_str("Compress", x.compress) }
+        if x.keep_alive { w.field_bool("KeepAlive", true) }
+        w.field_str("NodeKey", x.node_key.to_text())
+        w.field_str("DiscoKey", x.disco_key.to_text())
+        if x.hardware_attestation_key.len() > 0 { w.field_str("HardwareAttestationKey", x.hardware_attestation_key) }
+        if x.hardware_attestation_key_signature.len() > 0 { w.key("HardwareAttestationKeySignature"); write_b64(mut w, x.hardware_attestation_key_signature) }
+        if !x.hardware_attestation_key_signature_timestamp.is_zero() { w.key("HardwareAttestationKeySignatureTimestamp"); write_time(mut w, x.hardware_attestation_key_signature_timestamp) }
+        if x.stream { w.field_bool("Stream", true) }
+        if x.hostinfo is .Some(h) { w.field("Hostinfo", h) } else { w.field_null("Hostinfo") }
+        if x.map_session_handle.len() > 0 { w.field_str("MapSessionHandle", x.map_session_handle) }
+        if x.map_session_seq != 0i64 { w.field_i64("MapSessionSeq", x.map_session_seq) }
+        if x.endpoints.len() > 0 { w.key("Endpoints"); write_addrport_vec(mut w, x.endpoints) }
+        if x.endpoint_types.len() > 0 { w.key("EndpointTypes"); write_i64_vec(mut w, x.endpoint_types) }
+        if x.tka_head.len() > 0 { w.field_str("TKAHead", x.tka_head) }
+        if x.read_only { w.field_bool("ReadOnly", true) }
+        if x.omit_peers { w.field_bool("OmitPeers", true) }
+        if x.debug_flags.len() > 0 { w.key("DebugFlags"); write_str_vec(mut w, x.debug_flags) }
+        if x.connection_handle_for_test.len() > 0 { w.field_str("ConnectionHandleForTest", x.connection_handle_for_test) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> MapRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> MapRequest fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: MapRequest = MapRequest.zero()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Version") { out.version = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "Compress") { out.compress = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "KeepAlive") { out.keep_alive = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "NodeKey") { out.node_key = read_node_key(mut p)? }
+                else if std.json.key_eq(raw, "DiscoKey") { out.disco_key = read_disco_key(mut p)? }
+                else if std.json.key_eq(raw, "HardwareAttestationKey") { out.hardware_attestation_key = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "HardwareAttestationKeySignature") { out.hardware_attestation_key_signature = read_bytes_b64(mut p)? }
+                else if std.json.key_eq(raw, "HardwareAttestationKeySignatureTimestamp") { out.hardware_attestation_key_signature_timestamp = match read_opt_time(mut p)? { .Some(t) => t, .None => Time.zero() } }
+                else if std.json.key_eq(raw, "Stream") { out.stream = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "Hostinfo") { out.hostinfo = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<Hostinfo>()?) } }
+                else if std.json.key_eq(raw, "MapSessionHandle") { out.map_session_handle = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "MapSessionSeq") { out.map_session_seq = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "Endpoints") { out.endpoints = read_addrport_vec(mut p)? }
+                else if std.json.key_eq(raw, "EndpointTypes") { out.endpoint_types = read_i64_vec(mut p)? }
+                else if std.json.key_eq(raw, "TKAHead") { out.tka_head = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "ReadOnly") { out.read_only = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "OmitPeers") { out.omit_peers = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "DebugFlags") { out.debug_flags = read_str_vec(mut p)? }
+                else if std.json.key_eq(raw, "ConnectionHandleForTest") { out.connection_handle_for_test = read_str0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> MapRequest fails { std.json.Bad } { MapRequest.zero() }
+}
+
+impl std.Json for PortRange {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_u64("First", x.first.to_u64())
+        w.field_u64("Last", x.last.to_u64())
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PortRange fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PortRange fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: PortRange = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "First") { out.first = read_u64_0(mut p)?.to_u16() }
+                else if std.json.key_eq(raw, "Last") { out.last = read_u64_0(mut p)?.to_u16() }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> PortRange fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for NetPortRange {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("IP", x.ip)
+        if x.bits is .Some(b) { w.field_i64("Bits", b) }
+        w.field("Ports", x.ports)
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> NetPortRange fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> NetPortRange fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: NetPortRange = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "IP") { out.ip = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Bits") { out.bits = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.read_i64()?) } }
+                else if std.json.key_eq(raw, "Ports") { out.ports = if p.peek_kind()? is .Null { p.read_null()?; std.Default.default() } else { p.decode<PortRange>()? } }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> NetPortRange fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for CapGrant {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.key("Dsts")
+        write_prefix_vec(mut w, x.dsts)
+        if x.caps.len() > 0 { w.key("Caps"); write_str_vec(mut w, x.caps) }
+        if x.cap_map.len() > 0 { w.key("CapMap"); write_cap_map(mut w, x.cap_map) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> CapGrant fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> CapGrant fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: CapGrant = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Dsts") { out.dsts = read_prefix_vec(mut p)? }
+                else if std.json.key_eq(raw, "Caps") { out.caps = read_str_vec(mut p)? }
+                else if std.json.key_eq(raw, "CapMap") { out.cap_map = read_map_str_capmap(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> CapGrant fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for FilterRule {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.key("SrcIPs")
+        write_str_vec(mut w, x.src_ips)
+        if x.src_bits.len() > 0 { w.key("SrcBits"); write_i64_vec(mut w, x.src_bits) }
+        if x.dst_ports.len() > 0 {
+            w.key("DstPorts")
+            w.begin_array()
+            for d in x.dst_ports { w.value(d) }
+            w.end_array()
+        }
+        if x.ip_proto.len() > 0 { w.key("IPProto"); write_i64_vec(mut w, x.ip_proto) }
+        if x.cap_grant.len() > 0 {
+            w.key("CapGrant")
+            w.begin_array()
+            for c in x.cap_grant { w.value(c) }
+            w.end_array()
+        }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> FilterRule fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> FilterRule fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: FilterRule = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "SrcIPs") { out.src_ips = read_str_vec(mut p)? }
+                else if std.json.key_eq(raw, "SrcBits") { out.src_bits = read_i64_vec(mut p)? }
+                else if std.json.key_eq(raw, "DstPorts") {
+                    let xs: Vec<NetPortRange> = []
+                    if p.peek_kind()? is .Null { p.read_null()? } else {
+                        p.enter_array()?
+                        loop {
+                            let next: Option<std.json.Kind> = p.next_elem_kind()?
+                            if next is .Some(kind) { if kind is .Null { p.read_null()? } else { xs.push(p.decode<NetPortRange>()?) } } else { break }
+                        }
+                    }
+                    out.dst_ports = xs
+                }
+                else if std.json.key_eq(raw, "IPProto") { out.ip_proto = read_i64_vec(mut p)? }
+                else if std.json.key_eq(raw, "CapGrant") {
+                    let xs: Vec<CapGrant> = []
+                    if p.peek_kind()? is .Null { p.read_null()? } else {
+                        p.enter_array()?
+                        loop {
+                            let next: Option<std.json.Kind> = p.next_elem_kind()?
+                            if next is .Some(kind) { if kind is .Null { p.read_null()? } else { xs.push(p.decode<CapGrant>()?) } } else { break }
+                        }
+                    }
+                    out.cap_grant = xs
+                }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> FilterRule fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for Resolver {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.addr.len() > 0 { w.field_str("Addr", x.addr) }
+        if x.bootstrap_resolution.len() > 0 { w.key("BootstrapResolution"); write_addrs(mut w, x.bootstrap_resolution) }
+        if x.use_with_exit_node { w.field_bool("UseWithExitNode", true) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Resolver fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Resolver fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: Resolver = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Addr") { out.addr = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "BootstrapResolution") { out.bootstrap_resolution = read_addr_vec(mut p)? }
+                else if std.json.key_eq(raw, "UseWithExitNode") { out.use_with_exit_node = read_bool_0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> Resolver fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for DNSRecord {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("Name", x.name)
+        if x.record_type.len() > 0 { w.field_str("Type", x.record_type) }
+        w.field_str("Value", x.value)
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> DNSRecord fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> DNSRecord fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: DNSRecord = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Name") { out.name = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Type") { out.record_type = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Value") { out.value = read_str0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> DNSRecord fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for DNSConfig {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.resolvers.len() > 0 { w.key("Resolvers"); write_resolver_vec(mut w, x.resolvers) }
+        if x.routes.len() > 0 { w.key("Routes"); write_resolver_map(mut w, x.routes) }
+        if x.fallback_resolvers.len() > 0 { w.key("FallbackResolvers"); write_resolver_vec(mut w, x.fallback_resolvers) }
+        if x.domains.len() > 0 { w.key("Domains"); write_str_vec(mut w, x.domains) }
+        if x.proxied { w.field_bool("Proxied", true) }
+        if x.nameservers.len() > 0 { w.key("Nameservers"); write_addrs(mut w, x.nameservers) }
+        if x.cert_domains.len() > 0 { w.key("CertDomains"); write_str_vec(mut w, x.cert_domains) }
+        if x.extra_records.len() > 0 {
+            w.key("ExtraRecords")
+            w.begin_array()
+            for r in x.extra_records { w.value(r) }
+            w.end_array()
+        }
+        if x.exit_node_filtered_set.len() > 0 { w.key("ExitNodeFilteredSet"); write_str_vec(mut w, x.exit_node_filtered_set) }
+        if x.temp_corp_issue_13969.len() > 0 { w.field_str("TempCorpIssue13969", x.temp_corp_issue_13969) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> DNSConfig fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> DNSConfig fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: DNSConfig = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Resolvers") { out.resolvers = read_resolver_vec(mut p)? }
+                else if std.json.key_eq(raw, "Routes") { out.routes = read_map_str_resolvers(mut p)? }
+                else if std.json.key_eq(raw, "FallbackResolvers") { out.fallback_resolvers = read_resolver_vec(mut p)? }
+                else if std.json.key_eq(raw, "Domains") { out.domains = read_str_vec(mut p)? }
+                else if std.json.key_eq(raw, "Proxied") { out.proxied = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "Nameservers") { out.nameservers = read_addr_vec(mut p)? }
+                else if std.json.key_eq(raw, "CertDomains") { out.cert_domains = read_str_vec(mut p)? }
+                else if std.json.key_eq(raw, "ExtraRecords") {
+                    let xs: Vec<DNSRecord> = []
+                    if p.peek_kind()? is .Null { p.read_null()? } else {
+                        p.enter_array()?
+                        loop {
+                            let next: Option<std.json.Kind> = p.next_elem_kind()?
+                            if next is .Some(kind) { if kind is .Null { p.read_null()? } else { xs.push(p.decode<DNSRecord>()?) } } else { break }
+                        }
+                    }
+                    out.extra_records = xs
+                }
+                else if std.json.key_eq(raw, "ExitNodeFilteredSet") { out.exit_node_filtered_set = read_str_vec(mut p)? }
+                else if std.json.key_eq(raw, "TempCorpIssue13969") { out.temp_corp_issue_13969 = read_str0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> DNSConfig fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for PingRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("URL", x.url)
+        if x.url_is_noise { w.field_bool("URLIsNoise", true) }
+        if x.log { w.field_bool("Log", true) }
+        if x.types.len() > 0 { w.field_str("Types", x.types) }
+        if x.ip is .Some(ip) { w.field_str("IP", ip.text()) }
+        if x.payload.len() > 0 { w.key("Payload"); write_b64(mut w, x.payload) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PingRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PingRequest fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: PingRequest = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "URL") { out.url = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "URLIsNoise") { out.url_is_noise = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "Log") { out.log = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "Types") { out.types = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "IP") { out.ip = read_opt_addr(mut p)? }
+                else if std.json.key_eq(raw, "Payload") { out.payload = read_bytes_b64(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> PingRequest fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for PeerChange {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("NodeID", x.node_id)
+        if x.derp_region != 0i64 { w.field_i64("DERPRegion", x.derp_region) }
+        if x.cap != 0i64 { w.field_i64("Cap", x.cap) }
+        if x.cap_map is .Some(m) { w.key("CapMap"); write_cap_map(mut w, m) }
+        if x.endpoints is .Some(eps) { w.key("Endpoints"); write_addrport_vec(mut w, eps) }
+        if x.key is .Some(k) { w.field_str("Key", k.to_text()) }
+        if x.key_signature is .Some(b) { w.key("KeySignature"); write_b64(mut w, b) }
+        if x.disco_key is .Some(k) { w.field_str("DiscoKey", k.to_text()) }
+        if x.online is .Some(v) { w.field_bool("Online", v) }
+        if x.last_seen is .Some(t) { w.key("LastSeen"); write_time(mut w, t) }
+        if x.key_expiry is .Some(t) { w.key("KeyExpiry"); write_time(mut w, t) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> PeerChange fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> PeerChange fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: PeerChange = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "NodeID") { out.node_id = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "DERPRegion") { out.derp_region = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "Cap") { out.cap = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "CapMap") { out.cap_map = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(read_map_str_capmap(mut p)?) } }
+                else if std.json.key_eq(raw, "Endpoints") { out.endpoints = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(read_addrport_vec(mut p)?) } }
+                else if std.json.key_eq(raw, "Key") { out.key = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(parse_node_key(p.read_str()?)?) } }
+                else if std.json.key_eq(raw, "KeySignature") { out.key_signature = read_opt_bytes(mut p)? }
+                else if std.json.key_eq(raw, "DiscoKey") { out.disco_key = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(parse_disco_key(p.read_str()?)?) } }
+                else if std.json.key_eq(raw, "Online") { out.online = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "LastSeen") { out.last_seen = read_opt_time(mut p)? }
+                else if std.json.key_eq(raw, "KeyExpiry") { out.key_expiry = read_opt_time(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> PeerChange fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for DERPHomeParams {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.region_score is .Some(m) { w.key("RegionScore"); write_map_i64_f64(mut w, m) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> DERPHomeParams fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> DERPHomeParams fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: DERPHomeParams = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "RegionScore") { out.region_score = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(read_map_i64_f64(mut p)?) } }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> DERPHomeParams fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for DERPNode {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("Name", x.name)
+        w.field_i64("RegionID", x.region_id)
+        w.field_str("HostName", x.host_name)
+        if x.cert_name.len() > 0 { w.field_str("CertName", x.cert_name) }
+        if x.ipv4.len() > 0 { w.field_str("IPv4", x.ipv4) }
+        if x.ipv6.len() > 0 { w.field_str("IPv6", x.ipv6) }
+        if x.stun_port != 0i64 { w.field_i64("STUNPort", x.stun_port) }
+        if x.stun_only { w.field_bool("STUNOnly", true) }
+        if x.derp_port != 0i64 { w.field_i64("DERPPort", x.derp_port) }
+        if x.insecure_for_tests { w.field_bool("InsecureForTests", true) }
+        if x.stun_test_ip.len() > 0 { w.field_str("STUNTestIP", x.stun_test_ip) }
+        if x.can_port_80 { w.field_bool("CanPort80", true) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> DERPNode fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> DERPNode fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: DERPNode = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Name") { out.name = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "RegionID") { out.region_id = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "HostName") { out.host_name = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "CertName") { out.cert_name = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "IPv4") { out.ipv4 = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "IPv6") { out.ipv6 = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "STUNPort") { out.stun_port = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "STUNOnly") { out.stun_only = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "DERPPort") { out.derp_port = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "InsecureForTests") { out.insecure_for_tests = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "STUNTestIP") { out.stun_test_ip = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "CanPort80") { out.can_port_80 = read_bool_0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> DERPNode fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for DERPRegion {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("RegionID", x.region_id)
+        w.field_str("RegionCode", x.region_code)
+        w.field_str("RegionName", x.region_name)
+        if x.latitude != 0.0f64 { w.field_f64("Latitude", x.latitude) }
+        if x.longitude != 0.0f64 { w.field_f64("Longitude", x.longitude) }
+        if x.avoid { w.field_bool("Avoid", true) }
+        if x.no_measure_no_home { w.field_bool("NoMeasureNoHome", true) }
+        w.key("Nodes")
+        w.begin_array()
+        for n in x.nodes { w.value(n) }
+        w.end_array()
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> DERPRegion fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> DERPRegion fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: DERPRegion = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "RegionID") { out.region_id = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "RegionCode") { out.region_code = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "RegionName") { out.region_name = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Latitude") { out.latitude = read_f64_0(mut p)? }
+                else if std.json.key_eq(raw, "Longitude") { out.longitude = read_f64_0(mut p)? }
+                else if std.json.key_eq(raw, "Avoid") { out.avoid = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "NoMeasureNoHome") { out.no_measure_no_home = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "Nodes") {
+                    let ns: Vec<DERPNode> = []
+                    if p.peek_kind()? is .Null { p.read_null()? } else {
+                        p.enter_array()?
+                        loop {
+                            let next: Option<std.json.Kind> = p.next_elem_kind()?
+                            if next is .Some(kind) { if kind is .Null { p.read_null()? } else { ns.push(p.decode<DERPNode>()?) } } else { break }
+                        }
+                    }
+                    out.nodes = ns
+                }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> DERPRegion fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for DERPMap {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.home_params is .Some(hp) { w.field("HomeParams", hp) }
+        w.key("Regions")
+        match x.regions {
+            .Some(m) => write_derp_regions(mut w, m),
+            .None => w.null(),
+        }
+        if x.omit_default_regions { w.field_bool("omitDefaultRegions", true) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> DERPMap fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> DERPMap fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: DERPMap = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "HomeParams") { out.home_params = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<DERPHomeParams>()?) } }
+                else if std.json.key_eq(raw, "Regions") { out.regions = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(read_map_i64_region(mut p)?) } }
+                else if std.json.key_eq(raw, "omitDefaultRegions") { out.omit_default_regions = read_bool_0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> DERPMap fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for Node {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("ID", x.id)
+        w.field_str("StableID", x.stable_id)
+        w.field_str("Name", x.name)
+        w.field_i64("User", x.user)
+        if x.sharer != 0i64 { w.field_i64("Sharer", x.sharer) }
+        w.field_str("Key", x.key.to_text())
+        if !x.key_expiry.is_zero() { w.key("KeyExpiry"); write_time(mut w, x.key_expiry) }
+        if x.key_signature is .Some(b) { if b.len() > 0 { w.key("KeySignature"); write_b64(mut w, b) } }
+        if !x.machine.is_zero() { w.field_str("Machine", x.machine.to_text()) }
+        if !x.disco_key.is_zero() { w.field_str("DiscoKey", x.disco_key.to_text()) }
+        w.key("Addresses")
+        write_prefix_vec(mut w, x.addresses)
+        if x.allowed_ips is .Some(aips) { w.key("AllowedIPs"); write_prefix_vec(mut w, aips) }
+        if x.endpoints.len() > 0 { w.key("Endpoints"); write_addrport_vec(mut w, x.endpoints) }
+        if x.legacy_derp_string.len() > 0 { w.field_str("DERP", x.legacy_derp_string) }
+        if x.home_derp != 0i64 { w.field_i64("HomeDERP", x.home_derp) }
+        if x.hostinfo is .Some(h) { w.field("Hostinfo", h) }
+        if !x.created.is_zero() { w.key("Created"); write_time(mut w, x.created) }
+        if x.cap != 0i64 { w.field_i64("Cap", x.cap) }
+        if x.tags.len() > 0 { w.key("Tags"); write_str_vec(mut w, x.tags) }
+        if x.primary_routes.len() > 0 { w.key("PrimaryRoutes"); write_prefix_vec(mut w, x.primary_routes) }
+        if x.last_seen is .Some(t) { w.key("LastSeen"); write_time(mut w, t) }
+        if x.online is .Some(v) { w.field_bool("Online", v) }
+        if x.machine_authorized { w.field_bool("MachineAuthorized", true) }
+        if x.capabilities.len() > 0 { w.key("Capabilities"); write_str_vec(mut w, x.capabilities) }
+        if x.cap_map.len() > 0 { w.key("CapMap"); write_cap_map(mut w, x.cap_map) }
+        if x.unsigned_peer_api_only { w.field_bool("UnsignedPeerAPIOnly", true) }
+        if x.computed_name.len() > 0 { w.field_str("ComputedName", x.computed_name) }
+        if x.computed_name_with_host.len() > 0 { w.field_str("ComputedNameWithHost", x.computed_name_with_host) }
+        if x.data_plane_audit_log_id.len() > 0 { w.field_str("DataPlaneAuditLogID", x.data_plane_audit_log_id) }
+        if x.expired { w.field_bool("Expired", true) }
+        if x.self_node_v4_masq_addr_for_this_peer is .Some(ip) { w.field_str("SelfNodeV4MasqAddrForThisPeer", ip.text()) }
+        if x.self_node_v6_masq_addr_for_this_peer is .Some(ip) { w.field_str("SelfNodeV6MasqAddrForThisPeer", ip.text()) }
+        if x.is_wireguard_only { w.field_bool("IsWireGuardOnly", true) }
+        if x.is_jailed { w.field_bool("IsJailed", true) }
+        if x.exit_node_dns_resolvers.len() > 0 { w.key("ExitNodeDNSResolvers"); write_resolver_vec(mut w, x.exit_node_dns_resolvers) }
+        if x.stable_tailnet_id.len() > 0 { w.field_str("StableTailnetID", x.stable_tailnet_id) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Node fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Node fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: Node = Node.zero()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "ID") { out.id = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "StableID") { out.stable_id = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Name") { out.name = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "User") { out.user = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "Sharer") { out.sharer = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "Key") { out.key = read_node_key(mut p)? }
+                else if std.json.key_eq(raw, "KeyExpiry") { out.key_expiry = match read_opt_time(mut p)? { .Some(t) => t, .None => Time.zero() } }
+                else if std.json.key_eq(raw, "KeySignature") { out.key_signature = read_opt_bytes(mut p)? }
+                else if std.json.key_eq(raw, "Machine") { out.machine = read_machine_key(mut p)? }
+                else if std.json.key_eq(raw, "DiscoKey") { out.disco_key = read_disco_key(mut p)? }
+                else if std.json.key_eq(raw, "Addresses") { out.addresses = read_prefix_vec(mut p)? }
+                else if std.json.key_eq(raw, "AllowedIPs") { out.allowed_ips = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(read_prefix_vec(mut p)?) } }
+                else if std.json.key_eq(raw, "Endpoints") { out.endpoints = read_addrport_vec(mut p)? }
+                else if std.json.key_eq(raw, "DERP") { out.legacy_derp_string = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "HomeDERP") { out.home_derp = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "Hostinfo") { out.hostinfo = if p.peek_kind()? is .Null { p.read_null()?; .Some(std.Default.default()) } else { .Some(p.decode<Hostinfo>()?) } }
+                else if std.json.key_eq(raw, "Created") { out.created = match read_opt_time(mut p)? { .Some(t) => t, .None => Time.zero() } }
+                else if std.json.key_eq(raw, "Cap") { out.cap = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "Tags") { out.tags = read_str_vec(mut p)? }
+                else if std.json.key_eq(raw, "PrimaryRoutes") { out.primary_routes = read_prefix_vec(mut p)? }
+                else if std.json.key_eq(raw, "LastSeen") { out.last_seen = read_opt_time(mut p)? }
+                else if std.json.key_eq(raw, "Online") { out.online = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "MachineAuthorized") { out.machine_authorized = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "Capabilities") { out.capabilities = read_str_vec(mut p)? }
+                else if std.json.key_eq(raw, "CapMap") { out.cap_map = read_map_str_capmap(mut p)? }
+                else if std.json.key_eq(raw, "UnsignedPeerAPIOnly") { out.unsigned_peer_api_only = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "ComputedName") { out.computed_name = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "ComputedNameWithHost") { out.computed_name_with_host = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "DataPlaneAuditLogID") { out.data_plane_audit_log_id = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Expired") { out.expired = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "SelfNodeV4MasqAddrForThisPeer") { out.self_node_v4_masq_addr_for_this_peer = read_opt_addr(mut p)? }
+                else if std.json.key_eq(raw, "SelfNodeV6MasqAddrForThisPeer") { out.self_node_v6_masq_addr_for_this_peer = read_opt_addr(mut p)? }
+                else if std.json.key_eq(raw, "IsWireGuardOnly") { out.is_wireguard_only = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "IsJailed") { out.is_jailed = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "ExitNodeDNSResolvers") { out.exit_node_dns_resolvers = read_resolver_vec(mut p)? }
+                else if std.json.key_eq(raw, "StableTailnetID") { out.stable_tailnet_id = read_str0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> Node fails { std.json.Bad } { Node.zero() }
+}
+
+fn read_peer_change_vec(mut p: std.json.Pull) -> Vec<PeerChange> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null { p.read_null()?; return [] }
+    p.enter_array()?
+    let out: Vec<PeerChange> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) { if kind is .Null { p.read_null()? } else { out.push(p.decode<PeerChange>()?) } } else { break }
+    }
+    out
+}
+
+fn read_user_profile_vec(mut p: std.json.Pull) -> Vec<UserProfile> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null { p.read_null()?; return [] }
+    p.enter_array()?
+    let out: Vec<UserProfile> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) { if kind is .Null { p.read_null()? } else { out.push(p.decode<UserProfile>()?) } } else { break }
+    }
+    out
+}
+
+impl std.Json for MapResponse {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.map_session_handle.len() > 0 { w.field_str("MapSessionHandle", x.map_session_handle) }
+        if x.seq != 0i64 { w.field_i64("Seq", x.seq) }
+        if x.keep_alive { w.field_bool("KeepAlive", true) }
+        if x.ping_request is .Some(pr) { w.field("PingRequest", pr) }
+        if x.pop_browser_url.len() > 0 { w.field_str("PopBrowserURL", x.pop_browser_url) }
+        if x.node is .Some(n) { w.field("Node", n) }
+        if x.derp_map is .Some(dm) { w.field("DERPMap", dm) }
+        if x.peers.len() > 0 {
+            w.key("Peers")
+            w.begin_array()
+            for n in x.peers { w.value(n) }
+            w.end_array()
+        }
+        if x.peers_changed.len() > 0 {
+            w.key("PeersChanged")
+            w.begin_array()
+            for n in x.peers_changed { w.value(n) }
+            w.end_array()
+        }
+        if x.peers_removed.len() > 0 { w.key("PeersRemoved"); write_i64_vec(mut w, x.peers_removed) }
+        if x.peers_changed_patch.len() > 0 {
+            w.key("PeersChangedPatch")
+            w.begin_array()
+            for pc in x.peers_changed_patch { w.value(pc) }
+            w.end_array()
+        }
+        if x.peer_seen_change.len() > 0 { w.key("PeerSeenChange"); write_map_i64_bool(mut w, x.peer_seen_change) }
+        if x.online_change.len() > 0 { w.key("OnlineChange"); write_map_i64_bool(mut w, x.online_change) }
+        if x.dns_config is .Some(dc) { w.field("DNSConfig", dc) }
+        if x.domain.len() > 0 { w.field_str("Domain", x.domain) }
+        if x.collect_services is .Some(v) { w.field_bool("CollectServices", v) }
+        if x.packet_filter is .Some(rules) { w.key("PacketFilter"); write_filter_rule_vec(mut w, rules) }
+        if x.packet_filters is .Some(m) { w.key("PacketFilters"); write_named_filters(mut w, m) }
+        if x.user_profiles.len() > 0 {
+            w.key("UserProfiles")
+            w.begin_array()
+            for up in x.user_profiles { w.value(up) }
+            w.end_array()
+        }
+        if x.health is .Some(h) { w.key("Health"); write_str_vec(mut w, h) }
+        if x.display_messages is .Some(dm) { w.key("DisplayMessages"); write_display_messages(mut w, dm) }
+        if x.ssh_policy is .Some(sp) { w.field("SSHPolicy", sp) }
+        if x.control_time is .Some(t) { w.key("ControlTime"); write_time(mut w, t) }
+        if x.tka_info is .Some(tk) { w.field("TKAInfo", tk) }
+        if x.domain_data_plane_audit_log_id.len() > 0 { w.field_str("DomainDataPlaneAuditLogID", x.domain_data_plane_audit_log_id) }
+        if x.debug is .Some(d) { w.field("Debug", d) }
+        if x.control_dial_plan is .Some(cdp) { w.field("ControlDialPlan", cdp) }
+        if x.client_version is .Some(cv) { w.field("ClientVersion", cv) }
+        if x.default_auto_update is .Some(v) { w.field_bool("DefaultAutoUpdate", v) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> MapResponse fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> MapResponse fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: MapResponse = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "MapSessionHandle") { out.map_session_handle = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Seq") { out.seq = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "KeepAlive") { out.keep_alive = read_bool_0(mut p)? }
+                else if std.json.key_eq(raw, "PingRequest") { out.ping_request = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<PingRequest>()?) } }
+                else if std.json.key_eq(raw, "PopBrowserURL") { out.pop_browser_url = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Node") { out.node = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<Node>()?) } }
+                else if std.json.key_eq(raw, "DERPMap") { out.derp_map = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<DERPMap>()?) } }
+                else if std.json.key_eq(raw, "Peers") { out.peers = read_node_vec(mut p)? }
+                else if std.json.key_eq(raw, "PeersChanged") { out.peers_changed = read_node_vec(mut p)? }
+                else if std.json.key_eq(raw, "PeersRemoved") { out.peers_removed = read_i64_vec(mut p)? }
+                else if std.json.key_eq(raw, "PeersChangedPatch") { out.peers_changed_patch = read_peer_change_vec(mut p)? }
+                else if std.json.key_eq(raw, "PeerSeenChange") { out.peer_seen_change = read_map_i64_bool(mut p)? }
+                else if std.json.key_eq(raw, "OnlineChange") { out.online_change = read_map_i64_bool(mut p)? }
+                else if std.json.key_eq(raw, "DNSConfig") { out.dns_config = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<DNSConfig>()?) } }
+                else if std.json.key_eq(raw, "Domain") { out.domain = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "CollectServices") { out.collect_services = read_opt_bool(mut p)? }
+                else if std.json.key_eq(raw, "PacketFilter") { out.packet_filter = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(read_filter_rule_vec(mut p)?) } }
+                else if std.json.key_eq(raw, "PacketFilters") { out.packet_filters = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(read_named_filters(mut p)?) } }
+                else if std.json.key_eq(raw, "UserProfiles") { out.user_profiles = read_user_profile_vec(mut p)? }
+                else if std.json.key_eq(raw, "Health") { out.health = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(read_str_vec(mut p)?) } }
+                else if std.json.key_eq(raw, "DisplayMessages") { out.display_messages = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(read_display_messages(mut p)?) } }
+                else if std.json.key_eq(raw, "SSHPolicy") {
+                    if p.peek_kind()? is .Null { p.read_null()?; out.ssh_policy = .None }
+                    else { let r: [u8] = p.read_raw()?; out.ssh_policy = .Some(RawMessage { text: r.to_str() ?? "" }) }
+                }
+                else if std.json.key_eq(raw, "ControlTime") { out.control_time = read_opt_time(mut p)? }
+                else if std.json.key_eq(raw, "TKAInfo") { out.tka_info = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<TKAInfo>()?) } }
+                else if std.json.key_eq(raw, "DomainDataPlaneAuditLogID") { out.domain_data_plane_audit_log_id = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Debug") { out.debug = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<Debug>()?) } }
+                else if std.json.key_eq(raw, "ControlDialPlan") { out.control_dial_plan = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<ControlDialPlan>()?) } }
+                else if std.json.key_eq(raw, "ClientVersion") { out.client_version = if p.peek_kind()? is .Null { p.read_null()?; .None } else { .Some(p.decode<ClientVersion>()?) } }
+                else if std.json.key_eq(raw, "DefaultAutoUpdate") { out.default_auto_update = read_opt_bool(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> MapResponse fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for EarlyNoise {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("nodeKeyChallenge", x.node_key_challenge.to_text())
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> EarlyNoise fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> EarlyNoise fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: EarlyNoise = EarlyNoise.zero()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "nodeKeyChallenge") { out.node_key_challenge = read_challenge_key(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> EarlyNoise fails { std.json.Bad } { EarlyNoise.zero() }
+}
+
+impl std.Json for OverTLSPublicKeyResponse {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("legacyPublicKey", x.legacy_public_key.to_text())
+        w.field_str("publicKey", x.public_key.to_text())
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> OverTLSPublicKeyResponse fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> OverTLSPublicKeyResponse fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: OverTLSPublicKeyResponse = OverTLSPublicKeyResponse.zero()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "legacyPublicKey") { out.legacy_public_key = read_machine_key(mut p)? }
+                else if std.json.key_eq(raw, "publicKey") { out.public_key = read_machine_key(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> OverTLSPublicKeyResponse fails { std.json.Bad } { OverTLSPublicKeyResponse.zero() }
+}

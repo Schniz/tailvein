@@ -1,0 +1,414 @@
+// Ported from tailscale.com/control/controlclient/map.go (BSD-3-Clause)
+/// Pure netmap state: applies full and delta [[MapResponse]] values in order, keeping the
+/// `mapSession` state machine's merge rules (peers full vs delta, named packet filters,
+/// inherited DERP map fields, display message patches, health and user profiles).
+namespace tailcfg
+
+/// What one [[NetmapState.apply]] changed.
+@derive(Copy, Eq, std.Show)
+pub enum Change {
+    KeepAlive
+    PingRequest
+    ControlTime
+    PopBrowserURL
+    Debug
+    SelfNode
+    PeerAdded(i64)
+    PeerChanged(i64)
+    PeerRemoved(i64)
+    PacketFilter
+    DERPMap
+    DNSConfig
+    UserProfiles
+    Health
+    DisplayMessages
+    SSHPolicy
+    Domain
+    DomainDataPlaneAuditLogID
+    CollectServices
+    TKAInfo
+    ClientVersion
+    ControlDialPlan
+    DefaultAutoUpdate
+}
+
+/// Current network map snapshot plus the session state needed for deltas.
+pub struct NetmapState {
+    pub self_node: Option<Node>,
+    pub peers: Map<i64, Node>,
+    pub user_profiles: Map<i64, UserProfile>,
+    pub dns_config: DNSConfig,
+    pub derp_map: Option<DERPMap>,
+    pub packet_filter_rules: Vec<FilterRule>,
+    pub ssh_policy: Option<RawMessage>,
+    pub health: Vec<str>,
+    pub display_messages: Map<str, DisplayMessage>,
+    pub domain: str,
+    pub domain_data_plane_audit_log_id: str,
+    pub collect_services: Option<bool>,
+    pub tka_info: Option<TKAInfo>,
+    pub ping_request: Option<PingRequest>,
+    pub control_time: Option<Time>,
+    pub pop_browser_url: str,
+    pub debug: Option<Debug>,
+    pub client_version: Option<ClientVersion>,
+    pub control_dial_plan: Option<ControlDialPlan>,
+    pub default_auto_update: Option<bool>,
+    priv named_packet_filters: Map<str, Vec<FilterRule>>,
+}
+
+pub fn NetmapState.new() -> NetmapState {
+    NetmapState {
+        self_node: .None,
+        peers: Map.new<i64, Node>(),
+        user_profiles: Map.new<i64, UserProfile>(),
+        dns_config: std.Default.default(),
+        derp_map: .None,
+        packet_filter_rules: [],
+        ssh_policy: .None,
+        health: [],
+        display_messages: Map.new<str, DisplayMessage>(),
+        domain: "",
+        domain_data_plane_audit_log_id: "",
+        collect_services: .None,
+        tka_info: .None,
+        ping_request: .None,
+        control_time: .None,
+        pop_browser_url: "",
+        debug: .None,
+        client_version: .None,
+        control_dial_plan: .None,
+        default_auto_update: .None,
+        named_packet_filters: Map.new<str, Vec<FilterRule>>(),
+    }
+}
+
+pub fn NetmapState.sorted_peer_ids(s: NetmapState) -> Vec<i64> {
+    let ids: Vec<i64> = s.peers.keys()
+    ids.sort()
+    ids
+}
+
+/// Peers sorted by node ID, dropping duplicate node keys keeping the highest ID
+/// (Go `mapSession.sortedPeers` + `dropDupKeyPeers`).
+pub fn NetmapState.sorted_peers(s: NetmapState) -> Vec<Node> {
+    let ids: Vec<i64> = NetmapState.sorted_peer_ids(s)
+    let winners: Map<tskey.NodePublic, i64> = Map.with_capacity<tskey.NodePublic, i64>(ids.len())
+    for id in ids {
+        if s.peers.lookup(id) is .Some(n) { winners.insert(n.key, id) }
+    }
+    let out: Vec<Node> = []
+    for id in ids {
+        if s.peers.lookup(id) is .Some(n) {
+            if winners.lookup(n.key) == .Some(id) { out.push(n) }
+        }
+    }
+    out
+}
+
+pub fn NetmapState.peers_len(s: NetmapState) -> u64 {
+    s.peers.len()
+}
+
+pub fn NetmapState.peer(s: NetmapState, id: i64) -> Option<Node> {
+    s.peers.lookup(id)
+}
+
+/// Finds the peer whose self address equals `ip`; returns its Node.ID (Go `NodeByAddr`).
+pub fn NetmapState.peer_by_ip(s: NetmapState, ip: std.sys.IpAddr) -> Option<i64> {
+    let ids: Vec<i64> = s.peers.keys()
+    for id in ids {
+        if s.peers.lookup(id) is .Some(n) {
+            for p in n.addresses {
+                if p.addr == ip { return .Some(id) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn NetmapState.self_has_cap(s: NetmapState, cap: str) -> bool {
+    if s.self_node is .Some(n) { n.cap_map.contains(cap) } else { false }
+}
+
+/// Sorted region IDs of the current DERP map (Go `DERPMap.RegionIDs`).
+pub fn NetmapState.derp_region_ids(s: NetmapState) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if s.derp_map is .Some(dm) {
+        if dm.regions is .Some(regions) {
+            let ids: Vec<i64> = regions.keys()
+            ids.sort()
+            for id in ids { out.push(id) }
+        }
+    }
+    out
+}
+
+/// Go `controlclient.upgradeNode`: canonicalises legacy DERP string and nil/unsigned AllowedIPs.
+pub fn upgrade_node(move n: Node) -> Node {
+    if n.legacy_derp_string.len() > 0 {
+        if n.home_derp == 0 {
+            if n.legacy_derp_string.starts_with("127.3.3.40:") {
+                let rest: view str = n.legacy_derp_string[11..]
+                let port: i64 = std.num.parse_i64(rest) catch {
+                    std.Malformed { .. } => -1i64,
+                    std.Overflow { .. } => -1i64,
+                }
+                if port >= 0 { n.home_derp = port }
+            }
+        }
+        n.legacy_derp_string = ""
+    }
+    if n.allowed_ips is .None {
+        n.allowed_ips = .Some(n.addresses.clone())
+    }
+    if n.unsigned_peer_api_only {
+        let same: bool = match n.allowed_ips {
+            .Some(a) => a == n.addresses,
+            .None => false,
+        }
+        if !same { n.allowed_ips = .Some(n.addresses.clone()) }
+    }
+    n
+}
+
+priv fn inherit_derp(move dm: DERPMap, old: Option<DERPMap>) -> DERPMap {
+    if dm.regions is .None {
+        if old is .Some(odm) {
+            dm.regions = odm.regions.clone()
+            dm.omit_default_regions = odm.omit_default_regions
+        }
+    }
+    let old_home: Option<DERPHomeParams> = if old is .Some(odm) { odm.home_params.clone() } else { .None }
+    let cur_score: Option<Map<i64, f64>> = if dm.home_params is .Some(hp) { hp.region_score.clone() } else { .None }
+    if dm.home_params is .None {
+        dm.home_params = old_home
+    } else if cur_score is .None {
+        if old_home is .Some(oh) {
+            dm.home_params = .Some(DERPHomeParams { region_score: oh.region_score.clone() })
+        }
+    }
+    dm
+}
+
+/// Applies one MapResponse. `now_ms` is the monotonic wall time used for `PeerSeenChange` true
+/// (Go `clock.Now()`). Returns the changed areas in application order.
+pub fn NetmapState.apply(mut s: NetmapState, move resp: MapResponse, now_ms: u64) -> Vec<Change> {
+    let changes: Vec<Change> = []
+
+    if resp.keep_alive {
+        changes.push(Change.KeepAlive)
+        if resp.ping_request is .Some(pr) { s.ping_request = .Some(pr); changes.push(Change.PingRequest) }
+        if resp.control_time is .Some(t) { s.control_time = .Some(t); changes.push(Change.ControlTime) }
+        if resp.pop_browser_url.len() > 0 {
+            s.pop_browser_url = resp.pop_browser_url
+            changes.push(Change.PopBrowserURL)
+        }
+        return changes
+    }
+
+    if resp.ping_request is .Some(pr) { s.ping_request = .Some(pr); changes.push(Change.PingRequest) }
+    if resp.control_time is .Some(t) { s.control_time = .Some(t); changes.push(Change.ControlTime) }
+    if resp.pop_browser_url.len() > 0 {
+        s.pop_browser_url = resp.pop_browser_url
+        changes.push(Change.PopBrowserURL)
+    }
+    if resp.debug is .Some(d) { s.debug = .Some(d); changes.push(Change.Debug) }
+
+    if resp.node is .Some(n) {
+        s.self_node = .Some(upgrade_node(move n))
+        changes.push(Change.SelfNode)
+    }
+
+    // Peers: non-empty Peers is a complete list and precludes delta operations.
+    if resp.peers.len() > 0 {
+        let keep: Map<i64, bool> = Map.new<i64, bool>()
+        for n in move resp.peers {
+            let up: Node = upgrade_node(move n)
+            let id: i64 = up.id
+            keep.insert(id, true)
+            if s.peers.contains(id) {
+                changes.push(Change.PeerChanged(id))
+            } else {
+                changes.push(Change.PeerAdded(id))
+            }
+            s.peers.insert(id, move up)
+        }
+        let old_ids: Vec<i64> = s.peers.keys()
+        for id in old_ids {
+            if !keep.contains(id) {
+                let _ = s.peers.remove(id)
+                changes.push(Change.PeerRemoved(id))
+            }
+        }
+    } else {
+        for id in resp.peers_removed {
+            if s.peers.contains(id) {
+                let _ = s.peers.remove(id)
+                changes.push(Change.PeerRemoved(id))
+            }
+        }
+        for n in move resp.peers_changed {
+            let up: Node = upgrade_node(move n)
+            let id: i64 = up.id
+            if s.peers.contains(id) {
+                changes.push(Change.PeerChanged(id))
+            } else {
+                changes.push(Change.PeerAdded(id))
+            }
+            s.peers.insert(id, move up)
+        }
+        for (id, seen) in resp.peer_seen_change.entries() {
+            match s.peers.lookup(id) {
+                .Some(p) => {
+                    let np: Node = p
+                    if seen {
+                        np.last_seen = .Some(Time.from_unix_ms(now_ms.to_i64()))
+                    } else {
+                        np.last_seen = .None
+                    }
+                    s.peers.insert(id, np)
+                    changes.push(Change.PeerChanged(id))
+                },
+                .None => {},
+            }
+        }
+        for (id, online) in resp.online_change.entries() {
+            match s.peers.lookup(id) {
+                .Some(p) => {
+                    let np: Node = p
+                    np.online = .Some(online)
+                    s.peers.insert(id, np)
+                    changes.push(Change.PeerChanged(id))
+                },
+                .None => {},
+            }
+        }
+        for pc in move resp.peers_changed_patch {
+            let id: i64 = pc.node_id
+            match s.peers.lookup(id) {
+                .Some(p) => {
+                    let np: Node = p
+                    if pc.derp_region != 0i64 { np.home_derp = pc.derp_region }
+                    if pc.cap != 0i64 { np.cap = pc.cap }
+                    if pc.endpoints is .Some(eps) { np.endpoints = eps }
+                    if pc.key is .Some(k) { np.key = k }
+                    if pc.disco_key is .Some(k) { np.disco_key = k }
+                    if pc.online is .Some(v) { np.online = .Some(v) }
+                    if pc.last_seen is .Some(t) { np.last_seen = .Some(t) }
+                    if pc.key_expiry is .Some(t) { np.key_expiry = t }
+                    if pc.key_signature is .Some(sig) { np.key_signature = .Some(sig) }
+                    if pc.cap_map is .Some(m) { np.cap_map = m }
+                    s.peers.insert(id, np)
+                    changes.push(Change.PeerChanged(id))
+                },
+                .None => {},
+            }
+        }
+    }
+
+    if resp.dns_config is .Some(dc) {
+        s.dns_config = dc
+        changes.push(Change.DNSConfig)
+    }
+
+    if resp.derp_map is .Some(dm0) {
+        let old: Option<DERPMap> = s.derp_map.clone()
+        let dm: DERPMap = inherit_derp(move dm0, old)
+        s.derp_map = .Some(dm)
+        changes.push(Change.DERPMap)
+    }
+
+    let filter_changed: bool = false
+    if resp.packet_filter is .Some(rules) {
+        s.named_packet_filters.insert("base", rules)
+        filter_changed = true
+    }
+    if resp.packet_filters is .Some(m) {
+        filter_changed = true
+        let clear: bool = if m.lookup("*") is .Some(.None) { true } else { false }
+        if clear { s.named_packet_filters.clear() }
+        for (k, v) in m.entries() {
+            if k == "*" { continue }
+            match v {
+                .Some(rules) => { s.named_packet_filters.insert(k.clone(), rules.clone()) },
+                .None => { let _ = s.named_packet_filters.remove(k.clone()) },
+            }
+        }
+    }
+    if filter_changed {
+        let keys: Vec<str> = s.named_packet_filters.keys()
+        keys.sort()
+        let concat: Vec<FilterRule> = []
+        for k in keys {
+            match s.named_packet_filters.lookup(k) {
+                .Some(rules) => {
+                    for r in rules { concat.push(r.clone()) }
+                },
+                .None => {},
+            }
+        }
+        s.packet_filter_rules = concat
+        changes.push(Change.PacketFilter)
+    }
+
+    if resp.user_profiles.len() > 0 {
+        for up in move resp.user_profiles {
+            let id: i64 = up.id
+            s.user_profiles.insert(id, move up)
+        }
+        changes.push(Change.UserProfiles)
+    }
+
+    if resp.health is .Some(h) {
+        s.health = h
+        changes.push(Change.Health)
+    }
+
+    if resp.display_messages is .Some(m) {
+        let clear: bool = if m.lookup("*") is .Some(.None) { true } else { false }
+        if clear { s.display_messages.clear() }
+        for (k, v) in m.entries() {
+            if k == "*" { continue }
+            match v {
+                .Some(msg) => { s.display_messages.insert(k.clone(), msg.clone()) },
+                .None => { let _ = s.display_messages.remove(k.clone()) },
+            }
+        }
+        changes.push(Change.DisplayMessages)
+    }
+
+    if resp.ssh_policy is .Some(p) {
+        s.ssh_policy = .Some(p)
+        changes.push(Change.SSHPolicy)
+    }
+    if resp.tka_info is .Some(t) {
+        s.tka_info = .Some(t)
+        changes.push(Change.TKAInfo)
+    }
+    if resp.domain.len() > 0 {
+        s.domain = resp.domain
+        changes.push(Change.Domain)
+    }
+    if resp.domain_data_plane_audit_log_id.len() > 0 {
+        s.domain_data_plane_audit_log_id = resp.domain_data_plane_audit_log_id
+        changes.push(Change.DomainDataPlaneAuditLogID)
+    }
+    if resp.collect_services is .Some(v) {
+        s.collect_services = .Some(v)
+        changes.push(Change.CollectServices)
+    }
+    if resp.client_version is .Some(v) {
+        s.client_version = .Some(v)
+        changes.push(Change.ClientVersion)
+    }
+    if resp.control_dial_plan is .Some(v) {
+        s.control_dial_plan = .Some(v)
+        changes.push(Change.ControlDialPlan)
+    }
+    if resp.default_auto_update is .Some(v) {
+        s.default_auto_update = .Some(v)
+        changes.push(Change.DefaultAutoUpdate)
+    }
+    changes
+}
