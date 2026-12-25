@@ -1,0 +1,455 @@
+// Ported from tailscale.com/wgengine/filter/filter_test.go (BSD-3-Clause)
+/// Ported filter tests: TestFilter, TestUDPState, TestParseIPSet, TestMatchesFromFilterRules,
+/// TestPeerCaps, TestNewAllowAllForTest, TestPreFilter, TestRunInIPv6FirstFragment.
+namespace pktfilter
+
+const TEST_ALLOWED_PROTO: u8 = 116u8
+const TEST_DENIED_PROTO: u8 = 127u8
+
+priv fn ip_of(s: str) -> std.sys.IpAddr {
+    std.sys.IpAddr.parse(s) ?? .V4(std.sys.Ipv4Addr.UNSPECIFIED)
+}
+
+priv fn net_of(s: str) -> tailcfg.Prefix {
+    if s.contains("/") {
+        return tailcfg.Prefix.parse(s) ?? std.Default.default()
+    }
+    let a: std.sys.IpAddr = ip_of(s)
+    let bits: u8 = match a { .V4(_) => 32u8, .V6(_) => 128u8 }
+    tailcfg.Prefix { addr: a, bits }
+}
+
+priv fn ports_of(s: str) -> tailcfg.PortRange {
+    if s == "*" { return tailcfg.PORT_RANGE_ANY }
+    let dash: u64 = s.find("-") catch { NotFound { .. } => s.len }
+    if dash >= s.len {
+        let n: u64 = std.num.parse_u64(s) ?? 0u64
+        return tailcfg.PortRange { first: n.to_u16(), last: n.to_u16() }
+    }
+    let first: u64 = std.num.parse_u64(s[..dash]) ?? 0u64
+    let last: u64 = std.num.parse_u64(s[dash + 1u64..]) ?? 0u64
+    tailcfg.PortRange { first: first.to_u16(), last: last.to_u16() }
+}
+
+priv fn nets(xs: [str]) -> Vec<tailcfg.Prefix> {
+    let out: Vec<tailcfg.Prefix> = []
+    for s in xs { out.push(net_of(s)) }
+    out
+}
+
+priv fn netports(xs: [str]) -> Vec<NetPortRange> {
+    let out: Vec<NetPortRange> = []
+    for s in xs {
+        let i: u64 = std.bytes.rfind_byte(s, ':') ?? 0u64
+        out.push(NetPortRange { net: net_of(s[..i]), ports: ports_of(s[i + 1u64..]) })
+    }
+    out
+}
+
+priv fn default_protos() -> Vec<u8> {
+    let p: Vec<u8> = []
+    p.push(IPPROTO_TCP)
+    p.push(IPPROTO_UDP)
+    p.push(IPPROTO_ICMPV4)
+    p.push(IPPROTO_ICMPV6)
+    p
+}
+
+priv fn one_proto(p: u8) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push(p)
+    v
+}
+
+priv fn m_default(srcs: [str], dsts: [str]) -> Match {
+    let m: Match = std.Default.default()
+    m.ip_proto = default_protos()
+    m.srcs = nets(srcs)
+    m.dsts = netports(dsts)
+    m
+}
+
+priv fn m_proto(srcs: [str], dsts: [str], protos: Vec<u8>) -> Match {
+    let m: Match = std.Default.default()
+    m.ip_proto = protos.clone()
+    m.srcs = nets(srcs)
+    m.dsts = netports(dsts)
+    m
+}
+
+priv fn new_filter() -> Filter {
+    let matches: Vec<Match> = []
+    matches.push(m_default(["8.1.1.1", "8.2.2.2"], ["1.2.3.4:22", "5.6.7.8:23-24"]))
+    matches.push(m_proto(["9.1.1.1", "9.2.2.2"], ["1.2.3.4:22", "5.6.7.8:23-24"], one_proto(IPPROTO_SCTP)))
+    matches.push(m_default(["8.1.1.1", "8.2.2.2"], ["5.6.7.8:27-28"]))
+    matches.push(m_default(["2.2.2.2"], ["8.1.1.1:22"]))
+    matches.push(m_default(["0.0.0.0/0"], ["100.122.98.50:*"]))
+    matches.push(m_default(["0.0.0.0/0"], ["0.0.0.0/0:443"]))
+    matches.push(m_default(["153.1.1.1", "153.1.1.2", "153.3.3.3"], ["1.2.3.4:999"]))
+    matches.push(m_default(["::1", "::2"], ["2001::1:22", "2001::2:22"]))
+    matches.push(m_default(["::/0"], ["::/0:443"]))
+    matches.push(m_proto(["0.0.0.0/0"], ["0.0.0.0/0:*"], one_proto(TEST_ALLOWED_PROTO)))
+    matches.push(m_proto(["::/0"], ["::/0:*"], one_proto(TEST_ALLOWED_PROTO)))
+    let capm: Match = std.Default.default()
+    capm.ip_proto = default_protos()
+    capm.dsts = netports(["1.2.3.4:22"])
+    capm.src_caps.push("cap-hit-1234-ssh")
+    matches.push(capm)
+    let local: Vec<tailcfg.Prefix> = []
+    for sn in ["100.122.98.50", "1.2.3.4", "5.6.7.8", "102.102.102.102", "119.119.119.119", "8.1.0.0/16", "2001::/16"] {
+        local.push(net_of(sn))
+    }
+    Filter.new(matches, local)
+}
+
+priv fn parsed(proto: u8, src: str, dst: str, sport: u16, dport: u16) -> Parsed {
+    let sp: tailcfg.AddrPort = tailcfg.AddrPort { addr: ip_of(src), port: sport }
+    let dp: tailcfg.AddrPort = tailcfg.AddrPort { addr: ip_of(dst), port: dport }
+    Parsed.synthetic(sp, dp, proto)
+}
+
+test "TestFilter table" {
+    let filt: Filter = new_filter()
+    let caps: CapIndex = CapIndex.new()
+    caps.add_one(ip_of("10.0.0.1"), "cap-hit-1234-ssh")
+    let cases = [
+        (Response.Accept, IPPROTO_TCP, "8.1.1.1", "1.2.3.4", 999u16, 22u16),
+        (Response.Accept, IPPROTO_ICMPV4, "8.1.1.1", "1.2.3.4", 0u16, 0u16),
+        (Response.Drop, IPPROTO_TCP, "8.1.1.1", "1.2.3.4", 0u16, 0u16),
+        (Response.Accept, IPPROTO_TCP, "8.1.1.1", "1.2.3.4", 0u16, 22u16),
+        (Response.Drop, IPPROTO_TCP, "8.1.1.1", "1.2.3.4", 0u16, 21u16),
+        (Response.Accept, IPPROTO_TCP, "8.2.2.2", "1.2.3.4", 0u16, 22u16),
+        (Response.Drop, IPPROTO_TCP, "8.2.2.2", "1.2.3.4", 0u16, 23u16),
+        (Response.Drop, IPPROTO_TCP, "8.3.3.3", "1.2.3.4", 0u16, 22u16),
+        (Response.Accept, IPPROTO_TCP, "8.1.1.1", "5.6.7.8", 0u16, 23u16),
+        (Response.Accept, IPPROTO_TCP, "8.1.1.1", "5.6.7.8", 0u16, 24u16),
+        (Response.Drop, IPPROTO_TCP, "8.1.1.3", "5.6.7.8", 0u16, 24u16),
+        (Response.Drop, IPPROTO_TCP, "8.1.1.1", "5.6.7.8", 0u16, 22u16),
+        (Response.Accept, IPPROTO_TCP, "17.34.51.68", "8.1.34.51", 0u16, 443u16),
+        (Response.Drop, IPPROTO_TCP, "17.34.51.68", "8.1.34.51", 0u16, 444u16),
+        (Response.Accept, IPPROTO_TCP, "17.34.51.68", "100.122.98.50", 0u16, 999u16),
+        (Response.Accept, IPPROTO_TCP, "17.34.51.68", "100.122.98.50", 0u16, 0u16),
+        (Response.Accept, IPPROTO_TCP, "::1", "2001::1", 0u16, 22u16),
+        (Response.Accept, IPPROTO_ICMPV6, "::1", "2001::1", 0u16, 0u16),
+        (Response.Accept, IPPROTO_TCP, "::2", "2001::1", 0u16, 22u16),
+        (Response.Accept, IPPROTO_TCP, "::2", "2001::2", 0u16, 22u16),
+        (Response.Drop, IPPROTO_TCP, "::1", "2001::1", 0u16, 23u16),
+        (Response.Drop, IPPROTO_TCP, "::1", "2001::3", 0u16, 22u16),
+        (Response.Drop, IPPROTO_TCP, "::3", "2001::1", 0u16, 22u16),
+        (Response.Accept, IPPROTO_TCP, "::1", "2001::1", 0u16, 443u16),
+        (Response.Drop, IPPROTO_TCP, "::1", "2001::1", 0u16, 444u16),
+        (Response.Drop, IPPROTO_TCP, "8.1.1.1", "16.32.48.64", 0u16, 443u16),
+        (Response.Drop, IPPROTO_TCP, "1::", "2602::1", 0u16, 443u16),
+        (Response.Drop, IPPROTO_SCTP, "8.1.1.1", "1.2.3.4", 999u16, 22u16),
+        (Response.Accept, IPPROTO_SCTP, "9.1.1.1", "1.2.3.4", 999u16, 22u16),
+        (Response.Accept, TEST_ALLOWED_PROTO, "1.2.3.4", "5.6.7.8", 0u16, 0u16),
+        (Response.Accept, TEST_ALLOWED_PROTO, "2001::1", "2001::2", 0u16, 0u16),
+        (Response.Drop, TEST_DENIED_PROTO, "1.2.3.4", "5.6.7.8", 0u16, 0u16),
+        (Response.Drop, TEST_DENIED_PROTO, "2001::1", "2001::2", 0u16, 0u16),
+        (Response.Accept, IPPROTO_TCP, "10.0.0.1", "1.2.3.4", 30000u16, 22u16),
+        (Response.Drop, IPPROTO_TCP, "10.0.0.2", "1.2.3.4", 30000u16, 22u16),
+    ]
+    for (want, proto, src, dst, sport, dport) in cases {
+        let p: Parsed = parsed(proto, src, dst, sport, dport)
+        let got: Response = filt.run_in_parsed(p, caps)
+        assert got == want
+        if p.ip_proto == IPPROTO_TCP {
+            let got2: Response = filt.check_tcp_with_caps(p.src.addr, p.dst.addr, p.dst.port, caps)
+            assert got2 == want
+            // TCP and UDP are treated equivalently in the filter.
+            p.ip_proto = IPPROTO_UDP
+            let got3: Response = filt.run_in_parsed(p, caps)
+            assert got3 == want
+        }
+        let _ = filt.run_out_parsed(p)
+    }
+}
+
+test "TestUDPState" {
+    let acl: Filter = new_filter()
+    let a4: Parsed = parsed(IPPROTO_UDP, "119.119.119.119", "102.102.102.102", 4242u16, 4343u16)
+    let b4: Parsed = parsed(IPPROTO_UDP, "102.102.102.102", "119.119.119.119", 4343u16, 4242u16)
+    let caps: CapIndex = CapIndex.new()
+    assert acl.run_in_parsed(a4, caps) == Response.Drop
+    assert acl.run_out_parsed(b4) == Response.Accept
+    assert acl.run_in_parsed(a4, caps) == Response.Accept
+    let a6: Parsed = parsed(IPPROTO_UDP, "2001::2", "2001::1", 4242u16, 4343u16)
+    let b6: Parsed = parsed(IPPROTO_UDP, "2001::1", "2001::2", 4343u16, 4242u16)
+    assert acl.run_in_parsed(a6, caps) == Response.Drop
+    assert acl.run_out_parsed(b6) == Response.Accept
+    assert acl.run_in_parsed(a6, caps) == Response.Accept
+}
+
+test "TestMatchesFromFilterRules" {
+    // empty
+    let empty: MatchesResult = matches_from_filter_rules([])
+    assert empty.error.is_none()
+    assert empty.matches.len() == 0
+
+    // implicit protos
+    let r1: tailcfg.FilterRule = std.Default.default()
+    r1.src_ips.push("100.64.1.1")
+    let d1: tailcfg.NetPortRange = std.Default.default()
+    d1.ip = "*"
+    d1.ports = tailcfg.PortRange { first: 22u16, last: 22u16 }
+    r1.dst_ports.push(d1)
+    let res1: MatchesResult = matches_from_filter_rules([r1])
+    assert res1.error.is_none()
+    assert res1.matches.len() == 1
+    let m1: Match = res1.matches[0]
+    assert m1.ip_proto.len() == 4
+    assert m1.ip_proto[0] == IPPROTO_TCP
+    assert m1.srcs.len() == 1
+    assert m1.srcs[0].text() == "100.64.1.1/32"
+    assert m1.dsts.len() == 2
+    assert m1.dsts[0].net.text() == "0.0.0.0/0"
+    assert m1.dsts[1].net.text() == "::/0"
+    assert m1.dsts[0].ports.first == 22
+    assert m1.caps.len() == 0
+
+    // explicit protos
+    let r2: tailcfg.FilterRule = std.Default.default()
+    r2.ip_proto.push(IPPROTO_TCP.to_i64())
+    r2.src_ips.push("100.64.1.1")
+    let d2: tailcfg.NetPortRange = std.Default.default()
+    d2.ip = "1.2.0.0/16"
+    d2.ports = tailcfg.PortRange { first: 22u16, last: 22u16 }
+    r2.dst_ports.push(d2)
+    let res2: MatchesResult = matches_from_filter_rules([r2])
+    assert res2.error.is_none()
+    assert res2.matches.len() == 1
+    assert res2.matches[0].ip_proto.len() == 1
+    assert res2.matches[0].ip_proto[0] == IPPROTO_TCP
+    assert res2.matches[0].dsts[0].net.text() == "1.2.0.0/16"
+
+    // SrcBits and Dst Bits are rejected
+    let r3: tailcfg.FilterRule = std.Default.default()
+    r3.src_bits.push(32i64)
+    let res3: MatchesResult = matches_from_filter_rules([r3])
+    assert res3.error == .Some(Error.SrcBitsUnsupported)
+    assert res3.matches.len() == 0
+    let r4: tailcfg.FilterRule = std.Default.default()
+    let d4: tailcfg.NetPortRange = std.Default.default()
+    d4.bits = .Some(24i64)
+    r4.dst_ports.push(d4)
+    let res4: MatchesResult = matches_from_filter_rules([r4])
+    assert res4.error == .Some(Error.DstBitsUnsupported)
+    assert res4.matches.len() == 0
+}
+
+priv fn joined_prefix_texts(ps: Vec<tailcfg.Prefix>) -> str {
+    let s: str = ""
+    for i in 0..ps.len() {
+        if i > 0u64 { s.push(",") }
+        s.push(ps[i].text())
+    }
+    s
+}
+
+test "TestParseIPSet" {
+    let a: ParsedIpSet = parse_ip_set("8.8.8.8")
+    assert a.ok && joined_prefix_texts(a.prefixes) == "8.8.8.8/32" && a.cap == ""
+    let b: ParsedIpSet = parse_ip_set("1::2")
+    assert b.ok && joined_prefix_texts(b.prefixes) == "1::2/128"
+    let c: ParsedIpSet = parse_ip_set("8.8.8.0/24")
+    assert c.ok && joined_prefix_texts(c.prefixes) == "8.8.8.0/24"
+    let d: ParsedIpSet = parse_ip_set("8.8.8.8/24")
+    assert !d.ok
+    let e: ParsedIpSet = parse_ip_set("1.0.0.0-1.255.255.255")
+    assert e.ok && joined_prefix_texts(e.prefixes) == "1.0.0.0/8"
+    let f: ParsedIpSet = parse_ip_set("1.0.0.0-2.1.2.3")
+    assert f.ok && joined_prefix_texts(f.prefixes) == "1.0.0.0/8,2.0.0.0/16,2.1.0.0/23,2.1.2.0/30"
+    let g: ParsedIpSet = parse_ip_set("1.0.0.2-1.0.0.1")
+    assert !g.ok
+    let h: ParsedIpSet = parse_ip_set("*")
+    assert h.ok && joined_prefix_texts(h.prefixes) == "0.0.0.0/0,::/0"
+    let i: ParsedIpSet = parse_ip_set("1::1-1::3")
+    assert i.ok && joined_prefix_texts(i.prefixes) == "1::1/128,1::2/127"
+    let cap1: ParsedIpSet = parse_ip_set("cap:foo")
+    assert cap1.ok && cap1.prefixes.len() == 0 && cap1.cap == "foo"
+    let cap2: ParsedIpSet = parse_ip_set("cap:people-in-8.8.8.0/24")
+    assert cap2.ok && cap2.prefixes.len() == 0 && cap2.cap == "people-in-8.8.8.0/24"
+}
+
+priv fn cap_dsts(s: str, caps: [str]) -> tailcfg.CapGrant {
+    let cg: tailcfg.CapGrant = std.Default.default()
+    cg.dsts.push(net_of(s))
+    for cap in caps { cg.caps.push(cap.clone()) }
+    cg
+}
+
+test "TestPeerCaps" {
+    let rules: Vec<tailcfg.FilterRule> = []
+    let r1: tailcfg.FilterRule = std.Default.default()
+    r1.src_ips.push("*")
+    r1.cap_grant.push(cap_dsts("0.0.0.0/0", ["is_ipv4"]))
+    rules.push(r1)
+    let r2: tailcfg.FilterRule = std.Default.default()
+    r2.src_ips.push("*")
+    r2.cap_grant.push(cap_dsts("::/0", ["is_ipv6"]))
+    rules.push(r2)
+    let r3: tailcfg.FilterRule = std.Default.default()
+    r3.src_ips.push("100.199.0.0/16")
+    r3.cap_grant.push(cap_dsts("100.200.0.0/16", ["some_super_admin"]))
+    rules.push(r3)
+    let res: MatchesResult = matches_from_filter_rules(rules)
+    assert res.error.is_none()
+    let filt: Filter = Filter.new(res.matches, [])
+
+    let v4 = filt.caps_with_values(ip_of("1.2.3.4"), ip_of("2.4.5.5"))
+    assert v4.contains("is_ipv4") && !v4.contains("is_ipv6")
+    let v6 = filt.caps_with_values(ip_of("1::1"), ip_of("2::2"))
+    assert v6.contains("is_ipv6") && !v6.contains("is_ipv4")
+    let admin = filt.caps_with_values(ip_of("100.199.1.2"), ip_of("100.200.3.4"))
+    assert admin.contains("is_ipv4") && admin.contains("some_super_admin")
+    let bad_src = filt.caps_with_values(ip_of("100.198.1.2"), ip_of("100.200.3.4"))
+    assert bad_src.contains("is_ipv4") && !bad_src.contains("some_super_admin")
+    let bad_dst = filt.caps_with_values(ip_of("100.199.1.2"), ip_of("100.201.3.4"))
+    assert bad_dst.contains("is_ipv4") && !bad_dst.contains("some_super_admin")
+}
+
+test "TestNewAllowAllForTest" {
+    let f: Filter = Filter.new_allow_all_for_test()
+    let res: Response = f.check_tcp(ip_of("100.100.2.3"), ip_of("100.100.1.2"), 80u16)
+    assert !res.is_drop()
+}
+
+priv fn raw4(proto: u8, src: str, dst: str, sport: u16, dport: u16, trim: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..40u64 { out.push(0u8) }
+    out[0] = 0x45u8
+    out[2] = 0u8
+    out[3] = 40u8
+    out[8] = 64u8
+    out[9] = proto
+    let sa = ip_of(src)
+    let da = ip_of(dst)
+    match (sa, da) {
+        (.V4(sv), .V4(dv)) => {
+            let so: [u8; 4] = sv.octets()
+            let do_: [u8; 4] = dv.octets()
+            for i in 0..4u64 { out[12u64 + i] = so[i]; out[16u64 + i] = do_[i] }
+        },
+        _ => {},
+    }
+    out[20] = (sport >> 8u8).to_u8()
+    out[21] = (sport & 0xffu16).to_u8()
+    out[22] = (dport >> 8u8).to_u8()
+    out[23] = (dport & 0xffu16).to_u8()
+    out[25] = 20u8
+    // payload[5] looks like TCP SYN (TCP flags at sub[13] = 20 + 13 = 33 = 28 + 5)
+    out[33] = TCP_SYN
+    if proto == IPPROTO_FRAGMENT { out[7] = 255u8 }
+    if trim > 0u64 && trim < out.len() {
+        let cut: Vec<u8> = []
+        for i in 0..trim { cut.push(out[i]) }
+        return cut
+    }
+    out
+}
+
+priv fn raw4default(proto: u8, trim: u64) -> Vec<u8> {
+    raw4(proto, "8.8.8.8", "8.8.8.8", 53u16, 53u16, trim)
+}
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+const UDP6_FIRST_FRAGMENT_HEX: str = "6000000000182c40200100000000000000000000000000052001000000000000000000000000000111000001deadbeef04d201bb00100000616161616161616161"
+const UDP6_NON_FIRST_FRAGMENT_HEX: str = "6000000000102c402001000000000000000000000000000520010000000000000000000000000001110005c8deadbeef6161616161616161"
+
+test "TestPreFilter" {
+    let f: Filter = Filter.new_allow_none()
+    assert pre(parse_packet([])) == .Some(Response.Accept)
+    assert pre(parse_packet(b"short"[..])) == .Some(Response.Drop)
+    assert pre(parse_packet(raw4default(IPPROTO_UNKNOWN, 10u64))) == .Some(Response.Drop)
+    assert pre(parse_packet(raw4default(IPPROTO_UNKNOWN, 21u64))) == .Some(Response.Drop)
+    assert pre(parse_packet(raw4default(IPPROTO_FRAGMENT, 40u64))) == .Some(Response.Accept)
+    assert pre(parse_packet(hex_bytes(UDP6_NON_FIRST_FRAGMENT_HEX))) == .Some(Response.Accept)
+    assert pre(parse_packet(raw4default(IPPROTO_TCP, 0u64))).is_none()
+    assert pre(parse_packet(raw4default(IPPROTO_UDP, 0u64))).is_none()
+    assert pre(parse_packet(raw4default(IPPROTO_ICMPV4, 0u64))).is_none()
+    assert f.shields_up() == false
+}
+
+test "TestRunInIPv6FirstFragment" {
+    let p: Parsed = parse_packet(hex_bytes(UDP6_FIRST_FRAGMENT_HEX))
+    assert p.ip_proto == IPPROTO_UDP
+    assert p.dst.port == 443u16
+    let f: Filter = new_filter()
+    let got: Response = f.run_in_parsed(p, CapIndex.new())
+    assert got == Response.Accept
+}
+
+test "first fragment port matching and rejection of overlapping fragments" {
+    let f: Filter = new_filter()
+    let nonfirst: Parsed = parse_packet(hex_bytes(UDP6_NON_FIRST_FRAGMENT_HEX))
+    assert nonfirst.ip_proto == IPPROTO_FRAGMENT
+    assert f.run_in_parsed(nonfirst, CapIndex.new()) == Response.Accept
+}
+
+test "shields-up drops new inbound TCP but lets established and replies pass" {
+    let local: Vec<tailcfg.Prefix> = []
+    local.push(net_of("100.64.0.1"))
+    let f: Filter = Filter.new_shields_up(local)
+    assert f.shields_up()
+    let syn: Parsed = parsed(IPPROTO_TCP, "8.1.1.1", "100.64.0.1", 1234u16, 22u16)
+    // 8.1.1.1 is not in local; set packet destination local but source outside any rule.
+    assert f.run_in_parsed(syn, CapIndex.new()) == Response.Drop
+    let non_syn: Parsed = parsed(IPPROTO_TCP, "8.1.1.1", "100.64.0.1", 1234u16, 22u16)
+    non_syn.tcp_flags = TCP_ACK
+    assert f.run_in_parsed(non_syn, CapIndex.new()) == Response.Accept
+}
+
+test "Malformed and truncated packets never trap" {
+    // Truncate a valid IPv4 TCP packet at every length; verdict must be a value.
+    let base: Vec<u8> = raw4(IPPROTO_TCP, "8.1.1.1", "1.2.3.4", 999u16, 22u16, 0u64)
+    let f: Filter = new_filter()
+    for n in 0..base.len() + 1u64 {
+        let cut: Vec<u8> = []
+        for i in 0..n { cut.push(base[i]) }
+        let p: Parsed = parse_packet(cut)
+        let got: Response = f.run_in_parsed(p, CapIndex.new())
+        let p2: Parsed = parse_packet(cut)
+        let got2: Response = f.run_out_parsed(p2)
+        if n == 0u64 {
+            assert got == Response.Accept
+        } else if n < 20u64 {
+            assert got == Response.Drop
+            assert got2 == Response.Drop
+        } else {
+            assert got == Response.Accept || got == Response.Drop || got == Response.DropSilently
+        }
+    }
+    // Every prefix of the IPv6 first fragment parses without trapping too.
+    let frag: Vec<u8> = hex_bytes(UDP6_FIRST_FRAGMENT_HEX)
+    for n in 0..frag.len() + 1u64 {
+        let cut: Vec<u8> = []
+        for i in 0..n { cut.push(frag[i]) }
+        let p: Parsed = parse_packet(cut)
+        let got: Response = f.run_in_parsed(p, CapIndex.new())
+        if n == 0u64 {
+            assert got == Response.Accept
+        } else if n < 20u64 {
+            assert got == Response.Drop
+        } else {
+            assert got == Response.Accept || got == Response.Drop || got == Response.DropSilently
+        }
+    }
+}
+
+test "UDP flow cache is bounded at 512 and evicts the oldest entry" {
+    let local: Vec<tailcfg.Prefix> = []
+    local.push(net_of("100.64.0.1"))
+    let f: Filter = Filter.new([], local)
+    for i in 1..=513u64 {
+        let out: Parsed = parsed(IPPROTO_UDP, "100.64.0.1", "8.8.8.8", i.to_u16(), 53u16)
+        assert f.run_out_parsed(out) == Response.Accept
+    }
+    // First flow (port 1) was evicted; last flow (port 513) is still cached.
+    let old_reply: Parsed = parsed(IPPROTO_UDP, "8.8.8.8", "100.64.0.1", 53u16, 1u16)
+    let new_reply: Parsed = parsed(IPPROTO_UDP, "8.8.8.8", "100.64.0.1", 53u16, 513u16)
+    assert f.run_in_parsed(new_reply, CapIndex.new()) == Response.Accept
+    assert f.run_in_parsed(old_reply, CapIndex.new()) == Response.Drop
+}

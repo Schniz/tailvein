@@ -1,2 +1,833 @@
-/// Placeholder for the packet filter package.
+// Ported from tailscale.com/wgengine/filter (filter.go, match.go, tailcfg.go) and filtertype (BSD-3-Clause)
+/// Pure stateful packet filter: Match building from tailcfg.FilterRule, run_in/run_out over IP
+/// packets, UDP/SCTP connection tracking with a bounded LRU, capability source matching,
+/// application capability grants and shields-up.
 namespace pktfilter
+
+/// Filter rule conversion or parse failure.
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    SrcBitsUnsupported
+    DstBitsUnsupported
+    BadIPSet
+    CapInDstPorts
+}
+
+/// Filter verdict (Go `filter.Response`).
+@derive(Copy, Eq, std.Show)
+pub enum Response {
+    Drop
+    DropSilently
+    Accept
+}
+
+pub fn Response.is_drop(r: Response) -> bool {
+    r is .Drop | .DropSilently
+}
+
+/// Destination network and port range, Go `filtertype.NetPortRange`.
+@derive(Copy, Eq, std.Default)
+pub struct NetPortRange {
+    pub net: tailcfg.Prefix,
+    pub ports: tailcfg.PortRange,
+}
+
+/// Capability grant match, Go `filtertype.CapMatch`.
+@derive(Eq, std.Default)
+pub struct CapMatch {
+    pub dst: tailcfg.Prefix,
+    pub cap: str,
+    pub values: Vec<tailcfg.RawMessage>,
+}
+
+/// One compiled filter rule, Go `filtertype.Match`.
+@derive(Eq, std.Default)
+pub struct Match {
+    pub ip_proto: Vec<u8>,
+    pub srcs: Vec<tailcfg.Prefix>,
+    pub src_caps: Vec<str>,
+    pub dsts: Vec<NetPortRange>,
+    pub caps: Vec<CapMatch>,
+}
+
+/// `MatchesFromFilterRules` result. Go returns both partial matches and an error.
+@derive(Eq, std.Default)
+pub struct MatchesResult {
+    pub matches: Vec<Match>,
+    pub error: Option<Error>,
+}
+
+/// Parsed `SrcIPs`/`DstPorts.IP` entry: CIDR prefixes plus an optional `cap:` source capability.
+@derive(Eq, std.Default)
+pub struct ParsedIpSet {
+    pub prefixes: Vec<tailcfg.Prefix>,
+    pub cap: str,
+    pub ok: bool,
+}
+
+pub const PORT_RANGE_ANY_FIRST: u16 = 0u16
+pub const PORT_RANGE_ANY_LAST: u16 = 65535u16
+
+const DEFAULT_PROTOS: [u8; 4] = [IPPROTO_TCP, IPPROTO_UDP, IPPROTO_ICMPV4, IPPROTO_ICMPV6]
+
+priv fn port_range_all(pr: tailcfg.PortRange) -> bool {
+    pr.first == PORT_RANGE_ANY_FIRST && pr.last == PORT_RANGE_ANY_LAST
+}
+
+// --- IP range to minimal CIDR cover (Go netipx.IPRange.Prefixes) ---
+
+@overflow(wrap)
+priv fn u64_wrap_add(a: u64, b: u64) -> u64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn u64_wrap_sub(a: u64, b: u64) -> u64 {
+    a - b
+}
+
+priv fn v4_octets(x: u32) -> [u8; 4] {
+    [
+        ((x >> 24u32) & 0xFFu32).to_u8(),
+        ((x >> 16u32) & 0xFFu32).to_u8(),
+        ((x >> 8u32) & 0xFFu32).to_u8(),
+        (x & 0xFFu32).to_u8(),
+    ]
+}
+
+priv fn v4_prefix_of(x: u32, bits: u8) -> tailcfg.Prefix {
+    tailcfg.Prefix { addr: .V4(std.sys.Ipv4Addr.from_octets(v4_octets(x))), bits }
+}
+
+priv fn v4_range_prefixes(start: u32, end: u32) -> Vec<tailcfg.Prefix> {
+    let out: Vec<tailcfg.Prefix> = []
+    let cur: u64 = start.to_u64()
+    let end64: u64 = end.to_u64()
+    while cur <= end64 {
+        let k: u64 = 0u64
+        while k < 32u64 {
+            let next_k: u64 = k + 1u64
+            let block: u64 = 1u64 << next_k
+            let aligned: bool = (cur & (block - 1u64)) == 0u64
+            let fits: bool = cur + block - 1u64 <= end64
+            if aligned && fits { k = next_k } else { break }
+        }
+        let bits: u8 = (32u64 - k).to_u8()
+        out.push(v4_prefix_of(cur.to_u32(), bits))
+        cur += 1u64 << k
+        if cur >= 4294967296u64 { break }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn add128(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> (u64, u64) {
+    let lo: u64 = a_lo + b_lo
+    let carry: u64 = if lo < a_lo { 1u64 } else { 0u64 }
+    let hi: u64 = a_hi + b_hi + carry
+    (hi, lo)
+}
+
+@overflow(wrap)
+priv fn sub128(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> (u64, u64) {
+    let lo: u64 = a_lo - b_lo
+    let borrow: u64 = if a_lo < b_lo { 1u64 } else { 0u64 }
+    let hi: u64 = a_hi - b_hi - borrow
+    (hi, lo)
+}
+
+priv fn u128_le(a_hi: u64, a_lo: u64, b_hi: u64, b_lo: u64) -> bool {
+    a_hi < b_hi || (a_hi == b_hi && a_lo <= b_lo)
+}
+
+/// Whether the low `k` bits (0..=128) of (hi,lo) are all zero.
+priv fn low_bits_zero(hi: u64, lo: u64, k: u64) -> bool {
+    if k == 0u64 { return true }
+    if k >= 128u64 { return hi == 0u64 && lo == 0u64 }
+    if k > 64u64 {
+        let bits: u64 = k - 64u64
+        return lo == 0u64 && (hi & ((1u64 << bits) - 1u64)) == 0u64
+    }
+    if k == 64u64 { return lo == 0u64 }
+    (lo & ((1u64 << k) - 1u64)) == 0u64
+}
+
+/// Whether (d_hi,d_lo) >= 2^k - 1, i.e. a block of size 2^k fits.
+priv fn block_fits(d_hi: u64, d_lo: u64, k: u64) -> bool {
+    if k == 0u64 { return true }
+    if k < 64u64 {
+        return d_hi == 0u64 && d_lo >= ((1u64 << k) - 1u64)
+    }
+    if k == 64u64 {
+        return d_hi > 0u64 || (d_lo == std.u64.MAX)
+    }
+    if k == 128u64 {
+        return d_hi == std.u64.MAX && d_lo == std.u64.MAX
+    }
+    let target_hi: u64 = (1u64 << (k - 64u64)) - 1u64
+    d_hi > target_hi || (d_hi == target_hi && d_lo == std.u64.MAX)
+}
+
+priv fn v6_prefix_of(hi: u64, lo: u64, bits: u8) -> tailcfg.Prefix {
+    let bytes: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_be_slice(mut bytes, 0u64, hi)
+    std.bytes.store_u64_be_slice(mut bytes, 8u64, lo)
+    tailcfg.Prefix { addr: .V6(std.sys.Ipv6Addr.from_octets(bytes)), bits }
+}
+
+priv fn v6_range_prefixes(start_hi: u64, start_lo: u64, end_hi: u64, end_lo: u64) -> Vec<tailcfg.Prefix> {
+    let out: Vec<tailcfg.Prefix> = []
+    let cur_hi: u64 = start_hi
+    let cur_lo: u64 = start_lo
+    loop {
+        if !u128_le(cur_hi, cur_lo, end_hi, end_lo) { break }
+        let (d_hi, d_lo): (u64, u64) = sub128(end_hi, end_lo, cur_hi, cur_lo)
+        let k: u64 = 0u64
+        while k < 128u64 {
+            let nk: u64 = k + 1u64
+            if low_bits_zero(cur_hi, cur_lo, nk) && block_fits(d_hi, d_lo, nk) {
+                k = nk
+            } else {
+                break
+            }
+        }
+        let bits: u8 = (128u64 - k).to_u8()
+        out.push(v6_prefix_of(cur_hi, cur_lo, bits))
+        if k == 128u64 { break }
+        let (nhi, nlo): (u64, u64) = if k < 64u64 {
+            add128(cur_hi, cur_lo, 0u64, 1u64 << k)
+        } else if k == 64u64 {
+            add128(cur_hi, cur_lo, 1u64, 0u64)
+        } else {
+            add128(cur_hi, cur_lo, 1u64 << (k - 64u64), 0u64)
+        }
+        cur_hi = nhi
+        cur_lo = nlo
+        if cur_hi == 0u64 && cur_lo == 0u64 { break }
+    }
+    out
+}
+
+/// Parses one `SrcIPs`/`DstPorts.IP` element: IP, `*`, CIDR, IP-IP range, or `cap:<name>`.
+pub fn parse_ip_set(arg: str) -> ParsedIpSet {
+    if arg == "*" {
+        let ps: Vec<tailcfg.Prefix> = []
+        ps.push(tailcfg.Prefix.parse("0.0.0.0/0") ?? std.Default.default())
+        ps.push(tailcfg.Prefix.parse("::/0") ?? std.Default.default())
+        return ParsedIpSet { prefixes: ps, cap: "", ok: true }
+    }
+    if arg.starts_with("cap:") {
+        return ParsedIpSet { prefixes: [], cap: arg[4..].clone(), ok: true }
+    }
+    if arg.contains("/") {
+        let p: tailcfg.Prefix = tailcfg.Prefix.parse(arg) catch {
+            tailcfg.Error.BadPrefix => return ParsedIpSet { prefixes: [], cap: "", ok: false },
+            tailcfg.Error.BadAddr => return ParsedIpSet { prefixes: [], cap: "", ok: false },
+            tailcfg.Error.BadAddrPort => return ParsedIpSet { prefixes: [], cap: "", ok: false },
+            tailcfg.Error.BadTime => return ParsedIpSet { prefixes: [], cap: "", ok: false },
+            tailcfg.Error.BadKey => return ParsedIpSet { prefixes: [], cap: "", ok: false },
+            tailcfg.Error.BadBase64 => return ParsedIpSet { prefixes: [], cap: "", ok: false },
+            tailcfg.Error.BadFrameSize => return ParsedIpSet { prefixes: [], cap: "", ok: false },
+            tailcfg.Error.BadCompression => return ParsedIpSet { prefixes: [], cap: "", ok: false },
+        }
+        if !p.is_masked() { return ParsedIpSet { prefixes: [], cap: "", ok: false } }
+        let ps: Vec<tailcfg.Prefix> = []
+        ps.push(p)
+        return ParsedIpSet { prefixes: ps, cap: "", ok: true }
+    }
+    let hyphens: u64 = count_byte(arg, '-')
+    if hyphens == 1u64 {
+        let dash: u64 = arg.find("-") catch { NotFound { .. } => 0u64 }
+        let a_s: view str = arg[..dash]
+        let b_s: view str = arg[dash + 1u64..]
+        let a: std.sys.IpAddr = std.sys.IpAddr.parse(a_s) catch { std.Malformed { .. } => return ParsedIpSet { prefixes: [], cap: "", ok: false } }
+        let b: std.sys.IpAddr = std.sys.IpAddr.parse(b_s) catch { std.Malformed { .. } => return ParsedIpSet { prefixes: [], cap: "", ok: false } }
+        return ip_range_set(a, b)
+    }
+    let addr: std.sys.IpAddr = std.sys.IpAddr.parse(arg) catch { std.Malformed { .. } => return ParsedIpSet { prefixes: [], cap: "", ok: false } }
+    let bits: u8 = match addr { .V4(_) => 32u8, .V6(_) => 128u8 }
+    let ps: Vec<tailcfg.Prefix> = []
+    ps.push(tailcfg.Prefix { addr, bits })
+    ParsedIpSet { prefixes: ps, cap: "", ok: true }
+}
+
+priv fn count_byte(s: str, c: u8) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.len {
+        if s.byte(i) == c { n += 1u64 }
+    }
+    n
+}
+
+priv fn ip_range_set(a: std.sys.IpAddr, b: std.sys.IpAddr) -> ParsedIpSet {
+    match (a, b) {
+        (.V4(av), .V4(bv)) => {
+            let ab: u32 = av.bits()
+            let bb: u32 = bv.bits()
+            if ab > bb { return ParsedIpSet { prefixes: [], cap: "", ok: false } }
+            ParsedIpSet { prefixes: v4_range_prefixes(ab, bb), cap: "", ok: true }
+        },
+        (.V6(av), .V6(bv)) => {
+            let ao: [u8; 16] = av.octets()
+            let bo: [u8; 16] = bv.octets()
+            let a_hi: u64 = std.bytes.load_u64_be(ao[0..16], 0u64)
+            let a_lo: u64 = std.bytes.load_u64_be(ao[0..16], 8u64)
+            let b_hi: u64 = std.bytes.load_u64_be(bo[0..16], 0u64)
+            let b_lo: u64 = std.bytes.load_u64_be(bo[0..16], 8u64)
+            if !u128_le(a_hi, a_lo, b_hi, b_lo) { return ParsedIpSet { prefixes: [], cap: "", ok: false } }
+            ParsedIpSet { prefixes: v6_range_prefixes(a_hi, a_lo, b_hi, b_lo), cap: "", ok: true }
+        },
+        _ => ParsedIpSet { prefixes: [], cap: "", ok: false },
+    }
+}
+
+/// Converts Go `tailcfg.FilterRule` values to Matches (Go `MatchesFromFilterRules`).
+pub fn matches_from_filter_rules(rules: Vec<tailcfg.FilterRule>) -> MatchesResult {
+    let mm: Vec<Match> = []
+    let erracc: Option<Error> = .None
+    for r in rules {
+        if r.src_bits.len() > 0 {
+            return MatchesResult { matches: [], error: .Some(Error.SrcBitsUnsupported) }
+        }
+        let m: Match = std.Default.default()
+        if r.ip_proto.len() == 0 {
+            let protos: Vec<u8> = []
+            for p in DEFAULT_PROTOS { protos.push(p) }
+            m.ip_proto = protos
+        } else {
+            let filtered: Vec<u8> = []
+            for n in r.ip_proto {
+                if n >= 0i64 && n <= 255i64 { filtered.push(n.to_u8()) }
+            }
+            m.ip_proto = filtered
+        }
+        for s in r.src_ips {
+            let ps: ParsedIpSet = parse_ip_set(s)
+            if !ps.ok {
+                if erracc is .None { erracc = .Some(Error.BadIPSet) }
+                continue
+            }
+            for p in ps.prefixes { m.srcs.push(p) }
+            if ps.cap.len() > 0 { m.src_caps.push(ps.cap) }
+        }
+        for d in r.dst_ports {
+            if d.bits is .Some(_) {
+                return MatchesResult { matches: [], error: .Some(Error.DstBitsUnsupported) }
+            }
+            let ps: ParsedIpSet = parse_ip_set(d.ip)
+            if !ps.ok {
+                if erracc is .None { erracc = .Some(Error.BadIPSet) }
+                continue
+            }
+            if ps.cap.len() > 0 {
+                erracc = .Some(Error.CapInDstPorts)
+                continue
+            }
+            for net in ps.prefixes {
+                m.dsts.push(NetPortRange { net, ports: d.ports })
+            }
+        }
+        for cm in r.cap_grant {
+            for dst_net in cm.dsts {
+                for cap in cm.caps {
+                    let vals: Vec<tailcfg.RawMessage> = []
+                    m.caps.push(CapMatch { dst: dst_net, cap: cap.clone(), values: vals })
+                }
+                for (cap, val) in cm.cap_map.entries() {
+                    m.caps.push(CapMatch { dst: dst_net, cap: cap.clone(), values: val.clone() })
+                }
+            }
+        }
+        mm.push(m)
+    }
+    MatchesResult { matches: mm, error: erracc }
+}
+
+// --- Capability index for SrcCaps / cap: source matches ---
+
+@derive(Eq)
+pub struct CapEntry {
+    pub addr: std.sys.IpAddr,
+    pub caps: Vec<str>,
+}
+
+/// Node capabilities by source IP, built from the current netmap's peers (`Node.CapMap` keys).
+pub struct CapIndex {
+    priv entries: Vec<CapEntry>,
+}
+
+pub fn CapIndex.new() -> CapIndex {
+    CapIndex { entries: [] }
+}
+
+pub fn CapIndex.add(mut x: CapIndex, addr: std.sys.IpAddr, move caps: Vec<str>) {
+    x.entries.push(CapEntry { addr, caps })
+}
+
+pub fn CapIndex.add_one(mut x: CapIndex, addr: std.sys.IpAddr, cap: str) {
+    let cs: Vec<str> = []
+    cs.push(cap.clone())
+    x.entries.push(CapEntry { addr, caps: cs })
+}
+
+pub fn CapIndex.has(x: CapIndex, ip: std.sys.IpAddr, cap: str) -> bool {
+    for e in x.entries {
+        if e.addr == ip {
+            for c in e.caps {
+                if c == cap { return true }
+            }
+        }
+    }
+    false
+}
+
+// --- Connection tracking LRU ---
+
+/// Flow tuple, Go `flowtrack.Tuple` (proto + src/dst addr and port).
+@derive(Copy, Eq, Hash)
+pub struct FlowKey {
+    pub proto: u8,
+    pub src: std.sys.IpAddr,
+    pub src_port: u16,
+    pub dst: std.sys.IpAddr,
+    pub dst_port: u16,
+}
+
+/// Bounded LRU connection tracking state, Go `flowtrack.Cache` (filter lruMax = 512).
+pub struct FlowState {
+    priv entries: Map<FlowKey, u64>,
+    priv tick: u64,
+    pub max_entries: u64,
+}
+
+pub const LRU_MAX: u64 = 512u64
+
+pub fn FlowState.new() -> FlowState {
+    FlowState { entries: Map.new<FlowKey, u64>(), tick: 0u64, max_entries: LRU_MAX }
+}
+
+pub fn FlowState.with_max(max_entries: u64) -> FlowState {
+    FlowState { entries: Map.new<FlowKey, u64>(), tick: 0u64, max_entries }
+}
+
+@overflow(wrap)
+priv fn next_tick(mut s: FlowState) -> u64 {
+    s.tick += 1u64
+    s.tick
+}
+
+pub fn FlowState.len(s: FlowState) -> u64 {
+    s.entries.len()
+}
+
+pub fn FlowState.contains(mut s: FlowState, k: FlowKey) -> bool {
+    if s.entries.contains(k) {
+        let t: u64 = next_tick(mut s)
+        s.entries.insert(k, t)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn FlowState.add(mut s: FlowState, k: FlowKey) {
+    let t: u64 = next_tick(mut s)
+    s.entries.insert(k, t)
+    if s.max_entries != 0u64 {
+        while s.entries.len() > s.max_entries {
+            evict_oldest(mut s)
+        }
+    }
+}
+
+priv fn evict_oldest(mut s: FlowState) {
+    let oldest: Option<FlowKey> = .None
+    let min_t: u64 = std.u64.MAX
+    for (k, t) in s.entries.entries() {
+        if t < min_t || oldest is .None {
+            min_t = t
+            oldest = .Some(k)
+        }
+    }
+    if oldest is .Some(k) {
+        let _ = s.entries.remove(k)
+    }
+}
+
+// --- Filter ---
+
+pub struct Filter {
+    priv matches4: Vec<Match>,
+    priv matches6: Vec<Match>,
+    priv cap4: Vec<Match>,
+    priv cap6: Vec<Match>,
+    priv local4: Vec<tailcfg.Prefix>,
+    priv local6: Vec<tailcfg.Prefix>,
+    priv state: FlowState,
+    priv shields_up: bool,
+}
+
+priv fn is_v4_addr(ip: std.sys.IpAddr) -> bool {
+    ip is .V4(_)
+}
+
+priv fn family_match(m: Match, v4: bool) -> Option<Match> {
+    let ret: Match = std.Default.default()
+    let protos: Vec<u8> = []
+    for p in m.ip_proto { protos.push(p) }
+    ret.ip_proto = protos
+    let caps: Vec<str> = []
+    for c in m.src_caps { caps.push(c.clone()) }
+    ret.src_caps = caps
+    for s in m.srcs {
+        if is_v4_addr(s.addr) == v4 {
+            let p: tailcfg.Prefix = s
+            ret.srcs.push(p)
+        }
+    }
+    for d in m.dsts {
+        if is_v4_addr(d.net.addr) == v4 {
+            let net: tailcfg.Prefix = d.net
+            ret.dsts.push(NetPortRange { net, ports: d.ports })
+        }
+    }
+    if (ret.srcs.len() > 0 || ret.src_caps.len() > 0) && ret.dsts.len() > 0 {
+        .Some(ret)
+    } else {
+        .None
+    }
+}
+
+priv fn cap_match_family(m: Match, v4: bool) -> Option<Match> {
+    if m.caps.len() == 0 { return .None }
+    let ret: Match = std.Default.default()
+    for c in m.caps {
+        let cm: CapMatch = std.Default.default()
+        cm.dst = c.dst
+        cm.cap = c.cap.clone()
+        for v in c.values { cm.values.push(v.clone()) }
+        ret.caps.push(cm)
+    }
+    for s in m.srcs {
+        if is_v4_addr(s.addr) == v4 {
+            let p: tailcfg.Prefix = s
+            ret.srcs.push(p)
+        }
+    }
+    if ret.srcs.len() > 0 { .Some(ret) } else { .None }
+}
+
+priv fn partition_local(local: Vec<tailcfg.Prefix>) -> (Vec<tailcfg.Prefix>, Vec<tailcfg.Prefix>) {
+    let l4: Vec<tailcfg.Prefix> = []
+    let l6: Vec<tailcfg.Prefix> = []
+    for p in local {
+        if is_v4_addr(p.addr) {
+            l4.push(p)
+        } else {
+            l6.push(p)
+        }
+    }
+    (l4, l6)
+}
+
+pub fn Filter.new(matches: Vec<Match>, local: Vec<tailcfg.Prefix>) -> Filter {
+    Filter.with_state(matches, local, FlowState.new())
+}
+
+pub fn Filter.with_state(matches: Vec<Match>, local: Vec<tailcfg.Prefix>, state: FlowState) -> Filter {
+    let m4: Vec<Match> = []
+    let m6: Vec<Match> = []
+    let c4: Vec<Match> = []
+    let c6: Vec<Match> = []
+    for m in matches {
+        if family_match(m, true) is .Some(x) { m4.push(x) }
+        if family_match(m, false) is .Some(x) { m6.push(x) }
+        if cap_match_family(m, true) is .Some(x) { c4.push(x) }
+        if cap_match_family(m, false) is .Some(x) { c6.push(x) }
+    }
+    let (l4, l6) = partition_local(local)
+    Filter {
+        matches4: m4,
+        matches6: m6,
+        cap4: c4,
+        cap6: c6,
+        local4: l4,
+        local6: l6,
+        state: state.clone(),
+        shields_up: false,
+    }
+}
+
+/// Filter that rejects everything (Go `NewAllowNone`).
+pub fn Filter.new_allow_none() -> Filter {
+    Filter.new([], [])
+}
+
+/// Filter that accepts everything (Go `NewAllowAllForTest`). Tests only.
+pub fn Filter.new_allow_all_for_test() -> Filter {
+    let any4: tailcfg.Prefix = tailcfg.Prefix.parse("0.0.0.0/0") ?? std.Default.default()
+    let any6: tailcfg.Prefix = tailcfg.Prefix.parse("::/0") ?? std.Default.default()
+    let matches: Vec<Match> = []
+    let p4: Vec<u8> = []
+    p4.push(IPPROTO_TCP)
+    p4.push(IPPROTO_UDP)
+    p4.push(IPPROTO_ICMPV4)
+    let m4: Match = std.Default.default()
+    m4.ip_proto = p4
+    m4.srcs.push(any4)
+    m4.dsts.push(NetPortRange { net: any4, ports: tailcfg.PORT_RANGE_ANY })
+    matches.push(m4)
+    let p6: Vec<u8> = []
+    p6.push(IPPROTO_TCP)
+    p6.push(IPPROTO_UDP)
+    p6.push(IPPROTO_ICMPV6)
+    let m6: Match = std.Default.default()
+    m6.ip_proto = p6
+    m6.srcs.push(any6)
+    m6.dsts.push(NetPortRange { net: any6, ports: tailcfg.PORT_RANGE_ANY })
+    matches.push(m6)
+    let local: Vec<tailcfg.Prefix> = []
+    local.push(any4)
+    local.push(any6)
+    Filter.new(matches, local)
+}
+
+/// Shields-up filter: no allow rules, but replies on existing flows still pass (Go
+/// `NewShieldsUpFilter`).
+pub fn Filter.new_shields_up(local: Vec<tailcfg.Prefix>) -> Filter {
+    Filter.new_shields_up_with_state(local, FlowState.new())
+}
+
+pub fn Filter.new_shields_up_with_state(local: Vec<tailcfg.Prefix>, state: FlowState) -> Filter {
+    let f: Filter = Filter.with_state([], local, state)
+    f.shields_up = true
+    f
+}
+
+pub fn Filter.shields_up(x: Filter) -> bool {
+    x.shields_up
+}
+
+/// Copies the connection-tracking state to hand to a replacement filter.
+pub fn Filter.state_copy(x: Filter) -> FlowState {
+    x.state.clone()
+}
+
+priv fn prefix_contains_any(ps: [tailcfg.Prefix], ip: std.sys.IpAddr) -> bool {
+    for p in ps {
+        if p.contains(ip) { return true }
+    }
+    false
+}
+
+priv fn vec_contains_u8(xs: [u8], v: u8) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+priv fn src_matches(m: Match, ip: std.sys.IpAddr, caps: CapIndex) -> bool {
+    if prefix_contains_any(m.srcs, ip) { return true }
+    for c in m.src_caps {
+        if caps.has(ip, c) { return true }
+    }
+    false
+}
+
+priv fn matches_any(ms: [Match], p: Parsed, caps: CapIndex) -> bool {
+    for m in ms {
+        if !vec_contains_u8(m.ip_proto, p.ip_proto) { continue }
+        if !src_matches(m, p.src.addr, caps) { continue }
+        for dst in m.dsts {
+            if !dst.net.contains(p.dst.addr) { continue }
+            if !dst.ports.contains(p.dst.port) { continue }
+            return true
+        }
+    }
+    false
+}
+
+priv fn match_ips_only(ms: [Match], p: Parsed, caps: CapIndex) -> bool {
+    for m in ms {
+        if !prefix_contains_any(m.srcs, p.src.addr) { continue }
+        for dst in m.dsts {
+            if dst.net.contains(p.dst.addr) { return true }
+        }
+    }
+    for m in ms {
+        for c in m.src_caps {
+            if caps.has(p.src.addr, c) { return true }
+        }
+    }
+    false
+}
+
+priv fn match_proto_ip_allports(ms: [Match], p: Parsed) -> bool {
+    for m in ms {
+        if !vec_contains_u8(m.ip_proto, p.ip_proto) { continue }
+        if !prefix_contains_any(m.srcs, p.src.addr) { continue }
+        for dst in m.dsts {
+            if !port_range_all(dst.ports) { continue }
+            if dst.net.contains(p.dst.addr) { return true }
+        }
+    }
+    false
+}
+
+priv fn gcp_dns_addr(ip: std.sys.IpAddr) -> bool {
+    let g: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.from_octets([169u8, 254u8, 169u8, 254u8]))
+    ip == g
+}
+
+/// Direction-agnostic pre-checks. `.Some(verdict)` finishes; `.None` runs the policy.
+priv fn pre(p: Parsed) -> Option<Response> {
+    if p.raw_len == 0u64 { return .Some(Response.Accept) }
+    if p.raw_len < 20u64 { return .Some(Response.Drop) }
+    if p.ip_proto == IPPROTO_UNKNOWN { return .Some(Response.Drop) }
+    if addr_is_multicast(p.dst.addr) { return .Some(Response.Drop) }
+    if addr_is_link_local_unicast(p.dst.addr) && !gcp_dns_addr(p.dst.addr) { return .Some(Response.Drop) }
+    if p.ip_proto == IPPROTO_FRAGMENT { return .Some(Response.Accept) }
+    .None
+}
+
+/// Whether this node may receive `packet` from a Tailscale peer.
+pub fn Filter.run_in(mut x: Filter, packet: [u8]) -> Response {
+    let p: Parsed = parse_packet(packet)
+    x.run_in_parsed(p, CapIndex.new())
+}
+
+/// `run_in` with node capabilities for `cap:` / `SrcCaps` matches.
+pub fn Filter.run_in_with_caps(mut x: Filter, packet: [u8], caps: CapIndex) -> Response {
+    let p: Parsed = parse_packet(packet)
+    x.run_in_parsed(p, caps)
+}
+
+pub fn Filter.run_in_parsed(mut x: Filter, p: Parsed, caps: CapIndex) -> Response {
+    match pre(p) {
+        .Some(r) => return r,
+        .None => {},
+    }
+    if p.ip_version == 4u8 {
+        return run_in4(mut x, p, caps)
+    }
+    if p.ip_version == 6u8 {
+        return run_in6(mut x, p, caps)
+    }
+    Response.Drop
+}
+
+priv fn run_in4(mut f: Filter, p: Parsed, caps: CapIndex) -> Response {
+    if !prefix_contains_any(f.local4, p.dst.addr) { return Response.Drop }
+    if p.ip_proto == IPPROTO_ICMPV4 {
+        if p.is_echo_response() || p.is_error() { return Response.Accept }
+        if match_ips_only(f.matches4, p, caps) { return Response.Accept }
+        return Response.Drop
+    }
+    if p.ip_proto == IPPROTO_TCP {
+        if !p.is_tcp_syn() { return Response.Accept }
+        if matches_any(f.matches4, p, caps) { return Response.Accept }
+        return Response.Drop
+    }
+    if p.ip_proto == IPPROTO_UDP || p.ip_proto == IPPROTO_SCTP {
+        let key: FlowKey = FlowKey { proto: p.ip_proto, src: p.src.addr, src_port: p.src.port, dst: p.dst.addr, dst_port: p.dst.port }
+        if f.state.contains(key) { return Response.Accept }
+        if matches_any(f.matches4, p, caps) { return Response.Accept }
+        return Response.Drop
+    }
+    if p.ip_proto == IPPROTO_TSMP { return Response.Accept }
+    if match_proto_ip_allports(f.matches4, p) { return Response.Accept }
+    Response.Drop
+}
+
+priv fn run_in6(mut f: Filter, p: Parsed, caps: CapIndex) -> Response {
+    if !prefix_contains_any(f.local6, p.dst.addr) { return Response.Drop }
+    if p.ip_proto == IPPROTO_ICMPV6 {
+        if p.is_echo_response() || p.is_error() { return Response.Accept }
+        if match_ips_only(f.matches6, p, caps) { return Response.Accept }
+        return Response.Drop
+    }
+    if p.ip_proto == IPPROTO_TCP {
+        if !p.is_tcp_syn() { return Response.Accept }
+        if matches_any(f.matches6, p, caps) { return Response.Accept }
+        return Response.Drop
+    }
+    if p.ip_proto == IPPROTO_UDP || p.ip_proto == IPPROTO_SCTP {
+        let key: FlowKey = FlowKey { proto: p.ip_proto, src: p.src.addr, src_port: p.src.port, dst: p.dst.addr, dst_port: p.dst.port }
+        if f.state.contains(key) { return Response.Accept }
+        if matches_any(f.matches6, p, caps) { return Response.Accept }
+        return Response.Drop
+    }
+    if p.ip_proto == IPPROTO_TSMP { return Response.Accept }
+    if match_proto_ip_allports(f.matches6, p) { return Response.Accept }
+    Response.Drop
+}
+
+/// Whether this node may send `packet` to a Tailscale peer. Tracks UDP/SCTP reply flows.
+pub fn Filter.run_out(mut x: Filter, packet: [u8]) -> Response {
+    let p: Parsed = parse_packet(packet)
+    x.run_out_parsed(p)
+}
+
+pub fn Filter.run_out_parsed(mut x: Filter, p: Parsed) -> Response {
+    match pre(p) {
+        .Some(r) => return r,
+        .None => {},
+    }
+    if p.ip_proto == IPPROTO_UDP || p.ip_proto == IPPROTO_SCTP {
+        let key: FlowKey = FlowKey { proto: p.ip_proto, src: p.dst.addr, src_port: p.dst.port, dst: p.src.addr, dst_port: p.src.port }
+        x.state.add(key)
+    }
+    Response.Accept
+}
+
+/// Go `Filter.Check`: whether traffic src -> dst:port with protocol `proto` is allowed inbound.
+pub fn Filter.check(mut x: Filter, src: std.sys.IpAddr, dst: std.sys.IpAddr, dst_port: u16, proto: u8) -> Response {
+    x.check_with_caps(src, dst, dst_port, proto, CapIndex.new())
+}
+
+pub fn Filter.check_with_caps(mut x: Filter, src: std.sys.IpAddr, dst: std.sys.IpAddr, dst_port: u16, proto: u8, caps: CapIndex) -> Response {
+    if is_v4_addr(src) != is_v4_addr(dst) { return Response.Drop }
+    let sp: tailcfg.AddrPort = tailcfg.AddrPort { addr: src, port: 0u16 }
+    let dp: tailcfg.AddrPort = tailcfg.AddrPort { addr: dst, port: dst_port }
+    let p: Parsed = Parsed.synthetic(sp, dp, proto)
+    if proto != IPPROTO_TCP { p.tcp_flags = 0u8 }
+    x.run_in_parsed(p, caps)
+}
+
+pub fn Filter.check_tcp(mut x: Filter, src: std.sys.IpAddr, dst: std.sys.IpAddr, dst_port: u16) -> Response {
+    x.check(src, dst, dst_port, IPPROTO_TCP)
+}
+
+pub fn Filter.check_tcp_with_caps(mut x: Filter, src: std.sys.IpAddr, dst: std.sys.IpAddr, dst_port: u16, caps: CapIndex) -> Response {
+    x.check_with_caps(src, dst, dst_port, IPPROTO_TCP, caps)
+}
+
+priv fn caps_with_values_in(ms: [Match], src: std.sys.IpAddr, dst: std.sys.IpAddr) -> Map<str, Vec<tailcfg.RawMessage>> {
+    let out: Map<str, Vec<tailcfg.RawMessage>> = Map.new<str, Vec<tailcfg.RawMessage>>()
+    for m in ms {
+        if !prefix_contains_any(m.srcs, src) { continue }
+        for cm in m.caps {
+            if cm.cap.len() == 0 { continue }
+            if !cm.dst.contains(dst) { continue }
+            if out.lookup(cm.cap) is .Some(prev) {
+                let vals: Vec<tailcfg.RawMessage> = prev
+                for v in cm.values { vals.push(v.clone()) }
+                out.insert(cm.cap.clone(), vals)
+            } else {
+                let vals: Vec<tailcfg.RawMessage> = []
+                for v in cm.values { vals.push(v.clone()) }
+                out.insert(cm.cap.clone(), vals)
+            }
+        }
+    }
+    out
+}
+
+/// Application capabilities granted to `src` talking to `dst` (Go `CapsWithValues`).
+pub fn Filter.caps_with_values(x: Filter, src: std.sys.IpAddr, dst: std.sys.IpAddr) -> Map<str, Vec<tailcfg.RawMessage>> {
+    match src {
+        .V4(_) => caps_with_values_in(x.cap4, src, dst),
+        .V6(_) => caps_with_values_in(x.cap6, src, dst),
+    }
+}
