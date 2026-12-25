@@ -1110,3 +1110,66 @@ test "config defaults match the documented contract" {
     assert c.max_fallback_syns == 32
     assert c.timewait_ms == 60000
 }
+
+test "syn-sent and syn-received timeouts release sockets" {
+    let ca = fcfg()
+    ca.rto_min_ms = 20
+    ca.rto_max_ms = 100
+    ca.max_retries = 2
+    let cb = fcfg()
+    cb.rto_min_ms = 20
+    cb.rto_max_ms = 100
+    cb.max_retries = 2
+    let sa: [u8; 16] = [0xa1; 16]
+    let sb: [u8; 16] = [0xa2; 16]
+    let a = Stack.with_config(sa, move ca)
+    let b = Stack.with_config(sb, move cb)
+    a.add_addr(fip4("10.0.0.1")?)
+    b.add_addr(fip4("10.0.0.2")?)
+    // Active open with no peer answer (fallback SYN is not accepted by B) times out.
+    let c = a.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", 9997)?) ?? 0
+    let arena = OutArena.new()
+    let _ = a.poll(0, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(0, bytes)
+    }
+    arena.clear()
+    assert a.tcp_state(c) is .Some(.SynSent)
+    let t: u64 = 0
+    while t < 20 && a.tcp_state(c) is .Some(.SynSent) {
+        let _ = a.poll(100 + t * 100, mut arena)
+        arena.clear()
+        t += 1
+    }
+    assert a.tcp_state(c) is .None
+    // A listener child in SYN-RECEIVED whose SYN-ACK is not acknowledged times out and
+    // returns its SYN backlog slot.
+    let ln = b.listen(f4("10.0.0.2", 9601)?) ?? 0
+    let syn = TcpSegment {
+        src_port: 40000
+        dst_port: 9601
+        seq: 1000
+        ack: 0
+        flags: TCP_SYN
+        window: 4096
+        mss: 1220
+    }
+    let pkt = std.bytes.Bytes.new()
+    let slen = tcp_segment_len(syn, 0)
+    ipv4_header(mut pkt, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_TCP, 64, 50, slen)?
+    let ss = tcp_write_header(mut pkt, syn)?
+    tcp_finish_checksum(mut pkt, fip4("10.0.0.1")?, fip4("10.0.0.2")?, ss)
+    b.on_packet(0, pkt.view_of())
+    let lidx = handle_index(ln)
+    assert b.sockets[lidx].syn_children == 1
+    let tt: u64 = 0
+    while tt < 20 && b.sockets[lidx].syn_children > 0 {
+        let _ = b.poll(100 + tt * 100, mut arena)
+        arena.clear()
+        tt += 1
+    }
+    assert b.sockets[lidx].syn_children == 0
+    assert b.tcp_accept_ready(ln) == false
+    assert (try b.tcp_accept(ln)) is .Ok(.None)
+}
