@@ -1,0 +1,1471 @@
+// Ported behaviour tests from tailscale.com/control/controlbase conn_test.go and handshake_test.go,
+// plus golden vectors from Go's real controlbase and tests for the early Noise splitter.
+namespace tsnoise
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+priv fn hex32(s: str) -> [u8; 32] {
+    let v = hex_bytes(s)
+    let a: [u8; 32] = [0; 32]
+    for i in 0..32 { a[i] = v[i] }
+    a
+}
+
+priv fn hex_eq(a: [u8], s: str) -> bool {
+    let v = hex_bytes(s)
+    if a.len != v.len() { return false }
+    std.bytes.eq(a, v.view_of())
+}
+
+priv fn bytes_eq_str(a: [u8], s: str) -> bool {
+    if a.len != s.len() { return false }
+    for i in 0..a.len {
+        if a[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+priv fn client_priv() -> tskey.MachinePrivate {
+    tskey.MachinePrivate.from_raw32(hex32(CLIENT_MACHINE_PRIVATE_HEX))
+}
+
+priv fn control_priv() -> tskey.MachinePrivate {
+    tskey.MachinePrivate.from_raw32(hex32(CONTROL_MACHINE_PRIVATE_HEX))
+}
+
+priv fn control_pub() -> tskey.MachinePublic {
+    tskey.MachinePublic.from_raw32(hex32(CONTROL_MACHINE_PUBLIC_HEX))
+}
+
+priv fn client_pub() -> tskey.MachinePublic {
+    tskey.MachinePublic.from_raw32(hex32(CLIENT_MACHINE_PUBLIC_HEX))
+}
+
+priv fn client_eph_priv() -> tskey.MachinePrivate {
+    tskey.MachinePrivate.from_raw32(hex32(CLIENT_EPHEMERAL_PRIVATE_HEX))
+}
+
+priv fn control_eph_priv() -> tskey.MachinePrivate {
+    tskey.MachinePrivate.from_raw32(hex32(CONTROL_EPHEMERAL_PRIVATE_HEX))
+}
+
+priv fn pattern(n: u64, seed: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n { out.push(seed ^ (i % 256).to_u8()) }
+    out
+}
+
+priv fn seal_ok(mut c: Conn, pt: [u8], mut out: std.bytes.Bytes) -> bool {
+    try {
+        c.seal(pt, mut out)?
+        true
+    } catch {
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.ServerError { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+}
+
+priv fn open_ok(mut c: Conn, rec: [u8], mut out: std.bytes.Bytes) -> bool {
+    try {
+        c.open(rec, mut out)?
+        true
+    } catch {
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.ServerError { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+}
+
+priv struct TestPair {
+    priv client: Conn,
+    priv server: Conn,
+}
+
+priv fn pair_from_fixed() -> TestPair fails { Error } {
+    let chs = ClientHandshake.start_with_ephemeral(
+        client_priv(),
+        control_pub(),
+        VECTOR_PROTOCOL_VERSION,
+        client_eph_priv(),
+    )?
+    let shs = ServerHandshake.start_with_ephemeral(control_priv(), control_eph_priv())?
+    let resp = std.bytes.Bytes.with_capacity(64)
+    let sstep = shs.on_init(chs.initiation(), mut resp)?
+    let server_conn = match sstep {
+        ServerStep.NeedMore => fail Error.Closed,
+        ServerStep.Done { conn, .. } => conn,
+    }
+    let cstep = chs.on_response(resp.view_of())?
+    let client_conn = match cstep {
+        ClientStep.NeedMore => fail Error.Closed,
+        ClientStep.Done { conn, .. } => conn,
+    }
+    TestPair { client: client_conn, server: server_conn }
+}
+
+priv fn client_from_real_server() -> Conn fails { Error } {
+    let hs = ClientHandshake.start_with_ephemeral(
+        client_priv(),
+        control_pub(),
+        VECTOR_PROTOCOL_VERSION,
+        client_eph_priv(),
+    )?
+    let resp = hex_bytes(REAL_SERVER_RESPONSE_HEX)
+    let step = hs.on_response(resp.view_of())?
+    match step {
+        ClientStep.NeedMore => fail Error.Closed,
+        ClientStep.Done { conn, .. } => conn,
+    }
+}
+
+priv fn server_accepts_init(init: [u8], mut out: std.bytes.Bytes) -> bool {
+    let shs = ServerHandshake.start_with_ephemeral(control_priv(), control_eph_priv()) catch {
+        Error.KeyRejected => return false,
+        Error.CryptoFailure => return false,
+        Error.UnexpectedMessageType { .. } => return false,
+        Error.WrongInitiationLength { .. } => return false,
+        Error.WrongResponseLength { .. } => return false,
+        Error.ServerError { .. } => return false,
+        Error.BadRecord => return false,
+        Error.TooLarge { .. } => return false,
+        Error.CipherExhausted => return false,
+        Error.Closed => return false,
+        Error.EarlyPayloadTooLarge { .. } => return false,
+    }
+    try {
+        let step = shs.on_init(init, mut out)?
+        match step {
+            ServerStep.NeedMore => true,
+            ServerStep.Done { conn, .. } => {
+                conn.close()
+                true
+            }
+        }
+    } catch {
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.ServerError { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+}
+
+priv fn client_accepts_response(resp: [u8]) -> bool {
+    let hs = ClientHandshake.start_with_ephemeral(
+        client_priv(),
+        control_pub(),
+        VECTOR_PROTOCOL_VERSION,
+        client_eph_priv(),
+    ) catch {
+        Error.KeyRejected => return false,
+        Error.CryptoFailure => return false,
+        Error.UnexpectedMessageType { .. } => return false,
+        Error.WrongInitiationLength { .. } => return false,
+        Error.WrongResponseLength { .. } => return false,
+        Error.ServerError { .. } => return false,
+        Error.BadRecord => return false,
+        Error.TooLarge { .. } => return false,
+        Error.CipherExhausted => return false,
+        Error.Closed => return false,
+        Error.EarlyPayloadTooLarge { .. } => return false,
+    }
+    try {
+        let step = hs.on_response(resp)?
+        match step {
+            ClientStep.NeedMore => true,
+            ClientStep.Done { conn, .. } => {
+                conn.close()
+                true
+            }
+        }
+    } catch {
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.ServerError { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+}
+
+/// A tampered record must fail, leave `out` unchanged, and never yield plaintext. Length-header
+/// tampering can increase the frame size; append zero padding to the declared size so the frame
+/// is complete instead of merely incomplete.
+priv fn conn_rejects_record(mut c: Conn, rec: [u8]) -> bool {
+    let out = std.bytes.Bytes.new()
+    out.push_str("unchanged")
+    if !open_ok(mut c, rec, mut out) {
+        return bytes_eq_str(out.view_of(), "unchanged")
+    }
+    if !bytes_eq_str(out.view_of(), "unchanged") { return false }
+    let declared = HEADER_LEN + std.bytes.load_u16_be(rec, 1).to_u64()
+    if declared > MAX_MESSAGE_SIZE { return false }
+    let padded = Vec.with_capacity<u8>(declared)
+    padded.push_bytes(rec)
+    while padded.len() < declared { padded.push(0u8) }
+    let failed = !open_ok(mut c, padded.view_of(), mut out)
+    failed && bytes_eq_str(out.view_of(), "unchanged")
+}
+
+test "protocol constants and prologue" {
+    assert PROTOCOL_NAME == "Noise_IK_25519_ChaChaPoly_BLAKE2s"
+    assert PROTOCOL_VERSION_PREFIX == "Tailscale Control Protocol v"
+    assert protocol_version_prologue(0) == "Tailscale Control Protocol v0"
+    assert protocol_version_prologue(1) == "Tailscale Control Protocol v1"
+    assert protocol_version_prologue(10) == "Tailscale Control Protocol v10"
+    assert protocol_version_prologue(113) == "Tailscale Control Protocol v113"
+    assert protocol_version_prologue(65535) == "Tailscale Control Protocol v65535"
+    assert HEADER_LEN == 3
+    assert INITIATION_HEADER_LEN == 5
+    assert INITIATION_LEN == 101
+    assert RESPONSE_LEN == 51
+    assert MAX_MESSAGE_SIZE == 4096
+    assert MAX_CIPHERTEXT_SIZE == 4093
+    assert MAX_PLAINTEXT_SIZE == 4077
+    // Noise spec maximum message size.
+    assert MAX_CIPHERTEXT_SIZE <= 65535
+}
+
+test "MachinePrivate.raw32/from_raw32 and MachinePublic.raw32 round trip" {
+    let k = client_priv()
+    let raw = k.raw32()
+    let k2 = tskey.MachinePrivate.from_raw32(raw)
+    assert k2.equal(k)
+    let p = k.public() catch { e => assert false }
+    assert p == client_pub()
+    assert hex_eq(p.raw32(), CLIENT_MACHINE_PUBLIC_HEX)
+    let cp = control_priv().public() catch { e => assert false }
+    assert cp == control_pub()
+    let ep = client_eph_priv().public() catch { e => assert false }
+    assert hex_eq(ep.raw32(), CLIENT_EPHEMERAL_PUBLIC_HEX)
+}
+
+test "Handshake: peers, hash and version agree" {
+    let p = pair_from_fixed() catch { e => assert false }
+    let ch = p.client.handshake_hash()
+    let sh = p.server.handshake_hash()
+    assert ch == sh
+    assert hex_eq(ch, DET_HASH_HEX)
+    assert p.client.protocol_version() == VECTOR_PROTOCOL_VERSION
+    assert p.server.protocol_version() == VECTOR_PROTOCOL_VERSION
+    assert p.client.peer() == control_pub()
+    assert p.server.peer() == client_pub()
+}
+
+test "Deterministic client/server handshake matches Go vectors" {
+    let chs = ClientHandshake.start_with_ephemeral(
+        client_priv(),
+        control_pub(),
+        VECTOR_PROTOCOL_VERSION,
+        client_eph_priv(),
+    ) catch { e => assert false }
+    assert hex_eq(chs.initiation(), DET_INIT_HEX)
+    assert chs.protocol_version() == VECTOR_PROTOCOL_VERSION
+
+    let shs = ServerHandshake.start_with_ephemeral(control_priv(), control_eph_priv()) catch {
+        e => assert false
+    }
+    assert hex_eq(shs.ephemeral_public().raw32(), CONTROL_EPHEMERAL_PUBLIC_HEX)
+    let response = std.bytes.Bytes.with_capacity(64)
+    let sstep = shs.on_init(hex_bytes(DET_INIT_HEX).view_of(), mut response) catch {
+        e => assert false
+    }
+    let server_conn = match sstep {
+        ServerStep.NeedMore => {
+            assert false
+            return
+        }
+        ServerStep.Done { conn, consumed } => {
+            assert consumed == INITIATION_LEN
+            conn
+        }
+    }
+    assert hex_eq(response.view_of(), DET_RESPONSE_HEX)
+
+    let cstep = chs.on_response(hex_bytes(DET_RESPONSE_HEX).view_of()) catch {
+        e => assert false
+    }
+    let client_conn = match cstep {
+        ClientStep.NeedMore => {
+            assert false
+            return
+        }
+        ClientStep.Done { conn, consumed } => {
+            assert consumed == RESPONSE_LEN
+            conn
+        }
+    }
+    assert hex_eq(client_conn.handshake_hash(), DET_HASH_HEX)
+    assert hex_eq(server_conn.handshake_hash(), DET_HASH_HEX)
+    assert client_conn.peer() == control_pub()
+    assert server_conn.peer() == client_pub()
+}
+
+priv fn check_version_case(ver: u16, init_hex: str, resp_hex: str, hash_hex: str) -> bool fails { Error } {
+    let chs = ClientHandshake.start_with_ephemeral(
+        client_priv(),
+        control_pub(),
+        ver,
+        client_eph_priv(),
+    )?
+    if !hex_eq(chs.initiation(), init_hex) { return false }
+    let shs = ServerHandshake.start_with_ephemeral(control_priv(), control_eph_priv())?
+    let out = std.bytes.Bytes.with_capacity(64)
+    let init = hex_bytes(init_hex)
+    let step = shs.on_init(init.view_of(), mut out)?
+    let server_conn = match step {
+        ServerStep.NeedMore => return false,
+        ServerStep.Done { conn, .. } => conn,
+    }
+    if !hex_eq(out.view_of(), resp_hex) { return false }
+    let resp = hex_bytes(resp_hex)
+    let cstep = chs.on_response(resp.view_of())?
+    let client_conn = match cstep {
+        ClientStep.NeedMore => return false,
+        ClientStep.Done { conn, .. } => conn,
+    }
+    if !hex_eq(client_conn.handshake_hash(), hash_hex) { return false }
+    if !hex_eq(server_conn.handshake_hash(), hash_hex) { return false }
+    if client_conn.protocol_version() != ver { return false }
+    if server_conn.protocol_version() != ver { return false }
+    client_conn.close()
+    server_conn.close()
+    true
+}
+
+test "Handshake prologue mixes multi-digit and boundary protocol versions" {
+    assert check_version_case(VC0_VERSION, VC0_INIT_HEX, VC0_RESPONSE_HEX, VC0_HASH_HEX) catch { e => assert false }
+    assert check_version_case(VC1_VERSION, VC1_INIT_HEX, VC1_RESPONSE_HEX, VC1_HASH_HEX) catch { e => assert false }
+    assert check_version_case(VC2_VERSION, VC2_INIT_HEX, VC2_RESPONSE_HEX, VC2_HASH_HEX) catch { e => assert false }
+    assert check_version_case(VC3_VERSION, VC3_INIT_HEX, VC3_RESPONSE_HEX, VC3_HASH_HEX) catch { e => assert false }
+    assert check_version_case(VC4_VERSION, VC4_INIT_HEX, VC4_RESPONSE_HEX, VC4_HASH_HEX) catch { e => assert false }
+    assert check_version_case(VC5_VERSION, VC5_INIT_HEX, VC5_RESPONSE_HEX, VC5_HASH_HEX) catch { e => assert false }
+    assert check_version_case(VC6_VERSION, VC6_INIT_HEX, VC6_RESPONSE_HEX, VC6_HASH_HEX) catch { e => assert false }
+    assert check_version_case(VC7_VERSION, VC7_INIT_HEX, VC7_RESPONSE_HEX, VC7_HASH_HEX) catch { e => assert false }
+}
+
+test "Interop: Blood client with Go real controlbase.Server transcript" {
+    let chs = ClientHandshake.start_with_ephemeral(
+        client_priv(),
+        control_pub(),
+        VECTOR_PROTOCOL_VERSION,
+        client_eph_priv(),
+    ) catch { e => assert false }
+    assert hex_eq(chs.initiation(), REAL_SERVER_INIT_HEX)
+    let resp = hex_bytes(REAL_SERVER_RESPONSE_HEX)
+    let step = chs.on_response(resp.view_of()) catch { e => assert false }
+    let conn = match step {
+        ClientStep.NeedMore => {
+            assert false
+            return
+        }
+        ClientStep.Done { conn, .. } => conn,
+    }
+    assert hex_eq(conn.handshake_hash(), REAL_SERVER_HASH_HEX)
+    assert conn.protocol_version() == VECTOR_PROTOCOL_VERSION
+    assert conn.peer() == control_pub()
+    assert hex_eq(conn.handshake_hash(), REAL_SERVER_HASH_HEX)
+
+    // Sealing with our client keys must reproduce the exact records the real server accepted.
+    let pt0 = hex_bytes(REAL_SERVER_C0_PT_HEX)
+    let out = std.bytes.Bytes.with_capacity(64)
+    assert seal_ok(mut conn, pt0.view_of(), mut out)
+    assert hex_eq(out.view_of(), REAL_SERVER_C0_REC_HEX)
+    let pt1 = hex_bytes(REAL_SERVER_C1_PT_HEX)
+    let out1 = std.bytes.Bytes.with_capacity(2048)
+    assert seal_ok(mut conn, pt1.view_of(), mut out1)
+    assert hex_eq(out1.view_of(), REAL_SERVER_C1_REC_HEX)
+    let pt2 = hex_bytes(REAL_SERVER_C2_PT_HEX)
+    let out2 = std.bytes.Bytes.with_capacity(5000)
+    assert seal_ok(mut conn, pt2.view_of(), mut out2)
+    assert hex_eq(out2.view_of(), REAL_SERVER_C2_REC_HEX)
+    assert conn.tx_counter() == 3
+
+    // Opening real server records must yield their exact plaintext.
+    let rec0 = hex_bytes(REAL_SERVER_S0_REC_HEX)
+    let plain = std.bytes.Bytes.with_capacity(64)
+    assert open_ok(mut conn, rec0.view_of(), mut plain)
+    assert hex_eq(plain.view_of(), REAL_SERVER_S0_PT_HEX)
+    let rec1 = hex_bytes(REAL_SERVER_S1_REC_HEX)
+    let plain1 = std.bytes.Bytes.with_capacity(2048)
+    assert open_ok(mut conn, rec1.view_of(), mut plain1)
+    assert hex_eq(plain1.view_of(), REAL_SERVER_S1_PT_HEX)
+    let rec2 = hex_bytes(REAL_SERVER_S2_REC_HEX)
+    let plain2 = std.bytes.Bytes.with_capacity(5000)
+    assert open_ok(mut conn, rec2.view_of(), mut plain2)
+    assert hex_eq(plain2.view_of(), REAL_SERVER_S2_PT_HEX)
+    assert conn.rx_counter() == 3
+}
+
+test "Interop: Blood server with Go real controlbase.Client transcript" {
+    let shs = ServerHandshake.start_with_ephemeral(control_priv(), control_eph_priv()) catch {
+        e => assert false
+    }
+    let init = hex_bytes(REAL_CLIENT_INIT_HEX)
+    let response = std.bytes.Bytes.with_capacity(64)
+    let step = shs.on_init(init.view_of(), mut response) catch { e => assert false }
+    let conn = match step {
+        ServerStep.NeedMore => {
+            assert false
+            return
+        }
+        ServerStep.Done { conn, consumed } => {
+            assert consumed == INITIATION_LEN
+            conn
+        }
+    }
+    assert hex_eq(response.view_of(), REAL_CLIENT_RESPONSE_HEX)
+    assert hex_eq(conn.handshake_hash(), REAL_CLIENT_HASH_HEX)
+    assert conn.protocol_version() == VECTOR_PROTOCOL_VERSION
+    assert conn.peer() == client_pub()
+
+    // Opening real client records must yield their exact plaintext.
+    let rec0 = hex_bytes(REAL_CLIENT_C0_REC_HEX)
+    let plain = std.bytes.Bytes.with_capacity(64)
+    assert open_ok(mut conn, rec0.view_of(), mut plain)
+    assert hex_eq(plain.view_of(), REAL_CLIENT_C0_PT_HEX)
+    let rec1 = hex_bytes(REAL_CLIENT_C1_REC_HEX)
+    let plain1 = std.bytes.Bytes.with_capacity(2048)
+    assert open_ok(mut conn, rec1.view_of(), mut plain1)
+    assert hex_eq(plain1.view_of(), REAL_CLIENT_C1_PT_HEX)
+    let rec2 = hex_bytes(REAL_CLIENT_C2_REC_HEX)
+    let plain2 = std.bytes.Bytes.with_capacity(5000)
+    assert open_ok(mut conn, rec2.view_of(), mut plain2)
+    assert hex_eq(plain2.view_of(), REAL_CLIENT_C2_PT_HEX)
+    assert conn.rx_counter() == 3
+
+    // Sealing with our server keys must reproduce the exact records the real client accepted.
+    let pt0 = hex_bytes(REAL_CLIENT_S0_PT_HEX)
+    let out = std.bytes.Bytes.with_capacity(64)
+    assert seal_ok(mut conn, pt0.view_of(), mut out)
+    assert hex_eq(out.view_of(), REAL_CLIENT_S0_REC_HEX)
+    let pt1 = hex_bytes(REAL_CLIENT_S1_PT_HEX)
+    let out1 = std.bytes.Bytes.with_capacity(2048)
+    assert seal_ok(mut conn, pt1.view_of(), mut out1)
+    assert hex_eq(out1.view_of(), REAL_CLIENT_S1_REC_HEX)
+    let pt2 = hex_bytes(REAL_CLIENT_S2_PT_HEX)
+    let out2 = std.bytes.Bytes.with_capacity(5000)
+    assert seal_ok(mut conn, pt2.view_of(), mut out2)
+    assert hex_eq(out2.view_of(), REAL_CLIENT_S2_REC_HEX)
+    assert conn.tx_counter() == 3
+}
+
+test "Handshake accepts 1-byte chunks and reports consumed bytes" {
+    // Server: 1-byte initiation chunks.
+    let shs = ServerHandshake.start_with_ephemeral(control_priv(), control_eph_priv()) catch {
+        e => assert false
+    }
+    let init = hex_bytes(DET_INIT_HEX)
+    let response = std.bytes.Bytes.with_capacity(64)
+    let server_conn: Option<Conn> = Option.None
+    for i in 0..INITIATION_LEN {
+        let step = shs.on_init(init[i..i + 1], mut response) catch { e => assert false }
+        match step {
+            ServerStep.NeedMore => {
+                assert i + 1 < INITIATION_LEN
+            }
+            ServerStep.Done { conn, consumed } => {
+                assert i + 1 == INITIATION_LEN
+                assert consumed == 1
+                server_conn = Option.Some(conn)
+            }
+        }
+    }
+    assert server_conn is .Some(_)
+    assert hex_eq(response.view_of(), DET_RESPONSE_HEX)
+
+    // Client: 1-byte response chunks.
+    let chs = ClientHandshake.start_with_ephemeral(
+        client_priv(),
+        control_pub(),
+        VECTOR_PROTOCOL_VERSION,
+        client_eph_priv(),
+    ) catch { e => assert false }
+    let resp = hex_bytes(DET_RESPONSE_HEX)
+    let client_conn: Option<Conn> = Option.None
+    for i in 0..RESPONSE_LEN {
+        let step = chs.on_response(resp[i..i + 1]) catch { e => assert false }
+        match step {
+            ClientStep.NeedMore => {
+                assert i + 1 < RESPONSE_LEN
+            }
+            ClientStep.Done { conn, consumed } => {
+                assert i + 1 == RESPONSE_LEN
+                assert consumed == 1
+                client_conn = Option.Some(conn)
+            }
+        }
+    }
+    assert client_conn is .Some(_)
+
+    // Extra bytes after the response are not consumed.
+    let chs2 = ClientHandshake.start_with_ephemeral(
+        client_priv(),
+        control_pub(),
+        VECTOR_PROTOCOL_VERSION,
+        client_eph_priv(),
+    ) catch { e => assert false }
+    let with_extra = std.bytes.Bytes.with_capacity(RESPONSE_LEN + 8)
+    with_extra.push_bytes(resp.view_of())
+    with_extra.push_bytes(b"TRAILING")
+    let step2 = chs2.on_response(with_extra.view_of()) catch { e => assert false }
+    match step2 {
+        ClientStep.NeedMore => assert false,
+        ClientStep.Done { conn, consumed } => {
+            assert consumed == RESPONSE_LEN
+            conn.close()
+        }
+    }
+
+    // Extra bytes after the initiation are not consumed by the server.
+    let shs2 = ServerHandshake.start_with_ephemeral(control_priv(), control_eph_priv()) catch {
+        e => assert false
+    }
+    let init_extra = std.bytes.Bytes.with_capacity(INITIATION_LEN + 8)
+    init_extra.push_bytes(init.view_of())
+    init_extra.push_bytes(b"TRAILING")
+    let resp2 = std.bytes.Bytes.with_capacity(64)
+    let sstep2 = shs2.on_init(init_extra.view_of(), mut resp2) catch { e => assert false }
+    match sstep2 {
+        ServerStep.NeedMore => assert false,
+        ServerStep.Done { conn, consumed } => {
+            assert consumed == INITIATION_LEN
+            conn.close()
+        }
+    }
+}
+
+test "Server handshake rejects tampering in every initiation byte" {
+    let base = hex_bytes(DET_INIT_HEX)
+    for i in 0..INITIATION_LEN {
+        let evil = hex_bytes(DET_INIT_HEX)
+        evil[i] = evil[i] ^ 1u8
+        let out = std.bytes.Bytes.with_capacity(64)
+        assert !server_accepts_init(evil.view_of(), mut out)
+        if out.len() > 0 {
+            // Header-level failures send a type-3 error record; the client must refuse it.
+            assert !client_accepts_response(out.view_of())
+        }
+        // Keep base alive across iterations for clarity.
+        assert base.len() == INITIATION_LEN
+    }
+}
+
+test "Client handshake rejects tampering in every response byte" {
+    for i in 0..RESPONSE_LEN {
+        let evil = hex_bytes(DET_RESPONSE_HEX)
+        evil[i] = evil[i] ^ 1u8
+        assert !client_accepts_response(evil.view_of())
+    }
+}
+
+test "Server error records fail the client with the message text" {
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(MSG_TYPE_ERROR)
+    rec.push_u16_be(4u16)
+    rec.push_str("nope")
+    let hs = ClientHandshake.start_with_ephemeral(
+        client_priv(),
+        control_pub(),
+        VECTOR_PROTOCOL_VERSION,
+        client_eph_priv(),
+    ) catch { e => assert false }
+    let matched: bool = try {
+        let _ = hs.on_response(rec.view_of())?
+        false
+    } catch {
+        Error.ServerError { msg } => msg == "nope",
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+    assert matched
+
+    // Empty error message, fed 1 byte at a time.
+    let empty = std.bytes.Bytes.new()
+    empty.push_byte(MSG_TYPE_ERROR)
+    empty.push_u16_be(0u16)
+    let hs2 = ClientHandshake.start_with_ephemeral(
+        client_priv(),
+        control_pub(),
+        VECTOR_PROTOCOL_VERSION,
+        client_eph_priv(),
+    ) catch { e => assert false }
+    let empty_matched: bool = try {
+        let _ = hs2.on_response(empty.view_of())?
+        false
+    } catch {
+        Error.ServerError { msg } => msg.len() == 0,
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+    assert empty_matched
+
+    // Header failures from the server produce error records the client refuses with the Go text.
+    let bad_type = hex_bytes(DET_INIT_HEX)
+    bad_type[2] = MSG_TYPE_RESPONSE
+    let out = std.bytes.Bytes.with_capacity(64)
+    assert !server_accepts_init(bad_type.view_of(), mut out)
+    assert out.len() > HEADER_LEN
+    assert out.byte(0) == MSG_TYPE_ERROR
+    let hs3 = ClientHandshake.start_with_ephemeral(
+        client_priv(),
+        control_pub(),
+        VECTOR_PROTOCOL_VERSION,
+        client_eph_priv(),
+    ) catch { e => assert false }
+    let msg_ok: bool = try {
+        let _ = hs3.on_response(out.view_of())?
+        false
+    } catch {
+        Error.ServerError { msg } => msg == "unexpected handshake message type",
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+    assert msg_ok
+
+    let bad_len = hex_bytes(DET_INIT_HEX)
+    bad_len[4] = bad_len[4] ^ 1u8
+    let out2 = std.bytes.Bytes.with_capacity(64)
+    assert !server_accepts_init(bad_len.view_of(), mut out2)
+    assert out2.byte(0) == MSG_TYPE_ERROR
+    let hs4 = ClientHandshake.start_with_ephemeral(
+        client_priv(),
+        control_pub(),
+        VECTOR_PROTOCOL_VERSION,
+        client_eph_priv(),
+    ) catch { e => assert false }
+    let msg2_ok: bool = try {
+        let _ = hs4.on_response(out2.view_of())?
+        false
+    } catch {
+        Error.ServerError { msg } => msg == "wrong handshake initiation length",
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+    assert msg2_ok
+}
+
+test "Conn basic seal, open and close" {
+    let p = pair_from_fixed() catch { e => assert false }
+    let cipher = std.bytes.Bytes.with_capacity(64)
+    assert seal_ok(mut p.client, b"test", mut cipher)
+    assert cipher.len() == HEADER_LEN + 4 + TAG_LEN
+    let plain = std.bytes.Bytes.with_capacity(16)
+    assert open_ok(mut p.server, cipher.view_of(), mut plain)
+    assert bytes_eq_str(plain.view_of(), "test")
+    assert p.server.rx_counter() == 1
+
+    // Closing makes later operations fail with Closed and is idempotent.
+    p.client.close()
+    assert p.client.is_closed()
+    assert !p.server.is_closed()
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str("keep")
+    assert !seal_ok(mut p.client, b"more", mut out)
+    assert bytes_eq_str(out.view_of(), "keep")
+    assert !open_ok(mut p.client, cipher.view_of(), mut out)
+    assert bytes_eq_str(out.view_of(), "keep")
+    p.client.close()
+    p.server.close()
+    assert p.server.is_closed()
+}
+
+test "Conn empty write produces no bytes and empty open is a no-op" {
+    let p = pair_from_fixed() catch { e => assert false }
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_str("x")
+    assert seal_ok(mut p.client, b"", mut out)
+    assert out.len() == 1
+    let plain = std.bytes.Bytes.new()
+    assert open_ok(mut p.server, b"", mut plain)
+    assert plain.len() == 0
+    // Empty plaintext write followed by a real write still uses nonce 0.
+    let rec = std.bytes.Bytes.with_capacity(64)
+    assert seal_ok(mut p.client, b"after empty", mut rec)
+    assert open_ok(mut p.server, rec.view_of(), mut plain)
+    assert bytes_eq_str(plain.view_of(), "after empty")
+}
+
+test "Conn fast path: multiple records in one chunk" {
+    let p = pair_from_fixed() catch { e => assert false }
+    let all = std.bytes.Bytes.with_capacity(1024)
+    for _ in 0..10 {
+        let one = std.bytes.Bytes.with_capacity(64)
+        assert seal_ok(mut p.client, b"test", mut one)
+        all.push_bytes(one.view_of())
+    }
+    let plain = std.bytes.Bytes.with_capacity(64)
+    assert open_ok(mut p.server, all.view_of(), mut plain)
+    assert plain.len() == 40
+    for i in 0..10 {
+        // Each record contributes "test".
+        assert plain.byte(i * 4) == 't'
+        assert plain.byte(i * 4 + 3) == 't'
+    }
+    assert p.server.rx_counter() == 10
+}
+
+test "Conn big data matches Go chunking and nonce counters" {
+    let p = pair_from_fixed() catch { e => assert false }
+    let sz: u64 = 15 * 1024
+    let client_pt = pattern(sz, 0x11)
+    let server_pt = pattern(2 * sz, 0x22)
+
+    let c_all = std.bytes.Bytes.with_capacity(sz + 64)
+    assert seal_ok(mut p.client, client_pt.view_of(), mut c_all)
+    let s_all = std.bytes.Bytes.with_capacity(2 * sz + 128)
+    assert seal_ok(mut p.server, server_pt.view_of(), mut s_all)
+
+    let server_got = std.bytes.Bytes.with_capacity(sz + 64)
+    assert open_ok(mut p.server, c_all.view_of(), mut server_got)
+    assert std.bytes.eq(server_got.view_of(), client_pt.view_of())
+    let client_got = std.bytes.Bytes.with_capacity(2 * sz + 64)
+    assert open_ok(mut p.client, s_all.view_of(), mut client_got)
+    assert std.bytes.eq(client_got.view_of(), server_pt.view_of())
+
+    assert p.client.tx_counter() == p.server.rx_counter()
+    assert p.server.tx_counter() == p.client.rx_counter()
+    assert p.client.tx_counter() == 4
+    assert p.server.tx_counter() == 8
+}
+
+test "Conn accepts 1-byte record chunking and arbitrary splits" {
+    let p = pair_from_fixed() catch { e => assert false }
+    // 4200 bytes is two records.
+    let pt = pattern(4200, 0x33)
+    let wire = std.bytes.Bytes.with_capacity(4300)
+    assert seal_ok(mut p.client, pt.view_of(), mut wire)
+    assert wire.len() == 4200 + 2 * (HEADER_LEN + TAG_LEN)
+    // Split every byte.
+    let got = std.bytes.Bytes.with_capacity(4300)
+    for i in 0..wire.len() {
+        assert open_ok(mut p.server, wire.view_of()[i..i + 1], mut got)
+    }
+    assert std.bytes.eq(got.view_of(), pt.view_of())
+    assert p.server.rx_counter() == 2
+
+    // Splits that fall inside headers and bodies, with several records in one chunk.
+    let p2 = pair_from_fixed() catch { e => assert false }
+    let chunks: [u64; 7] = [1, 2, 3, 17, 1, 500, 100000]
+    let total: u64 = 5000
+    let pt2 = pattern(total, 0x44)
+    let wire2 = std.bytes.Bytes.with_capacity(total + 64)
+    assert seal_ok(mut p2.client, pt2.view_of(), mut wire2)
+    let sent = std.bytes.Bytes.with_capacity(total + 64)
+    let got2 = std.bytes.Bytes.with_capacity(total + 64)
+    let at: u64 = 0
+    let i: u64 = 0
+    while at < wire2.len() {
+        let want = chunks[i % 7u64]
+        let n = std.num.min<u64>(want, wire2.len() - at)
+        sent.push_bytes(wire2.view_of()[at..at + n])
+        assert open_ok(mut p2.server, sent.view_of(), mut got2)
+        sent.clear()
+        at += n
+        i += 1
+    }
+    assert std.bytes.eq(got2.view_of(), pt2.view_of())
+}
+
+test "Conn record size boundaries and multi-record splitting" {
+    let p = pair_from_fixed() catch { e => assert false }
+    // Exactly max plaintext: one full 4096-byte frame.
+    let max_pt = pattern(MAX_PLAINTEXT_SIZE, 0x55)
+    let one = std.bytes.Bytes.with_capacity(4100)
+    assert seal_ok(mut p.client, max_pt.view_of(), mut one)
+    assert one.len() == MAX_MESSAGE_SIZE
+    assert one.byte(0) == MSG_TYPE_RECORD
+    assert one.byte(1) == 0x0f
+    assert one.byte(2) == 0xfd
+    let got = std.bytes.Bytes.with_capacity(4100)
+    assert open_ok(mut p.server, one.view_of(), mut got)
+    assert std.bytes.eq(got.view_of(), max_pt.view_of())
+    assert p.server.rx_counter() == 1
+
+    // max + 1 splits into a full frame plus a 20-byte frame.
+    let over_pt = pattern(MAX_PLAINTEXT_SIZE + 1, 0x66)
+    let two = std.bytes.Bytes.with_capacity(4200)
+    assert seal_ok(mut p.client, over_pt.view_of(), mut two)
+    assert two.len() == MAX_MESSAGE_SIZE + HEADER_LEN + 1 + TAG_LEN
+    assert two.byte(MAX_MESSAGE_SIZE) == MSG_TYPE_RECORD
+    assert two.byte(MAX_MESSAGE_SIZE + 1) == 0x00
+    assert two.byte(MAX_MESSAGE_SIZE + 2) == 0x11
+    let got2 = std.bytes.Bytes.with_capacity(4200)
+    assert open_ok(mut p.server, two.view_of(), mut got2)
+    assert std.bytes.eq(got2.view_of(), over_pt.view_of())
+    assert p.server.rx_counter() == 3
+}
+
+test "Conn tampering in every byte of a transport record fails with out unchanged" {
+    for i in 0..(HEADER_LEN + 14 + TAG_LEN) {
+        let p = pair_from_fixed() catch { e => assert false }
+        let wire = std.bytes.Bytes.with_capacity(64)
+        assert seal_ok(mut p.server, b"abcdefghijklmn", mut wire)
+        assert wire.len() == HEADER_LEN + 14 + TAG_LEN
+        let evil = Vec.with_capacity<u8>(wire.len())
+        evil.push_bytes(wire.view_of())
+        evil[i] = evil[i] ^ 1u8
+        assert conn_rejects_record(mut p.client, evil.view_of())
+
+        // The reverse direction: client to server.
+        let p2 = pair_from_fixed() catch { e => assert false }
+        let wire2 = std.bytes.Bytes.with_capacity(64)
+        assert seal_ok(mut p2.client, b"abcdefghijklmn", mut wire2)
+        let evil2 = Vec.with_capacity<u8>(wire2.len())
+        evil2.push_bytes(wire2.view_of())
+        evil2[i] = evil2[i] ^ 1u8
+        assert conn_rejects_record(mut p2.server, evil2.view_of())
+    }
+}
+
+test "Conn sticky failure after a bad record" {
+    let p = pair_from_fixed() catch { e => assert false }
+    let good = std.bytes.Bytes.with_capacity(64)
+    assert seal_ok(mut p.server, b"valid", mut good)
+    let evil = Vec.with_capacity<u8>(good.len())
+    evil.push_bytes(good.view_of())
+    evil[evil.len() - 1] = evil[evil.len() - 1] ^ 1u8
+
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("keep")
+    assert !open_ok(mut p.client, evil.view_of(), mut out)
+    assert bytes_eq_str(out.view_of(), "keep")
+    // Every later open fails, even for a valid record.
+    assert !open_ok(mut p.client, good.view_of(), mut out)
+    assert bytes_eq_str(out.view_of(), "keep")
+    let less = std.bytes.Bytes.new()
+    assert !open_ok(mut p.client, b"", mut less)
+    assert less.len() == 0
+}
+
+test "Conn rejects bad headers with typed errors and stays bounded" {
+    // Wrong message type.
+    let p = pair_from_fixed() catch { e => assert false }
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_str("keep")
+    let bad_type: [u8; 3] = [MSG_TYPE_ERROR, 0x00, 0x12]
+    let got: bool = try {
+        p.client.open(bad_type, mut out)?
+        false
+    } catch {
+        Error.UnexpectedMessageType { got, want } => got == MSG_TYPE_ERROR && want == MSG_TYPE_RECORD,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.ServerError { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+    assert got
+    assert bytes_eq_str(out.view_of(), "keep")
+    // Sticky after header failure.
+    assert !open_ok(mut p.client, b"", mut out)
+
+    // Frame larger than maxMessageSize.
+    let p2 = pair_from_fixed() catch { e => assert false }
+    let big: [u8; 3] = [MSG_TYPE_RECORD, 0x0f, 0xfe] // total 4097
+    let out2 = std.bytes.Bytes.with_capacity(16)
+    out2.push_str("keep")
+    let got2: bool = try {
+        p2.client.open(big, mut out2)?
+        false
+    } catch {
+        Error.TooLarge { requested } => requested == 4097,
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.ServerError { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+    assert got2
+    assert bytes_eq_str(out2.view_of(), "keep")
+    assert !open_ok(mut p2.client, b"", mut out2)
+
+    // Length 0xffff is also over the limit.
+    let p3 = pair_from_fixed() catch { e => assert false }
+    let huge: [u8; 3] = [MSG_TYPE_RECORD, 0xff, 0xff]
+    let out3 = std.bytes.Bytes.new()
+    let got3: bool = try {
+        p3.client.open(huge, mut out3)?
+        false
+    } catch {
+        Error.TooLarge { requested } => requested == HEADER_LEN + 65535,
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.ServerError { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+    assert got3
+    assert out3.len() == 0
+}
+
+test "Conn allows zero-length records and increments the nonce" {
+    // Use the real server transcript keys to build a zero-length record at nonce 0, then feed the
+    // real record that used nonce 1.
+    let conn = client_from_real_server() catch { e => assert false }
+    let key = hex32(REAL_SERVER_S2C_KEY_HEX)
+    let zero_nonce: [u8; 12] = [0; 12]
+    let tag = std.bytes.Bytes.with_capacity(16)
+    try {
+        std.crypto.chacha20_poly1305_seal(key, zero_nonce, b"", b"", mut tag)?
+    } catch { std.crypto.AeadSealError.InputTooLong => assert false }
+    let zero_rec = std.bytes.Bytes.with_capacity(32)
+    zero_rec.push_byte(MSG_TYPE_RECORD)
+    zero_rec.push_u16_be(TAG_LEN.to_u16())
+    zero_rec.push_bytes(tag.view_of())
+    let plain = std.bytes.Bytes.with_capacity(64)
+    assert open_ok(mut conn, zero_rec.view_of(), mut plain)
+    assert plain.len() == 0
+    assert conn.rx_counter() == 1
+    let rec1 = hex_bytes(REAL_SERVER_S1_REC_HEX)
+    assert open_ok(mut conn, rec1.view_of(), mut plain)
+    assert hex_eq(plain.view_of(), REAL_SERVER_S1_PT_HEX)
+    assert conn.rx_counter() == 2
+}
+
+test "Conn nonce exhaustion is typed and sticky" {
+    let p = pair_from_fixed() catch { e => assert false }
+    test_set_counters(mut p.client, std.u64.MAX - 1, 0)
+    test_set_counters(mut p.server, 0, std.u64.MAX - 1)
+
+    // The last valid nonce is 2^64 - 2.
+    let last = std.bytes.Bytes.with_capacity(64)
+    assert seal_ok(mut p.client, b"last", mut last)
+    assert p.client.tx_counter() == std.u64.MAX
+    let plain = std.bytes.Bytes.with_capacity(16)
+    assert open_ok(mut p.server, last.view_of(), mut plain)
+    assert bytes_eq_str(plain.view_of(), "last")
+    assert p.server.rx_counter() == std.u64.MAX
+
+    // Next nonempty write fails with CipherExhausted and out is unchanged.
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_str("keep")
+    let seal_err: bool = try {
+        p.client.seal(b"nope", mut out)?
+        false
+    } catch {
+        Error.CipherExhausted => true,
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.ServerError { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+    assert seal_err
+    assert bytes_eq_str(out.view_of(), "keep")
+    // Sticky, including for empty writes now that the transmit state failed.
+    assert !seal_ok(mut p.client, b"x", mut out)
+    assert !seal_ok(mut p.client, b"", mut out)
+    assert bytes_eq_str(out.view_of(), "keep")
+
+    // Receive side: any further record fails with CipherExhausted.
+    // Build a fresh valid ciphertext at nonce 0; the server's rx nonce is exhausted so the
+    // nonce value does not matter.
+    let p2 = pair_from_fixed() catch { e => assert false }
+    let rec = std.bytes.Bytes.with_capacity(64)
+    assert seal_ok(mut p2.client, b"x", mut rec)
+    let out2 = std.bytes.Bytes.with_capacity(16)
+    out2.push_str("keep")
+    let rx_err: bool = try {
+        p.server.open(rec.view_of(), mut out2)?
+        false
+    } catch {
+        Error.CipherExhausted => true,
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.ServerError { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+    assert rx_err
+    assert bytes_eq_str(out2.view_of(), "keep")
+    assert !open_ok(mut p.server, rec.view_of(), mut out2)
+    assert bytes_eq_str(out2.view_of(), "keep")
+}
+
+test "Conn close wipes state and fails all subsequent operations" {
+    let p = pair_from_fixed() catch { e => assert false }
+    let rec = std.bytes.Bytes.with_capacity(64)
+    assert seal_ok(mut p.client, b"hi", mut rec)
+    p.server.close()
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_str("keep")
+    assert !open_ok(mut p.server, rec.view_of(), mut out)
+    assert bytes_eq_str(out.view_of(), "keep")
+    assert !seal_ok(mut p.server, b"hi", mut out)
+    assert bytes_eq_str(out.view_of(), "keep")
+    assert p.server.is_closed()
+    p.client.close()
+}
+
+priv fn server_prefix_needs_more(init: [u8], mut out: std.bytes.Bytes) -> bool {
+    let shs = ServerHandshake.start_with_ephemeral(control_priv(), control_eph_priv()) catch {
+        Error.KeyRejected => return false,
+        Error.CryptoFailure => return false,
+        Error.UnexpectedMessageType { .. } => return false,
+        Error.WrongInitiationLength { .. } => return false,
+        Error.WrongResponseLength { .. } => return false,
+        Error.ServerError { .. } => return false,
+        Error.BadRecord => return false,
+        Error.TooLarge { .. } => return false,
+        Error.CipherExhausted => return false,
+        Error.Closed => return false,
+        Error.EarlyPayloadTooLarge { .. } => return false,
+    }
+    try {
+        let step = shs.on_init(init, mut out)?
+        match step {
+            ServerStep.NeedMore => true,
+            ServerStep.Done { conn, .. } => {
+                conn.close()
+                false
+            }
+        }
+    } catch {
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.ServerError { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+}
+
+priv fn client_prefix_needs_more(resp: [u8]) -> bool {
+    let hs = ClientHandshake.start_with_ephemeral(
+        client_priv(),
+        control_pub(),
+        VECTOR_PROTOCOL_VERSION,
+        client_eph_priv(),
+    ) catch {
+        Error.KeyRejected => return false,
+        Error.CryptoFailure => return false,
+        Error.UnexpectedMessageType { .. } => return false,
+        Error.WrongInitiationLength { .. } => return false,
+        Error.WrongResponseLength { .. } => return false,
+        Error.ServerError { .. } => return false,
+        Error.BadRecord => return false,
+        Error.TooLarge { .. } => return false,
+        Error.CipherExhausted => return false,
+        Error.Closed => return false,
+        Error.EarlyPayloadTooLarge { .. } => return false,
+    }
+    try {
+        let step = hs.on_response(resp)?
+        match step {
+            ClientStep.NeedMore => true,
+            ClientStep.Done { conn, .. } => {
+                conn.close()
+                false
+            }
+        }
+    } catch {
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.ServerError { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+        Error.EarlyPayloadTooLarge { .. } => false,
+    }
+}
+
+test "Every handshake prefix waits without error until complete" {
+    let init = hex_bytes(DET_INIT_HEX)
+    for n in 0..INITIATION_LEN {
+        let out = std.bytes.Bytes.with_capacity(64)
+        assert server_prefix_needs_more(init[0..n], mut out)
+        assert out.len() == 0
+    }
+    let resp = hex_bytes(DET_RESPONSE_HEX)
+    for n in 0..RESPONSE_LEN {
+        assert client_prefix_needs_more(resp[0..n])
+    }
+}
+
+test "Every transport record prefix waits without error or output" {
+    let p = pair_from_fixed() catch { e => assert false }
+    let wire = std.bytes.Bytes.with_capacity(64)
+    assert seal_ok(mut p.client, b"abcdefghijklmn", mut wire)
+    let base_len = wire.len()
+    let _ = base_len
+    for n in 0..wire.len() {
+        let p2 = pair_from_fixed() catch { e => assert false }
+        let out = std.bytes.Bytes.with_capacity(64)
+        out.push_str("keep")
+        assert open_ok(mut p2.server, wire.view_of()[0..n], mut out)
+        assert bytes_eq_str(out.view_of(), "keep")
+        assert p2.server.rx_counter() == 0
+    }
+}
+
+test "Every early payload prefix waits without error" {
+    let json = b"{\"x\":1}"
+    let encoded = std.bytes.Bytes.with_capacity(64)
+    encode_early_payload(json, mut encoded) catch { e => assert false }
+    for n in 0..encoded.len() {
+        let e = EarlyNoise.new()
+        let early = std.bytes.Bytes.new()
+        let http = std.bytes.Bytes.new()
+        let r = e.feed(encoded.view_of()[0..n], mut early, mut http) catch { e => assert false }
+        if n < EARLY_HEADER_LEN {
+            assert r is .NeedHeader
+            assert early.len() == 0 && http.len() == 0
+        } else {
+            assert r is .NeedPayload
+            assert http.len() == 0
+            assert early.len() == n - EARLY_HEADER_LEN
+        }
+    }
+}
+
+test "Fuzzed parsers return typed outcomes and never trap" {
+    let rng = std.rand.seeded(0x5eed)
+    for _ in 0..60 {
+        let len = rng.below(160)
+        let data = Vec.with_capacity<u8>(len)
+        for _ in 0..len { data.push(rng.next().to_u8()) }
+        let out = std.bytes.Bytes.with_capacity(64)
+        let _ = server_accepts_init(data.view_of(), mut out)
+        let _ = client_accepts_response(data.view_of())
+        let p = pair_from_fixed() catch { e => assert false }
+        let got = std.bytes.Bytes.with_capacity(64)
+        let _ = open_ok(mut p.server, data.view_of(), mut got)
+        let e = EarlyNoise.new()
+        let early = std.bytes.Bytes.new()
+        let http = std.bytes.Bytes.new()
+        let _ = feed_early_ok(mut e, data.view_of(), mut early, mut http)
+    }
+}
+
+test "Handshakes with the same long-term keys do not repeat" {
+    provide { std.sys.Random.Live } {
+        let hashes: Map<str, bool> = Map.new()
+        let inits: Map<str, bool> = Map.new()
+        let responses: Map<str, bool> = Map.new()
+        let packets: Map<str, bool> = Map.new()
+        for _ in 0..10 {
+            let chs = ClientHandshake.start(
+                client_priv(),
+                control_pub(),
+                VECTOR_PROTOCOL_VERSION,
+            ) catch { e => assert false }
+            let shs = ServerHandshake.start(control_priv()) catch { e => assert false }
+            let init_key = std.enc.hex_str(chs.initiation())
+            assert !inits.contains(init_key)
+            inits.insert(init_key, true)
+
+            let response = std.bytes.Bytes.with_capacity(64)
+            let sstep = shs.on_init(chs.initiation(), mut response) catch { e => assert false }
+            let server_conn = match sstep {
+                ServerStep.NeedMore => {
+                    assert false
+                    return
+                }
+                ServerStep.Done { conn, .. } => conn,
+            }
+            let resp_key = std.enc.hex_str(response.view_of())
+            assert !responses.contains(resp_key)
+            responses.insert(resp_key, true)
+
+            let cstep = chs.on_response(response.view_of()) catch { e => assert false }
+            let client_conn = match cstep {
+                ClientStep.NeedMore => {
+                    assert false
+                    return
+                }
+                ClientStep.Done { conn, .. } => conn,
+            }
+            let hash_key = std.enc.hex_str(client_conn.handshake_hash())
+            assert !hashes.contains(hash_key)
+            hashes.insert(hash_key, true)
+            assert client_conn.handshake_hash() == server_conn.handshake_hash()
+
+            let cwire = std.bytes.Bytes.with_capacity(64)
+            assert seal_ok(mut client_conn, b"aaaaaaaaaaaaaa", mut cwire)
+            let swire = std.bytes.Bytes.with_capacity(64)
+            assert seal_ok(mut server_conn, b"bbbbbbbbbbbbbb", mut swire)
+            assert cwire.len() == HEADER_LEN + 14 + TAG_LEN
+            let ck = std.enc.hex_str(cwire.view_of())
+            let sk = std.enc.hex_str(swire.view_of())
+            assert !packets.contains(ck)
+            packets.insert(ck, true)
+            assert !packets.contains(sk)
+            packets.insert(sk, true)
+
+            let got_c = std.bytes.Bytes.with_capacity(16)
+            assert open_ok(mut server_conn, cwire.view_of(), mut got_c)
+            assert bytes_eq_str(got_c.view_of(), "aaaaaaaaaaaaaa")
+            let got_s = std.bytes.Bytes.with_capacity(16)
+            assert open_ok(mut client_conn, swire.view_of(), mut got_s)
+            assert bytes_eq_str(got_s.view_of(), "bbbbbbbbbbbbbb")
+            client_conn.close()
+            server_conn.close()
+        }
+    }
+}
+
+test "EarlyNoise passes HTTP/2 bytes through when there is no magic" {
+    let e = EarlyNoise.new()
+    let early = std.bytes.Bytes.new()
+    let http = std.bytes.Bytes.new()
+    let h2: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0]
+    // 1-byte chunks until the header is complete; nothing goes out early.
+    for i in 0..8 {
+        let r = e.feed(h2[i..i + 1], mut early, mut http) catch { e => assert false }
+        assert r is .NeedHeader
+        assert http.len() == 0
+        assert early.len() == 0
+    }
+    let r9 = e.feed(h2[8..9], mut early, mut http) catch { e => assert false }
+    assert r9 is .Http2
+    assert http.len() == 9
+    assert early.len() == 0
+    let more: [u8; 4] = [1, 2, 3, 4]
+    let r = e.feed(more, mut early, mut http) catch { e => assert false }
+    assert r is .Http2
+    assert http.len() == 13
+    assert early.len() == 0
+    assert http.byte(0) == 0
+    assert http.byte(8) == 0
+    assert http.byte(9) == 1
+}
+
+test "EarlyNoise splits the JSON payload and leaves HTTP/2 bytes" {
+    let json = std.bytes.of_str("{\"node_key_challenge\":\"abc\"}")
+    let encoded = std.bytes.Bytes.with_capacity(64)
+    encode_early_payload(json.view_of(), mut encoded) catch { e => assert false }
+    assert encoded.byte(0) == 0xff
+    assert encoded.byte(4) == 'S'
+    // Append an HTTP/2 frame after the JSON.
+    let h2 = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+    let whole = std.bytes.Bytes.with_capacity(128)
+    whole.push_bytes(encoded.view_of())
+    whole.push_bytes(h2)
+
+    // 1-byte chunks.
+    let e = EarlyNoise.new()
+    let early = std.bytes.Bytes.with_capacity(64)
+    let http = std.bytes.Bytes.with_capacity(32)
+    let done_at: u64 = 0
+    for i in 0..whole.len() {
+        let r = e.feed(whole.view_of()[i..i + 1], mut early, mut http) catch { e => assert false }
+        if i + 1 < encoded.len() {
+            if i + 1 < EARLY_HEADER_LEN {
+                assert r is .NeedHeader
+            } else {
+                assert r is .NeedPayload
+            }
+        } else if i + 1 == encoded.len() {
+            assert r is .EarlyPayload
+            done_at = i + 1
+        } else {
+            assert r is .Http2
+            assert http.len() == (i + 1) - done_at
+        }
+    }
+    assert done_at == encoded.len()
+    assert std.bytes.eq(early.view_of(), json.view_of())
+    assert std.bytes.eq(http.view_of(), h2)
+
+    // Whole payload plus HTTP/2 in one call.
+    let e2 = EarlyNoise.new()
+    let early2 = std.bytes.Bytes.new()
+    let http2 = std.bytes.Bytes.new()
+    let r2 = e2.feed(whole.view_of(), mut early2, mut http2) catch { e => assert false }
+    assert r2 is .EarlyPayload
+    assert std.bytes.eq(early2.view_of(), json.view_of())
+    assert std.bytes.eq(http2.view_of(), h2)
+}
+
+test "EarlyNoise zero-length payload and non-magic prefix" {
+    let header = std.bytes.Bytes.new()
+    header.push_bytes(EARLY_PAYLOAD_MAGIC)
+    header.push_u32_be(0u32)
+    let e = EarlyNoise.new()
+    let early = std.bytes.Bytes.new()
+    let http = std.bytes.Bytes.new()
+    let r = e.feed(header.view_of(), mut early, mut http) catch { e => assert false }
+    assert r is .EarlyPayload
+    assert early.len() == 0
+    assert http.len() == 0
+    let extra = b"xyz"
+    let r2 = e.feed(extra, mut early, mut http) catch { e => assert false }
+    assert r2 is .Http2
+    assert bytes_eq_str(http.view_of(), "xyz")
+
+    // Fourth byte differs from magic: all bytes are HTTP/2.
+    let almost = std.bytes.Bytes.new()
+    almost.push_bytes(b"\xff\xff\xffTX")
+    almost.push_bytes(b"\x00\x00\x00\x00")
+    let e2 = EarlyNoise.new()
+    let early2 = std.bytes.Bytes.new()
+    let http2 = std.bytes.Bytes.new()
+    let r3 = e2.feed(almost.view_of(), mut early2, mut http2) catch { e => assert false }
+    assert r3 is .Http2
+    assert std.bytes.eq(http2.view_of(), almost.view_of())
+    assert early2.len() == 0
+
+    // Truncated prefix waits for 9 bytes.
+    let e3 = EarlyNoise.new()
+    let early3 = std.bytes.Bytes.new()
+    let http3 = std.bytes.Bytes.new()
+    let r4 = e3.feed(b"\xff\xff\xffTS", mut early3, mut http3) catch { e => assert false }
+    assert r4 is .NeedHeader
+    assert http3.len() == 0 && early3.len() == 0
+}
+
+test "EarlyNoise rejects payloads over 10 MiB and stays sticky" {
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_bytes(EARLY_PAYLOAD_MAGIC)
+    hdr.push_u32_be((EARLY_MAX_PAYLOAD + 1).to_u32())
+    let e = EarlyNoise.new()
+    let early = std.bytes.Bytes.new()
+    early.push_str("keep")
+    let http = std.bytes.Bytes.new()
+    http.push_str("keep")
+    let failed: bool = try {
+        let _ = e.feed(hdr.view_of(), mut early, mut http)?
+        false
+    } catch {
+        Error.EarlyPayloadTooLarge { len } => len == EARLY_MAX_PAYLOAD + 1,
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.ServerError { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+    }
+    assert failed
+    assert bytes_eq_str(early.view_of(), "keep")
+    assert bytes_eq_str(http.view_of(), "keep")
+    // Sticky: another feed fails too and buffers stay unchanged.
+    assert !feed_early_ok(mut e, b"x", mut early, mut http)
+    assert bytes_eq_str(early.view_of(), "keep")
+    assert bytes_eq_str(http.view_of(), "keep")
+
+}
+
+priv fn feed_early_ok(
+    mut e: EarlyNoise,
+    data: [u8],
+    mut early: std.bytes.Bytes,
+    mut http: std.bytes.Bytes,
+) -> bool {
+    try {
+        let _ = e.feed(data, mut early, mut http)?
+        true
+    } catch {
+        Error.EarlyPayloadTooLarge { .. } => false,
+        Error.UnexpectedMessageType { .. } => false,
+        Error.WrongInitiationLength { .. } => false,
+        Error.WrongResponseLength { .. } => false,
+        Error.ServerError { .. } => false,
+        Error.BadRecord => false,
+        Error.KeyRejected => false,
+        Error.TooLarge { .. } => false,
+        Error.CipherExhausted => false,
+        Error.Closed => false,
+        Error.CryptoFailure => false,
+    }
+}

@@ -1,0 +1,258 @@
+// Ported from tailscale.com/control/controlbase/conn.go (BSD-3-Clause)
+/// The sans-I/O Noise record layer of a controlbase connection.
+///
+/// `seal` appends one or more framed records (max 4077 plaintext bytes each) to a caller-owned
+/// buffer. `open` accepts arbitrary byte chunks, decrypts every complete record in order, and
+/// appends plaintext to a caller-owned buffer. A bad record is fatal and sticky.
+///
+/// Nonces are 12 bytes: 4 zero bytes followed by the 8-byte big-endian record counter. This is
+/// Tailscale's order and differs from WireGuard's little-endian counter.
+namespace tsnoise
+
+/// A secured Noise connection state machine.
+pub struct Conn {
+    priv version: u16,
+    priv peer: tskey.MachinePublic,
+    priv handshake_hash: [u8; 32],
+    priv tx_key: [u8; 32],
+    priv rx_key: [u8; 32],
+    priv tx_nonce: u64,
+    priv rx_nonce: u64,
+    priv tx_failed: bool,
+    priv tx_exhausted: bool,
+    priv rx_failed: bool,
+    priv rx_exhausted: bool,
+    priv closed: bool,
+    priv rx_len: u64,
+    priv rx_buf: [u8; 4096],
+}
+
+/// Builds a connection from handshake outputs. Internal to tsnoise; callers get a `Conn` from
+/// [[ClientHandshake.on_response]] or [[ServerHandshake.on_init]].
+priv fn conn_from_keys(
+    version: u16,
+    peer: tskey.MachinePublic,
+    handshake_hash: [u8; 32],
+    tx_key: [u8; 32],
+    rx_key: [u8; 32],
+) -> Conn {
+    Conn {
+        version,
+        peer,
+        handshake_hash,
+        tx_key,
+        rx_key,
+        tx_nonce: 0,
+        rx_nonce: 0,
+        tx_failed: false,
+        tx_exhausted: false,
+        rx_failed: false,
+        rx_exhausted: false,
+        closed: false,
+        rx_len: 0,
+        rx_buf: [0; 4096],
+    }
+}
+
+/// Protocol version agreed during the handshake.
+pub fn Conn.protocol_version(c: Conn) -> u16 {
+    c.version
+}
+
+/// The Noise handshake hash, for binding later messages to this connection.
+pub fn Conn.handshake_hash(c: Conn) -> [u8; 32] {
+    c.handshake_hash
+}
+
+/// The peer's long-term machine public key.
+pub fn Conn.peer(c: Conn) -> tskey.MachinePublic {
+    c.peer
+}
+
+/// Whether `close` was called.
+pub fn Conn.is_closed(c: Conn) -> bool {
+    c.closed
+}
+
+/// The next transmit record counter (nonce value). Exposed for tests and diagnostics.
+pub fn Conn.tx_counter(c: Conn) -> u64 {
+    c.tx_nonce
+}
+
+/// The next receive record counter (nonce value). Exposed for tests and diagnostics.
+pub fn Conn.rx_counter(c: Conn) -> u64 {
+    c.rx_nonce
+}
+
+/// The 12-byte record nonce for `counter`: four zero bytes then big-endian `counter`.
+priv fn record_nonce(counter: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    std.bytes.store_u64_be_slice(mut n, 4, counter)
+    n
+}
+
+priv fn Conn.kill_rx(mut c: Conn) {
+    c.rx_failed = true
+    c.rx_len = 0
+    std.mem.volatile_zero(mut c.rx_key)
+    std.mem.volatile_zero(mut c.rx_buf)
+}
+
+priv fn Conn.kill_rx_exhausted(mut c: Conn) {
+    c.rx_exhausted = true
+    c.rx_len = 0
+    std.mem.volatile_zero(mut c.rx_key)
+    std.mem.volatile_zero(mut c.rx_buf)
+}
+
+/// Appends one or more record frames carrying `plaintext` to `out`. Chunks larger than
+/// [[MAX_PLAINTEXT_SIZE]] become multiple records. On failure `out` is unchanged and the transmit
+/// state is permanently failed. An empty write succeeds and appends nothing.
+pub fn Conn.seal(mut c: Conn, plaintext: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if c.closed { fail Error.Closed }
+    if c.tx_failed {
+        if c.tx_exhausted { fail Error.CipherExhausted } else { fail Error.Closed }
+    }
+    if plaintext.len == 0 { return }
+
+    let chunks = (plaintext.len - 1) / MAX_PLAINTEXT_SIZE + 1
+    let available = std.u64.MAX - c.tx_nonce
+    if chunks > available {
+        c.tx_failed = true
+        c.tx_exhausted = true
+        std.mem.volatile_zero(mut c.tx_key)
+        fail Error.CipherExhausted
+    }
+
+    let start = out.len()
+    try {
+        c.seal_chunks(plaintext, mut out)?
+    } catch {
+        e => {
+            out.truncate_zeroize(start)
+            c.tx_failed = true
+            std.mem.volatile_zero(mut c.tx_key)
+            fail e
+        }
+    }
+}
+
+priv fn Conn.seal_chunks(mut c: Conn, plaintext: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    let off: u64 = 0
+    while off < plaintext.len() {
+        let n = std.num.min<u64>(MAX_PLAINTEXT_SIZE, plaintext.len() - off)
+        if c.tx_nonce == std.u64.MAX {
+            c.tx_exhausted = true
+            fail Error.CipherExhausted
+        }
+        let ct_len = (n + TAG_LEN).to_u16()
+        out.push_byte(MSG_TYPE_RECORD)
+        out.push_u16_be(ct_len)
+        let nonce = record_nonce(c.tx_nonce)
+        try {
+            std.crypto.chacha20_poly1305_seal(c.tx_key, nonce, b"", plaintext[off..off + n], mut out)?
+        } catch { std.crypto.AeadSealError.InputTooLong => fail Error.CryptoFailure }
+        c.tx_nonce = c.tx_nonce + 1
+        off += n
+    }
+}
+
+/// Feeds received bytes to the connection, appending plaintext of every complete record to
+/// `out`. Arbitrary chunk splits are accepted. A malformed header, oversized frame, foreign
+/// message type, bad tag or exhausted nonce fails; `out` is left unchanged and later opens fail
+/// (sticky). A zero-length record produces no output and succeeds.
+pub fn Conn.open(mut c: Conn, data: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if c.closed { fail Error.Closed }
+    if c.rx_failed { fail Error.Closed }
+    if c.rx_exhausted { fail Error.CipherExhausted }
+    let start = out.len()
+    try {
+        c.open_inner(data, mut out)?
+    } catch {
+        e => {
+            out.truncate_zeroize(start)
+            fail e
+        }
+    }
+}
+
+priv fn Conn.open_inner(mut c: Conn, data: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    let off: u64 = 0
+    loop {
+        // Decrypt every complete frame that is already buffered.
+        loop {
+            if c.rx_len < HEADER_LEN { break }
+            let msg_type = c.rx_buf[0]
+            if msg_type != MSG_TYPE_RECORD {
+                c.kill_rx()
+                fail Error.UnexpectedMessageType { got: msg_type, want: MSG_TYPE_RECORD }
+            }
+            let payload_len = std.bytes.load_u16_be(c.rx_buf, 1).to_u64()
+            let total = HEADER_LEN + payload_len
+            if total > MAX_MESSAGE_SIZE {
+                c.kill_rx()
+                fail Error.TooLarge { requested: total }
+            }
+            if c.rx_len < total { break }
+            if c.rx_nonce == std.u64.MAX {
+                c.kill_rx_exhausted()
+                fail Error.CipherExhausted
+            }
+            let nonce = record_nonce(c.rx_nonce)
+            let opened = false
+            try {
+                std.crypto.chacha20_poly1305_open(
+                    c.rx_key,
+                    nonce,
+                    b"",
+                    c.rx_buf[HEADER_LEN..total],
+                    mut out,
+                )?
+                opened = true
+            } catch {
+                std.crypto.AeadOpenError.BadTag => opened = false
+                std.crypto.AeadOpenError.InputTooLong => opened = false
+            }
+            // Go increments the nonce after the Open attempt, even when it fails.
+            c.rx_nonce = c.rx_nonce + 1
+            if !opened {
+                c.kill_rx()
+                fail Error.BadRecord
+            }
+            let rem = c.rx_len - total
+            if rem > 0 {
+                std.slice.copy_within(mut c.rx_buf, 0, total, rem)
+            }
+            c.rx_len = rem
+        }
+
+        if off >= data.len() { break }
+        let room = MAX_MESSAGE_SIZE - c.rx_len
+        if room == 0 {
+            // A complete frame would have been consumed above, so a full buffer is unexpected.
+            c.kill_rx()
+            fail Error.TooLarge { requested: MAX_MESSAGE_SIZE + 1 }
+        }
+        let take = std.num.min<u64>(room, data.len() - off)
+        for i in 0..take { c.rx_buf[c.rx_len + i] = data[off + i] }
+        c.rx_len += take
+        off += take
+    }
+}
+
+/// Test-only hook: sets both record counters near a chosen value so nonce exhaustion is
+/// reachable without sending 2^64 records.
+priv fn test_set_counters(mut c: Conn, tx: u64, rx: u64) {
+    c.tx_nonce = tx
+    c.rx_nonce = rx
+}
+
+/// Closes the connection, wipes its keys and buffered ciphertext, and makes later `seal` and
+/// `open` calls fail with `Error.Closed`. Idempotent.
+pub fn Conn.close(mut c: Conn) {
+    c.closed = true
+    c.rx_len = 0
+    std.mem.volatile_zero(mut c.tx_key)
+    std.mem.volatile_zero(mut c.rx_key)
+    std.mem.volatile_zero(mut c.rx_buf)
+}

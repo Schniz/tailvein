@@ -1,0 +1,119 @@
+// Ported from tailscale.com/control/ts2021/conn.go (BSD-3-Clause)
+/// The optional Tailscale early Noise payload that precedes HTTP/2.
+///
+/// The first 9 bytes from the server after the Noise handshake are either an HTTP/2 frame header
+/// (normal) or an early payload header: [[EARLY_PAYLOAD_MAGIC]] (5 bytes) followed by a 4-byte
+/// big-endian length and that many bytes of JSON. This splitter accepts arbitrary chunks and
+/// separates the JSON bytes from the bytes for the HTTP/2 layer. JSON decoding is the caller's
+/// job.
+namespace tsnoise
+
+/// What one [[EarlyNoise.feed]] call produced.
+@derive(Copy, Eq, std.Show)
+pub enum EarlyResult {
+    /// Need more bytes to fill the 9-byte prefix header.
+    NeedHeader,
+    /// The magic matched; the JSON payload is incomplete and its bytes received so far are in
+    /// `early_out`.
+    NeedPayload,
+    /// The JSON payload is complete in `early_out`. Any HTTP/2 bytes from the same call are in
+    /// `http_out`; later feeds go to `http_out`.
+    EarlyPayload,
+    /// There is no early payload. The 9-byte prefix and all bytes of this and later calls are
+    /// appended to `http_out`.
+    Http2,
+}
+
+priv const EARLY_HEADER: u8 = 0
+priv const EARLY_PAYLOAD_STATE: u8 = 1
+priv const EARLY_HTTP2: u8 = 2
+priv const EARLY_FAILED: u8 = 3
+
+/// Incremental splitter for the optional early Noise payload.
+@derive(Copy)
+pub struct EarlyNoise {
+    priv state: u8,
+    priv hdr: [u8; 9],
+    priv hdr_len: u64,
+    priv remaining: u64,
+}
+
+/// Creates a splitter waiting for the first 9 bytes.
+pub fn EarlyNoise.new() -> EarlyNoise {
+    EarlyNoise { state: EARLY_HEADER, hdr: [0; 9], hdr_len: 0, remaining: 0 }
+}
+
+/// Feeds bytes received after the Noise handshake. Appends early payload JSON bytes to
+/// `early_out` and HTTP/2 bytes to `http_out`. A length over [[EARLY_MAX_PAYLOAD]] fails with
+/// `Error.EarlyPayloadTooLarge` and is sticky; buffers are unchanged on failure.
+pub fn EarlyNoise.feed(
+    mut e: EarlyNoise,
+    data: [u8],
+    mut early_out: std.bytes.Bytes,
+    mut http_out: std.bytes.Bytes,
+) -> EarlyResult fails { Error } {
+    if e.state == EARLY_FAILED {
+        fail Error.EarlyPayloadTooLarge { len: e.remaining }
+    }
+    if e.state == EARLY_HTTP2 {
+        http_out.push_bytes(data)
+        return .Http2
+    }
+
+    let off: u64 = 0
+    if e.state == EARLY_HEADER {
+        while e.hdr_len < EARLY_HEADER_LEN && off < data.len() {
+            e.hdr[e.hdr_len] = data[off]
+            e.hdr_len += 1
+            off += 1
+        }
+        if e.hdr_len < EARLY_HEADER_LEN { return .NeedHeader }
+        let magic_ok = e.hdr[0] == EARLY_PAYLOAD_MAGIC[0]
+            && e.hdr[1] == EARLY_PAYLOAD_MAGIC[1]
+            && e.hdr[2] == EARLY_PAYLOAD_MAGIC[2]
+            && e.hdr[3] == EARLY_PAYLOAD_MAGIC[3]
+            && e.hdr[4] == EARLY_PAYLOAD_MAGIC[4]
+        if !magic_ok {
+            e.state = EARLY_HTTP2
+            http_out.push_bytes(e.hdr[0..EARLY_HEADER_LEN])
+            if off < data.len() { http_out.push_bytes(data[off..]) }
+            return .Http2
+        }
+        let payload_len = std.bytes.load_u32_be(e.hdr, 5).to_u64()
+        if payload_len > EARLY_MAX_PAYLOAD {
+            e.state = EARLY_FAILED
+            e.remaining = payload_len
+            fail Error.EarlyPayloadTooLarge { len: payload_len }
+        }
+        e.remaining = payload_len
+        e.state = EARLY_PAYLOAD_STATE
+        if payload_len == 0 {
+            e.state = EARLY_HTTP2
+            if off < data.len() { http_out.push_bytes(data[off..]) }
+            return .EarlyPayload
+        }
+    }
+
+    // EARLY_PAYLOAD_STATE
+    let take = std.num.min<u64>(e.remaining, data.len() - off)
+    early_out.push_bytes(data[off..off + take])
+    e.remaining -= take
+    off += take
+    if e.remaining == 0 {
+        e.state = EARLY_HTTP2
+        if off < data.len() { http_out.push_bytes(data[off..]) }
+        return .EarlyPayload
+    }
+    .NeedPayload
+}
+
+/// Appends the early payload encoding of `json` (magic, 4-byte length, JSON) to `out`.
+/// Fails without modifying `out` if `json` exceeds [[EARLY_MAX_PAYLOAD]].
+pub fn encode_early_payload(json: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if json.len > EARLY_MAX_PAYLOAD {
+        fail Error.EarlyPayloadTooLarge { len: json.len }
+    }
+    out.push_bytes(EARLY_PAYLOAD_MAGIC)
+    out.push_u32_be(json.len().to_u32())
+    out.push_bytes(json)
+}

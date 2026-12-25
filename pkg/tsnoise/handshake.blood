@@ -1,0 +1,444 @@
+// Ported from tailscale.com/control/controlbase/handshake.go (BSD-3-Clause)
+/// The Noise IK handshake for the Tailscale 2021 control protocol, driven without I/O.
+///
+/// Client: [[ClientHandshake.start]] builds the 101-byte initiation message
+/// ([[ClientHandshake.initiation]]). Feed received bytes to [[ClientHandshake.on_response]] until
+/// it returns [[ClientStep.Done]]. A type-3 server error record fails with `Error.ServerError`.
+///
+/// Server: [[ServerHandshake.start]] accepts a 101-byte initiation through
+/// [[ServerHandshake.on_init]]. On success it appends the 51-byte response to the caller's buffer
+/// and returns the [[Conn]]. On a bad initiation header it appends a type-3 error record to the
+/// same buffer and fails.
+namespace tsnoise
+
+priv const HS_HEADER: u8 = 0
+priv const HS_RESPONSE_PAYLOAD: u8 = 1
+priv const HS_ERROR_PAYLOAD: u8 = 2
+priv const HS_INIT_PAYLOAD: u8 = 3
+priv const HS_DONE: u8 = 4
+
+priv fn map_key_error(e: tskey.Error) -> Error {
+    match e {
+        tskey.Error.ZeroKey => Error.KeyRejected,
+        tskey.Error.LowOrderPoint => Error.KeyRejected,
+        tskey.Error.TooShort => Error.CryptoFailure,
+        tskey.Error.BadTag => Error.CryptoFailure,
+        tskey.Error.BadPrefix => Error.CryptoFailure,
+        tskey.Error.BadLength => Error.CryptoFailure,
+        tskey.Error.BadHex => Error.CryptoFailure,
+    }
+}
+
+priv fn public_of(k: tskey.MachinePrivate) -> tskey.MachinePublic fails { Error } {
+    try { k.public()? } catch { e => fail map_key_error(e) }
+}
+
+priv fn zero_machine_private() -> tskey.MachinePrivate {
+    tskey.MachinePrivate.from_raw32([0; 32])
+}
+
+/// Result of feeding response bytes to a [[ClientHandshake]].
+/// `Done.consumed` is the number of bytes of this call that belong to the handshake; any later
+/// bytes are for the caller (for example the early Noise payload splitter).
+pub enum ClientStep {
+    /// All bytes were consumed; feed more response bytes.
+    NeedMore,
+    /// The handshake is complete.
+    Done { conn: Conn, consumed: u64 }
+}
+
+/// A client-side in-flight Noise IK handshake.
+pub struct ClientHandshake {
+    priv state: u8,
+    priv version: u16,
+    priv machine_key: tskey.MachinePrivate,
+    priv ephemeral_key: tskey.MachinePrivate,
+    priv control_key: tskey.MachinePublic,
+    priv sym: SymmetricState,
+    priv initiation_msg: [u8; 101],
+    priv hdr: [u8; 3],
+    priv hdr_len: u64,
+    priv rx: [u8; 48],
+    priv rx_len: u64,
+    priv error_len: u64,
+    priv error_msg: std.bytes.Bytes,
+}
+
+/// Starts a client handshake with a fresh random ephemeral key.
+pub fn ClientHandshake.start(
+    machine_key: tskey.MachinePrivate,
+    control_key: tskey.MachinePublic,
+    protocol_version: u16,
+) -> ClientHandshake needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let ephemeral_key = tskey.MachinePrivate.new()?
+    ClientHandshake.start_with_ephemeral(machine_key, control_key, protocol_version, ephemeral_key)?
+}
+
+/// Starts a client handshake with a caller-provided ephemeral key. For tests and golden vectors.
+pub fn ClientHandshake.start_with_ephemeral(
+    machine_key: tskey.MachinePrivate,
+    control_key: tskey.MachinePublic,
+    protocol_version: u16,
+    ephemeral_key: tskey.MachinePrivate,
+) -> ClientHandshake fails { Error } {
+    let machine_pub = public_of(machine_key)?
+    let ephemeral_pub = public_of(ephemeral_key)?
+
+    let sym = symmetric_init()
+    symmetric_mix_hash_prologue(mut sym, protocol_version)
+    symmetric_mix_hash(mut sym, control_key.raw32())
+
+    let init: [u8; 101] = [0; 101]
+    std.bytes.store_u16_be_slice(mut init, 0, protocol_version)
+    init[2] = MSG_TYPE_INITIATION
+    std.bytes.store_u16_be_slice(mut init, 3, 96u16)
+    let eph_raw = ephemeral_pub.raw32()
+    for i in 0..32 { init[INITIATION_HEADER_LEN + i] = eph_raw[i] }
+    symmetric_mix_hash(mut sym, eph_raw)
+
+    let es_key = symmetric_mix_dh(mut sym, ephemeral_key.raw32(), control_key.raw32())?
+    defer std.mem.volatile_zero(mut es_key)
+    let static_ct = encrypt_and_hash(mut sym, es_key, machine_pub.raw32())?
+    if static_ct.len() != 48 { fail Error.CryptoFailure }
+    for i in 0..48 { init[37 + i] = static_ct[i] }
+
+    let ss_key = symmetric_mix_dh(mut sym, machine_key.raw32(), control_key.raw32())?
+    defer std.mem.volatile_zero(mut ss_key)
+    let tag = encrypt_and_hash(mut sym, ss_key, b"")?
+    if tag.len() != 16 { fail Error.CryptoFailure }
+    for i in 0..16 { init[85 + i] = tag[i] }
+
+    ClientHandshake {
+        state: HS_HEADER,
+        version: protocol_version,
+        machine_key,
+        ephemeral_key,
+        control_key,
+        sym,
+        initiation_msg: init,
+        hdr: [0; 3],
+        hdr_len: 0,
+        rx: [0; 48],
+        rx_len: 0,
+        error_len: 0,
+        error_msg: std.bytes.Bytes.new(),
+    }
+}
+
+/// The 101-byte initiation message to send to the control server.
+pub fn ClientHandshake.initiation(hs: ClientHandshake) -> [u8; 101] {
+    hs.initiation_msg
+}
+
+/// The protocol version requested by this handshake.
+pub fn ClientHandshake.protocol_version(hs: ClientHandshake) -> u16 {
+    hs.version
+}
+
+priv fn client_wipe(mut hs: ClientHandshake) {
+    hs.machine_key = zero_machine_private()
+    hs.ephemeral_key = zero_machine_private()
+    std.mem.volatile_zero(mut hs.sym.h)
+    std.mem.volatile_zero(mut hs.sym.ck)
+    hs.error_msg.zeroize()
+}
+
+/// Completes the client handshake from a fully-buffered 48-byte response payload.
+priv fn client_finish(mut hs: ClientHandshake) -> Conn fails { Error } {
+    let control_ephemeral_raw: [u8; 32] = [0; 32]
+    for i in 0..32 { control_ephemeral_raw[i] = hs.rx[i] }
+    let resp_tag: [u8; 16] = [0; 16]
+    for i in 0..16 { resp_tag[i] = hs.rx[32 + i] }
+
+    symmetric_mix_hash(mut hs.sym, control_ephemeral_raw)
+    let ee_key = symmetric_mix_dh(mut hs.sym, hs.ephemeral_key.raw32(), control_ephemeral_raw)?
+    std.mem.volatile_zero(mut ee_key)
+    let se_key = symmetric_mix_dh(mut hs.sym, hs.machine_key.raw32(), control_ephemeral_raw)?
+    let pt = decrypt_and_hash(mut hs.sym, se_key, resp_tag)?
+    std.mem.volatile_zero(mut se_key)
+    if pt.len() != 0 { fail Error.BadRecord }
+
+    let keys = symmetric_split(hs.sym)
+    let handshake_hash = hs.sym.h
+    let conn = conn_from_keys(
+        hs.version,
+        hs.control_key,
+        handshake_hash,
+        keys.first,
+        keys.second,
+    )
+    std.mem.volatile_zero(mut keys.first)
+    std.mem.volatile_zero(mut keys.second)
+    conn
+}
+
+/// Feeds response bytes from the server. Returns `NeedMore` until the response (or server error
+/// record) is complete. On `Done`, `consumed` is the number of bytes of `data` used.
+pub fn ClientHandshake.on_response(
+    mut hs: ClientHandshake,
+    data: [u8],
+) -> ClientStep fails { Error } {
+    if hs.state == HS_DONE { fail Error.Closed }
+    let off: u64 = 0
+
+    if hs.state == HS_HEADER {
+        while hs.hdr_len < HEADER_LEN && off < data.len() {
+            hs.hdr[hs.hdr_len] = data[off]
+            hs.hdr_len += 1
+            off += 1
+        }
+        if hs.hdr_len < HEADER_LEN { return ClientStep.NeedMore }
+        let msg_type = hs.hdr[0]
+        let field_len = std.bytes.load_u16_be(hs.hdr, 1).to_u64()
+        if msg_type == MSG_TYPE_ERROR {
+            hs.state = HS_ERROR_PAYLOAD
+            hs.error_len = field_len
+            if field_len == 0 {
+                hs.state = HS_DONE
+                client_wipe(mut hs)
+                fail Error.ServerError { msg: "" }
+            }
+        } else if msg_type == MSG_TYPE_RESPONSE {
+            if field_len != 48 {
+                hs.state = HS_DONE
+                client_wipe(mut hs)
+                fail Error.WrongResponseLength { got: field_len }
+            }
+            hs.state = HS_RESPONSE_PAYLOAD
+            hs.rx_len = 0
+        } else {
+            hs.state = HS_DONE
+            client_wipe(mut hs)
+            fail Error.UnexpectedMessageType { got: msg_type, want: MSG_TYPE_RESPONSE }
+        }
+    }
+
+    if hs.state == HS_ERROR_PAYLOAD {
+        let need = hs.error_len
+        while hs.error_msg.len() < need && off < data.len() {
+            let take = std.num.min<u64>(need - hs.error_msg.len(), data.len() - off)
+            hs.error_msg.push_bytes(data[off..off + take])
+            off += take
+        }
+        if hs.error_msg.len() < need { return ClientStep.NeedMore }
+        hs.state = HS_DONE
+        let msg = std.text.from_utf8_lossy(hs.error_msg.view_of())
+        client_wipe(mut hs)
+        fail Error.ServerError { msg }
+    }
+
+    // HS_RESPONSE_PAYLOAD: a fixed 48-byte payload.
+    while hs.rx_len < 48 && off < data.len() {
+        let take = std.num.min<u64>(48 - hs.rx_len, data.len() - off)
+        for i in 0..take { hs.rx[hs.rx_len + i] = data[off + i] }
+        hs.rx_len += take
+        off += take
+    }
+    if hs.rx_len < 48 { return ClientStep.NeedMore }
+
+    let conn = try {
+        client_finish(mut hs)?
+    } catch {
+        e => {
+            hs.state = HS_DONE
+            client_wipe(mut hs)
+            fail e
+        }
+    }
+    hs.state = HS_DONE
+    client_wipe(mut hs)
+    ClientStep.Done { conn, consumed: off }
+}
+
+/// Result of feeding initiation bytes to a [[ServerHandshake]].
+pub enum ServerStep {
+    /// All bytes were consumed; feed more initiation bytes.
+    NeedMore,
+    /// The handshake is complete. The response was appended to the caller's output buffer.
+    Done { conn: Conn, consumed: u64 }
+}
+
+/// A server-side in-flight Noise IK handshake.
+pub struct ServerHandshake {
+    priv state: u8,
+    priv control_key: tskey.MachinePrivate,
+    priv control_pub: tskey.MachinePublic,
+    priv ephemeral_key: tskey.MachinePrivate,
+    priv ephemeral_pub: tskey.MachinePublic,
+    priv hdr: [u8; 5],
+    priv hdr_len: u64,
+    priv payload: [u8; 96],
+    priv payload_len: u64,
+}
+
+/// Starts a server handshake with a fresh random ephemeral key.
+pub fn ServerHandshake.start(
+    control_key: tskey.MachinePrivate,
+) -> ServerHandshake needs { std.sys.Random } fails { Error, std.os.Errno } {
+    let ephemeral_key = tskey.MachinePrivate.new()?
+    ServerHandshake.start_with_ephemeral(control_key, ephemeral_key)?
+}
+
+/// Starts a server handshake with a caller-provided ephemeral key. For tests and golden vectors.
+pub fn ServerHandshake.start_with_ephemeral(
+    control_key: tskey.MachinePrivate,
+    ephemeral_key: tskey.MachinePrivate,
+) -> ServerHandshake fails { Error } {
+    let control_pub = public_of(control_key)?
+    let ephemeral_pub = public_of(ephemeral_key)?
+    ServerHandshake {
+        state: HS_HEADER,
+        control_key,
+        control_pub,
+        ephemeral_key,
+        ephemeral_pub,
+        hdr: [0; 5],
+        hdr_len: 0,
+        payload: [0; 96],
+        payload_len: 0,
+    }
+}
+
+/// The controller's ephemeral public key used in this handshake.
+pub fn ServerHandshake.ephemeral_public(sh: ServerHandshake) -> tskey.MachinePublic {
+    sh.ephemeral_pub
+}
+
+priv fn server_wipe(mut sh: ServerHandshake) {
+    sh.control_key = zero_machine_private()
+    sh.ephemeral_key = zero_machine_private()
+    std.mem.volatile_zero(mut sh.payload)
+}
+
+priv fn server_pub_key(sh: ServerHandshake) -> [u8; 32] {
+    sh.control_pub.raw32()
+}
+
+/// Appends a type-3 error record to `out` with `msg`, capped at 65535 bytes.
+priv fn append_error_record(mut out: std.bytes.Bytes, msg: str) {
+    let n = std.num.min<u64>(msg.len(), 65535)
+    out.push_byte(MSG_TYPE_ERROR)
+    out.push_u16_be(n.to_u16())
+    out.push_str_range(msg, 0, n)
+}
+
+priv struct ServerFinished {
+    priv conn: Conn,
+    priv response: [u8; 51],
+}
+
+/// Processes the complete 101-byte initiation (5 header + 96 payload) and builds the response.
+priv fn server_finish(mut sh: ServerHandshake) -> ServerFinished fails { Error } {
+    let client_version = std.bytes.load_u16_be(sh.hdr, 0)
+    let sym = symmetric_init()
+    symmetric_mix_hash_prologue(mut sym, client_version)
+    symmetric_mix_hash(mut sym, server_pub_key(sh))
+
+    let client_ephemeral_raw: [u8; 32] = [0; 32]
+    for i in 0..32 { client_ephemeral_raw[i] = sh.payload[i] }
+    symmetric_mix_hash(mut sym, client_ephemeral_raw)
+
+    let static_ct: [u8; 48] = [0; 48]
+    for i in 0..48 { static_ct[i] = sh.payload[32 + i] }
+    let es_key = symmetric_mix_dh(mut sym, sh.control_key.raw32(), client_ephemeral_raw)?
+    let machine_vec = decrypt_and_hash(mut sym, es_key, static_ct)?
+    std.mem.volatile_zero(mut es_key)
+    if machine_vec.len() != 32 { fail Error.BadRecord }
+    let client_machine_raw: [u8; 32] = [0; 32]
+    for i in 0..32 { client_machine_raw[i] = machine_vec[i] }
+    let client_machine_pub = tskey.MachinePublic.from_raw32(client_machine_raw)
+
+    let init_tag: [u8; 16] = [0; 16]
+    for i in 0..16 { init_tag[i] = sh.payload[80 + i] }
+    let ss_key = symmetric_mix_dh(mut sym, sh.control_key.raw32(), client_machine_raw)?
+    let empty_pt = decrypt_and_hash(mut sym, ss_key, init_tag)?
+    std.mem.volatile_zero(mut ss_key)
+    if empty_pt.len() != 0 { fail Error.BadRecord }
+
+    let resp: [u8; 51] = [0; 51]
+    resp[0] = MSG_TYPE_RESPONSE
+    std.bytes.store_u16_be_slice(mut resp, 1, 48u16)
+    let resp_eph_raw = sh.ephemeral_pub.raw32()
+    for i in 0..32 { resp[HEADER_LEN + i] = resp_eph_raw[i] }
+    symmetric_mix_hash(mut sym, resp_eph_raw)
+
+    let ee_key = symmetric_mix_dh(mut sym, sh.ephemeral_key.raw32(), client_ephemeral_raw)?
+    std.mem.volatile_zero(mut ee_key)
+    let se_key = symmetric_mix_dh(mut sym, sh.ephemeral_key.raw32(), client_machine_raw)?
+    let tag_vec = encrypt_and_hash(mut sym, se_key, b"")?
+    std.mem.volatile_zero(mut se_key)
+    if tag_vec.len() != 16 { fail Error.CryptoFailure }
+    for i in 0..16 { resp[35 + i] = tag_vec[i] }
+
+    let keys = symmetric_split(sym)
+    let handshake_hash = sym.h
+    // Server transmits with the responder key (second) and receives with the initiator key (first).
+    let conn = conn_from_keys(
+        client_version,
+        client_machine_pub,
+        handshake_hash,
+        keys.second,
+        keys.first,
+    )
+    std.mem.volatile_zero(mut keys.first)
+    std.mem.volatile_zero(mut keys.second)
+    ServerFinished { conn, response: resp }
+}
+
+/// Feeds initiation bytes from a client. On success appends the 51-byte response to `out` and
+/// returns `ServerStep.Done`. On a malformed initiation header appends a type-3 error record to
+/// `out` and fails.
+pub fn ServerHandshake.on_init(
+    mut sh: ServerHandshake,
+    data: [u8],
+    mut out: std.bytes.Bytes,
+) -> ServerStep fails { Error } {
+    if sh.state == HS_DONE { fail Error.Closed }
+    let off: u64 = 0
+
+    if sh.state == HS_HEADER {
+        while sh.hdr_len < INITIATION_HEADER_LEN && off < data.len() {
+            sh.hdr[sh.hdr_len] = data[off]
+            sh.hdr_len += 1
+            off += 1
+        }
+        if sh.hdr_len < INITIATION_HEADER_LEN { return ServerStep.NeedMore }
+        let msg_type = sh.hdr[2]
+        if msg_type != MSG_TYPE_INITIATION {
+            sh.state = HS_DONE
+            append_error_record(mut out, "unexpected handshake message type")
+            server_wipe(mut sh)
+            fail Error.UnexpectedMessageType { got: msg_type, want: MSG_TYPE_INITIATION }
+        }
+        let field_len = std.bytes.load_u16_be(sh.hdr, 3).to_u64()
+        if field_len != 96 {
+            sh.state = HS_DONE
+            append_error_record(mut out, "wrong handshake initiation length")
+            server_wipe(mut sh)
+            fail Error.WrongInitiationLength { got: field_len }
+        }
+        sh.state = HS_INIT_PAYLOAD
+        sh.payload_len = 0
+    }
+
+    while sh.payload_len < 96 && off < data.len() {
+        sh.payload[sh.payload_len] = data[off]
+        sh.payload_len += 1
+        off += 1
+    }
+    if sh.payload_len < 96 { return ServerStep.NeedMore }
+
+    let finished = try {
+        server_finish(mut sh)?
+    } catch {
+        e => {
+            sh.state = HS_DONE
+            server_wipe(mut sh)
+            fail e
+        }
+    }
+    sh.state = HS_DONE
+    server_wipe(mut sh)
+    out.push_bytes(finished.response)
+    ServerStep.Done { conn: finished.conn, consumed: off }
+}

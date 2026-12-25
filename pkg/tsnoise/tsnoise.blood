@@ -1,2 +1,76 @@
-/// Placeholder for the tsnoise handshake package.
+// Ported from tailscale.com/control/controlbase (BSD-3-Clause)
+/// Tailscale 2021 control base transport: Noise_IK_25519_ChaChaPoly_BLAKE2s with Tailscale's
+/// protocol name, version prologue and framing.
+///
+/// This package is SANS-I/O. It has no sockets, threads, clocks or sleeping. The only host
+/// capability is `std.sys.Random` for ephemeral handshake keys. Callers pass bytes in and get
+/// bytes back in caller-owned `std.bytes.Bytes` buffers.
+///
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
 namespace tsnoise
+
+/// The Noise protocol name mixed into the handshake hash.
+pub const PROTOCOL_NAME: str = "Noise_IK_25519_ChaChaPoly_BLAKE2s"
+
+/// Prefix of the protocol version prologue.
+pub const PROTOCOL_VERSION_PREFIX: str = "Tailscale Control Protocol v"
+
+/// Message types from `control/controlbase/messages.go`.
+pub const MSG_TYPE_INITIATION: u8 = 1
+pub const MSG_TYPE_RESPONSE: u8 = 2
+pub const MSG_TYPE_ERROR: u8 = 3
+pub const MSG_TYPE_RECORD: u8 = 4
+
+/// Header sizes.
+pub const HEADER_LEN: u64 = 3
+pub const INITIATION_HEADER_LEN: u64 = 5
+
+/// Fixed handshake message sizes on the wire.
+pub const INITIATION_LEN: u64 = 101
+pub const RESPONSE_LEN: u64 = 51
+
+/// Maximum Noise record frame size, including the 3-byte header.
+pub const MAX_MESSAGE_SIZE: u64 = 4096
+/// Maximum ciphertext bytes in one record frame (header excluded).
+pub const MAX_CIPHERTEXT_SIZE: u64 = 4093
+/// Maximum plaintext bytes in one record frame.
+pub const MAX_PLAINTEXT_SIZE: u64 = 4077
+
+/// AEAD tag and nonce sizes.
+pub const TAG_LEN: u64 = 16
+pub const NONCE_LEN: u64 = 12
+
+/// The 5-byte magic prefix for the optional early Noise payload before HTTP/2.
+pub const EARLY_PAYLOAD_MAGIC: [u8; 5] = [0xff, 0xff, 0xff, 0x54, 0x53]
+/// Size of the early payload header: 5-byte magic plus 4-byte big-endian length.
+pub const EARLY_HEADER_LEN: u64 = 9
+/// Maximum early payload JSON size accepted, matching ts2021's 10 MiB bound.
+pub const EARLY_MAX_PAYLOAD: u64 = 10 * 1024 * 1024
+
+/// Everything this package can fail with. Variants name the condition; no key bytes are ever
+/// included in an error.
+@derive(Eq, std.Show)
+pub enum Error {
+    /// A frame had a message type this state does not accept.
+    UnexpectedMessageType { got: u8, want: u8 }
+    /// A handshake initiation header declared a payload length other than 96.
+    WrongInitiationLength { got: u64 }
+    /// A handshake response header declared a payload length other than 48.
+    WrongResponseLength { got: u64 }
+    /// The server sent a type-3 error record with this unauthenticated message text.
+    ServerError { msg: str }
+    /// An AEAD tag did not verify.
+    BadRecord
+    /// A Curve25519 key was the zero key or a low-order point.
+    KeyRejected
+    /// A frame or payload is larger than this protocol accepts.
+    TooLarge { requested: u64 }
+    /// A cipher used all its valid nonces (`0..=2^64-2`).
+    CipherExhausted
+    /// The connection was closed, or a previous bad record killed its receive state.
+    Closed
+    /// An internal cryptographic call failed for a valid input. Should not happen.
+    CryptoFailure
+    /// The early Noise payload header declared a length over [[EARLY_MAX_PAYLOAD]].
+    EarlyPayloadTooLarge { len: u64 }
+}

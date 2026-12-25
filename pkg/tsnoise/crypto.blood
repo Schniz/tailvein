@@ -1,0 +1,178 @@
+// HMAC-BLAKE2s, HKDF and Noise symmetric-state helpers for controlbase. Follows Go's
+// `golang.org/x/crypto/hkdf` and `hash/hmac` semantics with BLAKE2s-256 as the hash. std.crypto
+// has HKDF only for SHA.
+namespace tsnoise
+
+priv const HASH_LEN: u64 = 32
+priv const BLAKE2S_BLOCK: u64 = 64
+priv const HMAC_IPAD: u8 = 0x36
+priv const HMAC_OPAD: u8 = 0x5c
+
+priv const PROTOCOL_NAME_BYTES: [u8; 33] = b"Noise_IK_25519_ChaChaPoly_BLAKE2s"
+priv const PROTOCOL_VERSION_PREFIX_BYTES: [u8; 28] = b"Tailscale Control Protocol v"
+
+@derive(Copy)
+priv struct DerivedKeys {
+    priv first: [u8; 32],
+    priv second: [u8; 32],
+}
+
+/// The Noise symmetric state during a handshake: hash `h` and chaining key `ck`.
+@derive(Copy)
+priv struct SymmetricState {
+    priv h: [u8; 32],
+    priv ck: [u8; 32],
+}
+
+priv fn symmetric_init() -> SymmetricState {
+    let h = std.crypto.blake2s_256(PROTOCOL_NAME_BYTES)
+    SymmetricState { h, ck: h }
+}
+
+/// BLAKE2s-256 over the concatenation of three slices.
+priv fn blake2s_parts(a: [u8], b: [u8], c: [u8]) -> [u8; 32] {
+    let h = std.crypto.Blake2s.new()
+    h.update(a)
+    h.update(b)
+    h.update(c)
+    let out: [u8; 32] = [0; 32]
+    h.finish_into(mut out)
+    h.wipe()
+    out
+}
+
+/// HMAC-BLAKE2s-256 (RFC 2104) with block size 64 bytes.
+priv fn hmac_blake2s(key: [u8], msg1: [u8], msg2: [u8]) -> [u8; 32] {
+    let kblock: [u8; 64] = [0; 64]
+    if key.len > BLAKE2S_BLOCK {
+        let kh = std.crypto.blake2s_256(key)
+        for i in 0..HASH_LEN { kblock[i] = kh[i] }
+    } else {
+        for i in 0..key.len { kblock[i] = key[i] }
+    }
+    let ipad: [u8; 64] = [0; 64]
+    let opad: [u8; 64] = [0; 64]
+    for i in 0..BLAKE2S_BLOCK {
+        ipad[i] = kblock[i] ^ HMAC_IPAD
+        opad[i] = kblock[i] ^ HMAC_OPAD
+    }
+    let inner = blake2s_parts(ipad, msg1, msg2)
+    let out = blake2s_parts(opad, inner, b"")
+    std.mem.volatile_zero(mut kblock)
+    std.mem.volatile_zero(mut ipad)
+    std.mem.volatile_zero(mut opad)
+    std.mem.volatile_zero(mut inner)
+    out
+}
+
+/// HKDF-Extract with BLAKE2s-256: HMAC(salt, ikm).
+priv fn hkdf_extract(salt: [u8; 32], ikm: [u8]) -> [u8; 32] {
+    hmac_blake2s(salt, ikm, b"")
+}
+
+/// HKDF-Expand with empty info and BLAKE2s-256, yielding T(1) and T(2).
+priv fn hkdf_expand2(prk: [u8; 32]) -> DerivedKeys {
+    let one: [u8; 1] = [1]
+    let two: [u8; 1] = [2]
+    let first = hmac_blake2s(prk, one, b"")
+    let second = hmac_blake2s(prk, first, two)
+    let keys = DerivedKeys { first, second }
+    std.mem.volatile_zero(mut first)
+    std.mem.volatile_zero(mut second)
+    keys
+}
+
+/// Updates `s.h` to BLAKE2s(s.h || data).
+priv fn symmetric_mix_hash(mut s: SymmetricState, data: [u8]) {
+    let out = blake2s_parts(s.h, data, b"")
+    s.h = out
+}
+
+/// Formats `version` as decimal digits into `out`, returning the digit count.
+priv fn u16_decimal(version: u16, mut out: [u8]) -> u64 {
+    if version == 0 {
+        out[0] = '0'
+        return 1
+    }
+    let digits: [u8; 5] = [0; 5]
+    let n: u16 = version
+    let count: u64 = 0
+    while n > 0 {
+        digits[count] = '0' + (n % 10u16).to_u8()
+        n = n / 10u16
+        count += 1
+    }
+    for i in 0..count { out[i] = digits[count - 1 - i] }
+    count
+}
+
+/// The prologue string: `Tailscale Control Protocol v` followed by decimal `version`.
+pub fn protocol_version_prologue(version: u16) -> str {
+    let s: str = PROTOCOL_VERSION_PREFIX.clone()
+    std.text.push_u64(mut s, version.to_u64())
+    s
+}
+
+/// Mixes the protocol version prologue without building a string.
+priv fn symmetric_mix_hash_prologue(mut s: SymmetricState, version: u16) {
+    let digits: [u8; 5] = [0; 5]
+    let n = u16_decimal(version, mut digits)
+    let h = std.crypto.Blake2s.new()
+    h.update(s.h)
+    h.update(PROTOCOL_VERSION_PREFIX_BYTES)
+    h.update(digits[0..n])
+    let out: [u8; 32] = [0; 32]
+    h.finish_into(mut out)
+    h.wipe()
+    s.h = out
+}
+
+/// Controlbase `MixKey(X25519(priv, pub))`: updates `s.ck` with HKDF block 1 and returns block 2.
+priv fn symmetric_mix_dh(mut s: SymmetricState, priv_key: [u8; 32], pub_key: [u8; 32]) -> [u8; 32] fails { Error } {
+    let shared = try { std.crypto.x25519_shared(priv_key, pub_key)? } catch {
+        std.crypto.X25519Error.LowOrderPoint => fail Error.KeyRejected
+    }
+    defer std.mem.volatile_zero(mut shared)
+    let prk = hkdf_extract(s.ck, shared)
+    defer std.mem.volatile_zero(mut prk)
+    let keys = hkdf_expand2(prk)
+    s.ck = keys.first
+    let k = keys.second
+    std.mem.volatile_zero(mut keys.first)
+    std.mem.volatile_zero(mut keys.second)
+    k
+}
+
+/// Controlbase `Split`: HKDF from `s.ck` with empty ikm yields the initiator and responder keys.
+priv fn symmetric_split(s: SymmetricState) -> DerivedKeys {
+    let prk = hkdf_extract(s.ck, b"")
+    defer std.mem.volatile_zero(mut prk)
+    hkdf_expand2(prk)
+}
+
+/// Encrypts `plaintext` with a single-use key and zero nonce, mixing the ciphertext into `s.h`.
+/// Returns ciphertext followed by the 16-byte tag.
+priv fn encrypt_and_hash(mut s: SymmetricState, key: [u8; 32], plaintext: [u8]) -> Vec<u8> fails { Error } {
+    let zero_nonce: [u8; 12] = [0; 12]
+    let out = std.bytes.Bytes.with_capacity(plaintext.len + TAG_LEN)
+    try {
+        std.crypto.chacha20_poly1305_seal(key, zero_nonce, s.h, plaintext, mut out)?
+    } catch { std.crypto.AeadSealError.InputTooLong => fail Error.CryptoFailure }
+    symmetric_mix_hash(mut s, out.view_of())
+    out.into_vec()
+}
+
+/// Decrypts a single-use-key message with zero nonce. Mixes the ciphertext into `s.h` only when
+/// the tag verifies. Returns the plaintext bytes.
+priv fn decrypt_and_hash(mut s: SymmetricState, key: [u8; 32], ciphertext: [u8]) -> Vec<u8> fails { Error } {
+    let zero_nonce: [u8; 12] = [0; 12]
+    let out = std.bytes.Bytes.with_capacity(ciphertext.len)
+    try {
+        std.crypto.chacha20_poly1305_open(key, zero_nonce, s.h, ciphertext, mut out)?
+    } catch {
+        std.crypto.AeadOpenError.BadTag => fail Error.BadRecord
+        std.crypto.AeadOpenError.InputTooLong => fail Error.BadRecord
+    }
+    symmetric_mix_hash(mut s, ciphertext)
+    out.into_vec()
+}
