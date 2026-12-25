@@ -5,15 +5,23 @@
 /// next turn. No poller token is used for DNS (it is a channel wake, not a descriptor).
 namespace tsnet
 
+@derive(Copy, Eq)
+pub enum DnsKind {
+    Control
+    Derp
+}
+
 pub struct DnsRequest {
     pub id: u64
+    pub kind: DnsKind
     pub host: str
-    pub port: u16
 }
 
 pub struct DnsReply {
     pub id: u64
-    pub addresses: Vec<std.sys.SocketAddr>
+    pub kind: DnsKind
+    pub host: str
+    pub addresses: Vec<str>
     pub ok: bool
 }
 
@@ -25,22 +33,17 @@ pub fn dns_worker(requests: std.sync.Channel<DnsRequest>, results: std.sync.Sink
         match move got {
             .Err(_) => break
             .Ok(req) => {
-                let addrs: Vec<std.sys.SocketAddr> = []
+                let addrs: Vec<str> = []
                 let ok: bool = true
                 let resolved: Result<Vec<str>, std.sys.DnsError> = try { std.sys.Dns.resolve(req.host)? }
                 match resolved {
                     .Ok(hosts) => {
-                        for h in hosts {
-                            let parsed: Result<std.sys.IpAddr, std.Malformed> = try { std.sys.IpAddr.parse(h)? }
-                            match parsed {
-                                .Ok(ip) => addrs.push(std.sys.SocketAddr.from_ip(ip, req.port))
-                                .Err(_) => ok = false
-                            }
-                        }
+                        for h in hosts { addrs.push(h.clone()) }
+                        if addrs.len() == 0u64 { ok = false }
                     }
                     .Err(_) => ok = false
                 }
-                let reply = DnsReply { id: req.id, addresses: addrs, ok }
+                let reply = DnsReply { id: req.id, kind: req.kind, host: req.host, addresses: addrs, ok }
                 let _ = std.sync.Sink.try_send<DnsReply>(results, move reply)
                 waker.wake()
             }

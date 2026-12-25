@@ -94,6 +94,8 @@ pub struct Resolved {
     pub debug_log: LogChoice
     pub store: StoreKind
     pub port: u16
+    pub advertise_tags: Vec<str>
+    pub extra_trust_roots_pem: Vec<u8>
     pub read_buffer_bytes: u64
     pub write_buffer_bytes: u64
     pub udp_buffer_bytes: u64
@@ -240,6 +242,8 @@ pub fn Config.resolve(config: Config, env: EnvValues) -> Resolved fails { Error 
         debug_log: config.debug_log,
         store: config.store,
         port: config.port,
+        advertise_tags: config.advertise_tags.clone(),
+        extra_trust_roots_pem: config.extra_trust_roots_pem.clone(),
         read_buffer_bytes: config.read_buffer_bytes,
         write_buffer_bytes: config.write_buffer_bytes,
         udp_buffer_bytes: config.udp_buffer_bytes,

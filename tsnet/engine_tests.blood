@@ -236,8 +236,8 @@ pub fn FakeBackend.machine_pub(b: FakeBackend) -> Option<[u8; 32]> {
 }
 
 impl Backend for FakeBackend {
-    fn start(b: FakeBackend, move poller: std.sys.Poller) -> std.sys.Poller {
-        poller
+    fn start(b: FakeBackend) {
+        let _ = b
     }
     fn on_ready(b: FakeBackend, events: Vec<std.sys.PollEvent>) {
         let _ = b
@@ -735,7 +735,7 @@ test "engine stream echo, addresses, status, whois, tailscale_ips" {
         let node4 = test_node4()?
         let node6 = test_node6()?
         let backend = FakeBackend.new(node4, node6, true, "tailnet-1")
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         let listener = server.listen("tcp", "100.64.0.1:8080")?
@@ -790,7 +790,7 @@ test "engine read, accept and dial timeouts clean up pending operations" {
         let backend = FakeBackend.new(node4, node6, true, "t")
         let ctl = FakeBackend.share(backend)
         defer FakeBackend.release(move ctl)
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         let listener = server.listen("tcp", "100.64.0.1:8110")?
@@ -880,7 +880,7 @@ test "engine serves 8 concurrent blocking clients" {
         let node4 = test_node4()?
         let node6 = test_node6()?
         let backend = FakeBackend.new(node4, node6, true, "t")
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         let listener = server.listen("tcp", "100.64.0.1:8120")?
@@ -945,7 +945,7 @@ test "engine bounded write chunks block the writer until reads free space" {
         let node4 = test_node4()?
         let node6 = test_node6()?
         let backend = FakeBackend.new(node4, node6, true, "t")
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         let listener = server.listen("tcp", "100.64.0.1:8130")?
@@ -1052,7 +1052,7 @@ priv fn pending_dial_run(server: Server, late: Server) -> Result<(u16, u16), Err
 test "a pending dial completes when its listener appears" {
     provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         let late = server.share()
@@ -1108,9 +1108,9 @@ priv fn is_closed_u64(r: Result<u64, Error>) -> bool {
     }
 }
 
-priv fn close_wake_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+priv fn close_wake_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } fails { Error } {
     let backend = FakeBackend.new(node4, node6, false, "t")
-    let started = Server.start(mem_config(1024u64), move backend)?
+    let started = Server.start_with_backend(mem_config(1024u64), move backend)?
     let (server, thread) = started
     defer std.sys.Thread.join(move thread)
     errdefer Server.close(move server)
@@ -1144,11 +1144,11 @@ test "server close wakes blocked read, accept, dial and up with Closed and joins
     }
 }
 
-priv fn up_wait_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
+priv fn up_wait_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } fails { Error } {
     let backend = FakeBackend.new(node4, node6, false, "tailnet-1")
     let ctl = FakeBackend.share(backend)
     defer FakeBackend.release(move ctl)
-    let started = Server.start(mem_config(1024u64), move backend)?
+    let started = Server.start_with_backend(mem_config(1024u64), move backend)?
     let (server, thread) = started
     defer Server.close_join(move server, move thread)
     let t1 = std.time.Timer.start()
@@ -1179,7 +1179,7 @@ test "up times out then completes on UpReady; tailnet is checked" {
         // Tailnet mismatch: fake reports tailnet-1, config requires another.
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "tailnet-1")
         let cfg = Config { dir: "/mem", ephemeral: true, store: StoreKind.Memory, tailnet: "other-tailnet" }
-        let started = Server.start(cfg, move backend)?
+        let started = Server.start_with_backend(cfg, move backend)?
         let (server, thread) = started
         let r: Result<Status, Error> = try { server.up(100_000_000u64)? }
         let mismatch = match r {
@@ -1191,7 +1191,7 @@ test "up times out then completes on UpReady; tailnet is checked" {
         // Matching tailnet succeeds immediately.
         let backend2 = FakeBackend.new(test_node4()?, test_node6()?, true, "tailnet-1")
         let cfg2 = Config { dir: "/mem", ephemeral: true, store: StoreKind.Memory, tailnet: "tailnet-1" }
-        let started2 = Server.start(cfg2, move backend2)?
+        let started2 = Server.start_with_backend(cfg2, move backend2)?
         let (server2, thread2) = started2
         let ok = match try { server2.up(100_000_000u64)? } {
             .Ok(st) => st.running
@@ -1212,7 +1212,7 @@ priv fn is_timeout_pc(r: Result<PacketInfo, Error>) -> bool {
 test "PacketConn UDP read_from, write_to, timeout and UDP dial" {
     provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         let pc1 = server.listen_packet("udp", "100.64.0.1:9000")?
@@ -1269,7 +1269,7 @@ test "Server.start surfaces a corrupt state file as StoreCorrupt" {
         std.sys.Fs.write(path, std.bytes.of_str(bad))?
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
         let cfg = Config { dir, store: StoreKind.File }
-        let started: Result<(Server, std.sys.Thread<()>), Error> = try { Server.start(cfg, move backend)? }
+        let started: Result<(Server, std.sys.Thread<()>), Error> = try { Server.start_with_backend(cfg, move backend)? }
         let code = match move started {
             .Ok(pair) => {
                 let (server, thread) = pair
@@ -1286,7 +1286,7 @@ test "Server.start surfaces a corrupt state file as StoreCorrupt" {
 test "stale shared Conn handle stays Closed after id reuse" {
     provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         let listener = server.listen("tcp", "100.64.0.1:8200")?
@@ -1326,7 +1326,7 @@ test "stale shared Conn handle stays Closed after id reuse" {
 test "stale shared Listener handle stays Closed after id reuse" {
     provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         let buf = std.bytes.Bytes.with_capacity(16)
@@ -1362,7 +1362,7 @@ test "stale shared Listener handle stays Closed after id reuse" {
 test "stale shared PacketConn handle stays Closed after id reuse" {
     provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         let buf = std.bytes.Bytes.with_capacity(16)
@@ -1395,7 +1395,7 @@ test "closing a listener with queued connections releases them without touching 
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
         let ctl = FakeBackend.share(backend)
         defer FakeBackend.release(move ctl)
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         let ok = {
@@ -1426,7 +1426,7 @@ test "many pending up calls complete and reuse their slots" {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, false, "t")
         let ctl = FakeBackend.share(backend)
         defer FakeBackend.release(move ctl)
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         for _round in 0..3u64 {
@@ -1462,7 +1462,7 @@ priv fn blocked_up_number(server: Server) -> u64 {
 test "command budget does not starve timers: 200 queued commands with a read timeout" {
     provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         let listener = server.listen("tcp", "100.64.0.1:8230")?
@@ -1531,7 +1531,7 @@ test "command budget does not starve timers: 200 queued commands with a read tim
 test "pending UDP dial keeps its kind and completes when the packet socket appears" {
     provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         let late = server.share()
@@ -1564,7 +1564,7 @@ test "backend loop contract: next_deadline triggers on_timer with a wall clock a
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "tailnet-1")
         let ctl = FakeBackend.share(backend)
         defer FakeBackend.release(move ctl)
-        let started = Server.start(mem_config(1024u64), move backend)?
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
         defer Server.close_join(move server, move thread)
         // Arm a deadline already in the past and wake the engine: next_deadline makes the

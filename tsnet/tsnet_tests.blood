@@ -471,7 +471,7 @@ test "dns worker resolves off the engine thread, posts a reply and wakes the pol
         let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
         let got = scope {
             let t = fork { dns_worker(requests, results_sink, waker) }
-            let sr = std.sync.Sink.try_send<DnsRequest>(requests_sink, DnsRequest { id: 7u64, host: "example.test", port: 8080u16 })
+            let sr = std.sync.Sink.try_send<DnsRequest>(requests_sink, DnsRequest { id: 7u64, kind: DnsKind.Control, host: "example.test" })
             match sr {
                 .Ok(()) => {}
                 .Err(.Closed { item }) => {
@@ -488,14 +488,14 @@ test "dns worker resolves off the engine thread, posts a reply and wakes the pol
             }
             let reply: DnsReply = match results.recv_timeout(1_000_000_000u64) {
                 .Ok(r) => r
-                .Err(std.sync.RecvTimeoutError.Timeout) => DnsReply { id: 0u64, addresses: [], ok: false }
-                .Err(std.sync.RecvTimeoutError.Closed) => DnsReply { id: 0u64, addresses: [], ok: false }
+                .Err(std.sync.RecvTimeoutError.Timeout) => DnsReply { id: 0u64, kind: DnsKind.Control, host: "", addresses: [], ok: false }
+                .Err(std.sync.RecvTimeoutError.Closed) => DnsReply { id: 0u64, kind: DnsKind.Control, host: "", addresses: [], ok: false }
             }
             std.sync.Sink.release<DnsRequest>(move requests_sink)
             std.tasks.Task.join_ok(move t)
-            (n, reply.id, reply.ok, reply.addresses.len(), if reply.addresses.len() > 0u64 { reply.addresses[0].port() } else { 0u16 })
+            (n, reply.id, reply.ok, reply.addresses.len(), reply.host)
         }
-        assert got.0 >= 1u64 && got.1 == 7u64 && got.2 && got.3 == 1u64 && got.4 == 8080u16
+        assert got.0 >= 1u64 && got.1 == 7u64 && got.2 && got.3 == 1u64 && got.4 == "example.test"
         waker.release()
         std.sys.Poll.close(mut poll) ?? ()
         std.sync.Sink.release<DnsReply>(move results_sink)
@@ -515,7 +515,7 @@ test "engine identity persists in Go state format across restart" {
         let b1 = FakeBackend.new(node4, node6, true, "t")
         let ctl1 = FakeBackend.share(b1)
         defer FakeBackend.release(move ctl1)
-        let started1 = Server.start(Config { dir: dir.clone(), store: StoreKind.File }, move b1)?
+        let started1 = Server.start_with_backend(Config { dir: dir.clone(), store: StoreKind.File }, move b1)?
         let (s1, t1) = started1
         let node_pub1 = ctl1.node_pub() ?? [0u8; 32]
         let machine_pub1 = ctl1.machine_pub() ?? [0u8; 32]
@@ -540,7 +540,7 @@ test "engine identity persists in Go state format across restart" {
         let b2 = FakeBackend.new(node4, node6, true, "t")
         let ctl2 = FakeBackend.share(b2)
         defer FakeBackend.release(move ctl2)
-        let started2 = Server.start(Config { dir: dir.clone(), store: StoreKind.File }, move b2)?
+        let started2 = Server.start_with_backend(Config { dir: dir.clone(), store: StoreKind.File }, move b2)?
         let (s2, t2) = started2
         assert (ctl2.node_pub() ?? [0u8; 32]) == node_pub1
         assert (ctl2.machine_pub() ?? [0u8; 32]) == machine_pub1
@@ -558,7 +558,7 @@ test "corrupt stored identity fails StoreCorrupt and is not overwritten" {
         let bad = "{\"_machinekey\":\"not-a-key\"}"
         std.sys.Fs.write(path, std.bytes.of_str(bad))?
         let b = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
-        let started: Result<(Server, std.sys.Thread<()>), Error> = try { Server.start(Config { dir, store: StoreKind.File }, move b)? }
+        let started: Result<(Server, std.sys.Thread<()>), Error> = try { Server.start_with_backend(Config { dir, store: StoreKind.File }, move b)? }
         let code = match move started {
             .Ok(pair) => {
                 let (s, t) = pair
