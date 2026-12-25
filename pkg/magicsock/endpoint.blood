@@ -1,0 +1,510 @@
+// Ported from tailscale.com/wgengine/magicsock/endpoint.go (BSD-3-Clause)
+/// Per-peer path state: candidate endpoints, disco pings and pongs, best-address selection.
+///
+/// The peer owns no sockets and no timers. Every deadline is a field that the connection scans
+/// in [[Magicsock.next_deadline]].
+namespace magicsock
+
+/// How long we wait for a pong reply before assuming it will never come. Go
+/// `tsconst.DefaultPingTimeout`.
+pub const PING_TIMEOUT_MS: u64 = 5_000
+
+/// Minimum time between discovery pings to the same endpoint. Go
+/// `tsconst.DefaultPingInterval`.
+pub const DISCO_PING_INTERVAL_MS: u64 = 5_000
+
+/// How often we ping the best UDP address to keep it alive.
+pub const HEARTBEAT_INTERVAL_MS: u64 = 3_000
+
+/// How long a UDP address is trusted as the exclusive path without a pong.
+pub const TRUST_UDP_ADDR_MS: u64 = 6_500
+
+/// How long since the last activity we try to keep an established peering alive.
+pub const SESSION_ACTIVE_TIMEOUT_MS: u64 = 45_000
+
+/// How often we try to upgrade to a better direct UDP path even if one works.
+pub const UPGRADE_UDP_DIRECT_INTERVAL_MS: u64 = 60_000
+
+/// Latency at or under which we do not try to upgrade to a better path.
+pub const GOOD_ENOUGH_LATENCY_MS: u64 = 5
+
+/// How long a STUN-derived endpoint is considered valid.
+pub const ENDPOINTS_FRESH_MS: u64 = 27_000
+
+/// Minimum periodic re-STUN delay (jitter is added up to the max).
+pub const PERIODIC_STUN_MIN_MS: u64 = 20_000
+
+/// Maximum periodic re-STUN delay.
+pub const PERIODIC_STUN_MAX_MS: u64 = 26_000
+
+/// Upper bound on peers kept in one Magicsock. Control owns the set; this only bounds growth
+/// from a broken or hostile netmap input.
+pub const MAX_PEERS: u64 = 512
+
+/// Upper bound on candidate endpoints kept for one peer. Go prunes around 100 entries; we cap
+/// at the same number so a known remote peer cannot grow our map without bound.
+pub const MAX_ENDPOINTS_PER_PEER: u64 = 100
+
+/// Upper bound on in-flight disco pings kept for one peer. With at most 100 candidates pinged
+/// every 5 seconds and a 5 second timeout, steady state is under 210; the extra room is for
+/// discovery plus heartbeat plus CLI pings.
+pub const MAX_SENT_PINGS_PER_PEER: u64 = 512
+
+/// Sentinel index for an endpoint removed from the netmap.
+pub const INDEX_SENTINEL_DELETED: i32 = -1
+
+/// The address of the fake DERP endpoint in Go. We do not encode DERP paths as addresses, but
+/// a Pong sent over DERP carries it for wire compatibility.
+pub const DERP_MAGIC_IP: [u8; 4] = [127, 3, 3, 40]
+
+/// A stage in the discovery ping lifecycle.
+@derive(Copy, Eq, std.Show)
+pub enum PingPurpose {
+    Discovery
+    Heartbeat
+    Cli
+}
+
+/// Why a disco endpoint address is preferred.
+@derive(Copy, Eq)
+pub struct AddrQuality {
+    pub addr: Option<std.sys.SocketAddr> = .None
+    /// Round-trip time in milliseconds.
+    pub latency_ms: u64 = 0
+    /// Path MTU in bytes. MTU probing is out of scope; this stays zero except in ported
+    /// betterAddr tests.
+    pub wire_mtu: u64 = 0
+}
+
+/// An address quality with no address.
+pub fn AddrQuality.none() -> AddrQuality {
+    AddrQuality {}
+}
+
+/// Whether `a` is a better address to use than `b`. Port of Go `betterAddr`.
+pub fn better_addr(a: AddrQuality, b: AddrQuality) -> bool {
+    if a.addr == b.addr {
+        return a.wire_mtu > b.wire_mtu
+    }
+    let b_sa = match b.addr {
+        .Some(x) => x,
+        .None => return true,
+    }
+    let a_sa = match a.addr {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let a_ip = a_sa.ip()
+    let b_ip = b_sa.ip()
+
+    let a_points: u64 = 0
+    let b_points: u64 = 0
+    if a.latency_ms > b.latency_ms && a.latency_ms > 0 {
+        b_points = 100 - ((b.latency_ms * 100) / a.latency_ms)
+    } else if b.latency_ms > 0 {
+        a_points = 100 - ((a.latency_ms * 100) / b.latency_ms)
+    }
+
+    if is_loopback(a_ip) {
+        a_points += 50
+    } else if is_link_local_unicast(a_ip) {
+        a_points += 30
+    } else if is_private(a_ip) {
+        a_points += 20
+    }
+    if is_loopback(b_ip) {
+        b_points += 50
+    } else if is_link_local_unicast(b_ip) {
+        b_points += 30
+    } else if is_private(b_ip) {
+        b_points += 20
+    }
+    if a_ip.family() == std.sys.IpFamily.V6 { a_points += 10 }
+    if b_ip.family() == std.sys.IpFamily.V6 { b_points += 10 }
+
+    if a_points <= 1 && b_points == 0 { return false }
+    a_points > b_points
+}
+
+priv fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => v4.octets()[0] == 127,
+        .V6(v6) => {
+            let o = v6.octets()
+            let z = true
+            for i in 0..15 { if o[i] != 0 { z = false } }
+            z && o[15] == 1
+        }
+    }
+}
+
+priv fn is_link_local_unicast(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let o = v4.octets()
+            o[0] == 169 && o[1] == 254
+        }
+        .V6(v6) => {
+            let o = v6.octets()
+            o[0] == 0xfe && (o[1] & 0xc0) == 0x80
+        }
+    }
+}
+
+priv fn is_private(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => {
+            let o = v4.octets()
+            if o[0] == 10 { return true }
+            if o[0] == 172 && o[1] >= 16 && o[1] <= 31 { return true }
+            if o[0] == 192 && o[1] == 168 { return true }
+            false
+        }
+        .V6(v6) => {
+            let o = v6.octets()
+            (o[0] & 0xfe) == 0xfc
+        }
+    }
+}
+
+/// One candidate endpoint of a peer.
+pub struct EndpointState {
+    /// Last outgoing discovery ping time.
+    pub last_ping_ms: Option<u64> = .None
+    /// If set, this endpoint was learned at runtime (from a ping) and is not in the netmap.
+    pub last_got_ping_ms: Option<u64> = .None
+    /// Transaction ID of the last ping received from this endpoint (dedups reordered copies).
+    pub last_got_ping_tx: [u8; 12] = [0; 12]
+    pub has_last_got_ping_tx: bool = false
+    /// Time this endpoint was last advertised via CallMeMaybe.
+    pub call_me_maybe_ms: Option<u64> = .None
+    /// Index in the netmap endpoint list, or [[INDEX_SENTINEL_DELETED]].
+    pub index: i32 = 0
+    /// Most recent pong latency, if any.
+    pub pong_latency_ms: Option<u64> = .None
+    pub pong_at_ms: Option<u64> = .None
+    pub pong_src: Option<std.sys.SocketAddr> = .None
+}
+
+/// An empty endpoint state for a netmap endpoint at `index`.
+pub fn EndpointState.netmap(index: i32) -> EndpointState {
+    EndpointState { index: index }
+}
+
+/// Whether this endpoint state should be deleted. Port of Go `shouldDeleteLocked`.
+pub fn EndpointState.should_delete(st: EndpointState, now_ms: u64) -> bool {
+    if st.call_me_maybe_ms is .Some(_) { return false }
+    match st.last_got_ping_ms {
+        .None => st.index == INDEX_SENTINEL_DELETED,
+        .Some(t) => now_since(now_ms, t) > SESSION_ACTIVE_TIMEOUT_MS,
+    }
+}
+
+/// One in-flight disco ping. TxID is the separate vector key in [[SentPingEntry]].
+@derive(Copy, Eq)
+pub struct SentPing {
+    /// Direct address pinged. Unspecified address when `via_derp`.
+    pub to: std.sys.SocketAddr
+    pub via_derp: bool
+    pub derp_region: u32
+    pub at_ms: u64
+    pub purpose: PingPurpose
+}
+
+/// A sent ping with its transaction ID.
+@derive(Copy, Eq)
+pub struct SentPingEntry {
+    pub tx_id: [u8; 12]
+    pub ping: SentPing
+}
+
+/// Public view of a peer path for status and ping.
+@derive(Eq)
+pub struct PathStatus {
+    pub peer: tskey.NodePublic
+    pub kind: PathKind
+    pub addr: Option<std.sys.SocketAddr>
+    pub derp_region: u32
+    pub latency_ms: Option<u64>
+    pub trusted: bool
+    pub active: bool
+    pub last_send_ms: Option<u64>
+    pub last_recv_ms: Option<u64>
+}
+
+/// Path state for one peer. Everything is kept across netmap updates except path discovery,
+/// which resets when the peer's disco key changes.
+pub struct Peer {
+    pub node_key: tskey.NodePublic
+    pub disco_key: tskey.DiscoPublic
+    /// Precomputed NaCl box shared key with this peer, if the disco key is usable.
+    pub shared: Option<tskey.DiscoShared> = .None
+    pub home_derp: u32 = 0
+    pub expired: bool = false
+    pub heartbeat_disabled: bool = false
+
+    pub endpoint_states: Map<std.sys.SocketAddr, EndpointState>
+    pub sent_pings: Vec<SentPingEntry>
+    /// Endpoints last advertised to us via CallMeMaybe, so a newer message can drop the rest.
+    priv cmm_endpoints: Vec<std.sys.SocketAddr>
+
+    pub best: AddrQuality = AddrQuality {}
+    pub best_addr_at_ms: Option<u64> = .None
+    pub trust_until_ms: Option<u64> = .None
+    pub last_send_ext_ms: Option<u64> = .None
+    pub last_send_any_ms: Option<u64> = .None
+    pub last_full_ping_ms: Option<u64> = .None
+    pub last_blind_cmm_ms: Option<u64> = .None
+    pub next_heartbeat_ms: Option<u64> = .None
+    pub last_recv_udp_ms: Option<u64> = .None
+    pub last_recv_wg_ms: Option<u64> = .None
+    pub cli_ping_pending: bool = false
+    pub want_cmm_after_stun: bool = false
+
+    // Last PathChanged event emitted for this peer, to keep status events edge-triggered.
+    priv emitted_valid: bool = false
+    priv emitted_kind: PathKind = .None
+    priv emitted_addr: Option<std.sys.SocketAddr> = .None
+    priv emitted_trusted: bool = false
+    priv emitted_region: u32 = 0
+    priv emitted_latency_ms: Option<u64> = .None
+}
+
+/// Creates an empty peer.
+pub fn Peer.new(node_key: tskey.NodePublic, disco_key: tskey.DiscoPublic, shared: Option<tskey.DiscoShared>, home_derp: u32) -> Peer {
+    Peer {
+        node_key: node_key
+        disco_key: disco_key
+        shared: shared
+        home_derp: home_derp
+        endpoint_states: Map.new<std.sys.SocketAddr, EndpointState>()
+        sent_pings: Vec.new<SentPingEntry>()
+        cmm_endpoints: Vec.new<std.sys.SocketAddr>()
+    }
+}
+
+/// Whether `p`'s best direct address is currently trusted.
+pub fn Peer.best_trusted(p: Peer, now_ms: u64) -> bool {
+    if p.best.addr is .None { return false }
+    match p.trust_until_ms {
+        .Some(t) => now_ms <= t,
+        .None => false,
+    }
+}
+
+/// Clears the best direct address so the next send re-evaluates it.
+pub fn Peer.clear_best(mut p: Peer) {
+    p.best = AddrQuality.none()
+    p.best_addr_at_ms = .None
+    p.trust_until_ms = .None
+}
+
+/// Deletes one candidate endpoint and clears it as best if it was.
+pub fn Peer.delete_endpoint(mut p: Peer, ep: std.sys.SocketAddr) {
+    let _ = p.endpoint_states.remove(ep)
+    let was_best = match p.best.addr {
+        .Some(a) => a == ep,
+        .None => false,
+    }
+    if was_best { p.clear_best() }
+    // Drop it from the CallMeMaybe set too.
+    let out = Vec.new<std.sys.SocketAddr>()
+    for e in p.cmm_endpoints {
+        if e != ep { out.push(e) }
+    }
+    p.cmm_endpoints = out
+}
+
+/// Replaces the netmap endpoints. Existing candidate state is kept; endpoints removed from the
+/// netmap are deleted unless discovered recently or advertised by CallMeMaybe. Port of Go
+/// `setEndpointsLocked`.
+pub fn Peer.set_netmap_endpoints(mut p: Peer, now_ms: u64, eps: Vec<std.sys.SocketAddr>) {
+    let n = p.endpoint_states.len()
+    for i in 0..n {
+        p.endpoint_states.with_value_mut(i, |mut st| { st.index = INDEX_SENTINEL_DELETED })
+    }
+    let i: u64 = 0
+    while i < eps.len() {
+        if i > 32766 { break }
+        let ep = eps[i]
+        match p.endpoint_states.index_of_opt(ep) {
+            .Some(idx) => p.endpoint_states.with_value_mut(idx, |mut st| { st.index = i.to_i32() }),
+            .None => {
+                if p.endpoint_states.len() < MAX_ENDPOINTS_PER_PEER {
+                    p.endpoint_states.insert(ep, EndpointState.netmap(i.to_i32()))
+                }
+            }
+        }
+        i += 1
+    }
+    p.prune_endpoints(now_ms)
+}
+
+/// Deletes endpoint states that should no longer be kept.
+pub fn Peer.prune_endpoints(mut p: Peer, now_ms: u64) {
+    let doomed = Vec.new<std.sys.SocketAddr>()
+    for e in p.endpoint_states.entries() {
+        if e.1.should_delete(now_ms) { doomed.push(e.0) }
+    }
+    for ep in doomed { p.delete_endpoint(ep) }
+}
+
+/// Adds `ep` as a candidate endpoint learned from a ping. Returns true when this ping is a
+/// duplicate of the last ping received from `ep`. Port of Go `addCandidateEndpoint`.
+pub fn Peer.add_candidate_endpoint(mut p: Peer, now_ms: u64, ep: std.sys.SocketAddr, tx_id: [u8; 12]) -> bool {
+    match p.endpoint_states.index_of_opt(ep) {
+        .Some(idx) => {
+            let st = p.endpoint_states.values_view()[idx]
+            let dup = st.has_last_got_ping_tx && st.last_got_ping_tx == tx_id
+            let discovered = st.last_got_ping_ms is .Some(_)
+            p.endpoint_states.with_value_mut(idx, |mut st| {
+                if !dup {
+                    st.last_got_ping_tx = tx_id
+                    st.has_last_got_ping_tx = true
+                }
+                if discovered { st.last_got_ping_ms = .Some(now_ms) }
+            })
+            dup
+        }
+        .None => {
+            if p.endpoint_states.len() >= MAX_ENDPOINTS_PER_PEER {
+                p.prune_endpoints(now_ms)
+                if p.endpoint_states.len() >= MAX_ENDPOINTS_PER_PEER {
+                    // Treat as a duplicate so the caller does not reply to a flooding peer.
+                    return true
+                }
+            }
+            p.endpoint_states.insert(ep, EndpointState {
+                last_got_ping_ms: .Some(now_ms)
+                last_got_ping_tx: tx_id
+                has_last_got_ping_tx: true
+                index: 0
+            })
+            false
+        }
+    }
+}
+
+/// Handles a CallMeMaybe's endpoint list. Port of Go `handleCallMeMaybe`, minus sending pings
+/// (the caller calls [[Magicsock.send_disco_pings]] next).
+pub fn Peer.handle_call_me_maybe(mut p: Peer, now_ms: u64, endpoints: Vec<std.sys.SocketAddr>) {
+    let old = p.cmm_endpoints.clone()
+    let new: Vec<std.sys.SocketAddr> = Vec.with_capacity(endpoints.len())
+    for ep in endpoints {
+        // We send IPv6 link-local addresses but ignore them as candidates.
+        if ep.family() == std.sys.IpFamily.V6 {
+            match ep {
+                .V6 { ip: ip, .. } => {
+                    let o = ip.octets()
+                    if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 { continue }
+                }
+                .V4 { .. } => {}
+            }
+        }
+        let already_in_new = new.contains(ep)
+        if !already_in_new {
+            new.push(ep)
+            match p.endpoint_states.index_of_opt(ep) {
+                .Some(idx) => p.endpoint_states.with_value_mut(idx, |mut st| { st.call_me_maybe_ms = .Some(now_ms) }),
+                .None => {
+                    if p.endpoint_states.len() < MAX_ENDPOINTS_PER_PEER {
+                        p.endpoint_states.insert(ep, EndpointState { call_me_maybe_ms: .Some(now_ms), index: 0 })
+                    }
+                }
+            }
+        }
+    }
+    for old_ep in old {
+        if !new.contains(old_ep) {
+            // Only delete an endpoint this CallMeMaybe list introduced.
+            let should = match p.endpoint_states.get_view(old_ep) {
+                .Some(st) => st.call_me_maybe_ms is .Some(_),
+                .None => false,
+            }
+            if should { p.delete_endpoint(old_ep) }
+        }
+    }
+    p.cmm_endpoints = new
+    // Force the next discovery round to ping even if it was recent.
+    let n = p.endpoint_states.len()
+    for i in 0..n {
+        p.endpoint_states.with_value_mut(i, |mut st| { st.last_ping_ms = .None })
+    }
+}
+
+/// Current path status of this peer.
+pub fn Peer.path_status(p: Peer, now_ms: u64, derp_region: u32) -> PathStatus {
+    let trusted = p.best_trusted(now_ms)
+    let kind = if trusted {
+        PathKind.Direct
+    } else if derp_region != 0 {
+        PathKind.Derp
+    } else if p.best.addr is .Some(_) {
+        PathKind.Direct
+    } else {
+        PathKind.None
+    }
+    let addr: Option<std.sys.SocketAddr> = match kind {
+        PathKind.Direct => p.best.addr,
+        PathKind.Derp => .None,
+        PathKind.None => .None,
+    }
+    let latency: Option<u64> = if trusted { .Some(p.best.latency_ms) } else { .None }
+    let active = match p.last_send_ext_ms {
+        .Some(t) => now_since(now_ms, t) <= SESSION_ACTIVE_TIMEOUT_MS,
+        .None => false,
+    }
+    PathStatus {
+        peer: p.node_key
+        kind: kind
+        addr: addr
+        derp_region: derp_region
+        latency_ms: latency
+        trusted: trusted
+        active: active
+        last_send_ms: p.last_send_ext_ms
+        last_recv_ms: p.last_recv_wg_ms
+    }
+}
+
+/// Emits a PathChanged event when the visible status changed since the last one.
+pub fn Peer.emit_path_if_changed(mut p: Peer, now_ms: u64, derp_region: u32, mut out: Output) {
+    let st = p.path_status(now_ms, derp_region)
+    let changed = !p.emitted_valid
+        || p.emitted_kind != st.kind
+        || p.emitted_addr != st.addr
+        || p.emitted_trusted != st.trusted
+        || p.emitted_region != st.derp_region
+        || p.emitted_latency_ms != st.latency_ms
+    if changed {
+        p.emitted_valid = true
+        p.emitted_kind = st.kind
+        p.emitted_addr = st.addr
+        p.emitted_trusted = st.trusted
+        p.emitted_region = st.derp_region
+        p.emitted_latency_ms = st.latency_ms
+        out.events.push(Event.PathChanged {
+            peer: st.peer
+            kind: st.kind
+            addr: st.addr
+            derp_region: st.derp_region
+            latency_ms: st.latency_ms
+            trusted: st.trusted
+        })
+    }
+}
+
+/// Whether a heartbeat should ping every candidate endpoint looking for a better path.
+pub fn Peer.want_full_ping(p: Peer, now_ms: u64) -> bool {
+    if p.best.addr is .None || p.last_full_ping_ms is .None { return true }
+    let trust = match p.trust_until_ms {
+        .Some(t) => now_ms > t,
+        .None => true,
+    }
+    if trust { return true }
+    if p.best.latency_ms <= GOOD_ENOUGH_LATENCY_MS { return false }
+    match p.last_full_ping_ms {
+        .Some(t) => now_since(now_ms, t) >= UPGRADE_UDP_DIRECT_INTERVAL_MS,
+        .None => true,
+    }
+}

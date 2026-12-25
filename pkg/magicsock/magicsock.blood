@@ -1,2 +1,1349 @@
-/// Placeholder for the magicsock package.
+// Ported from tailscale.com/wgengine/magicsock/magicsock.go (BSD-3-Clause)
+// Ported from tailscale.com/wgengine/magicsock/derp.go (BSD-3-Clause)
+// Ported from tailscale.com/wgengine/magicsock/peermap.go (BSD-3-Clause)
+/// The sans-I/O magicsock core: path discovery, endpoint selection and DERP routing.
+///
+/// The core does not open sockets and does not read a clock. Callers pass `now_ms`, feed bytes
+/// from UDP and DERP, and send the packets appended to [[Output]]. Address discovery is driven
+/// through a [[netcheck.Client]]; the caller supplies resolved DERP node addresses in the
+/// [[DerpMap]] and the local interface endpoints in [[Config]].
+///
+/// Out of scope (not ported): path-MTU probing, UDP path lifetime probes and peer relay
+/// (Geneve) paths. See [[send_raw_derp]] and [[Event.RawDerpPacket]] for the non-disco DERP
+/// packet extension point used by tailcat.
 namespace magicsock
+
+/// Maximum DERP servers asked for STUN; unused placeholder for clarity.
+pub const MAX_DERP_REGIONS: u64 = 256
+
+/// Errors from constructing a core.
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    /// The node or disco private key is zero or not a usable Curve25519 key.
+    BadKey
+}
+
+/// Packet classes for incoming UDP and DERP bytes.
+@derive(Copy, Eq, std.Show)
+pub enum PacketKind {
+    Stun
+    Disco
+    WireGuard
+    Garbage
+}
+
+/// The visible kind of path for a peer.
+@derive(Copy, Eq, std.Show)
+pub enum PathKind {
+    None
+    Derp
+    Direct
+}
+
+/// One DERP node from a DERP map. Field names mirror Tailscale's tailcfg.DERPNode so a netmap
+/// conversion is mechanical. `ipv4` and `ipv6` accept an IP literal, the string "none" to
+/// disable the family, or an empty string to resolve `host_name`.
+pub struct DerpNode {
+    pub region_id: u32 = 0
+    pub name: str = ""
+    pub host_name: str = ""
+    pub cert_name: str = ""
+    pub ipv4: str = ""
+    pub ipv6: str = ""
+    /// STUN port. Zero means 3478; negative disables STUN on this node.
+    pub stun_port: i32 = 0
+    /// DERP TLS port. Zero means 443.
+    pub derp_port: u16 = 0
+    pub stun_only: bool = false
+    pub insecure_for_tests: bool = false
+    pub stun_test_ip: str = ""
+    pub can_port80: bool = false
+}
+
+/// An empty DERP node with `name` and `host_name`.
+pub fn DerpNode.new(region_id: u32, name: str, host_name: str) -> DerpNode {
+    DerpNode { region_id: region_id, name: name.clone(), host_name: host_name.clone() }
+}
+
+/// One DERP derp_region.
+pub struct DerpRegion {
+    pub region_id: u32 = 0
+    pub region_code: str = ""
+    pub region_name: str = ""
+    pub nodes: Vec<DerpNode>
+    pub avoid: bool = false
+    pub no_measure_no_home: bool = false
+}
+
+/// An empty DERP derp_region.
+pub fn DerpRegion.new(region_id: u32) -> DerpRegion {
+    DerpRegion { region_id: region_id, nodes: Vec.new<DerpNode>() }
+}
+
+/// A DERP map owned by magicsock.
+pub struct DerpMap {
+    pub regions: Vec<DerpRegion>
+}
+
+/// An empty DERP map.
+pub fn DerpMap.new() -> DerpMap {
+    DerpMap { regions: Vec.new<DerpRegion>() }
+}
+
+/// Appends a derp_region.
+pub fn DerpMap.add_region(mut d: DerpMap, move r: DerpRegion) {
+    d.regions.push(move r)
+}
+
+/// Finds a derp_region by ID.
+pub fn DerpMap.derp_region(d: DerpMap, region_id: u32) -> Option<view DerpRegion> {
+    for i in 0..d.regions.len() {
+        if d.regions[i].region_id == region_id {
+            return d.regions.get_view(i)
+        }
+    }
+    .None
+}
+
+/// One peer input from control.
+pub struct PeerInput {
+    pub node_key: tskey.NodePublic
+    pub disco_key: tskey.DiscoPublic
+    /// Peer's home DERP derp_region; 0 means unknown.
+    pub home_derp: u32 = 0
+    pub endpoints: Vec<std.sys.SocketAddr>
+    pub expired: bool = false
+    pub heartbeat_disabled: bool = false
+}
+
+/// Configuration for [[Magicsock.new]].
+pub struct Config {
+    pub node_private: tskey.NodePrivate
+    pub disco_private: tskey.DiscoPrivate
+    pub derp_map: DerpMap
+    /// Local interface endpoints to advertise (IP and bound UDP port).
+    pub local_endpoints: Vec<std.sys.SocketAddr>
+    /// Whether the OS can bind IPv6 sockets; passed to netcheck.
+    pub os_has_ipv6: bool = true
+}
+
+/// One outgoing UDP datagram.
+@derive(Copy, Eq)
+pub struct UdpPacket {
+    pub to: std.sys.SocketAddr
+    pub off: u64
+    pub len: u64
+}
+
+/// One outgoing DERP packet: a peer node key at a derp_region.
+@derive(Copy, Eq)
+pub struct DerpPacket {
+    pub derp_region: u32
+    pub to: tskey.NodePublic
+    pub off: u64
+    pub len: u64
+}
+
+/// One received WireGuard datagram.
+@derive(Eq)
+pub struct RecvPacket {
+    /// The peer's node key when known: always for DERP, and for UDP when the source is known.
+    pub from: Option<tskey.NodePublic>
+    /// UDP source when received over UDP.
+    pub src: Option<std.sys.SocketAddr>
+    /// DERP derp_region when received over DERP.
+    pub derp_region: u32
+    pub via_derp: bool
+    pub off: u64
+    pub len: u64
+}
+
+/// Events emitted for the owner: endpoint set changes, home DERP changes, path changes, CLI
+/// ping results and non-disco DERP packets (tailcat extension point).
+pub enum Event {
+    /// The endpoint set we advertise changed.
+    EndpointsChanged { endpoints: Vec<std.sys.SocketAddr> }
+    /// The home DERP derp_region changed.
+    HomeDerpChanged { old: u32, new: u32 }
+    /// A peer's path changed for status.
+    PathChanged {
+        peer: tskey.NodePublic
+        kind: PathKind
+        addr: Option<std.sys.SocketAddr>
+        derp_region: u32
+        latency_ms: Option<u64>
+        trusted: bool
+    }
+    /// Result of a [[Magicsock.ping_peer]] operation. Exactly one result per call.
+    PingResult {
+        peer: tskey.NodePublic
+        ok: bool
+        latency_ms: u64
+        via_derp: bool
+        derp_region: u32
+        addr: Option<std.sys.SocketAddr>
+    }
+    /// A non-disco DERP packet (starts with "meow") reached us from `from` at `derp_region`. The
+    /// bytes are in the output arena at `off..off+len`.
+    RawDerpPacket {
+        derp_region: u32
+        from: tskey.NodePublic
+        off: u64
+        len: u64
+    }
+}
+
+/// Reusable output arena. Call `.clear()` between engine iterations; packet offsets index
+/// `bytes`.
+pub struct Output {
+    pub bytes: std.bytes.Bytes
+    pub udp: Vec<UdpPacket>
+    pub derp: Vec<DerpPacket>
+    pub recv: Vec<RecvPacket>
+    pub events: Vec<Event>
+}
+
+/// Creates an empty output arena.
+pub fn Output.new() -> Output {
+    Output {
+        bytes: std.bytes.Bytes.new()
+        udp: Vec.new<UdpPacket>()
+        derp: Vec.new<DerpPacket>()
+        recv: Vec.new<RecvPacket>()
+        events: Vec.new<Event>()
+    }
+}
+
+/// Clears the output arena without releasing its buffers.
+pub fn Output.clear(mut o: Output) {
+    o.bytes.clear()
+    o.udp.clear()
+    o.derp.clear()
+    o.recv.clear()
+    o.events.clear()
+}
+
+/// Bytes of one outgoing UDP datagram.
+pub fn Output.udp_bytes(o: Output, p: UdpPacket) -> [u8] {
+    o.bytes.view_range(p.off, p.off + p.len)
+}
+
+/// Bytes of one outgoing DERP packet.
+pub fn Output.derp_bytes(o: Output, p: DerpPacket) -> [u8] {
+    o.bytes.view_range(p.off, p.off + p.len)
+}
+
+/// Bytes of one received WireGuard datagram.
+pub fn Output.recv_bytes(o: Output, p: RecvPacket) -> [u8] {
+    o.bytes.view_range(p.off, p.off + p.len)
+}
+
+/// Bytes of a [[Event.RawDerpPacket]] event.
+pub fn Output.raw_derp_bytes(o: Output, off: u64, len: u64) -> [u8] {
+    o.bytes.view_range(off, off + len)
+}
+
+/// Classifies untrusted bytes. Never traps on short input.
+pub fn classify_packet(p: [u8]) -> PacketKind {
+    if stun.is_stun(p) && p.len >= 2 && p[1] == 0x01 {
+        return .Stun
+    }
+    if disco.looks_like_wrapper(p) {
+        return .Disco
+    }
+    if p.len >= 1 && p[0] >= 1 && p[0] <= 4 {
+        return .WireGuard
+    }
+    .Garbage
+}
+
+/// Whether `p` starts with tailcat's 4-byte `meow` magic.
+pub fn is_meow_packet(p: [u8]) -> bool {
+    if p.len < 4 { return false }
+    p[0] == 'm' && p[1] == 'e' && p[2] == 'o' && p[3] == 'w'
+}
+
+priv fn now_since(now_ms: u64, then_ms: u64) -> u64 {
+    if now_ms >= then_ms { now_ms - then_ms } else { 0 }
+}
+
+priv fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a {
+        .None => b,
+        .Some(av) => match b {
+            .None => a,
+            .Some(bv) => .Some(std.num.min(av, bv)),
+        },
+    }
+}
+
+priv fn sa_eq(a: Option<std.sys.SocketAddr>, b: Option<std.sys.SocketAddr>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(av) => match b {
+            .Some(bv) => av == bv,
+            .None => false,
+        },
+    }
+}
+
+priv fn vec_sa_eq(a: Vec<std.sys.SocketAddr>, b: Vec<std.sys.SocketAddr>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// The core state machine for one node.
+pub struct Magicsock {
+    priv node_private: tskey.NodePrivate
+    priv node_public: tskey.NodePublic
+    priv disco_private: tskey.DiscoPrivate
+    priv disco_public: tskey.DiscoPublic
+    priv derp_map: DerpMap
+    priv local_endpoints: Vec<std.sys.SocketAddr>
+    priv endpoints: Vec<std.sys.SocketAddr>
+    priv os_has_ipv6: bool
+
+    priv netcheck: netcheck.Client
+    priv stun_arena: netcheck.PacketArena
+    priv stun_in_progress: bool = false
+    priv last_endpoints_ms: Option<u64> = .None
+    priv periodic_stun_at_ms: Option<u64> = .None
+    priv last_activity_ms: Option<u64> = .None
+    priv home_derp: u32 = 0
+    priv derp_region_up: Map<u32, bool>
+
+    priv peers: Map<tskey.NodePublic, Peer>
+    priv peer_fallback_region: Map<tskey.NodePublic, u32>
+}
+
+/// Creates a magicsock core. The keys must be non-zero usable Curve25519 keys.
+pub fn Magicsock.new(move config: Config) -> Magicsock fails { Error } {
+    let node_public = try { config.node_private.public()? } catch {
+        tskey.Error.ZeroKey => fail Error.BadKey,
+        tskey.Error.LowOrderPoint => fail Error.BadKey,
+        tskey.Error.TooShort => fail Error.BadKey,
+        tskey.Error.BadTag => fail Error.BadKey,
+        tskey.Error.BadPrefix => fail Error.BadKey,
+        tskey.Error.BadLength => fail Error.BadKey,
+        tskey.Error.BadHex => fail Error.BadKey,
+    }
+    let disco_public = try { config.disco_private.public()? } catch {
+        tskey.Error.ZeroKey => fail Error.BadKey,
+        tskey.Error.LowOrderPoint => fail Error.BadKey,
+        tskey.Error.TooShort => fail Error.BadKey,
+        tskey.Error.BadTag => fail Error.BadKey,
+        tskey.Error.BadPrefix => fail Error.BadKey,
+        tskey.Error.BadLength => fail Error.BadKey,
+        tskey.Error.BadHex => fail Error.BadKey,
+    }
+    Magicsock {
+        node_private: config.node_private
+        node_public: node_public
+        disco_private: config.disco_private
+        disco_public: disco_public
+        derp_map: config.derp_map
+        local_endpoints: config.local_endpoints
+        endpoints: Vec.new<std.sys.SocketAddr>()
+        os_has_ipv6: config.os_has_ipv6
+        netcheck: netcheck.Client.new()
+        stun_arena: netcheck.PacketArena.new()
+        derp_region_up: Map.new<u32, bool>()
+        peers: Map.new<tskey.NodePublic, Peer>()
+        peer_fallback_region: Map.new<tskey.NodePublic, u32>()
+    }
+}
+
+/// Our node public key.
+pub fn Magicsock.node_public(m: Magicsock) -> tskey.NodePublic {
+    m.node_public
+}
+
+/// Our disco public key.
+pub fn Magicsock.disco_public(m: Magicsock) -> tskey.DiscoPublic {
+    m.disco_public
+}
+
+/// Our advertised endpoints (STUN results plus local interface endpoints).
+pub fn Magicsock.endpoints(m: Magicsock) -> Vec<std.sys.SocketAddr> {
+    m.endpoints.clone()
+}
+
+/// Current home DERP derp_region, or 0 when not chosen yet.
+pub fn Magicsock.home_derp(m: Magicsock) -> u32 {
+    m.home_derp
+}
+
+/// Number of known peers.
+pub fn Magicsock.peer_count(m: Magicsock) -> u64 {
+    m.peers.len()
+}
+
+priv fn shared_for(d: tskey.DiscoPrivate, key: tskey.DiscoPublic) -> Option<tskey.DiscoShared> {
+    if key.is_zero() { return .None }
+    let s = try { d.shared(key)? } catch {
+        tskey.Error.ZeroKey => return .None,
+        tskey.Error.LowOrderPoint => return .None,
+        tskey.Error.TooShort => return .None,
+        tskey.Error.BadTag => return .None,
+        tskey.Error.BadPrefix => return .None,
+        tskey.Error.BadLength => return .None,
+        tskey.Error.BadHex => return .None,
+    }
+    .Some(s)
+}
+
+/// Replaces the peer set from a netmap update. Keeps path state for peers that stay.
+pub fn Magicsock.set_peers(mut m: Magicsock, now_ms: u64, inputs: Vec<PeerInput>) {
+    let existing = m.peers.keys()
+    for k in existing {
+        let found = false
+        for i in 0..inputs.len() {
+            if inputs[i].node_key == k { found = true }
+        }
+        if !found {
+            let _ = m.peers.remove(k)
+            let _ = m.peer_fallback_region.remove(k)
+        }
+    }
+    let i: u64 = 0
+    while i < inputs.len() && i < MAX_PEERS {
+        let pi = inputs[i]
+        m.upsert_peer(now_ms, pi)
+        i += 1
+    }
+}
+
+/// Adds or updates one peer. Unrelated updates keep path state; a changed disco key resets
+/// path discovery but keeps the best address so data keeps flowing until a new path is
+/// confirmed (as Go's `changedActiveDiscoLocked`).
+pub fn Magicsock.upsert_peer(mut m: Magicsock, now_ms: u64, input: PeerInput) {
+    let shared = shared_for(m.disco_private, input.disco_key)
+    match m.peers.index_of_opt(input.node_key) {
+        .Some(idx) => {
+            let disco_changed = m.peers.values_view()[idx].disco_key != input.disco_key
+            let eps_ok = if input.endpoints.len() > MAX_ENDPOINTS_PER_PEER {
+                input.endpoints.slice(0, MAX_ENDPOINTS_PER_PEER)
+            } else {
+                input.endpoints.clone()
+            }
+            m.peers.with_value_mut(idx, |mut p| {
+                p.expired = input.expired
+                p.heartbeat_disabled = input.heartbeat_disabled
+                p.home_derp = input.home_derp
+                if disco_changed {
+                    p.disco_key = input.disco_key
+                    p.shared = shared
+                    p.trust_until_ms = .None
+                    p.last_send_ext_ms = .None
+                    p.last_full_ping_ms = .None
+                    p.sent_pings.clear()
+                    p.cli_ping_pending = false
+                    let n = p.endpoint_states.len()
+                    for i in 0..n {
+                        p.endpoint_states.with_value_mut(i, |mut st| { st.last_ping_ms = .None })
+                    }
+                }
+            })
+            m.peers.with_value_mut(idx, |mut p| { p.set_netmap_endpoints(now_ms, eps_ok) })
+        }
+        .None => {
+            if m.peers.len() >= MAX_PEERS { return }
+            let p = Peer.new(input.node_key, input.disco_key, shared, input.home_derp)
+            p.expired = input.expired
+            p.heartbeat_disabled = input.heartbeat_disabled
+            let eps_ok = if input.endpoints.len() > MAX_ENDPOINTS_PER_PEER {
+                input.endpoints.slice(0, MAX_ENDPOINTS_PER_PEER)
+            } else {
+                input.endpoints.clone()
+            }
+            p.set_netmap_endpoints(now_ms, eps_ok)
+            m.peers.insert(input.node_key, move p)
+        }
+    }
+}
+
+/// Removes a peer and all its path state.
+pub fn Magicsock.remove_peer(mut m: Magicsock, peer: tskey.NodePublic) {
+    let _ = m.peers.remove(peer)
+    let _ = m.peer_fallback_region.remove(peer)
+}
+
+/// Marks a DERP derp_region connected or disconnected. Affects which derp_region is chosen when the
+/// peer's home derp_region is down and a fallback derp_region is known.
+pub fn Magicsock.on_derp_state(mut m: Magicsock, derp_region: u32, up: bool) {
+    m.derp_region_up.insert(derp_region, up)
+}
+
+/// Public path status for a peer, for `tsnet` status and ping.
+pub fn Magicsock.peer_status(m: Magicsock, peer: tskey.NodePublic, now_ms: u64) -> Option<PathStatus> {
+    let pv = m.peers.get_view(peer) ?? return .None
+    let derp_region = choose_derp_region(m, pv)
+    .Some(pv.path_status(now_ms, derp_region))
+}
+
+priv fn Magicsock.peer_index(m: Magicsock, key: tskey.NodePublic) -> Option<u64> {
+    m.peers.index_of_opt(key)
+}
+
+priv fn Magicsock.peer_for_src(m: Magicsock, src: std.sys.SocketAddr) -> Option<u64> {
+    for i in 0..m.peers.values_view().len() {
+        if m.peers.values_view()[i].endpoint_states.contains(src) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Magicsock.has_disco_key(m: Magicsock, dk: tskey.DiscoPublic) -> bool {
+    if dk.is_zero() { return false }
+    for p in m.peers.values_view() {
+        if p.disco_key == dk { return true }
+    }
+    false
+}
+
+priv fn Magicsock.first_peer_with_disco(m: Magicsock, dk: tskey.DiscoPublic) -> Option<u64> {
+    if dk.is_zero() { return .None }
+    for i in 0..m.peers.values_view().len() {
+        if m.peers.values_view()[i].disco_key == dk { return .Some(i) }
+    }
+    .None
+}
+
+priv fn choose_derp_region(m: Magicsock, p: view Peer) -> u32 {
+    if p.home_derp != 0 {
+        let home_up = m.derp_region_up.lookup(p.home_derp)
+        if home_up is .Some(false) {
+            match m.peer_fallback_region.lookup(p.node_key) {
+                .Some(fb) => {
+                    if !(m.derp_region_up.lookup(fb) is .Some(false)) { return fb }
+                }
+                .None => {}
+            }
+        }
+        return p.home_derp
+    }
+    m.peer_fallback_region.lookup(p.node_key) ?? 0
+}
+
+priv fn pick_derp_fallback(m: Magicsock) -> u32 {
+    if m.home_derp != 0 { return m.home_derp }
+    for r in m.derp_map.regions {
+        if r.nodes.len() > 0 {
+            for n in r.nodes {
+                if !n.stun_only { return r.region_id }
+            }
+        }
+    }
+    for r in m.derp_map.regions {
+        return r.region_id
+    }
+    0
+}
+
+priv fn Magicsock.emit_all_status(mut m: Magicsock, now_ms: u64, mut out: Output) {
+    let keys = m.peers.keys()
+    for k in keys {
+        let idx = m.peers.index_of_opt(k) ?? continue
+        let derp_region = choose_derp_region(m, m.peers.values_view()[idx])
+        m.peers.with_value_mut(idx, |mut p| { p.emit_path_if_changed(now_ms, derp_region, mut out) })
+    }
+}
+
+priv fn Magicsock.after_peer_ops(mut m: Magicsock, now_ms: u64, mut out: Output) needs { std.sys.Random } {
+    let fresh = match m.last_endpoints_ms {
+        .Some(t) => now_since(now_ms, t) <= ENDPOINTS_FRESH_MS,
+        .None => false,
+    }
+    let keys = m.peers.keys()
+    let my_eps = m.endpoints.clone()
+    let disco_pub = m.disco_public
+    let need_stun = false
+    for k in keys {
+        let idx = m.peers.index_of_opt(k) ?? continue
+        let want = m.peers.values_view()[idx].want_cmm_after_stun
+        if !want { continue }
+        let derp_region = choose_derp_region(m, m.peers.values_view()[idx])
+        if fresh && derp_region != 0 {
+            m.peers.with_value_mut(idx, |mut p| {
+                p.want_cmm_after_stun = false
+                match p.shared {
+                    .Some(shared) => {
+                        let _ = peer_send_cmm(shared, disco_pub, p.node_key, derp_region, my_eps, mut out)
+                    }
+                    .None => {}
+                }
+            })
+        } else if !fresh {
+            need_stun = true
+        } else {
+            m.peers.with_value_mut(idx, |mut p| { p.want_cmm_after_stun = false })
+        }
+    }
+    if need_stun {
+        maybe_start_re_stun(mut m, now_ms, mut out)
+    }
+    if m.last_endpoints_ms is .None && !m.stun_in_progress && m.peers.len() > 0 {
+        maybe_start_re_stun(mut m, now_ms, mut out)
+    }
+    m.emit_all_status(now_ms, mut out)
+}
+
+/// Sends one WireGuard datagram to `peer`, using the best direct path or DERP (or both while
+/// the best address is not trusted).
+pub fn Magicsock.send(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic, data: [u8], mut out: Output) needs { std.sys.Random } {
+    let idx = m.peers.index_of_opt(peer) ?? return
+    let pv = m.peers.values_view()[idx]
+    if pv.expired { return }
+    let udp_addr = pv.best.addr
+    let trusted = pv.best_trusted(now_ms)
+    let derp_region = choose_derp_region(m, pv)
+
+    if !trusted {
+        let derp_region = derp_region
+        let fresh = match m.last_endpoints_ms {
+            .Some(t) => now_since(now_ms, t) <= ENDPOINTS_FRESH_MS,
+            .None => false,
+        }
+        let my_eps = m.endpoints.clone()
+        let disco_pub = m.disco_public
+        let node_pub = m.node_public
+        m.peers.with_value_mut(idx, |mut p| {
+            let _ = peer_send_disco_pings(mut p, now_ms, true, derp_region, fresh, my_eps.clone(), disco_pub, node_pub, mut out)
+        })
+    }
+    m.peers.with_value_mut(idx, |mut p| {
+        p.last_send_ext_ms = .Some(now_ms)
+        if p.next_heartbeat_ms is .None && !p.heartbeat_disabled {
+            p.next_heartbeat_ms = .Some(now_ms + HEARTBEAT_INTERVAL_MS)
+        }
+        p.last_send_any_ms = .Some(now_ms)
+    })
+    m.last_activity_ms = .Some(now_ms)
+
+    let send_udp = match udp_addr { .Some(_) => true, .None => false }
+    let send_derp = if trusted { false } else { derp_region != 0 }
+    if send_udp || send_derp {
+        let off = out.bytes.len()
+        out.bytes.push_bytes(data)
+        let len = data.len()
+        if send_udp {
+            let to = match udp_addr { .Some(a) => a, .None => std.sys.SocketAddr.unspecified(0) }
+            out.udp.push(UdpPacket { to: to, off: off, len: len })
+        }
+        if send_derp {
+            out.derp.push(DerpPacket { derp_region: derp_region, to: peer, off: off, len: len })
+        }
+    }
+    m.after_peer_ops(now_ms, mut out)
+}
+
+/// Sends a raw DERP packet to `to` at `derp_region`. Used by the tailcat extension point. The derp_region
+/// must exist in the DERP map.
+pub fn Magicsock.send_raw_derp(mut m: Magicsock, derp_region: u32, to: tskey.NodePublic, payload: [u8], mut out: Output) {
+    let present = m.derp_map.derp_region(derp_region) is .Some(_)
+    if !present { return }
+    let off = out.bytes.len()
+    out.bytes.push_bytes(payload)
+    out.derp.push(DerpPacket { derp_region: derp_region, to: to, off: off, len: payload.len() })
+}
+
+/// Starts a disco ping to `peer` for `tsnet` ping/status. Emits exactly one
+/// [[Event.PingResult]] when a pong arrives or all pings time out. Returns whether any ping
+/// was sent.
+pub fn Magicsock.ping_peer(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic, mut out: Output) -> bool needs { std.sys.Random } {
+    let idx = m.peers.index_of_opt(peer) ?? return false
+    let pv = m.peers.values_view()[idx]
+    if pv.expired || pv.disco_key.is_zero() || pv.shared is .None {
+        out.events.push(Event.PingResult { peer: peer, ok: false, latency_ms: 0, via_derp: false, derp_region: 0, addr: .None })
+        return false
+    }
+    let trusted = pv.best_trusted(now_ms)
+    let derp_region = choose_derp_region(m, pv)
+    let best_addr = pv.best.addr
+    let disco_pub = m.disco_public
+    let node_pub = m.node_public
+    let sent_any = false
+    m.peers.with_value_mut(idx, |mut p| {
+        p.cli_ping_pending = true
+        if !trusted && derp_region != 0 {
+            let ok = peer_start_disco_ping(mut p, now_ms, std.sys.SocketAddr.unspecified(derp_region.to_u16()), true, derp_region, PingPurpose.Cli, disco_pub, node_pub, mut out)
+            if ok { sent_any = true }
+        }
+        if trusted && best_addr is .Some(_) {
+            let addr = match best_addr { .Some(a) => a, .None => std.sys.SocketAddr.unspecified(0) }
+            let ok = peer_start_disco_ping(mut p, now_ms, addr, false, 0, PingPurpose.Cli, disco_pub, node_pub, mut out)
+            if ok { sent_any = true }
+        } else {
+            let eps = p.endpoint_states.keys()
+            for ep in eps {
+                let ok = peer_start_disco_ping(mut p, now_ms, ep, false, 0, PingPurpose.Cli, disco_pub, node_pub, mut out)
+                if ok { sent_any = true }
+            }
+        }
+        if !sent_any { p.cli_ping_pending = false }
+    })
+    if !sent_any {
+        out.events.push(Event.PingResult { peer: peer, ok: false, latency_ms: 0, via_derp: false, derp_region: derp_region, addr: .None })
+    }
+    m.after_peer_ops(now_ms, mut out)
+    sent_any
+}
+
+/// Feeds one UDP datagram from `src`.
+pub fn Magicsock.on_udp(mut m: Magicsock, now_ms: u64, src: std.sys.SocketAddr, pkt: [u8], mut out: Output) needs { std.sys.Random } {
+    match classify_packet(pkt) {
+        .Stun => {
+            if m.stun_in_progress {
+                let hit = netcheck.Client.on_stun_reply(mut m.netcheck, now_ms, pkt)
+                if hit {
+                    finish_netcheck_if_done(mut m, now_ms, mut out)
+                }
+            }
+        }
+        .Disco => {
+            m.handle_disco_message(now_ms, pkt, .Some(src), 0, tskey.NodePublic.from_raw32([0; 32]), false, mut out)
+        }
+        .WireGuard => {
+            let off = out.bytes.len()
+            out.bytes.push_bytes(pkt)
+            let len = pkt.len()
+            let owner = m.peer_for_src(src)
+            let from_key: Option<tskey.NodePublic> = match owner {
+                .Some(idx) => .Some(m.peers.values_view()[idx].node_key),
+                .None => .None,
+            }
+            match owner {
+                .Some(idx) => {
+                    m.peers.with_value_mut(idx, |mut p| {
+                        p.last_recv_udp_ms = .Some(now_ms)
+                        p.last_recv_wg_ms = .Some(now_ms)
+                        if p.heartbeat_disabled {
+                            let same = match p.best.addr { .Some(a) => a == src, .None => false }
+                            if same { p.trust_until_ms = .Some(now_ms + TRUST_UDP_ADDR_MS) }
+                        }
+                    })
+                }
+                .None => {}
+            }
+            m.last_activity_ms = .Some(now_ms)
+            out.recv.push(RecvPacket { from: from_key, src: .Some(src), derp_region: 0, via_derp: false, off: off, len: len })
+        }
+        .Garbage => {}
+    }
+    m.after_peer_ops(now_ms, mut out)
+}
+
+/// Feeds one DERP packet from `from` at `derp_region`.
+pub fn Magicsock.on_derp(mut m: Magicsock, now_ms: u64, derp_region: u32, from: tskey.NodePublic, pkt: [u8], mut out: Output) needs { std.sys.Random } {
+    if m.peers.index_of_opt(from) is .Some(_) {
+        m.peer_fallback_region.insert(from, derp_region)
+    }
+    if is_meow_packet(pkt) {
+        let off = out.bytes.len()
+        out.bytes.push_bytes(pkt)
+        out.events.push(Event.RawDerpPacket { derp_region: derp_region, from: from, off: off, len: pkt.len() })
+    } else {
+        match classify_packet(pkt) {
+            .Disco => {
+                m.handle_disco_message(now_ms, pkt, .None, derp_region, from, true, mut out)
+            }
+            .WireGuard => {
+                let off = out.bytes.len()
+                out.bytes.push_bytes(pkt)
+                let len = pkt.len()
+                if m.peers.index_of_opt(from) is .Some(idx) {
+                    m.peers.with_value_mut(idx, |mut p| { p.last_recv_wg_ms = .Some(now_ms) })
+                }
+                m.last_activity_ms = .Some(now_ms)
+                out.recv.push(RecvPacket { from: .Some(from), src: .None, derp_region: derp_region, via_derp: true, off: off, len: len })
+            }
+            .Stun => {}
+            .Garbage => {}
+        }
+    }
+    m.after_peer_ops(now_ms, mut out)
+}
+
+/// Feeds a netcheck report result (test seam: lets deterministic simulations inject a report).
+pub fn Magicsock.apply_report(mut m: Magicsock, now_ms: u64, r: netcheck.Report, mut out: Output) needs { std.sys.Random } {
+    m.stun_in_progress = false
+    process_report(mut m, now_ms, r, mut out)
+    m.after_peer_ops(now_ms, mut out)
+}
+
+/// Advances all timers.
+pub fn Magicsock.on_timer(mut m: Magicsock, now_ms: u64, mut out: Output) needs { std.sys.Random } {
+    if m.stun_in_progress {
+        let need = netcheck.Client.regions_needing_fallback(m.netcheck)
+        if need.len() > 0 {
+            for rid in need {
+                netcheck.Client.on_https_failed(mut m.netcheck, rid)
+            }
+        }
+        pump_netcheck(mut m, now_ms, mut out)
+        finish_netcheck_if_done(mut m, now_ms, mut out)
+    }
+    let fire_periodic = match m.periodic_stun_at_ms {
+        .Some(t) => now_ms >= t,
+        .None => false,
+    }
+    if fire_periodic {
+        m.periodic_stun_at_ms = .None
+        if should_do_periodic_stun(m, now_ms) {
+            maybe_start_re_stun(mut m, now_ms, mut out)
+        }
+    }
+
+    let keys = m.peers.keys()
+    let disco_pub = m.disco_public
+    let node_pub = m.node_public
+    let fresh = match m.last_endpoints_ms {
+        .Some(t) => now_since(now_ms, t) <= ENDPOINTS_FRESH_MS,
+        .None => false,
+    }
+    let my_eps = m.endpoints.clone()
+    for k in keys {
+        let idx = m.peers.index_of_opt(k) ?? continue
+        let derp_region = choose_derp_region(m, m.peers.values_view()[idx])
+        m.peers.with_value_mut(idx, |mut p| {
+            // Expire sent pings.
+            let i: u64 = 0
+            while i < p.sent_pings.len() {
+                let entry = p.sent_pings[i]
+                if now_ms >= entry.ping.at_ms + PING_TIMEOUT_MS {
+                    let sp = p.sent_pings.remove(i) catch { NotFound => break }
+                    let was_best = match p.best.addr {
+                        .Some(a) => (!sp.ping.via_derp) && a == sp.ping.to,
+                        .None => false,
+                    }
+                    if was_best && !p.best_trusted(now_ms) {
+                        p.clear_best()
+                    }
+                    match sp.ping.purpose {
+                        PingPurpose.Cli => {
+                            let more = peer_has_cli_ping(p)
+                            if !more && p.cli_ping_pending {
+                                p.cli_ping_pending = false
+                                out.events.push(Event.PingResult {
+                                    peer: p.node_key
+                                    ok: false
+                                    latency_ms: 0
+                                    via_derp: sp.ping.via_derp
+                                    derp_region: sp.ping.derp_region
+                                    addr: if sp.ping.via_derp { .None } else { .Some(sp.ping.to) }
+                                })
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    i += 1
+                }
+            }
+            // Heartbeat.
+            let do_hb = match p.next_heartbeat_ms {
+                .Some(t) => now_ms >= t,
+                .None => false,
+            }
+            if do_hb {
+                p.next_heartbeat_ms = .None
+                if !p.heartbeat_disabled {
+                    match p.last_send_ext_ms {
+                        .None => {}
+                        .Some(t) => {
+                            if now_since(now_ms, t) > SESSION_ACTIVE_TIMEOUT_MS {
+                                // Idle session: stop heartbeating.
+                            } else {
+                                let best_addr = p.best.addr
+                                match best_addr {
+                                    .Some(addr) => {
+                                        let _ = peer_start_disco_ping(mut p, now_ms, addr, false, 0, PingPurpose.Heartbeat, disco_pub, node_pub, mut out)
+                                    }
+                                    .None => {}
+                                }
+                                if p.want_full_ping(now_ms) {
+                                    let _ = peer_send_disco_pings(mut p, now_ms, true, derp_region, fresh, my_eps.clone(), disco_pub, node_pub, mut out)
+                                }
+                                p.next_heartbeat_ms = .Some(now_ms + HEARTBEAT_INTERVAL_MS)
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+    m.after_peer_ops(now_ms, mut out)
+}
+
+/// Next wake-up time, or None when no timer is pending.
+pub fn Magicsock.next_deadline(m: Magicsock, now_ms: u64) -> Option<u64> {
+    let next: Option<u64> = .None
+    if m.stun_in_progress {
+        next = min_opt(next, netcheck.Client.next_deadline(m.netcheck))
+    }
+    next = min_opt(next, m.periodic_stun_at_ms)
+    for p in m.peers.values_view() {
+        next = min_opt(next, p.next_heartbeat_ms)
+        for sp in p.sent_pings {
+            next = min_opt(next, .Some(sp.ping.at_ms + PING_TIMEOUT_MS))
+        }
+        if p.emitted_trusted {
+            match p.trust_until_ms {
+                .Some(t) => {
+                    if t > now_ms { next = min_opt(next, .Some(t)) }
+                }
+                .None => {}
+            }
+        }
+    }
+    next
+}
+
+// --- Disco message handling ---
+
+priv fn random_tx_id() -> Option<[u8; 12]> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(12) catch { std.os.Errno { .. } => return .None }
+    if raw.len() != 12 { return .None }
+    let out: [u8; 12] = [0; 12]
+    for i in 0..12 { out[i] = raw[i] }
+    .Some(out)
+}
+
+priv fn random_u64_between(lo: u64, hi_inclusive: u64) -> Option<u64> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return .None }
+    if raw.len() != 8 { return .None }
+    let v = std.bytes.load_u64_le(raw.view_of(), 0)
+    if hi_inclusive < lo { return .Some(lo) }
+    let span = hi_inclusive - lo + 1
+    .Some(lo + (v % span))
+}
+
+priv fn append_sealed_disco(
+    shared: tskey.DiscoShared,
+    sender: tskey.DiscoPublic,
+    m: disco.Message,
+    mut bytes: std.bytes.Bytes,
+) -> Option<(u64, u64)> needs { std.sys.Random } {
+    let before = bytes.len()
+    let ok = try {
+        disco.seal_envelope(shared, sender, m, mut bytes)?
+        true
+    } catch {
+        tskey.Error.ZeroKey => false,
+        tskey.Error.LowOrderPoint => false,
+        tskey.Error.TooShort => false,
+        tskey.Error.BadTag => false,
+        tskey.Error.BadPrefix => false,
+        tskey.Error.BadLength => false,
+        tskey.Error.BadHex => false,
+        std.os.Errno { .. } => false,
+    }
+    if !ok {
+        // seal_envelope leaves bytes unchanged on failure.
+        return .None
+    }
+    .Some((before, bytes.len() - before))
+}
+
+priv fn emit_disco_bytes(
+    shared: tskey.DiscoShared,
+    sender: tskey.DiscoPublic,
+    msg: disco.Message,
+    via_derp: bool,
+    derp_region: u32,
+    to_node: tskey.NodePublic,
+    to_addr: std.sys.SocketAddr,
+    mut out: Output,
+) -> bool needs { std.sys.Random } {
+    let sealed = append_sealed_disco(shared, sender, msg, mut out.bytes)
+    match sealed {
+        .None => false,
+        .Some(pair) => {
+            let off = pair.0
+            let len = pair.1
+            if via_derp {
+                out.derp.push(DerpPacket { derp_region: derp_region, to: to_node, off: off, len: len })
+            } else {
+                out.udp.push(UdpPacket { to: to_addr, off: off, len: len })
+            }
+            true
+        }
+    }
+}
+
+priv fn peer_send_cmm(
+    shared: tskey.DiscoShared,
+    disco_public: tskey.DiscoPublic,
+    node_key: tskey.NodePublic,
+    derp_region: u32,
+    my_number: Vec<std.sys.SocketAddr>,
+    mut out: Output,
+) -> bool needs { std.sys.Random } {
+    emit_disco_bytes(
+        shared,
+        disco_public,
+        disco.Message.CallMeMaybe(disco.CallMeMaybe { my_number: my_number.clone() }),
+        true,
+        derp_region,
+        node_key,
+        std.sys.SocketAddr.unspecified(derp_region.to_u16()),
+        mut out,
+    )
+}
+
+priv fn peer_has_cli_ping(p: Peer) -> bool {
+    for entry in p.sent_pings {
+        match entry.ping.purpose {
+            PingPurpose.Cli => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn peer_start_disco_ping(
+    mut p: Peer,
+    now_ms: u64,
+    addr: std.sys.SocketAddr,
+    via_derp: bool,
+    derp_region: u32,
+    purpose: PingPurpose,
+    disco_public: tskey.DiscoPublic,
+    sender_node: tskey.NodePublic,
+    mut out: Output,
+) -> bool needs { std.sys.Random } {
+    let shared = match p.shared {
+        .Some(s) => s,
+        .None => return false,
+    }
+    if !via_derp && !p.endpoint_states.contains(addr) { return false }
+    if p.sent_pings.len() >= MAX_SENT_PINGS_PER_PEER {
+        let i: u64 = 0
+        while i < p.sent_pings.len() {
+            if now_ms >= p.sent_pings[i].ping.at_ms + PING_TIMEOUT_MS {
+                let _ = try { p.sent_pings.remove(i)?; 0u8 } catch { NotFound => 0u8 }
+            } else {
+                i += 1
+            }
+        }
+        if p.sent_pings.len() >= MAX_SENT_PINGS_PER_PEER { return false }
+    }
+    let tx = random_tx_id() ?? return false
+    if !via_derp {
+        match p.endpoint_states.index_of_opt(addr) {
+            .Some(si) => p.endpoint_states.with_value_mut(si, |mut st| { st.last_ping_ms = .Some(now_ms) }),
+            .None => return false,
+        }
+    }
+    let ping_msg = disco.Message.Ping(disco.Ping { tx_id: tx, node_key: sender_node, padding: 0 })
+    let sent = emit_disco_bytes(shared, disco_public, ping_msg, via_derp, derp_region, p.node_key, addr, mut out)
+    if !sent { return false }
+    p.sent_pings.push(SentPingEntry {
+        tx_id: tx
+        ping: SentPing { to: addr, via_derp: via_derp, derp_region: derp_region, at_ms: now_ms, purpose: purpose }
+    })
+    p.last_send_any_ms = .Some(now_ms)
+    match purpose {
+        PingPurpose.Cli => {
+            p.last_send_ext_ms = .Some(now_ms)
+            if p.next_heartbeat_ms is .None && !p.heartbeat_disabled {
+                p.next_heartbeat_ms = .Some(now_ms + HEARTBEAT_INTERVAL_MS)
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+priv fn peer_send_disco_pings(
+    mut p: Peer,
+    now_ms: u64,
+    send_cmm: bool,
+    derp_region: u32,
+    endpoints_fresh: bool,
+    my_endpoints: Vec<std.sys.SocketAddr>,
+    disco_public: tskey.DiscoPublic,
+    node_public: tskey.NodePublic,
+    mut out: Output,
+) -> bool needs { std.sys.Random } {
+    p.last_full_ping_ms = .Some(now_ms)
+    let eps = p.endpoint_states.keys()
+    let sent_any = false
+    for ep in eps {
+        let si = p.endpoint_states.index_of_opt(ep) ?? continue
+        let st = p.endpoint_states.values_view()[si]
+        if st.should_delete(now_ms) {
+            p.delete_endpoint(ep)
+            continue
+        }
+        let recent = match st.last_ping_ms {
+            .Some(t) => now_since(now_ms, t) < DISCO_PING_INTERVAL_MS,
+            .None => false,
+        }
+        if recent { continue }
+        let ok = peer_start_disco_ping(mut p, now_ms, ep, false, 0, PingPurpose.Discovery, disco_public, node_public, mut out)
+        if ok { sent_any = true }
+    }
+    if send_cmm && derp_region != 0 {
+        match p.shared {
+            .None => {}
+            .Some(shared) => {
+                if sent_any {
+                    if endpoints_fresh {
+                        let _ = peer_send_cmm(shared, disco_public, p.node_key, derp_region, my_endpoints, mut out)
+                    } else {
+                        p.want_cmm_after_stun = true
+                    }
+                } else if p.endpoint_states.len() == 0 {
+                    let blind_ok = match p.last_blind_cmm_ms {
+                        .Some(t) => now_since(now_ms, t) >= DISCO_PING_INTERVAL_MS,
+                        .None => true,
+                    }
+                    if blind_ok {
+                        p.last_blind_cmm_ms = .Some(now_ms)
+                        if endpoints_fresh {
+                            let _ = peer_send_cmm(shared, disco_public, p.node_key, derp_region, my_endpoints, mut out)
+                        } else {
+                            p.want_cmm_after_stun = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sent_any
+}
+
+priv fn Magicsock.send_disco_pings_for_peer(mut m: Magicsock, now_ms: u64, idx: u64, send_cmm: bool, mut out: Output) needs { std.sys.Random } {
+    let derp_region = choose_derp_region(m, m.peers.values_view()[idx])
+    let fresh = match m.last_endpoints_ms {
+        .Some(t) => now_since(now_ms, t) <= ENDPOINTS_FRESH_MS,
+        .None => false,
+    }
+    let my_eps = m.endpoints.clone()
+    let disco_pub = m.disco_public
+    let node_pub = m.node_public
+    m.peers.with_value_mut(idx, |mut p| {
+        let _ = peer_send_disco_pings(mut p, now_ms, send_cmm, derp_region, fresh, my_eps.clone(), disco_pub, node_pub, mut out)
+    })
+}
+
+priv fn Magicsock.handle_disco_message(
+    mut m: Magicsock,
+    now_ms: u64,
+    msg: [u8],
+    src_addr: Option<std.sys.SocketAddr>,
+    derp_region: u32,
+    derp_node_src: tskey.NodePublic,
+    via_derp: bool,
+    mut out: Output,
+) needs { std.sys.Random } {
+    let source = disco.source(msg) ?? return
+    if source.is_zero() { return }
+    let first_idx = m.first_peer_with_disco(source) ?? return
+    let shared = match m.peers.values_view()[first_idx].shared {
+        .Some(s) => s,
+        .None => return,
+    }
+    let plain = std.bytes.Bytes.new()
+    try {
+        disco.open_envelope(msg, shared, mut plain)?
+    } catch {
+        disco.Error.Short => return,
+        disco.Error.BadMagic => return,
+        disco.Error.UnknownType(_) => return,
+        disco.Error.TooManyEndpoints => return,
+        tskey.Error.ZeroKey => return,
+        tskey.Error.LowOrderPoint => return,
+        tskey.Error.TooShort => return,
+        tskey.Error.BadTag => return,
+        tskey.Error.BadPrefix => return,
+        tskey.Error.BadLength => return,
+        tskey.Error.BadHex => return,
+    }
+    let dm = disco.Message.parse(plain.view_of()) catch {
+        disco.Error.Short => return,
+        disco.Error.BadMagic => return,
+        disco.Error.UnknownType(_) => return,
+        disco.Error.TooManyEndpoints => return,
+    }
+    match dm {
+        .Ping(p) => {
+            m.handle_ping(now_ms, p, src_addr, derp_region, derp_node_src, via_derp, source, shared, mut out)
+        }
+        .Pong(p) => {
+            m.handle_pong(now_ms, p, derp_region, via_derp, source, mut out)
+        }
+        .CallMeMaybe(cmm) => {
+            if !via_derp || derp_node_src.is_zero() { return }
+            let idx = m.peers.index_of_opt(derp_node_src) ?? return
+            let pv = m.peers.values_view()[idx]
+            if pv.disco_key != source { return }
+            let eps: Vec<std.sys.SocketAddr> = cmm.my_number.clone()
+            m.peers.with_value_mut(idx, |mut p| { p.handle_call_me_maybe(now_ms, eps.clone()) })
+            m.last_activity_ms = .Some(now_ms)
+            m.send_disco_pings_for_peer(now_ms, idx, false, mut out)
+            m.peers.with_value_mut(idx, |mut p| { p.want_cmm_after_stun = false })
+        }
+        _ => {}
+    }
+    // Record UDP receive activity for known source addresses.
+    if !via_derp {
+        match src_addr {
+            .Some(src) => match m.peer_for_src(src) {
+                .Some(idx) => {
+                    m.peers.with_value_mut(idx, |mut p| { p.last_recv_udp_ms = .Some(now_ms) })
+                }
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+}
+
+priv fn sort_peer_keys_by_disco(m: Magicsock, dk: tskey.DiscoPublic) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if dk.is_zero() { return out }
+    for i in 0..m.peers.values_view().len() {
+        if m.peers.values_view()[i].disco_key == dk { out.push(i) }
+    }
+    out
+}
+
+priv fn Magicsock.handle_ping(
+    mut m: Magicsock,
+    now_ms: u64,
+    ping: disco.Ping,
+    src_addr: Option<std.sys.SocketAddr>,
+    derp_region: u32,
+    derp_node_src: tskey.NodePublic,
+    via_derp: bool,
+    source_disco: tskey.DiscoPublic,
+    shared: tskey.DiscoShared,
+    mut out: Output,
+) needs { std.sys.Random } {
+    let reply_peer = 0u64
+    let found_reply = false
+    if via_derp {
+        if derp_node_src.is_zero() { return }
+        let idx = m.peers.index_of_opt(derp_node_src) ?? return
+        if m.peers.values_view()[idx].disco_key != source_disco { return }
+        if !ping.node_key.is_zero() && ping.node_key != derp_node_src { return }
+        reply_peer = idx
+        found_reply = true
+    } else {
+        let src = match src_addr { .Some(a) => a, .None => return }
+        if !ping.node_key.is_zero() {
+            let idx = m.peers.index_of_opt(ping.node_key) ?? return
+            if m.peers.values_view()[idx].disco_key != source_disco { return }
+        }
+        let peers = sort_peer_keys_by_disco(m, source_disco)
+        if peers.len() == 0 { return }
+        for idx in peers {
+            let dup = false
+            let tx = ping.tx_id
+            m.peers.with_value_mut(idx, |mut p| {
+                if p.add_candidate_endpoint(now_ms, src, tx) { dup = true }
+            })
+            if dup { return }
+            if !found_reply {
+                reply_peer = idx
+                found_reply = true
+            }
+        }
+        // numNodes check is peers.len() > 0 already.
+    }
+    if !found_reply { return }
+    let reply_token: std.sys.SocketAddr = if via_derp {
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(DERP_MAGIC_IP), (derp_region & 0xffff).to_u16())
+    } else {
+        match src_addr { .Some(a) => a, .None => return }
+    }
+    let pong = disco.Message.Pong(disco.Pong { tx_id: ping.tx_id, src: reply_token })
+    if via_derp {
+        let _ = emit_disco_bytes(shared, m.disco_public, pong, true, derp_region, derp_node_src, reply_token, mut out)
+    } else {
+        let _ = emit_disco_bytes(shared, m.disco_public, pong, false, 0, tskey.NodePublic.from_raw32([0; 32]), reply_token, mut out)
+    }
+    let _ = reply_peer
+}
+
+priv fn sent_ping_index(p: Peer, tx: [u8; 12]) -> Option<u64> {
+    for i in 0..p.sent_pings.len() {
+        if p.sent_pings[i].tx_id == tx { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Magicsock.handle_pong(
+    mut m: Magicsock,
+    now_ms: u64,
+    pong: disco.Pong,
+    derp_region: u32,
+    via_derp: bool,
+    source_disco: tskey.DiscoPublic,
+    mut out: Output,
+) {
+    let peers = sort_peer_keys_by_disco(m, source_disco)
+    for idx in peers {
+        let tx = pong.tx_id
+        if sent_ping_index(m.peers.values_view()[idx], tx) is .None { continue }
+        let src = pong.src
+        m.peers.with_value_mut(idx, |mut p| {
+            let si = sent_ping_index(p, tx) ?? return
+            let sp = p.sent_pings.remove(si) catch { NotFound => return }
+            let latency = now_since(now_ms, sp.ping.at_ms)
+            let mut_emit_cli = false
+            if !via_derp && !sp.ping.via_derp {
+                let ep = sp.ping.to
+                match p.endpoint_states.index_of_opt(ep) {
+                    .Some(sti) => {
+                        p.endpoint_states.with_value_mut(sti, |mut st| {
+                            st.pong_latency_ms = .Some(latency)
+                            st.pong_at_ms = .Some(now_ms)
+                            st.pong_src = .Some(src)
+                        })
+                        let this_pong = AddrQuality { addr: .Some(ep), latency_ms: latency, wire_mtu: 0 }
+                        let untrusted = !p.best_trusted(now_ms)
+                        if better_addr(this_pong, p.best) || untrusted {
+                            p.best = this_pong
+                        }
+                        let same_best = match p.best.addr { .Some(a) => a == ep, .None => false }
+                        if same_best {
+                            p.best.latency_ms = latency
+                            p.best_addr_at_ms = .Some(now_ms)
+                            p.trust_until_ms = .Some(now_ms + TRUST_UDP_ADDR_MS)
+                        }
+                        mut_emit_cli = true
+                    }
+                    .None => {}
+                }
+            } else {
+                mut_emit_cli = true
+            }
+            if mut_emit_cli {
+                match sp.ping.purpose {
+                    PingPurpose.Cli => {
+                        if p.cli_ping_pending {
+                            p.cli_ping_pending = false
+                            out.events.push(Event.PingResult {
+                                peer: p.node_key
+                                ok: true
+                                latency_ms: latency
+                                via_derp: via_derp
+                                derp_region: derp_region
+                                addr: if via_derp { .None } else { .Some(sp.ping.to) }
+                            })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        return
+    }
+}

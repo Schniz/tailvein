@@ -1,0 +1,204 @@
+// Ported from tailscale.com/wgengine/magicsock/magicsock.go (BSD-3-Clause)
+/// Endpoint discovery and home DERP selection driven through [[netcheck.Client]].
+///
+/// The caller supplies local interface endpoints and resolved DERP node addresses. The core
+/// emits STUN probes into [[Output.udp]], feeds replies back to netcheck, and turns the finished
+/// report into [[Event.EndpointsChanged]] and [[Event.HomeDerpChanged]] events. Periodic STUN
+/// runs with 20..26 second jitter while a peer session is active.
+namespace magicsock
+
+priv fn parse_v4_field(s: str) -> Option<std.sys.Ipv4Addr> {
+    if s.is_empty() || s == "none" { return .None }
+    let r: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(s)?)
+    } catch {
+        std.Malformed => .None,
+    }
+    r
+}
+
+priv fn parse_v6_field(s: str) -> Option<std.sys.Ipv6Addr> {
+    if s.is_empty() || s == "none" { return .None }
+    let r: Option<std.sys.Ipv6Addr> = try {
+        .Some(std.sys.Ipv6Addr.parse(s)?)
+    } catch {
+        std.Malformed => .None,
+    }
+    r
+}
+
+priv fn parse_ip_field(s: str) -> Option<std.sys.IpAddr> {
+    if s.is_empty() || s == "none" { return .None }
+    let r: Option<std.sys.IpAddr> = try {
+        .Some(std.sys.IpAddr.parse(s)?)
+    } catch {
+        std.Malformed => .None,
+    }
+    r
+}
+
+priv fn derp_node_to_netcheck(n: DerpNode) -> netcheck.Node {
+    netcheck.Node {
+        region_id: n.region_id
+        name: n.name.clone()
+        host_name: n.host_name.clone()
+        ipv4: parse_v4_field(n.ipv4)
+        ipv6: parse_v6_field(n.ipv6)
+        stun_port: n.stun_port
+        stun_only: n.stun_only
+        stun_test_ip: parse_ip_field(n.stun_test_ip)
+        derp_port: n.derp_port.to_u32()
+    }
+}
+
+priv fn derp_map_to_netcheck(dm: DerpMap) -> netcheck.DerpMap {
+    let out = netcheck.DerpMap.new()
+    for reg in dm.regions {
+        let nr = netcheck.Region.new(reg.region_id)
+        nr.region_code = reg.region_code.clone()
+        nr.region_name = reg.region_name.clone()
+        nr.avoid = reg.avoid
+        nr.no_measure_no_home = reg.no_measure_no_home
+        for n in reg.nodes {
+            nr.nodes.push(derp_node_to_netcheck(n))
+        }
+        out.regions.push(move nr)
+    }
+    out
+}
+
+priv fn Magicsock.interface_state(m: Magicsock) -> netcheck.InterfaceState {
+    let have_v4 = false
+    let have_v6 = false
+    for a in m.local_endpoints {
+        match a.family() {
+            std.sys.IpFamily.V4 => have_v4 = true,
+            std.sys.IpFamily.V6 => have_v6 = true,
+        }
+    }
+    if m.local_endpoints.len() == 0 { have_v4 = true }
+    netcheck.InterfaceState {
+        have_v4: have_v4
+        have_v6: have_v6
+        os_has_ipv6: m.os_has_ipv6
+    }
+}
+
+/// Triggers an address discovery (STUN) report now.
+pub fn Magicsock.re_stun(mut m: Magicsock, now_ms: u64, mut out: Output) needs { std.sys.Random } {
+    if m.stun_in_progress { return }
+    m.start_re_stun(now_ms, mut out)
+}
+
+priv fn maybe_start_re_stun(mut m: Magicsock, now_ms: u64, mut out: Output) needs { std.sys.Random } {
+    if m.stun_in_progress { return }
+    if m.derp_map.regions.len() == 0 { return }
+    m.start_re_stun(now_ms, mut out)
+}
+
+priv fn Magicsock.start_re_stun(mut m: Magicsock, now_ms: u64, mut out: Output) needs { std.sys.Random } {
+    if m.stun_in_progress { return }
+    if m.derp_map.regions.len() == 0 { return }
+    let dm = derp_map_to_netcheck(m.derp_map)
+    let if_state = m.interface_state()
+    let opts = netcheck.ReportOptions.new()
+    let started = try {
+        netcheck.Client.begin_report(mut m.netcheck, now_ms, dm, if_state, opts)?
+        true
+    } catch {
+        netcheck.Error.ConcurrentReport => false,
+        netcheck.Error.InvalidOptions => false,
+    }
+    if !started { return }
+    m.stun_in_progress = true
+    pump_netcheck(mut m, now_ms, mut out)
+    finish_netcheck_if_done(mut m, now_ms, mut out)
+}
+
+priv fn pump_netcheck(mut m: Magicsock, now_ms: u64, mut out: Output) needs { std.sys.Random } {
+    let arena = std.mem.replace(mut m.stun_arena, netcheck.PacketArena.new())
+    let _ = netcheck.Client.on_timer(mut m.netcheck, now_ms, mut arena) catch { std.os.Errno { .. } => 0 }
+    for p in arena.packets {
+        let bytes = arena.bytes.view_range(p.off, p.off + p.len)
+        let off = out.bytes.len()
+        out.bytes.push_bytes(bytes)
+        out.udp.push(UdpPacket { to: p.addr, off: off, len: p.len })
+        let _ = netcheck.Client.on_send_result(mut m.netcheck, p.tx_id, true)
+    }
+    arena.clear()
+    m.stun_arena = move arena
+}
+
+priv fn finish_netcheck_if_done(mut m: Magicsock, now_ms: u64, mut out: Output) needs { std.sys.Random } {
+    if !m.stun_in_progress { return }
+    let need = netcheck.Client.regions_needing_fallback(m.netcheck)
+    for rid in need {
+        netcheck.Client.on_https_failed(mut m.netcheck, rid)
+    }
+    if netcheck.Client.is_done(m.netcheck) {
+        let report = netcheck.Client.finish(mut m.netcheck, now_ms)
+        m.stun_in_progress = false
+        match report {
+            .Some(r) => {
+                process_report(mut m, now_ms, r, mut out)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn process_report(mut m: Magicsock, now_ms: u64, r: netcheck.Report, mut out: Output) needs { std.sys.Random } {
+    let (v4s, v6s) = r.get_global_addrs()
+    let eps = Vec.new<std.sys.SocketAddr>()
+    for a in v4s {
+        if !eps.contains(a) { eps.push(a) }
+    }
+    for a in v6s {
+        if !eps.contains(a) { eps.push(a) }
+    }
+    for a in m.local_endpoints {
+        if !eps.contains(a) { eps.push(a) }
+    }
+    if !vec_sa_eq(eps, m.endpoints) {
+        let ev_eps = eps.clone()
+        m.endpoints = eps
+        out.events.push(Event.EndpointsChanged { endpoints: ev_eps })
+    }
+    m.last_endpoints_ms = .Some(now_ms)
+
+    let mut_preferred = r.preferred_derp
+    if mut_preferred == 0 {
+        mut_preferred = pick_derp_fallback(m)
+    }
+    if mut_preferred != m.home_derp {
+        let old = m.home_derp
+        m.home_derp = mut_preferred
+        out.events.push(Event.HomeDerpChanged { old: old, new: mut_preferred })
+    }
+
+    if should_do_periodic_stun(m, now_ms) {
+        let jitter = random_u64_between(PERIODIC_STUN_MIN_MS, PERIODIC_STUN_MAX_MS) ?? PERIODIC_STUN_MIN_MS
+        m.periodic_stun_at_ms = .Some(now_ms + jitter)
+    } else {
+        m.periodic_stun_at_ms = .None
+    }
+}
+
+priv fn should_do_periodic_stun(m: Magicsock, now_ms: u64) -> bool {
+    if m.peers.len() == 0 { return false }
+    match m.last_activity_ms {
+        .Some(t) => now_since(now_ms, t) <= SESSION_ACTIVE_TIMEOUT_MS,
+        .None => false,
+    }
+}
+
+/// Replaces the local interface endpoints and starts a fresh STUN report.
+pub fn Magicsock.set_local_endpoints(mut m: Magicsock, now_ms: u64, endpoints: Vec<std.sys.SocketAddr>, mut out: Output) needs { std.sys.Random } {
+    let eps = if endpoints.len() > MAX_ENDPOINTS_PER_PEER {
+        endpoints.slice(0, MAX_ENDPOINTS_PER_PEER)
+    } else {
+        endpoints
+    }
+    m.local_endpoints = move eps
+    m.start_re_stun(now_ms, mut out)
+}

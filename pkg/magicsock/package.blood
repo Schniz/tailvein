@@ -8,8 +8,6 @@ Package {
         Dep { name: "stun", caps: [] }
         Dep { name: "derp", caps: [.Random] }
         Dep { name: "netcheck", caps: [.Random] }
-        Dep { name: "tailcfg", caps: [.Random] }
-        Dep { name: "wg", caps: [.Random] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
     ]

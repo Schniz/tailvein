@@ -1,0 +1,687 @@
+// Ported from tailscale.com/wgengine/magicsock/magicsock_test.go (BSD-3-Clause)
+// Ported from tailscale.com/wgengine/magicsock/endpoint_test.go (BSD-3-Clause)
+/// Tests for the sans-I/O magicsock core.
+namespace magicsock
+
+priv fn addr(s: str) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.parse(s) ?? std.sys.SocketAddr.localhost(0)
+}
+
+priv fn aq(s: str, latency_ms: u64) -> AddrQuality {
+    AddrQuality { addr: .Some(addr(s)), latency_ms: latency_ms, wire_mtu: 0 }
+}
+
+priv fn aq_mtu(s: str, latency_ms: u64, mtu: u64) -> AddrQuality {
+    AddrQuality { addr: .Some(addr(s)), latency_ms: latency_ms, wire_mtu: mtu }
+}
+
+/// Port of Go TestBetterAddr.
+test "betterAddr preference table matches Go" {
+    let zero = AddrQuality.none()
+    let public_v4 = "1.2.3.4:555"
+    let public_v4_2 = "5.6.7.8:999"
+    let public_v6 = "[2001::5]:123"
+    let private_v4 = "10.0.0.2:123"
+    let ms: u64 = 1
+
+    assert !better_addr(zero, zero)
+    assert better_addr(aq(public_v4, 5 * ms), zero)
+    assert !better_addr(zero, aq(public_v4, 5 * ms))
+    assert better_addr(aq(public_v4, 5 * ms), aq(public_v4_2, 10 * ms))
+    assert !better_addr(aq(public_v4, 5 * ms), aq(public_v4, 10 * ms))
+
+    assert !better_addr(aq(public_v4, 100 * ms), aq(public_v4_2, 100 * ms))
+    assert !better_addr(aq(public_v4, 100 * ms), aq(public_v4_2, 101 * ms))
+    assert better_addr(aq(public_v4, 100 * ms), aq(public_v4_2, 103 * ms))
+    assert !better_addr(aq(public_v4, 0), aq(public_v4_2, 0))
+
+    assert better_addr(aq(private_v4, 100 * ms), aq(public_v4, 91 * ms))
+    assert !better_addr(aq(public_v4, 91 * ms), aq(private_v4, 100 * ms))
+    assert !better_addr(aq(private_v4, 100 * ms), aq(public_v4, 30 * ms))
+    assert better_addr(aq(public_v4, 30 * ms), aq(private_v4, 100 * ms))
+
+    assert better_addr(aq(public_v6, 100 * ms), aq(public_v4, 91 * ms))
+    assert !better_addr(aq(public_v4, 91 * ms), aq(public_v6, 100 * ms))
+    assert !better_addr(aq(public_v6, 100 * ms), aq(public_v4, 30 * ms))
+    assert better_addr(aq(public_v4, 30 * ms), aq(public_v6, 100 * ms))
+
+    assert better_addr(aq_mtu(public_v4, 30 * ms, 1500), aq_mtu(public_v4, 30 * ms, 0))
+    assert better_addr(aq("192.168.0.1:555", 100 * ms), aq("[2001::5]:123", 101 * ms))
+    assert !better_addr(aq("[2001::5]:123", 101 * ms), aq("192.168.0.1:555", 100 * ms))
+
+    assert better_addr(aq("[fe80::ce8:474a:a27e:113b]:555", 101 * ms), aq("[fd89:1a8a:8888:9999:aaaa:bbbb:cccc:dddd]:555", 100 * ms))
+    assert !better_addr(aq("[fe80::ce8:474a:a27e:113b]:555", 101 * ms), aq("[::1]:555", 100 * ms))
+
+    // A symmetric result must not be better in both directions.
+    assert better_addr(aq(public_v4, 5 * ms), aq(public_v4_2, 10 * ms))
+    assert !better_addr(aq(public_v4_2, 10 * ms), aq(public_v4, 5 * ms))
+}
+
+priv fn derp_map_one() -> DerpMap {
+    let dm = DerpMap.new()
+    let reg = DerpRegion.new(1)
+    let n = DerpNode.new(1, "t1", "127.0.0.1")
+    n.ipv4 = "127.0.0.1"
+    n.ipv6 = "none"
+    n.stun_test_ip = "127.0.0.1"
+    n.stun_port = 3478
+    reg.nodes.push(move n)
+    dm.add_region(move reg)
+    dm
+}
+
+priv fn seal_msg(
+    sender_priv: tskey.DiscoPrivate,
+    sender_pub: tskey.DiscoPublic,
+    recipient_pub: tskey.DiscoPublic,
+    msg: disco.Message,
+) -> std.bytes.Bytes needs { std.sys.Random } fails { std.os.Errno } {
+    let shared = try { sender_priv.shared(recipient_pub)? } catch {
+        tskey.Error.ZeroKey => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.LowOrderPoint => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.TooShort => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.BadTag => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.BadPrefix => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.BadLength => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.BadHex => fail std.os.Errno { code: std.os.EIO },
+    }
+    let out = std.bytes.Bytes.new()
+    let ok = try {
+        disco.seal_envelope(shared, sender_pub, msg, mut out)?
+        true
+    } catch {
+        tskey.Error.ZeroKey => false,
+        tskey.Error.LowOrderPoint => false,
+        tskey.Error.TooShort => false,
+        tskey.Error.BadTag => false,
+        tskey.Error.BadPrefix => false,
+        tskey.Error.BadLength => false,
+        tskey.Error.BadHex => false,
+        std.os.Errno { .. } => false,
+    }
+    if !ok { fail std.os.Errno { code: std.os.EIO } }
+    out
+}
+
+priv fn open_msg(recipient_priv: tskey.DiscoPrivate, pkt: [u8]) -> Option<disco.Message> {
+    let src = disco.source(pkt) ?? return .None
+    let shared = try { recipient_priv.shared(src)? } catch {
+        tskey.Error.ZeroKey => return .None,
+        tskey.Error.LowOrderPoint => return .None,
+        tskey.Error.TooShort => return .None,
+        tskey.Error.BadTag => return .None,
+        tskey.Error.BadPrefix => return .None,
+        tskey.Error.BadLength => return .None,
+        tskey.Error.BadHex => return .None,
+    }
+    let plain = std.bytes.Bytes.new()
+    try {
+        disco.open_envelope(pkt, shared, mut plain)?
+    } catch {
+        disco.Error.Short => return .None,
+        disco.Error.BadMagic => return .None,
+        disco.Error.UnknownType(_) => return .None,
+        disco.Error.TooManyEndpoints => return .None,
+        tskey.Error.ZeroKey => return .None,
+        tskey.Error.LowOrderPoint => return .None,
+        tskey.Error.TooShort => return .None,
+        tskey.Error.BadTag => return .None,
+        tskey.Error.BadPrefix => return .None,
+        tskey.Error.BadLength => return .None,
+        tskey.Error.BadHex => return .None,
+    }
+    try {
+        .Some(disco.Message.parse(plain.view_of())?)
+    } catch {
+        disco.Error.Short => .None,
+        disco.Error.BadMagic => .None,
+        disco.Error.UnknownType(_) => .None,
+        disco.Error.TooManyEndpoints => .None,
+    }
+}
+
+priv fn make_core(
+    node_key: tskey.NodePrivate,
+    disco_key: tskey.DiscoPrivate,
+    move local_eps: Vec<std.sys.SocketAddr>,
+) -> Magicsock fails { Error } {
+    Magicsock.new(move Config {
+        node_private: node_key
+        disco_private: disco_key
+        derp_map: derp_map_one()
+        local_endpoints: local_eps
+        os_has_ipv6: false
+    })?
+}
+
+priv fn report_for(now_ms: u64) -> netcheck.Report {
+    let r = netcheck.Report.new()
+    r.now_ms = now_ms
+    r.udp = true
+    r.preferred_derp = 1
+    r
+}
+
+priv fn must_status(x: Option<PathStatus>) -> PathStatus {
+    match x {
+        .Some(s) => s,
+        .None => {
+            assert false
+            PathStatus {
+                peer: tskey.NodePublic.from_raw32([0; 32])
+                kind: PathKind.None
+                addr: .None
+                derp_region: 0
+                latency_ms: .None
+                trusted: false
+                active: false
+                last_send_ms: .None
+                last_recv_ms: .None
+            }
+        }
+    }
+}
+
+priv fn flip_byte(mut b: std.bytes.Bytes, i: u64) {
+    let v = b.slice_mut(i, i + 1)
+    v[0] = v[0] ^ 0xff
+}
+
+priv fn must_open(recipient_priv: tskey.DiscoPrivate, pkt: [u8]) -> disco.Message {
+    match open_msg(recipient_priv, pkt) {
+        .Some(m) => m,
+        .None => {
+            assert false
+            disco.Message.Ping(disco.Ping {
+                tx_id: [0; 12]
+                node_key: tskey.NodePublic.from_raw32([0; 32])
+                padding: 0
+            })
+        }
+    }
+}
+
+
+/// A wrong NodeKey in a ping must not get a pong or add a candidate endpoint.
+test "ping NodeKey must match the disco key owner" {
+    provide { std.sys.Random.Live } {
+        let a_node = tskey.NodePrivate.new()?
+        let a_disco = tskey.DiscoPrivate.new()?
+        let b_node = tskey.NodePrivate.new()?
+        let b_disco = tskey.DiscoPrivate.new()?
+        let other_node = tskey.NodePrivate.new()?
+        let a_node_pub = a_node.public()?
+        let a_disco_pub = a_disco.public()?
+        let b_disco_pub = b_disco.public()?
+        let other_node_pub = other_node.public()?
+        let src = addr("192.0.2.10:4200")
+
+        let b = make_core(b_node, b_disco, [])?
+        b.set_peers(1000, [PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [] }])
+        let out = Output.new()
+        b.apply_report(1000, report_for(1000), mut out)
+        out.clear()
+
+        // Ping claiming a node key that does not own the source disco key.
+        let bad_tx: [u8; 12] = [7; 12]
+        let bad = seal_msg(a_disco, a_disco_pub, b_disco_pub, disco.Message.Ping(disco.Ping {
+            tx_id: bad_tx, node_key: other_node_pub, padding: 0
+        }))?
+        b.on_udp(1010, src, bad.view_of(), mut out)
+        assert out.udp.len() == 0
+        assert out.events.len() == 0
+
+        // Correct NodeKey gets a Pong over UDP.
+        let good_tx: [u8; 12] = [8; 12]
+        let good = seal_msg(a_disco, a_disco_pub, b_disco_pub, disco.Message.Ping(disco.Ping {
+            tx_id: good_tx, node_key: a_node_pub, padding: 0
+        }))?
+        b.on_udp(1020, src, good.view_of(), mut out)
+        assert out.udp.len() == 1
+        let pkt = out.udp[0]
+        assert pkt.to == src
+        let opened = must_open(a_disco, out.udp_bytes(pkt))
+        match opened {
+            .Pong(p) => {
+                assert p.tx_id == good_tx
+                assert p.src == src
+            }
+            _ => assert false,
+        }
+
+        // Same tx from the same endpoint is a duplicate: no second Pong.
+        out.clear()
+        b.on_udp(1030, src, good.view_of(), mut out)
+        assert out.udp.len() == 0
+    }
+}
+
+/// CallMeMaybe is accepted only via DERP from the matching node key.
+test "CallMeMaybe requires DERP and the matching node key" {
+    provide { std.sys.Random.Live } {
+        let a_node = tskey.NodePrivate.new()?
+        let a_disco = tskey.DiscoPrivate.new()?
+        let b_node = tskey.NodePrivate.new()?
+        let b_disco = tskey.DiscoPrivate.new()?
+        let c_node = tskey.NodePrivate.new()?
+        let a_node_pub = a_node.public()?
+        let b_node_pub = b_node.public()?
+        let c_node_pub = c_node.public()?
+        let a_disco_pub = a_disco.public()?
+        let b_disco_pub = b_disco.public()?
+        let ep1 = addr("198.51.100.10:5001")
+        let ep2 = addr("198.51.100.10:5002")
+
+        let b = make_core(b_node, b_disco, [])?
+        b.set_peers(1000, [PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [] }])
+        let out = Output.new()
+        b.apply_report(1000, report_for(1000), mut out)
+        out.clear()
+        // Make endpoints fresh with no own endpoints.
+        b.apply_report(1100, report_for(1100), mut out)
+        out.clear()
+
+        let cmm = seal_msg(a_disco, a_disco_pub, b_disco_pub, disco.Message.CallMeMaybe(disco.CallMeMaybe {
+            my_number: [ep1, ep2]
+        }))?
+
+        // Over UDP: ignored.
+        b.on_udp(1200, ep1, cmm.view_of(), mut out)
+        assert out.udp.len() == 0
+        assert out.derp.len() == 0
+
+        // Via DERP from the wrong node key: ignored.
+        b.on_derp(1300, 1, c_node_pub, cmm.view_of(), mut out)
+        assert out.udp.len() == 0
+
+        // Via DERP from the matching node key: pings both advertised endpoints.
+        b.on_derp(1400, 1, a_node_pub, cmm.view_of(), mut out)
+        assert out.udp.len() == 2
+        assert out.derp.len() == 0
+        assert out.udp[0].to == ep1
+        assert out.udp[1].to == ep2
+        // Pings carry our node key and a valid envelope.
+        match must_open(a_disco, out.udp_bytes(out.udp[0])) {
+            .Ping(p) => assert p.node_key == b_node_pub,
+            _ => assert false,
+        }
+    }
+}
+
+/// A changed disco key resets path trust; unrelated updates keep it.
+test "disco key change resets path state and unrelated updates keep it" {
+    provide { std.sys.Random.Live } {
+        let a_node = tskey.NodePrivate.new()?
+        let a_disco = tskey.DiscoPrivate.new()?
+        let b_node = tskey.NodePrivate.new()?
+        let b_disco = tskey.DiscoPrivate.new()?
+        let a_node_pub = a_node.public()?
+        let a_disco_pub = a_disco.public()?
+        let b_disco_pub = b_disco.public()?
+        let a_addr = addr("198.51.100.20:6000")
+
+        let b = make_core(b_node, b_disco, [])?
+        b.set_peers(1000, [PeerInput {
+            node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [a_addr]
+        }])
+        let out = Output.new()
+        b.apply_report(1000, report_for(1000), mut out)
+        out.clear()
+
+        // B pings A directly (plus DERP because untrusted). Extract the direct ping tx.
+        let sent = b.ping_peer(1050, a_node_pub, mut out)
+        assert sent
+        assert out.udp.len() == 1
+        assert out.derp.len() == 1
+        let tx = match must_open(a_disco, out.udp_bytes(out.udp[0])) {
+            .Ping(p) => p.tx_id,
+            _ => { assert false; [0u8; 12] },
+        }
+        out.clear()
+
+        // A replies with a Pong after 10 ms.
+        let pong = seal_msg(a_disco, a_disco_pub, b_disco_pub, disco.Message.Pong(disco.Pong {
+            tx_id: tx, src: a_addr
+        }))?
+        b.on_udp(1060, a_addr, pong.view_of(), mut out)
+        let st = must_status(b.peer_status(a_node_pub, 1060))
+        assert st.kind == PathKind.Direct
+        assert st.trusted
+        assert st.addr == .Some(a_addr)
+        assert st.latency_ms == .Some(10)
+
+        // Unrelated update (home DERP moves, same disco key) keeps the direct path trusted.
+        b.upsert_peer(2000, PeerInput {
+            node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [a_addr]
+        })
+        let st2 = must_status(b.peer_status(a_node_pub, 2000))
+        assert st2.kind == PathKind.Direct
+        assert st2.trusted
+
+        // Changed disco key resets trust. The best address stays so data still flows on both.
+        let a2_disco = tskey.DiscoPrivate.new()?
+        let a2_disco_pub = a2_disco.public()?
+        b.upsert_peer(3000, PeerInput {
+            node_key: a_node_pub, disco_key: a2_disco_pub, home_derp: 1, endpoints: [a_addr]
+        })
+        let st3 = must_status(b.peer_status(a_node_pub, 3000))
+        assert !st3.trusted
+        out.clear()
+        b.send(3000, a_node_pub, b"hello", mut out)
+        assert out.udp.len() >= 1
+        assert out.derp.len() >= 1
+    }
+}
+
+/// While the best address is untrusted, send mirrors to UDP and DERP; when it expires, DERP
+/// carries the traffic and a PathChanged event reports the fallback.
+test "send uses UDP only while trusted, mirrors while untrusted, falls back to DERP" {
+    provide { std.sys.Random.Live } {
+        let a_node = tskey.NodePrivate.new()?
+        let a_disco = tskey.DiscoPrivate.new()?
+        let b_node = tskey.NodePrivate.new()?
+        let b_disco = tskey.DiscoPrivate.new()?
+        let a_node_pub = a_node.public()?
+        let a_disco_pub = a_disco.public()?
+        let b_disco_pub = b_disco.public()?
+        let a_addr = addr("198.51.100.30:7000")
+
+        let b = make_core(b_node, b_disco, [])?
+        b.set_peers(1000, [PeerInput {
+            node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [a_addr]
+        }])
+        let out = Output.new()
+        b.apply_report(1000, report_for(1000), mut out)
+        out.clear()
+
+        // Establish direct path with a 5 ms pong.
+        assert b.ping_peer(1000, a_node_pub, mut out)
+        let tx = match must_open(a_disco, out.udp_bytes(out.udp[0])) {
+            .Ping(p) => p.tx_id,
+            _ => { assert false; [0u8; 12] },
+        }
+        out.clear()
+        let pong = seal_msg(a_disco, a_disco_pub, b_disco_pub, disco.Message.Pong(disco.Pong {
+            tx_id: tx, src: a_addr
+        }))?
+        b.on_udp(1005, a_addr, pong.view_of(), mut out)
+        assert (must_status(b.peer_status(a_node_pub, 1005))).trusted
+        out.clear()
+
+        // Trusted: UDP only, no DERP mirror.
+        b.send(2000, a_node_pub, b"one", mut out)
+        let udp_count = out.udp.len()
+        let derp_count = out.derp.len()
+        assert udp_count >= 1
+        assert derp_count == 0
+        out.clear()
+
+        // Trust expires at 1005 + 6500 = 7505. At 7600 the best path is untrusted but present:
+        // send mirrors to UDP and DERP.
+        b.send(7600, a_node_pub, b"two", mut out)
+        let udp_has_data = false
+        for p in out.udp {
+            if out.udp_bytes(p) == b"two" { udp_has_data = true }
+        }
+        let derp_has_data = false
+        for p in out.derp {
+            if out.derp_bytes(p) == b"two" { derp_has_data = true }
+        }
+        assert udp_has_data
+        assert derp_has_data
+        let saw_path_change = false
+        for e in out.events {
+            match e {
+                .PathChanged { peer: p, kind: k, trusted: tr, .. } => {
+                    if p == a_node_pub && !tr { saw_path_change = true }
+                }
+                _ => {}
+            }
+        }
+        assert saw_path_change
+        out.clear()
+
+        // After the direct path stops answering, its ping times out and the best address is
+        // cleared. Only DERP is used for data.
+        b.on_timer(9000, mut out)
+        out.clear()
+        b.on_timer(15000, mut out)
+        out.clear()
+        b.send(15001, a_node_pub, b"three", mut out)
+        assert out.udp.len() == 0
+        let derp_three = false
+        for p in out.derp {
+            if out.derp_bytes(p) == b"three" {
+                derp_three = true
+                assert p.derp_region == 1
+                assert p.to == a_node_pub
+            }
+        }
+        assert derp_three
+    }
+}
+
+/// Incoming garbage, truncated and random bytes never trap in the packet parsers.
+test "untrusted bytes classify and parse safely" {
+    provide { std.sys.Random.Live } {
+        let a_node = tskey.NodePrivate.new()?
+        let a_disco = tskey.DiscoPrivate.new()?
+        let b_node = tskey.NodePrivate.new()?
+        let b_disco = tskey.DiscoPrivate.new()?
+        let a_node_pub = a_node.public()?
+        let a_disco_pub = a_disco.public()?
+        let b_disco_pub = b_disco.public()?
+        let src = addr("203.0.113.9:9999")
+        let b = make_core(b_node, b_disco, [])?
+        b.set_peers(0, [PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [] }])
+        let out = Output.new()
+
+        // STUN request: every truncation is not a trap.
+        let stun_buf = std.bytes.Bytes.new()
+        stun.request(stun.TxID.from_bytes([1; 12]), mut stun_buf)
+        let stun_bytes = stun_buf.view_of()
+        for n in 0..stun_bytes.len() + 1 {
+            let part = stun_bytes[0..n]
+            let kind = classify_packet(part)
+            if n == 20 && kind != PacketKind.Garbage {
+                // A header-like prefix is classified but must parse without trapping.
+            }
+            b.on_udp(1, src, part, mut out)
+            b.on_derp(1, 1, a_node_pub, part, mut out)
+            out.clear()
+        }
+
+        // Sealed disco envelope: every truncation and every mutated byte.
+        let envelope = seal_msg(a_disco, a_disco_pub, b_disco_pub, disco.Message.Ping(disco.Ping {
+            tx_id: [3; 12], node_key: a_node_pub, padding: 0
+        }))?
+        let env_bytes = envelope.view_of()
+        for n in 0..env_bytes.len() + 1 {
+            b.on_udp(2, src, env_bytes[0..n], mut out)
+            b.on_derp(2, 1, a_node_pub, env_bytes[0..n], mut out)
+            out.clear()
+        }
+        // Flip each byte in turn.
+        let copy = std.bytes.Bytes.new()
+        copy.push_bytes(env_bytes)
+        for i in 0..copy.len() {
+            flip_byte(mut copy, i)
+            b.on_udp(3, src, copy.view_of(), mut out)
+            b.on_derp(3, 1, a_node_pub, copy.view_of(), mut out)
+            out.clear()
+            flip_byte(mut copy, i)
+        }
+
+        // Deterministic pseudo-random garbage of many lengths.
+        for len in 0..80 {
+            let junk = std.bytes.Bytes.new()
+            for i in 0..len {
+                junk.push_byte(((len * 37 + i * 101 + 13) & 255).to_u8())
+            }
+            let _ = classify_packet(junk.view_of())
+            b.on_udp(4, src, junk.view_of(), mut out)
+            b.on_derp(4, 1, a_node_pub, junk.view_of(), mut out)
+            out.clear()
+        }
+    }
+}
+
+/// Tailcat extension point: raw "meow" DERP packets become events and raw sends carry bytes.
+test "non-disco DERP packets reach the owner as events" {
+    provide { std.sys.Random.Live } {
+        let a_node = tskey.NodePrivate.new()?
+        let a_disco = tskey.DiscoPrivate.new()?
+        let b_node = tskey.NodePrivate.new()?
+        let b_disco = tskey.DiscoPrivate.new()?
+        let a_node_pub = a_node.public()?
+        let a_disco_pub = a_disco.public()?
+        let b = make_core(b_node, b_disco, [])?
+        b.set_peers(0, [PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [] }])
+        let out = Output.new()
+        let meow = std.bytes.Bytes.new()
+        meow.push_str("meow")
+        meow.push_byte(1)
+        meow.push_bytes([9u8; 64])
+        b.on_derp(10, 1, a_node_pub, meow.view_of(), mut out)
+        assert out.recv.len() == 0
+        let saw_raw = false
+        for e in out.events {
+            match e {
+                .RawDerpPacket { derp_region: r, from: f, off: o, len: l } => {
+                    saw_raw = true
+                    assert r == 1
+                    assert f == a_node_pub
+                    assert l == meow.len()
+                    let got = out.raw_derp_bytes(o, l)
+                    assert got.len == l
+                    assert got[0] == 'm'
+                }
+                _ => {}
+            }
+        }
+        assert saw_raw
+        out.clear()
+        // The owner can send raw DERP packets to a node key at a region.
+        b.send_raw_derp(1, a_node_pub, meow.view_of(), mut out)
+        assert out.derp.len() == 1
+        assert out.derp[0].derp_region == 1
+        assert out.derp[0].to == a_node_pub
+        assert out.derp_bytes(out.derp[0]).len == meow.len()
+    }
+}
+
+/// Fuzzed on_udp/on_derp input never traps, including when it starts like a disco envelope.
+test "fuzzed on_udp and on_derp never trap" (seed: u64) {
+    provide { std.sys.Random.Live } {
+        let a_node = tskey.NodePrivate.new()?
+        let a_disco = tskey.DiscoPrivate.new()?
+        let b_node = tskey.NodePrivate.new()?
+        let b_disco = tskey.DiscoPrivate.new()?
+        let a_node_pub = a_node.public()?
+        let a_disco_pub = a_disco.public()?
+        let src = addr("203.0.113.50:12345")
+        let b = make_core(b_node, b_disco, [])?
+        b.set_peers(0, [PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [] }])
+        let out = Output.new()
+        b.apply_report(0, report_for(0), mut out)
+        out.clear()
+        let probes = std.bytes.Bytes.new()
+        let junk = std.bytes.Bytes.new()
+        for i in 0..80 {
+            let n = (seed % 64) + i * 3
+            let sample = std.rand.stream_bytes(seed * 131 + i * 7919 + 1, n)
+            b.on_udp(100 + i, src, sample.view_of(), mut out)
+            out.clear()
+            b.on_derp(100 + i, 1, a_node_pub, sample.view_of(), mut out)
+            out.clear()
+            junk.clear()
+            junk.push_bytes(disco.MAGIC)
+            junk.push_bytes(sample.view_of())
+            b.on_udp(200 + i, src, junk.view_of(), mut out)
+            out.clear()
+            b.on_derp(200 + i, 1, a_node_pub, junk.view_of(), mut out)
+            out.clear()
+        }
+        let _ = probes
+    }
+}
+
+/// A known peer cannot grow our candidate endpoint map without bound.
+test "candidate endpoints are bounded per peer" {
+    provide { std.sys.Random.Live } {
+        let a_node = tskey.NodePrivate.new()?
+        let a_disco = tskey.DiscoPrivate.new()?
+        let b_node = tskey.NodePrivate.new()?
+        let b_disco = tskey.DiscoPrivate.new()?
+        let a_node_pub = a_node.public()?
+        let a_disco_pub = a_disco.public()?
+        let b_disco_pub = b_disco.public()?
+        let b = make_core(b_node, b_disco, [])?
+        b.set_peers(0, [PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [] }])
+        let out = Output.new()
+        b.apply_report(0, report_for(0), mut out)
+        out.clear()
+        for i in 0..200 {
+            let tx: [u8; 12] = [0; 12]
+            tx[0] = (i & 0xff).to_u8()
+            tx[1] = ((i >> 8) & 0xff).to_u8()
+            // Different source port for every ping.
+            let src = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([203, 0, 113, 7]), (1000 + i).to_u16())
+            let ping = seal_msg(a_disco, a_disco_pub, b_disco_pub, disco.Message.Ping(disco.Ping {
+                tx_id: tx, node_key: a_node_pub, padding: 0
+            }))?
+            b.on_udp(1000 + i, src, ping.view_of(), mut out)
+            out.clear()
+        }
+        let p = b.peers.values_view()[0]
+        assert p.endpoint_states.len() <= MAX_ENDPOINTS_PER_PEER
+
+        // Repeating CallMeMaybe with a list of 64 endpoints stays bounded too.
+        let eps = Vec.new<std.sys.SocketAddr>()
+        for i in 0..64 {
+            eps.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([198, 51, 100, 9]), (2000 + i).to_u16()))
+        }
+        for _ in 0..5 {
+            let cmm = seal_msg(a_disco, a_disco_pub, b_disco_pub, disco.Message.CallMeMaybe(disco.CallMeMaybe {
+                my_number: eps.clone()
+            }))?
+            b.on_derp(2000, 1, a_node_pub, cmm.view_of(), mut out)
+            out.clear()
+        }
+        let p2 = b.peers.values_view()[0]
+        assert p2.endpoint_states.len() <= MAX_ENDPOINTS_PER_PEER
+    }
+}
+
+/// Periodic re-STUN runs with 20..26 second jitter while a peer session is active.
+test "periodic STUN fires inside the jitter window while active" {
+    provide { std.sys.Random.Live } {
+        let a_node = tskey.NodePrivate.new()?
+        let a_disco = tskey.DiscoPrivate.new()?
+        let b_node = tskey.NodePrivate.new()?
+        let b_disco = tskey.DiscoPrivate.new()?
+        let a_node_pub = a_node.public()?
+        let a_disco_pub = a_disco.public()?
+        let b = make_core(b_node, b_disco, [])?
+        b.set_peers(0, [PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [] }])
+        let out = Output.new()
+        b.apply_report(0, report_for(0), mut out)
+        out.clear()
+        b.send(100, a_node_pub, b"activity", mut out)
+        out.clear()
+        b.apply_report(100, report_for(100), mut out)
+        out.clear()
+        let dl = b.periodic_stun_at_ms ?? 0
+        assert dl >= 100 + PERIODIC_STUN_MIN_MS
+        assert dl <= 100 + PERIODIC_STUN_MAX_MS
+        b.on_timer(dl, mut out)
+        let saw_stun = false
+        for p in out.udp {
+            if classify_packet(out.udp_bytes(p)) == PacketKind.Stun {
+                assert p.to == addr("127.0.0.1:3478")
+                saw_stun = true
+            }
+        }
+        assert saw_stun
+    }
+}
