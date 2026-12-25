@@ -1,0 +1,593 @@
+// DataPlane tests: two sans-I/O data planes back-to-back, filter allow/deny, peer removal,
+// key rotation, wrong source drop, expiry, unknown-peer initiation and identity restart.
+namespace tsnet
+
+priv fn v4(ip: [u8; 4], bits: u8) -> tailcfg.Prefix {
+    tailcfg.Prefix { addr: std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets(ip)), bits }
+}
+
+priv fn mk_node(id: i64, ip: [u8; 4], key: tskey.NodePublic, name: str) -> tailcfg.Node {
+    let n: tailcfg.Node = tailcfg.Node.zero()
+    n.id = id
+    n.key = key
+    n.name = name.clone()
+    n.computed_name = name.clone()
+    n.user = 100i64
+    n.addresses = [v4(ip, 32u8)]
+    n.allowed_ips = Option.None
+    n
+}
+
+priv fn mk_state(self_node: tailcfg.Node, peers: Vec<tailcfg.Node>, rules: Vec<tailcfg.FilterRule>) -> tailcfg.NetmapState {
+    let st: tailcfg.NetmapState = tailcfg.NetmapState.new()
+    st.self_node = Option.Some(self_node.clone())
+    for p in peers {
+        let id: i64 = p.id
+        st.peers.insert(id, p.clone())
+    }
+    st.packet_filter_rules = rules.clone()
+    let u: tailcfg.UserProfile = tailcfg.UserProfile {
+        id: 100i64,
+        login_name: "alice@example.test",
+        display_name: "Alice",
+        profile_pic_url: "",
+        groups: [],
+    }
+    st.user_profiles.insert(100i64, u)
+    st
+}
+
+priv fn rule(src: str, dst: str, proto: i64, first: u16, last: u16) -> tailcfg.FilterRule {
+    let r: tailcfg.FilterRule = std.Default.default()
+    r.src_ips.push(src.clone())
+    r.ip_proto.push(proto)
+    let d: tailcfg.NetPortRange = std.Default.default()
+    d.ip = dst.clone()
+    d.ports = tailcfg.PortRange { first, last }
+    r.dst_ports.push(d)
+    r
+}
+
+priv fn icmp_echo(src: [u8; 4], dst: [u8; 4], reply: bool) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    for _ in 0..8u64 { payload.push(0u8) }
+    payload[0] = if reply { 0u8 } else { 8u8 }
+    payload[1] = 0u8
+    payload[7] = 1u8
+    payload.view_of()
+    let total: u64 = 28u64
+    let p: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0..total { p.push(0u8) }
+    p[0] = 0x45u8
+    std.bytes.store_u16_be_slice(mut p, 2u64, total.to_u16())
+    p[8] = 64u8
+    p[9] = 1u8
+    for i in 0..4u64 {
+        p[12 + i] = src[i]
+        p[16 + i] = dst[i]
+    }
+    for i in 0..8u64 { p[20 + i] = payload[i] }
+    p
+}
+
+priv fn udp_pkt(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity<u8>(12u64)
+    for _ in 0..12u64 { payload.push(0u8) }
+    std.bytes.store_u16_be_slice(mut payload, 0u64, sport)
+    std.bytes.store_u16_be_slice(mut payload, 2u64, dport)
+    std.bytes.store_u16_be_slice(mut payload, 4u64, 12u16)
+    let total: u64 = 32u64
+    let p: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0..total { p.push(0u8) }
+    p[0] = 0x45u8
+    std.bytes.store_u16_be_slice(mut p, 2u64, total.to_u16())
+    p[8] = 64u8
+    p[9] = 17u8
+    for i in 0..4u64 {
+        p[12 + i] = src[i]
+        p[16 + i] = dst[i]
+    }
+    for i in 0..12u64 { p[20 + i] = payload[i] }
+    p
+}
+
+priv fn tcp_syn(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16) -> Vec<u8> {
+    let total: u64 = 40u64
+    let p: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0..total { p.push(0u8) }
+    p[0] = 0x45u8
+    std.bytes.store_u16_be_slice(mut p, 2u64, total.to_u16())
+    p[8] = 64u8
+    p[9] = 6u8
+    for i in 0..4u64 {
+        p[12 + i] = src[i]
+        p[16 + i] = dst[i]
+    }
+    std.bytes.store_u16_be_slice(mut p, 20u64, sport)
+    std.bytes.store_u16_be_slice(mut p, 22u64, dport)
+    p[32] = 0x50u8
+    p[33] = 0x02u8
+    p
+}
+
+priv fn deliver(
+    mut target: DataPlane,
+    from: wg.DatagramArena,
+    src: std.sys.SocketAddr,
+    now_ms: u64,
+    wall_ms: u64,
+    mut packets: wg.PacketArena,
+    mut out: wg.DatagramArena,
+    mut events: Vec<wg.Event>,
+    mut accepted: wg.PacketArena,
+) -> u64 needs { std.sys.Random } fails { Error } {
+    let count: u64 = 0u64
+    for i in 0..from.items.len() {
+        let item = from.items[i]
+        let bytes = from.bytes.view_range(item.off, item.off + item.len)
+        let n = target.inbound(bytes, src, now_ms, wall_ms, mut packets, mut out, mut events, mut accepted)?
+        count += n
+    }
+    count
+}
+
+/// Sends one IP packet from `a` to `b`, completing the WireGuard handshake dance if needed.
+/// Returns the number of IP packets accepted by `b`'s filter.
+priv fn exchange(
+    mut a: DataPlane,
+    mut b: DataPlane,
+    packet: [u8],
+    now_ms: u64,
+    wall_ms: u64,
+    mut out_a: wg.DatagramArena,
+    mut out_b: wg.DatagramArena,
+    mut pkts_a: wg.PacketArena,
+    mut pkts_b: wg.PacketArena,
+    mut accepted: wg.PacketArena,
+    mut ev_a: Vec<wg.Event>,
+    mut ev_b: Vec<wg.Event>,
+) -> u64 needs { std.sys.Random } fails { Error } {
+    let src_a = std.sys.SocketAddr.localhost(41641u16)
+    let src_b = std.sys.SocketAddr.localhost(41642u16)
+    out_a.clear()
+    out_b.clear()
+    pkts_a.clear()
+    pkts_b.clear()
+    accepted.clear()
+    let v = a.outbound(packet, now_ms, wall_ms, mut out_a)?
+    if v.is_drop() { return 0u64 }
+    if out_a.items.len() == 0u64 { return 0u64 }
+    // a -> b (handshake initiation or transport data)
+    let _ = deliver(mut b, out_a, src_a, now_ms + 1u64, wall_ms + 1u64, mut pkts_b, mut out_b, mut ev_b, mut accepted)?
+    out_a.clear()
+    let result: u64 = accepted.items.len()
+    if out_b.items.len() > 0u64 {
+        // b -> a (handshake response); a may stage the data packet into out_a
+        pkts_a.clear()
+        accepted.clear()
+        let _ = deliver(mut a, out_b, src_b, now_ms + 2u64, wall_ms + 2u64, mut pkts_a, mut out_a, mut ev_a, mut accepted)?
+        out_b.clear()
+        result = accepted.items.len()
+        if out_a.items.len() > 0u64 {
+            // a -> b (transport data)
+            pkts_b.clear()
+            accepted.clear()
+            let _ = deliver(mut b, out_a, src_a, now_ms + 3u64, wall_ms + 3u64, mut pkts_b, mut out_b, mut ev_b, mut accepted)?
+            out_a.clear()
+            out_b.clear()
+            result = accepted.items.len()
+        }
+    }
+    result
+}
+
+priv struct Wire {
+    priv out_a: wg.DatagramArena
+    priv out_b: wg.DatagramArena
+    priv pkts_a: wg.PacketArena
+    priv pkts_b: wg.PacketArena
+    priv accepted: wg.PacketArena
+    priv ev_a: Vec<wg.Event>
+    priv ev_b: Vec<wg.Event>
+}
+
+priv fn Wire.new() -> Wire {
+    Wire {
+        out_a: wg.DatagramArena.new(),
+        out_b: wg.DatagramArena.new(),
+        pkts_a: wg.PacketArena.new(),
+        pkts_b: wg.PacketArena.new(),
+        accepted: wg.PacketArena.new(),
+        ev_a: [],
+        ev_b: [],
+    }
+}
+
+priv fn Wire.exchange_a_b(mut w: Wire, mut a: DataPlane, mut b: DataPlane, packet: [u8], now_ms: u64, wall_ms: u64) -> u64 needs { std.sys.Random } fails { Error } {
+    let r: u64 = exchange(mut a, mut b, packet, now_ms, wall_ms, mut w.out_a, mut w.out_b, mut w.pkts_a, mut w.pkts_b, mut w.accepted, mut w.ev_a, mut w.ev_b)?
+    r
+}
+
+priv fn Wire.exchange_b_a(mut w: Wire, mut b: DataPlane, mut a: DataPlane, packet: [u8], now_ms: u64, wall_ms: u64) -> u64 needs { std.sys.Random } fails { Error } {
+    let r: u64 = exchange(mut b, mut a, packet, now_ms, wall_ms, mut w.out_b, mut w.out_a, mut w.pkts_b, mut w.pkts_a, mut w.accepted, mut w.ev_b, mut w.ev_a)?
+    r
+}
+
+priv struct Pair {
+    priv a: DataPlane
+    priv b: DataPlane
+    priv w: Wire
+}
+
+/// Builds A (100.64.0.1) and B (100.64.0.2). B accepts ICMP, UDP:53 and TCP:80 from A;
+/// A accepts UDP and TCP from B.
+priv fn make_pair(now_wall_ms: i64) -> Pair needs { std.sys.Random } fails { Error, tskey.Error, std.os.Errno } {
+    let ska = tskey.NodePrivate.new()?
+    let skb = tskey.NodePrivate.new()?
+    let pka = ska.public()?
+    let pkb = skb.public()?
+    let mut_a: DataPlane = DataPlane.new(ska)?
+    let mut_b: DataPlane = DataPlane.new(skb)?
+    let na = mk_node(1i64, [100, 64, 0, 1], pka, "a")
+    let nb = mk_node(2i64, [100, 64, 0, 2], pkb, "b")
+    let rules_a: Vec<tailcfg.FilterRule> = [
+        rule("100.64.0.2/32", "100.64.0.1/32", 17i64, 0u16, 65535u16),
+        rule("100.64.0.2/32", "100.64.0.1/32", 6i64, 0u16, 65535u16),
+    ]
+    let rules_b: Vec<tailcfg.FilterRule> = [
+        rule("100.64.0.1/32", "100.64.0.2/32", 1i64, 0u16, 65535u16),
+        rule("100.64.0.1/32", "100.64.0.2/32", 17i64, 53u16, 53u16),
+        rule("100.64.0.1/32", "100.64.0.2/32", 6i64, 80u16, 80u16),
+    ]
+    let sa = mk_state(mk_node(1i64, [100, 64, 0, 1], pka, "a"), [nb.clone()], rules_a)
+    let sb = mk_state(mk_node(2i64, [100, 64, 0, 2], pkb, "b"), [na.clone()], rules_b)
+    let _ = mut_a.apply_netmap(sa, now_wall_ms)?
+    let _ = mut_b.apply_netmap(sb, now_wall_ms)?
+    Pair { a: mut_a, b: mut_b, w: Wire.new() }
+}
+
+test "data plane: ping, UDP and TCP SYN pass the filter; disallowed ports and multicast drop" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let p = make_pair(now)?
+        assert p.a.ready() && p.b.ready()
+        assert p.a.active_peer_count() == 1u64 && p.b.active_peer_count() == 1u64
+        let (v4a, v6a) = p.a.self_addresses()
+        assert v4a is .Some(_) && v6a is .None
+        match v4a {
+            .Some(ip) => {
+                let pp: tailcfg.Prefix = tailcfg.Prefix { addr: ip, bits: 32u8 }
+                assert pp.text() == "100.64.0.1/32"
+            }
+            .None => assert false
+        }
+        let who = p.a.whois(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([100, 64, 0, 2])))
+        match who {
+            .Some(id) => {
+                assert id.user_login == "alice@example.test"
+                assert id.node_name == "b"
+                assert id.tailscale_ips.len() == 1u64
+            }
+            .None => assert false
+        }
+        assert p.a.whois(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([100, 64, 9, 9]))) is .None
+
+        // ICMP echo request A -> B accepted; echo reply B -> A accepted (echo replies always pass).
+        let ping = icmp_echo([100, 64, 0, 1], [100, 64, 0, 2], false)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, ping.view_of(), 1000u64, now.to_u64())? == 1u64
+        let pong = icmp_echo([100, 64, 0, 2], [100, 64, 0, 1], true)
+        assert p.w.exchange_b_a(mut p.b, mut p.a, pong.view_of(), 1010u64, now.to_u64() + 10u64)? == 1u64
+
+        // UDP 53 allowed, UDP 9999 denied.
+        let udp_ok = udp_pkt([100, 64, 0, 1], [100, 64, 0, 2], 40000u16, 53u16)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, udp_ok.view_of(), 1020u64, now.to_u64() + 20u64)? == 1u64
+        let udp_bad = udp_pkt([100, 64, 0, 1], [100, 64, 0, 2], 40001u16, 9999u16)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, udp_bad.view_of(), 1030u64, now.to_u64() + 30u64)? == 0u64
+
+        // TCP SYN 80 allowed, TCP SYN 9999 denied.
+        let syn_ok = tcp_syn([100, 64, 0, 1], [100, 64, 0, 2], 41000u16, 80u16)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, syn_ok.view_of(), 1040u64, now.to_u64() + 40u64)? == 1u64
+        let syn_bad = tcp_syn([100, 64, 0, 1], [100, 64, 0, 2], 41001u16, 9999u16)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, syn_bad.view_of(), 1050u64, now.to_u64() + 50u64)? == 0u64
+
+        // Outbound pre-filter: multicast destination is dropped before WireGuard.
+        let mcast = udp_pkt([100, 64, 0, 1], [224, 0, 0, 1], 40002u16, 53u16)
+        p.w.out_a.clear()
+        let v = p.a.outbound(mcast.view_of(), 1060u64, now.to_u64() + 60u64, mut p.w.out_a)?
+        assert v.is_drop() && p.w.out_a.items.len() == 0u64
+
+        // B sending UDP outbound records a flow; A's reply from :53 to B's ephemeral port is
+        // allowed inbound by the flow state, not by B's rules.
+        let b_out = udp_pkt([100, 64, 0, 2], [100, 64, 0, 1], 5555u16, 53u16)
+        assert p.w.exchange_b_a(mut p.b, mut p.a, b_out.view_of(), 1070u64, now.to_u64() + 70u64)? == 1u64
+        assert p.b.flow_state_len() > 0u64
+        let a_reply = udp_pkt([100, 64, 0, 1], [100, 64, 0, 2], 53u16, 5555u16)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, a_reply.view_of(), 1080u64, now.to_u64() + 80u64)? == 1u64
+
+        p.a.wipe()
+        p.b.wipe()
+    }
+}
+
+test "data plane: filter rebuild keeps flow state and peer removal drops routes and traffic" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let p = make_pair(now)?
+        // Establish a flow from B.
+        let b_out = udp_pkt([100, 64, 0, 2], [100, 64, 0, 1], 5555u16, 53u16)
+        assert p.w.exchange_b_a(mut p.b, mut p.a, b_out.view_of(), 1000u64, now.to_u64())? == 1u64
+        assert p.b.flow_state_len() > 0u64
+
+        // Rebuild B's filter with an empty rule set (deny all new inbound). Flow state survives,
+        // so the reply to the tracked UDP flow is still accepted.
+        let skb_node = mk_node(2i64, [100, 64, 0, 2], p.b.node_public_key(), "b")
+        let na = mk_node(1i64, [100, 64, 0, 1], p.a.node_public_key(), "a")
+        let sb_deny = mk_state(skb_node, [na], [])
+        let _ = p.b.apply_netmap(sb_deny, now)?
+        assert p.b.flow_state_len() > 0u64
+        let a_reply = udp_pkt([100, 64, 0, 1], [100, 64, 0, 2], 53u16, 5555u16)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, a_reply.view_of(), 1010u64, now.to_u64() + 10u64)? == 1u64
+        // New inbound connections are now denied (ICMP echo request from A).
+        let ping = icmp_echo([100, 64, 0, 1], [100, 64, 0, 2], false)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, ping.view_of(), 1020u64, now.to_u64() + 20u64)? == 0u64
+
+        // Remove B's peer from A's netmap: A drops the peer, routes and sessions.
+        let sa_no_peer = mk_state(mk_node(1i64, [100, 64, 0, 1], p.a.node_public_key(), "a"), [], [])
+        let events = p.a.apply_netmap(sa_no_peer, now)?
+        assert events.contains(DataEvent.PeerRemoved(2i64))
+        assert p.a.active_peer_count() == 0u64
+        assert p.a.whois(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([100, 64, 0, 2]))) is .None
+        // A can no longer send to B.
+        let a_ping = icmp_echo([100, 64, 0, 1], [100, 64, 0, 2], false)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, a_ping.view_of(), 1030u64, now.to_u64() + 30u64)? == 0u64
+        // B's ping to A is dropped: A no longer knows B's key.
+        let b_ping = icmp_echo([100, 64, 0, 2], [100, 64, 0, 1], false)
+        assert p.w.exchange_b_a(mut p.b, mut p.a, b_ping.view_of(), 1040u64, now.to_u64() + 40u64)? == 0u64
+        assert p.a.active_peer_count() == 0u64
+
+        p.a.wipe()
+        p.b.wipe()
+    }
+}
+
+test "data plane: peer key rotation swaps the device key and the old key stops working" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let p = make_pair(now)?
+        // Old B handshake works.
+        let ping = icmp_echo([100, 64, 0, 1], [100, 64, 0, 2], false)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, ping.view_of(), 1000u64, now.to_u64())? == 1u64
+
+        // New node with a new key at the same tailnet IP (key rotation).
+        let skc = tskey.NodePrivate.new()?
+        let pkc = skc.public()?
+        let c: DataPlane = DataPlane.new(skc)?
+        let na = mk_node(1i64, [100, 64, 0, 1], p.a.node_public_key(), "a")
+        let nc = mk_node(2i64, [100, 64, 0, 2], pkc, "c")
+        let sc = mk_state(mk_node(2i64, [100, 64, 0, 2], pkc, "c"), [na], [
+            rule("100.64.0.1/32", "100.64.0.2/32", 1i64, 0u16, 65535u16),
+        ])
+        let _ = c.apply_netmap(sc, now)?
+
+        // Rotate B's key in A's netmap.
+        let sa_rot = mk_state(
+            mk_node(1i64, [100, 64, 0, 1], p.a.node_public_key(), "a"),
+            [nc.clone()],
+            [
+                rule("100.64.0.2/32", "100.64.0.1/32", 1i64, 0u16, 65535u16),
+            ],
+        )
+        let events = p.a.apply_netmap(sa_rot, now)?
+        assert events.len() == 2u64
+        assert events.contains(DataEvent.PeerRemoved(2i64))
+        assert events.contains(DataEvent.PeerAdded(2i64))
+        assert p.a.active_peer_count() == 1u64
+        let who = p.a.whois(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([100, 64, 0, 2])))
+        match who {
+            .Some(id) => assert id.node_name == "c"
+            .None => assert false
+        }
+
+        // Old B still uses the old key: A rejects it and does not add a peer.
+        assert p.w.exchange_b_a(mut p.b, mut p.a, ping.view_of(), 1010u64, now.to_u64() + 10u64)? == 0u64
+        assert p.a.active_peer_count() == 1u64
+
+        // New C with the rotated key works.
+        let c_ping = icmp_echo([100, 64, 0, 2], [100, 64, 0, 1], false)
+        assert p.w.exchange_b_a(mut c, mut p.a, c_ping.view_of(), 1020u64, now.to_u64() + 20u64)? == 1u64
+        assert p.a.active_peer_count() == 1u64
+
+        p.a.wipe()
+        p.b.wipe()
+        c.wipe()
+    }
+}
+
+test "data plane: packet with a spoofed source IP is dropped by the allowed-IP check" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let p = make_pair(now)?
+        // Seed the session with a valid packet.
+        let ok = icmp_echo([100, 64, 0, 1], [100, 64, 0, 2], false)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, ok.view_of(), 1000u64, now.to_u64())? == 1u64
+        // B sends a packet with source 100.64.0.99 (not B's address). wg decrypt drops it
+        // because the decrypted source is not in B's allowed IPs for the peer.
+        let spoof = icmp_echo([100, 64, 0, 99], [100, 64, 0, 1], false)
+        assert p.w.exchange_b_a(mut p.b, mut p.a, spoof.view_of(), 1010u64, now.to_u64() + 10u64)? == 0u64
+        assert p.a.active_peer_count() == 1u64
+
+        p.a.wipe()
+        p.b.wipe()
+    }
+}
+
+test "data plane: expired peers are dropped, expiry is refreshed, expired self key blocks traffic" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let ska = tskey.NodePrivate.new()?
+        let skb = tskey.NodePrivate.new()?
+        let pka = ska.public()?
+        let pkb = skb.public()?
+        let mut_a: DataPlane = DataPlane.new(ska)?
+        let na = mk_node(1i64, [100, 64, 0, 1], pka, "a")
+
+        // Peer with KeyExpiry in the past is not installed.
+        let nb = mk_node(2i64, [100, 64, 0, 2], pkb, "b")
+        nb.key_expiry = tailcfg.Time.from_unix_ms(now - 1000i64)
+        let s1 = mk_state(na, [nb], [])
+        let events1 = mut_a.apply_netmap(s1, now)?
+        assert events1.len() == 0u64
+        assert mut_a.active_peer_count() == 0u64
+
+        // Explicit Expired flag also drops the peer.
+        let nb_exp = mk_node(2i64, [100, 64, 0, 2], pkb, "b")
+        nb_exp.expired = true
+        let s2 = mk_state(na, [nb_exp], [])
+        let _ = mut_a.apply_netmap(s2, now)?
+        assert mut_a.active_peer_count() == 0u64
+
+        // Future KeyExpiry installs the peer, and the data plane reports the deadline.
+        let nb_future = mk_node(2i64, [100, 64, 0, 2], pkb, "b")
+        let expires_at: i64 = now + 5000i64
+        nb_future.key_expiry = tailcfg.Time.from_unix_ms(expires_at)
+        let s3 = mk_state(na, [nb_future], [])
+        let events3 = mut_a.apply_netmap(s3, now)?
+        assert events3.contains(DataEvent.PeerAdded(2i64))
+        assert mut_a.active_peer_count() == 1u64
+        match mut_a.next_expiry_wall_ms() {
+            .Some(ms) => assert ms == expires_at
+            .None => assert false
+        }
+        // Before the deadline the peer stays.
+        let _ = mut_a.refresh_expiry(now + 4999i64)?
+        assert mut_a.active_peer_count() == 1u64
+        // At/after the deadline refresh removes it.
+        let events_ref = mut_a.refresh_expiry(expires_at)?
+        assert events_ref.contains(DataEvent.PeerRemoved(2i64))
+        assert mut_a.active_peer_count() == 0u64
+
+        // Expired self key: SelfKeyExpiry in the past marks the data plane unready for traffic.
+        let na_exp = mk_node(1i64, [100, 64, 0, 1], pka, "a")
+        na_exp.key_expiry = tailcfg.Time.from_unix_ms(now - 1i64)
+        let s4 = mk_state(na_exp, [], [])
+        let _ = mut_a.apply_netmap(s4, now)?
+        assert mut_a.self_expired()
+        let pkt = icmp_echo([100, 64, 0, 1], [100, 64, 0, 2], false)
+        let out = wg.DatagramArena.new()
+        let v = mut_a.outbound(pkt.view_of(), 2000u64, now.to_u64(), mut out)?
+        assert v.is_drop() && out.items.len() == 0u64
+
+        mut_a.wipe()
+    }
+}
+
+test "data plane: unknown peer initiation is reported, never adds a peer" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let p = make_pair(now)?
+
+        // A fresh node with no peers receives B's initiation.
+        let skc = tskey.NodePrivate.new()?
+        let pkc = skc.public()?
+        let c: DataPlane = DataPlane.new(skc)?
+        let sc = mk_state(mk_node(3i64, [100, 64, 0, 3], pkc, "c"), [], [])
+        let _ = c.apply_netmap(sc, now)?
+        assert c.active_peer_count() == 0u64
+
+        // B initiates a handshake with C: B's netmap points at C's key.
+        let nc = mk_node(3i64, [100, 64, 0, 3], pkc, "c")
+        let sb_c = mk_state(mk_node(2i64, [100, 64, 0, 2], p.b.node_public_key(), "b"), [nc], [
+            rule("100.64.0.0/24", "100.64.0.0/24", 1i64, 0u16, 65535u16),
+        ])
+        let _ = p.b.apply_netmap(sb_c, now)?
+        let ping = icmp_echo([100, 64, 0, 2], [100, 64, 0, 3], false)
+        let got = p.w.exchange_b_a(mut p.b, mut c, ping.view_of(), 1000u64, now.to_u64())?
+        assert got == 0u64
+        let saw_unknown: bool = false
+        for e in p.w.ev_a {
+            if e is .UnknownPeerInitiation(_) { saw_unknown = true }
+        }
+        assert saw_unknown
+        assert c.active_peer_count() == 0u64
+        assert c.whois(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([100, 64, 0,2]))) is .None
+
+        p.a.wipe()
+        p.b.wipe()
+        c.wipe()
+    }
+}
+
+priv fn rule_cap(src_cap: str, dst: str, proto: i64) -> tailcfg.FilterRule {
+    let r: tailcfg.FilterRule = std.Default.default()
+    r.src_ips.push(src_cap.clone())
+    r.ip_proto.push(proto)
+    let d: tailcfg.NetPortRange = std.Default.default()
+    d.ip = dst.clone()
+    d.ports = tailcfg.PORT_RANGE_ANY
+    r.dst_ports.push(d)
+    r
+}
+
+test "data plane: cap-based filter rule reads the node capability index" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let p = make_pair(now)?
+        // B's netmap grants peer A the "test-cap" capability and allows ICMP only via that cap.
+        let mut_a_node = mk_node(1i64, [100, 64, 0, 1], p.a.node_public_key(), "a")
+        mut_a_node.capabilities.push("test-cap")
+        let nb = mk_node(2i64, [100, 64, 0, 2], p.b.node_public_key(), "b")
+        let sb = mk_state(nb, [mut_a_node], [rule_cap("cap:test-cap", "100.64.0.2/32", 1i64)])
+        let _ = p.b.apply_netmap(sb, now)?
+        let ping = icmp_echo([100, 64, 0, 1], [100, 64, 0, 2], false)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, ping.view_of(), 1000u64, now.to_u64())? == 1u64
+
+        // Drop the capability (same rules): the source no longer matches the cap rule.
+        let no_cap_a = mk_node(1i64, [100, 64, 0, 1], p.a.node_public_key(), "a")
+        let sb2 = mk_state(nb, [no_cap_a], [rule_cap("cap:test-cap", "100.64.0.2/32", 1i64)])
+        let _ = p.b.apply_netmap(sb2, now)?
+        assert p.w.exchange_a_b(mut p.a, mut p.b, ping.view_of(), 1010u64, now.to_u64() + 10u64)? == 0u64
+
+        p.a.wipe()
+        p.b.wipe()
+    }
+}
+
+test "data plane: restart with the same persisted state keeps the identity" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.create_dir_mode("/dpstate", 0o700)?
+        let path = "/dpstate/tailscaled.state"
+        let s1 = EngineStore.file(path)
+        let loaded1: Result<Identity, Error> = try {
+            s1.open()?
+            load_identity(s1)?
+        }
+        EngineStore.release(move s1)
+        let id1 = loaded1?
+
+        // The Go-format entries exist: machine key and profile prefs with node key.
+        provide { StateStore.File(path.clone()) } {
+            StateStore.open()?
+            let mk: Vec<u8> = StateStore.read("_machinekey")? ?? []
+            assert std.text.from_utf8_slice(mk.view_of())? == id1.machine_key.to_text()
+            let prefs: Vec<u8> = StateStore.read("profile-default")? ?? []
+            let prefs_text = std.text.from_utf8_slice(prefs.view_of())?
+            assert prefs_text.contains(id1.node_key.to_text())
+        }
+
+        // Reopen the same store on a "new process": keys must be identical and usable.
+        let s2 = EngineStore.file(path)
+        let loaded2: Result<Identity, Error> = try {
+            s2.open()?
+            load_identity(s2)?
+        }
+        EngineStore.release(move s2)
+        let id2 = loaded2?
+        assert id1.machine_key.equal(id2.machine_key)
+        assert id1.node_key.equal(id2.node_key)
+        let dp1: DataPlane = DataPlane.new(id1.node_key)?
+        let dp2: DataPlane = DataPlane.new(id2.node_key)?
+        assert dp1.node_public_key() == dp2.node_public_key()
+        assert dp1.node_public_key() == id1.node_key.public()?
+    }
+}
+

@@ -35,6 +35,7 @@ pub struct DataPlane {
     priv all_peers: Map<i64, tailcfg.Node>
     priv peers: Map<i64, ActivePeer>
     priv routes: wg.AllowedIps
+    priv caps: pktfilter.CapIndex
     priv users: Map<i64, tailcfg.UserProfile>
 }
 
@@ -62,6 +63,7 @@ pub fn DataPlane.new(node_key: tskey.NodePrivate) -> DataPlane needs { std.sys.R
         all_peers: Map.new<i64, tailcfg.Node>(),
         peers: Map.new<i64, ActivePeer>(),
         routes: wg.AllowedIps.new(),
+        caps: pktfilter.CapIndex.new(),
         users: Map.new<i64, tailcfg.UserProfile>(),
     }
 }
@@ -183,10 +185,10 @@ pub fn DataPlane.apply_netmap(mut dp: DataPlane, state: tailcfg.NetmapState, now
             let filter_changed = !tc_rules_eq(dp.rules, new_rules) || !tc_prefixes_eq(dp.local_prefixes, local)
             if filter_changed {
                 let flow = pktfilter.Filter.state_copy(dp.filter)
-                let mr = pktfilter.matches_from_filter_rules(new_rules.clone())
+                let mr = pktfilter.matches_from_filter_rules(new_rules)
                 let next_filter: pktfilter.Filter = match mr.error {
-                    .Some(_) => pktfilter.Filter.new_shields_up_with_state(local.clone(), flow),
-                    .None => pktfilter.Filter.with_state(mr.matches, local.clone(), flow)
+                    .Some(_) => pktfilter.Filter.new_shields_up_with_state(local, flow),
+                    .None => pktfilter.Filter.with_state(mr.matches, local, flow)
                 }
                 dp.filter = move next_filter
                 dp.rules = move new_rules
@@ -207,6 +209,20 @@ pub fn DataPlane.apply_netmap(mut dp: DataPlane, state: tailcfg.NetmapState, now
         all.insert(n.id, n.clone())
     }
     dp.all_peers = move all
+    // Node capabilities: filter `cap:` source matches look up the source IP in this index.
+    let caps: pktfilter.CapIndex = pktfilter.CapIndex.new()
+    match dp.self_node {
+        .Some(n) => add_node_caps(mut caps, n)
+        .None => {}
+    }
+    let cap_ids: Vec<i64> = dp.all_peers.keys()
+    for id in cap_ids {
+        match dp.all_peers.lookup(id) {
+            .Some(n) => add_node_caps(mut caps, n)
+            .None => {}
+        }
+    }
+    dp.caps = move caps
     sync_peers(mut dp, now_wall_ms)?
 }
 
@@ -221,6 +237,13 @@ pub fn DataPlane.refresh_expiry(mut dp: DataPlane, now_wall_ms: i64) -> Vec<Data
         .None => {}
     }
     sync_peers(mut dp, now_wall_ms)?
+}
+
+priv fn add_node_caps(mut caps: pktfilter.CapIndex, n: tailcfg.Node) {
+    if n.capabilities.len() == 0u64 { return () }
+    let cs: Vec<str> = []
+    for c in n.capabilities { cs.push(c.clone()) }
+    for p in n.addresses { caps.add(p.addr, cs.clone()) }
 }
 
 priv fn sync_peers(mut dp: DataPlane, now_wall_ms: i64) -> Vec<DataEvent> fails { Error } {
@@ -423,7 +446,7 @@ pub fn DataPlane.inbound(mut dp: DataPlane, datagram: [u8], src: std.sys.SocketA
             .None => false
         }
         if !peer_ok { continue }
-        let verdict = dp.filter.run_in(plain)
+        let verdict = pktfilter.Filter.run_in_with_caps(mut dp.filter, plain, dp.caps)
         if verdict.is_drop() { continue }
         let off = accepted.bytes.len()
         accepted.bytes.push_bytes(plain)

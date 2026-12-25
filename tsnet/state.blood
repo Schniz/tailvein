@@ -104,6 +104,7 @@ pub fn EngineStore.write(s: EngineStore, key: str, value: Option<Vec<u8>>) needs
 }
 
 /// The node's Curve25519 identities loaded from or created for the state store.
+@derive(Copy)
 pub struct Identity {
     pub machine_key: tskey.MachinePrivate
     pub node_key: tskey.NodePrivate

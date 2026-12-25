@@ -203,3 +203,74 @@ in-memory loopback declared only in a `*_tests.blood` file.
   before any queued task can release them will wedge. Measured: 400 blocked tasks completed after
   release; 100 and 250 concurrent echo connections passed; 253 parked before release.
 - TSAN: the Phase A engine and fake-backend tests pass under `blood test --tsan`.
+
+## The tsnet engine and data plane (Phase C findings)
+
+Phase C keeps the one-engine shape and adds the loop boundary, the sans-I/O data plane, identity
+persistence and the DNS worker.
+
+### Backend loop contract
+
+`Backend` stays pure (traits cannot declare `needs`). `Server.start` gives the engine thread a
+private `std.sys.Poller`, `std.sys.Clock`, `std.sys.Fs` and `std.sys.Random`; no stateful layer
+crosses the `Thread.spawn` boundary. The loop calls the backend in this order:
+
+1. `backend.start(move poller) -> poller` once, before `Startup.Ready`. The backend registers
+   its socket descriptors on this poller and returns it.
+2. `backend.set_identity(machine_key, node_key)` once, with the persisted keys.
+3. Each turn: `backend.on_timer(now_ms, wall_ms)`, engine timers, `backend.drain_events()`.
+4. `Poll.wait` timeout is `min(engine TimerHeap next, backend.next_deadline(now_ms) - now_ms)`.
+   Ready poll events go to `backend.on_ready(events)` before the next turn.
+5. `shutdown` then `drain_events` on exit.
+
+Token ranges avoid std's reserved tokens (`std.sys.TIMER_TOKEN_TAG = 0xffff_fffe_0000_0000`,
+`WAKE_TOKEN = u64.max`, `WAKE_CHANNEL_TOKEN = u64.max - 255`). Backend tokens live below
+`0xffff_fffe_0000_0000` in disjoint high-word ranges: engine/ipstack `0x0000_...`, control
+`0x1000_...`, magicsock `0x2000_...`, future `0x3000_...`. `engine_token`, `control_token` and
+`magicsock_token` build tokens; `valid_backend_token` rejects 0, std tokens and the timer tag.
+Token 0 is never a descriptor.
+
+### DataPlane
+
+`tsnet.DataPlane` owns `wg.Device`, `pktfilter.Filter`, `pktfilter.CapIndex`, the netmap peer
+table (`Map<i64, tailcfg.Node>` + active `Map<i64, ActivePeer>`), the `wg.AllowedIps` route tree,
+user profiles, self addresses and the filter rules. It does no I/O and no sleeping.
+
+- `apply_netmap(state, now_wall_ms)` compares active peers before touching WireGuard: unchanged
+  peers keep their sessions; a removed, expired or re-keyed peer is removed from `wg` and the
+  routes; new or allowed-IP-changed peers are upserted. Events: `PeerAdded`, `PeerChanged`,
+  `PeerRemoved`. Key rotation removes the old key and adds the new key at the same node id.
+- Filter rebuild happens only when rules or self addresses change. It copies `FlowState` with
+  `Filter.state_copy` and installs it with `Filter.with_state`, so tracked UDP flows survive.
+  Capabilities rebuild on every netmap and feed `Filter.run_in_with_caps`.
+- Expiry: a node is expired when `expired` is true, or when `key_expiry` is non-zero and not
+  after the wall clock. `refresh_expiry(wall_ms)` re-evaluates without a new netmap;
+  `next_expiry_wall_ms()` reports the earliest deadline. An expired self key makes `ready` false
+  for traffic (`outbound` returns `Drop`, `inbound` accepts nothing).
+- Outbound: reject when unready/expired, `filter.run_out`, `wg.encrypt` into a
+  `wg.DatagramArena`. Inbound: `wg.decrypt` (it already checks the source IP against allowed
+  IPs), repeat the source-to-peer route and key check, `filter.run_in_with_caps`, append to the
+  caller's accepted `wg.PacketArena`. `wg.Event.UnknownPeerInitiation` is forwarded to events
+  only; it never adds a peer.
+- `whois(ip)` uses `AllowedIps.lookup` and the user profile map.
+
+### Identity persistence and DNS worker
+
+`tsnet.EngineStore` is the engine-owned state store (`Shared<Mutex<..>>` handle passed in
+`EngineArgs`). It writes the Go state keys: `_machinekey` (`privkey:<hex>`),
+`_current-profile` (`profile-default`), `_profiles` and the profile prefs JSON with
+`Config.PrivateNodeKey`. A corrupt stored key or prefs JSON fails `Error.StoreCorrupt` and is
+never overwritten. Restart with the same store keeps the machine key and node key.
+
+`tsnet.dns_worker` runs DNS lookups off the engine thread: it receives `DnsRequest` on a channel,
+resolves through `std.sys.Dns`, sends `DnsReply` to a results channel and calls the engine
+`Waker`. DNS uses no poller token.
+
+### Left to connect (Phase D)
+
+- `Backend` impl over `DataPlane` + `magicsock` + `ipstack`: register control, magicsock and
+  ipstack descriptors under the token ranges above in `start`; pump `on_ready` into the sans-I/O
+  `on_udp` / `on_timer` / `on_read` inputs; feed netmap snapshots (from `control`) into
+  `DataPlane.apply_netmap`; route `DataPlane` outbound datagrams to `magicsock.send`.
+- `ipstack` is still a placeholder on `origin/schniz/ipstack`; `control` has no fetched branch.
+  The `Backend` trait is the only seam they need.

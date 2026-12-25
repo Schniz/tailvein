@@ -51,6 +51,9 @@ priv struct FakeState {
     tailnet: str
     machine_pub: Option<[u8; 32]> = Option.None
     node_pub: Option<[u8; 32]> = Option.None
+    deadline_ms: Option<u64> = Option.None
+    timer_calls: u64 = 0u64
+    last_timer_wall_ms: i64 = 0i64
     listeners: Map<u64, FakeListener>
     conns: Map<u64, FakeConn>
     pending_dials: Vec<FakePendingDial>
@@ -209,6 +212,20 @@ pub fn FakeBackend.node_pub(b: FakeBackend) -> Option<[u8; 32]> {
     })
 }
 
+pub fn FakeBackend.set_deadline_ms(b: FakeBackend, dl: Option<u64>) {
+    Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+        s.deadline_ms = dl
+    })
+}
+
+pub fn FakeBackend.timer_calls(b: FakeBackend) -> u64 {
+    Shared.with_mutex<FakeState, u64>(b.state, |mut s: FakeState| -> u64 { s.timer_calls })
+}
+
+pub fn FakeBackend.last_timer_wall_ms(b: FakeBackend) -> i64 {
+    Shared.with_mutex<FakeState, i64>(b.state, |mut s: FakeState| -> i64 { s.last_timer_wall_ms })
+}
+
 pub fn FakeBackend.machine_pub(b: FakeBackend) -> Option<[u8; 32]> {
     Shared.with_mutex<FakeState, Option<[u8; 32]>>(b.state, |mut s: FakeState| -> Option<[u8; 32]> {
         match s.machine_pub {
@@ -227,14 +244,23 @@ impl Backend for FakeBackend {
         let _ = events
     }
     fn on_timer(b: FakeBackend, now_ms: u64, wall_ms: u64) {
-        let _ = b
-        let _ = now_ms
-        let _ = wall_ms
+        Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+            s.timer_calls += 1u64
+            s.last_timer_wall_ms = wall_ms.to_i64()
+            match s.deadline_ms {
+                .Some(d) => if now_ms >= d { s.deadline_ms = Option.None }
+                .None => {}
+            }
+        })
     }
     fn next_deadline(b: FakeBackend, now_ms: u64) -> Option<u64> {
-        let _ = b
         let _ = now_ms
-        Option.None
+        Shared.with_mutex<FakeState, Option<u64>>(b.state, |mut s: FakeState| -> Option<u64> {
+            match s.deadline_ms {
+                .Some(d) => Option.Some(d)
+                .None => Option.None
+            }
+        })
     }
     fn set_identity(b: FakeBackend, machine: tskey.MachinePrivate, node: tskey.NodePrivate) -> () fails { Error } {
         let m = machine.public() catch {
@@ -1530,5 +1556,36 @@ test "pending UDP dial keeps its kind and completes when the packet socket appea
             }
         }
         assert out
+    }
+}
+
+test "backend loop contract: next_deadline triggers on_timer with a wall clock and does not spin" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "tailnet-1")
+        let ctl = FakeBackend.share(backend)
+        defer FakeBackend.release(move ctl)
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        // Arm a deadline already in the past and wake the engine: next_deadline makes the
+        // engine call on_timer on the next turn without sleeping.
+        FakeBackend.set_deadline_ms(ctl, Option.Some(1u64))
+        server.waker.wake()
+        let timer = std.time.Timer.start()
+        loop {
+            if FakeBackend.timer_calls(ctl) >= 1u64 { break }
+            if std.time.Timer.elapsed_ms(timer) > 2_000u64 { break }
+            nap(5)
+        }
+        assert FakeBackend.timer_calls(ctl) >= 1u64
+        assert FakeBackend.last_timer_wall_ms(ctl) > 0i64
+        // The due deadline is consumed; the engine settles back to sleep instead of spinning.
+        nap(30)
+        let settled = FakeBackend.timer_calls(ctl)
+        nap(80)
+        assert FakeBackend.timer_calls(ctl) == settled
+        // Engine still serves commands after the timer turn.
+        let st = server.status()?
+        assert st.running
     }
 }

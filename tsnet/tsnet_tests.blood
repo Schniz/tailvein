@@ -522,7 +522,7 @@ test "engine identity persists in Go state format across restart" {
         assert node_pub1 != [0u8; 32] && machine_pub1 != [0u8; 32]
         Server.close_join(move s1, move t1)
 
-        let path = std.path.join(dir.clone(), "tailscaled.state")
+        let path = std.path.join(dir, "tailscaled.state")
         provide { StateStore.File(path.clone()) } {
             StateStore.open()?
             let mk: Vec<u8> = StateStore.read("_machinekey")? ?? []
@@ -554,9 +554,9 @@ test "corrupt stored identity fails StoreCorrupt and is not overwritten" {
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.join(td, "state")?
         std.sys.Fs.make_dir_all(dir)?
-        let path = std.path.join(dir.clone(), "tailscaled.state")
+        let path = std.path.join(dir, "tailscaled.state")
         let bad = "{\"_machinekey\":\"not-a-key\"}"
-        std.sys.Fs.write(path.clone(), std.bytes.of_str(bad))?
+        std.sys.Fs.write(path, std.bytes.of_str(bad))?
         let b = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
         let started: Result<(Server, std.sys.Thread<()>), Error> = try { Server.start(Config { dir, store: StoreKind.File }, move b)? }
         let code = match move started {
