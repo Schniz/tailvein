@@ -1,0 +1,599 @@
+// Ported from tailscale.com/derp/derp_client.go (BSD-3-Clause)
+/// The sans-I/O DERP client state machine.
+///
+/// The caller drives it in this order:
+///
+/// 1. `Client.new(private_key, config, now_ms, out)`. If `config.server_key` is set, this queues
+///    the ClientInfo frame into `out` and the state is `.AwaitServerInfo`. Otherwise the state is
+///    `.AwaitServerKey` and the first ServerKey frame does the same.
+/// 2. Feed received bytes to `Client.on_bytes(..., now_ms, events, out)`. Complete frames become
+///    [[Event]] values and automatic Pong frames are appended to `out`.
+/// 3. Schedule a wake-up for `Client.next_deadline()`. Call `Client.on_timer(now_ms)` when it
+///    fires. A missed deadline kills the client with [[Error.RecvTimeout]].
+///
+/// Event byte offsets point into the client's receive arena and are valid until the next
+/// `on_bytes` call. Read them with [[Client.event_bytes]] or [[Client.event_text]] before
+/// calling `on_bytes` again.
+namespace derp
+
+/// Client connection state.
+@derive(Copy, Eq, std.Show)
+pub enum State {
+    /// Waiting for the ServerKey frame; ClientInfo not sent yet.
+    AwaitServerKey
+    /// ClientInfo was sent; waiting for the sealed ServerInfo frame.
+    AwaitServerInfo
+    /// ServerInfo was received and the connection is in steady state.
+    Running
+    /// A fatal error was recorded; the client stays dead forever.
+    Dead
+}
+
+/// Options for [[Client.new]]. Mirrors Go's `derp.ClientOpt` options.
+pub struct ClientConfig {
+    /// Known server key. When set, the ServerKey greeting is skipped and ClientInfo is sent at
+    /// once, as Go's `derp.ServerPublicKey` option does.
+    pub server_key: Option<tskey.NodePublic> = .None
+    /// Pre-shared mesh key, as Go's `derp.MeshKey` option.
+    pub mesh_key: Option<MeshKey> = .None
+    /// Whether the client declares it can acknowledge pings, as Go's `derp.CanAckPings` option.
+    pub can_ack_pings: bool = false
+    /// Whether this client is a prober, as Go's `derp.IsProber` option.
+    pub is_prober: bool = false
+    /// Opaque app name for server stats, as Go's `derp.AppName` option.
+    pub app_name: str = ""
+}
+
+/// Every server-to-client message type decoded by Go's `derp.Client.Recv`.
+///
+/// Byte fields carry offsets into the client's receive arena; use [[Client.event_bytes]] while
+/// the next `on_bytes` call has not run.
+@derive(Copy, Eq)
+pub enum Event {
+    /// The server key from a FrameServerKey greeting. The ClientInfo frame is already in `out`.
+    ServerKey { key: tskey.NodePublic }
+    /// A sealed FrameServerInfo. The token bucket limiter is already applied.
+    ServerInfo { token_bucket_bytes_per_second: i64, token_bucket_bytes_burst: i64 }
+    /// A FrameRecvPacket: an inbound packet from `source`.
+    ReceivedPacket { source: tskey.NodePublic, data_off: u64, data_len: u64 }
+    /// A FramePeerGone: the server has no path to `peer`.
+    PeerGone { peer: tskey.NodePublic, reason: u8 }
+    /// A FramePeerPresent: `key` is connected. Older servers omit IP, flags or app name.
+    PeerPresent {
+        key: tskey.NodePublic
+        ip_port: Option<std.sys.SocketAddr>
+        flags: u8
+        app_name_off: u64
+        app_name_len: u64
+    }
+    /// A FramePing. A matching Pong frame is already appended to `out`.
+    Ping { data: [u8; 8] }
+    /// A FramePong reply.
+    Pong { data: [u8; 8] }
+    /// A FrameKeepAlive.
+    KeepAlive
+    /// A FrameHealth. Empty `problem` means healthy again.
+    Health { problem_off: u64, problem_len: u64 }
+    /// A FrameRestarting, in milliseconds as sent on the wire.
+    ServerRestarting { reconnect_in_ms: u32, try_for_ms: u32 }
+}
+
+/// A DERP protocol client. Sans-I/O: feed bytes and call `next_deadline`.
+pub struct Client {
+    priv private_key: tskey.NodePrivate
+    priv public_key: tskey.NodePublic
+    priv server_key: tskey.NodePublic
+    priv state: State
+    priv mesh_key: Option<MeshKey>
+    priv can_ack_pings: bool
+    priv is_prober: bool
+    priv app_name: str
+
+    // Receive arena: the current call's bytes plus any bytes of an incomplete frame carried over
+    // from the previous call. Event offsets index this buffer. Cleared at the start of each call.
+    priv arena: std.bytes.Bytes
+    priv pending: std.bytes.Bytes
+
+    // Sticky fatal error, as Go stores in readErr.
+    priv fatal: Option<Error>
+    // Watchdog deadline (ms) for receiving a complete frame.
+    priv deadline_ms: Option<u64>
+
+    // Client-side token bucket, set by ServerInfo, as Go's rate.Limiter.
+    priv rate_active: bool
+    priv rate_limit_per_second: f64
+    priv rate_burst: i64
+    priv rate_tokens: f64
+    priv rate_last_ms: u64
+}
+
+priv fn seal_failed(e: tskey.Error) -> Error {
+    match e {
+        tskey.Error.ZeroKey => Error.CryptoFailed
+        tskey.Error.LowOrderPoint => Error.LowOrderServerKey
+        tskey.Error.TooShort => Error.CryptoFailed
+        tskey.Error.BadTag => Error.CryptoFailed
+        tskey.Error.BadPrefix => Error.CryptoFailed
+        tskey.Error.BadLength => Error.CryptoFailed
+        tskey.Error.BadHex => Error.CryptoFailed
+    }
+}
+
+priv fn open_failed(e: tskey.Error) -> Error {
+    match e {
+        tskey.Error.ZeroKey => Error.ServerInfoOpenFailed
+        tskey.Error.LowOrderPoint => Error.ServerInfoOpenFailed
+        tskey.Error.TooShort => Error.ServerInfoTooShort
+        tskey.Error.BadTag => Error.ServerInfoOpenFailed
+        tskey.Error.BadPrefix => Error.ServerInfoOpenFailed
+        tskey.Error.BadLength => Error.ServerInfoOpenFailed
+        tskey.Error.BadHex => Error.ServerInfoOpenFailed
+    }
+}
+
+priv fn raw32_at(bytes: [u8], off: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = bytes[off + i] }
+    out
+}
+
+priv fn valid_app_bytes(bytes: [u8], off: u64, len: u64) -> bool {
+    if len > MAX_APP_NAME_LEN { return false }
+    for i in 0..len {
+        let b = bytes[off + i]
+        if b < ' ' || b > '~' { return false }
+    }
+    true
+}
+
+priv fn parse_ip_port(bytes: [u8], at: u64) -> std.sys.SocketAddr {
+    let port = std.bytes.load_u16_be(bytes, at + 16)
+    let mapped = true
+    for i in 0..10 {
+        if bytes[at + i] != 0 { mapped = false }
+    }
+    if bytes[at + 10] != 0xff || bytes[at + 11] != 0xff { mapped = false }
+    if mapped {
+        let oct: [u8; 4] = [bytes[at + 12], bytes[at + 13], bytes[at + 14], bytes[at + 15]]
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(oct), port)
+    } else {
+        let o: [u8; 16] = [0; 16]
+        for i in 0..16 { o[i] = bytes[at + i] }
+        std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(o), port)
+    }
+}
+
+/// Creates a client. Validates `config.app_name` and `config.server_key` (low-order keys are
+/// rejected). When `config.server_key` is set, appends the ClientInfo frame to `out`.
+pub fn Client.new(
+    private_key: tskey.NodePrivate,
+    config: ClientConfig,
+    now_ms: u64,
+    mut out: std.bytes.Bytes,
+) -> Client needs { std.sys.Random } fails { Error } {
+    if !valid_app_name(config.app_name) { fail Error.InvalidAppName }
+    let public_key = try { private_key.public()? } catch {
+        tskey.Error.ZeroKey => fail Error.CryptoFailed,
+        tskey.Error.LowOrderPoint => fail Error.CryptoFailed,
+        tskey.Error.TooShort => fail Error.CryptoFailed,
+        tskey.Error.BadTag => fail Error.CryptoFailed,
+        tskey.Error.BadPrefix => fail Error.CryptoFailed,
+        tskey.Error.BadLength => fail Error.CryptoFailed,
+        tskey.Error.BadHex => fail Error.CryptoFailed,
+    }
+    let c = Client {
+        private_key,
+        public_key,
+        server_key: tskey.NodePublic.from_raw32([0; 32]),
+        state: .AwaitServerKey,
+        mesh_key: config.mesh_key,
+        can_ack_pings: config.can_ack_pings,
+        is_prober: config.is_prober,
+        app_name: config.app_name.clone(),
+        arena: std.bytes.Bytes.new(),
+        pending: std.bytes.Bytes.new(),
+        fatal: .None,
+        deadline_ms: .Some(now_ms + RECV_TIMEOUT_MS),
+        rate_active: false,
+        rate_limit_per_second: 0.0,
+        rate_burst: 0,
+        rate_tokens: 0.0,
+        rate_last_ms: now_ms,
+    }
+    if config.server_key is .Some(sk) {
+        if sk.is_low_order() { fail Error.LowOrderServerKey }
+        c.server_key = sk
+        c.state = .AwaitServerInfo
+        c.send_client_info(mut out)?
+    }
+    c
+}
+
+/// Our node public key.
+pub fn Client.public_key(c: Client) -> tskey.NodePublic {
+    c.public_key
+}
+
+/// The server public key, or the zero key before the ServerKey frame arrives.
+pub fn Client.server_key(c: Client) -> tskey.NodePublic {
+    c.server_key
+}
+
+/// The current state.
+pub fn Client.state(c: Client) -> State {
+    c.state
+}
+
+/// Whether the client is dead from a fatal error.
+pub fn Client.is_dead(c: Client) -> bool {
+    c.state is .Dead
+}
+
+/// The sticky fatal error, if any.
+pub fn Client.error(c: Client) -> Option<Error> {
+    c.fatal
+}
+
+/// The receive watchdog deadline in milliseconds, or `.None` once dead.
+pub fn Client.next_deadline(c: Client) -> Option<u64> {
+    if c.state is .Dead { return .None }
+    c.deadline_ms
+}
+
+/// Bytes for an event offset/length. Offsets outside the current arena give an empty slice.
+pub fn Client.event_bytes(c: Client, off: u64, len: u64) -> [u8] {
+    let v: [u8] = c.arena.view_of()
+    if off >= v.len() { return v[v.len()..] }
+    let avail = v.len() - off
+    let take = std.num.min(len, avail)
+    v[off..off + take]
+}
+
+/// An event byte range as UTF-8 text, or `.None` if it is not valid UTF-8.
+pub fn Client.event_text(c: Client, off: u64, len: u64) -> Option<str> {
+    let bytes = c.event_bytes(off, len)
+    try {
+        let s = std.text.from_utf8_slice(bytes)?
+        .Some(s)
+    } catch {
+        std.Malformed => .None
+    }
+}
+
+priv fn Client.send_client_info(mut c: Client, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { Error } {
+    let info = ClientInfo {
+        mesh_key: c.mesh_key,
+        version: PROTOCOL_VERSION.to_i64(),
+        can_ack_pings: c.can_ack_pings,
+        is_prober: c.is_prober,
+        app_name: c.app_name.clone(),
+    }
+    let json = std.bytes.Bytes.new()
+    info.push_json(mut json)
+    let sealed = std.bytes.Bytes.new()
+    try { c.private_key.seal_to(c.server_key, json.view_of(), mut sealed)? } catch {
+        tskey.Error.ZeroKey => fail Error.CryptoFailed,
+        tskey.Error.LowOrderPoint => fail Error.LowOrderServerKey,
+        tskey.Error.TooShort => fail Error.CryptoFailed,
+        tskey.Error.BadTag => fail Error.CryptoFailed,
+        tskey.Error.BadPrefix => fail Error.CryptoFailed,
+        tskey.Error.BadLength => fail Error.CryptoFailed,
+        tskey.Error.BadHex => fail Error.CryptoFailed,
+        std.os.Errno { .. } => fail Error.RandomFailed,
+    }
+    let frame = std.bytes.Bytes.new()
+    encode_frame_header(FRAME_CLIENT_INFO, (KEY_LEN + sealed.len()).to_u32(), mut frame)
+    c.public_key.append_to(mut frame)
+    frame.push_bytes(sealed.view_of())
+    out.push_bytes(frame.view_of())
+}
+
+/// Feeds received bytes. Complete frames append events and any automatic Pong frame to `out`.
+/// Arbitrary chunking is supported. On a fatal error the client becomes dead and the error is
+/// sticky for every later receive and send. `now_ms` is monotonic milliseconds.
+pub fn Client.on_bytes(
+    mut c: Client,
+    data: [u8],
+    now_ms: u64,
+    mut events: Vec<Event>,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { Error } {
+    if c.fatal is .Some(e) { fail e }
+    if c.state is .Dead { fail Error.Dead }
+    if c.deadline_ms is .Some(dl) {
+        if now_ms >= dl {
+            c.state = .Dead
+            c.fatal = .Some(Error.RecvTimeout)
+            c.deadline_ms = .None
+            fail Error.RecvTimeout
+        }
+    }
+    let failed: Option<Error> = try {
+        c.process_bytes(data, now_ms, mut events, mut out)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if failed is .Some(e) {
+        c.state = .Dead
+        c.fatal = .Some(e)
+        c.deadline_ms = .None
+        fail e
+    }
+}
+
+/// Fires the receive watchdog when `now_ms` reaches `next_deadline`.
+pub fn Client.on_timer(mut c: Client, now_ms: u64) fails { Error } {
+    if c.state is .Dead { return }
+    if c.deadline_ms is .Some(dl) {
+        if now_ms >= dl {
+            c.state = .Dead
+            c.fatal = .Some(Error.RecvTimeout)
+            c.deadline_ms = .None
+            fail Error.RecvTimeout
+        }
+    }
+}
+
+priv fn Client.process_bytes(
+    mut c: Client,
+    data: [u8],
+    now_ms: u64,
+    mut events: Vec<Event>,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { Error } {
+    c.arena.clear()
+    if !c.pending.is_empty() {
+        let p: [u8] = c.pending.view_of()
+        c.arena.push_bytes(p)
+        c.pending.clear()
+    }
+    c.arena.push_bytes(data)
+    let pos: u64 = 0
+    while c.arena.len() >= pos + FRAME_HEADER_LEN {
+        let hdr: [u8] = c.arena.view_of()
+        let typ = hdr[pos]
+        let flen = std.bytes.load_u32_be(hdr, pos + 1)
+        if c.state is .AwaitServerKey {
+            if typ != FRAME_SERVER_KEY { fail Error.BadServerGreeting }
+            if flen.to_u64() > MAX_SERVER_KEY_FRAME_LEN || flen.to_u64() < 8 + KEY_LEN {
+                fail Error.BadServerGreeting
+            }
+        } else if flen.to_u64() > MAX_RECV_FRAME_LEN {
+            fail Error.FrameTooLarge
+        }
+        let total = FRAME_HEADER_LEN + flen.to_u64()
+        if c.arena.len() < pos + total { break }
+        c.handle_frame(typ, pos + FRAME_HEADER_LEN, flen.to_u64(), now_ms, mut events, mut out)?
+        pos += total
+        c.deadline_ms = .Some(now_ms + RECV_TIMEOUT_MS)
+    }
+    c.pending.clear()
+    let remaining = c.arena.len() - pos
+    if remaining > 0 {
+        let v: [u8] = c.arena.view_of()
+        let tail = v[pos..]
+        c.pending.push_bytes(tail)
+    }
+}
+
+priv fn Client.handle_frame(
+    mut c: Client,
+    typ: u8,
+    off: u64,
+    len: u64,
+    now_ms: u64,
+    mut events: Vec<Event>,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { Error } {
+    if c.state is .AwaitServerKey {
+        let v: [u8] = c.arena.view_of()
+        for i in 0..8 {
+            if v[off + i] != MAGIC[i] { fail Error.BadServerGreeting }
+        }
+        let key = tskey.NodePublic.from_raw32(raw32_at(v, off + 8))
+        if key.is_low_order() { fail Error.LowOrderServerKey }
+        c.server_key = key
+        c.state = .AwaitServerInfo
+        events.push(Event.ServerKey { key })
+        c.send_client_info(mut out)?
+        return
+    }
+    if typ == FRAME_SERVER_INFO {
+        if len < NONCE_LEN { fail Error.ServerInfoTooShort }
+        if len > NONCE_LEN + MAX_INFO_LEN { fail Error.ServerInfoTooLong }
+        let plain = std.bytes.Bytes.new()
+        let ct: [u8] = c.arena.view_of()[off..off + len]
+        try { c.private_key.open_from(c.server_key, ct, mut plain)? } catch {
+            e => fail open_failed(e)
+        }
+        let info = ServerInfo.from_json(plain.view_of())?
+        if info.token_bucket_bytes_per_second == 0 {
+            c.rate_active = false
+        } else {
+            c.rate_active = true
+            c.rate_limit_per_second = info.token_bucket_bytes_per_second.to_f64()
+            c.rate_burst = info.token_bucket_bytes_burst
+            c.rate_tokens = info.token_bucket_bytes_burst.to_f64()
+            c.rate_last_ms = now_ms
+        }
+        if c.state is .AwaitServerInfo { c.state = .Running }
+        events.push(Event.ServerInfo {
+            token_bucket_bytes_per_second: info.token_bucket_bytes_per_second,
+            token_bucket_bytes_burst: info.token_bucket_bytes_burst,
+        })
+        return
+    }
+    if typ == FRAME_KEEP_ALIVE {
+        events.push(Event.KeepAlive)
+        return
+    }
+    if typ == FRAME_PEER_GONE {
+        if len < KEY_LEN { return }
+        let v: [u8] = c.arena.view_of()
+        let peer = tskey.NodePublic.from_raw32(raw32_at(v, off))
+        let reason: u8 = if len > KEY_LEN { v[off + KEY_LEN] } else { PEER_GONE_REASON_DISCONNECTED }
+        events.push(Event.PeerGone { peer, reason })
+        return
+    }
+    if typ == FRAME_PEER_PRESENT {
+        if len < KEY_LEN { return }
+        let v: [u8] = c.arena.view_of()
+        let key = tskey.NodePublic.from_raw32(raw32_at(v, off))
+        let cursor = off + KEY_LEN
+        let remain = len - KEY_LEN
+        let ip_port: Option<std.sys.SocketAddr> = .None
+        let flags: u8 = 0
+        let app_off: u64 = 0
+        let app_len: u64 = 0
+        if remain >= 18 {
+            ip_port = .Some(parse_ip_port(v, cursor))
+            cursor += 18
+            remain -= 18
+            if remain >= 1 {
+                flags = v[cursor]
+                cursor += 1
+                remain -= 1
+                if remain >= 1 {
+                    let nlen = v[cursor].to_u64()
+                    cursor += 1
+                    remain -= 1
+                    if remain >= nlen {
+                        if valid_app_bytes(v, cursor, nlen) {
+                            app_off = cursor
+                            app_len = nlen
+                        }
+                    }
+                }
+            }
+        }
+        events.push(Event.PeerPresent {
+            key,
+            ip_port,
+            flags,
+            app_name_off: app_off,
+            app_name_len: app_len,
+        })
+        return
+    }
+    if typ == FRAME_RECV_PACKET {
+        if len < KEY_LEN { return }
+        let v: [u8] = c.arena.view_of()
+        let source = tskey.NodePublic.from_raw32(raw32_at(v, off))
+        events.push(Event.ReceivedPacket {
+            source,
+            data_off: off + KEY_LEN,
+            data_len: len - KEY_LEN,
+        })
+        return
+    }
+    if typ == FRAME_PING {
+        if len < 8 { return }
+        let v: [u8] = c.arena.view_of()
+        let data: [u8; 8] = [0; 8]
+        for i in 0..8 { data[i] = v[off + i] }
+        events.push(Event.Ping { data })
+        encode_frame_header(FRAME_PONG, 8, mut out)
+        out.push_bytes(data)
+        return
+    }
+    if typ == FRAME_PONG {
+        if len < 8 { return }
+        let v: [u8] = c.arena.view_of()
+        let data: [u8; 8] = [0; 8]
+        for i in 0..8 { data[i] = v[off + i] }
+        events.push(Event.Pong { data })
+        return
+    }
+    if typ == FRAME_HEALTH {
+        events.push(Event.Health { problem_off: off, problem_len: len })
+        return
+    }
+    if typ == FRAME_RESTARTING {
+        if len < 8 { return }
+        let v: [u8] = c.arena.view_of()
+        let reconnect_in_ms = std.bytes.load_u32_be(v, off)
+        let try_for_ms = std.bytes.load_u32_be(v, off + 4)
+        events.push(Event.ServerRestarting { reconnect_in_ms, try_for_ms })
+        return
+    }
+    // Unknown or client-to-server frame types are skipped, as Go's Recv default case.
+}
+
+priv fn Client.check_ready(c: Client) fails { Error } {
+    if c.fatal is .Some(e) { fail e }
+    if c.state is .Dead { fail Error.Dead }
+    if c.state is .AwaitServerKey { fail Error.NotReady }
+}
+
+priv fn Client.rate_allow(mut c: Client, now_ms: u64, n: u64) -> bool {
+    if !c.rate_active { return true }
+    if c.rate_burst < 0 { return false }
+    if c.rate_burst.to_u64() < n { return false }
+    let elapsed_ms = if now_ms > c.rate_last_ms { now_ms - c.rate_last_ms } else { 0 }
+    let delta = if c.rate_limit_per_second > 0.0 {
+        (elapsed_ms.to_f64() / 1000.0) * c.rate_limit_per_second
+    } else {
+        0.0
+    }
+    let tokens = std.num.min(c.rate_tokens + delta, c.rate_burst.to_f64())
+    let nf = n.to_f64()
+    if tokens < nf { return false }
+    c.rate_last_ms = now_ms
+    c.rate_tokens = tokens - nf
+    true
+}
+
+/// Sends a packet to `dst`. Fails `PacketTooBig` above [[MAX_PACKET_SIZE]]. While a server
+/// token bucket is active, a packet over the limit is silently dropped and returns success,
+/// as Go's `Client.Send`.
+pub fn Client.send_packet(
+    mut c: Client,
+    dst: tskey.NodePublic,
+    pkt: [u8],
+    now_ms: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    c.check_ready()?
+    if pkt.len() > MAX_PACKET_SIZE { fail Error.PacketTooBig }
+    let charged = FRAME_HEADER_LEN + KEY_LEN + pkt.len()
+    if !c.rate_allow(now_ms, charged) { return }
+    encode_frame_header(FRAME_SEND_PACKET, (KEY_LEN + pkt.len()).to_u32(), mut out)
+    dst.append_to(mut out)
+    out.push_bytes(pkt)
+}
+
+/// Sends a FramePing with 8 bytes of payload.
+pub fn Client.send_ping(mut c: Client, data: [u8; 8], mut out: std.bytes.Bytes) fails { Error } {
+    c.check_ready()?
+    encode_frame_header(FRAME_PING, 8, mut out)
+    out.push_bytes(data)
+}
+
+/// Sends a FramePong with 8 bytes of payload. Note that an incoming Ping is answered
+/// automatically through the `out` buffer of [[Client.on_bytes]].
+pub fn Client.send_pong(mut c: Client, data: [u8; 8], mut out: std.bytes.Bytes) fails { Error } {
+    c.check_ready()?
+    encode_frame_header(FRAME_PONG, 8, mut out)
+    out.push_bytes(data)
+}
+
+/// Sends a FrameNotePreferred: whether this is the user's home DERP server.
+pub fn Client.note_preferred(mut c: Client, preferred: bool, mut out: std.bytes.Bytes) fails { Error } {
+    c.check_ready()?
+    encode_frame_header(FRAME_NOTE_PREFERRED, 1, mut out)
+    if preferred { out.push_byte(1) } else { out.push_byte(0) }
+}
+
+/// Subscribes to peer connection changes (requires a mesh key).
+pub fn Client.watch_connection_changes(mut c: Client, mut out: std.bytes.Bytes) fails { Error } {
+    c.check_ready()?
+    encode_frame_header(FRAME_WATCH_CONNS, 0, mut out)
+}
+
+/// Asks the server to close `target`'s connection (requires a mesh key).
+pub fn Client.close_peer(mut c: Client, target: tskey.NodePublic, mut out: std.bytes.Bytes) fails { Error } {
+    c.check_ready()?
+    encode_frame_header(FRAME_CLOSE_PEER, KEY_LEN.to_u32(), mut out)
+    target.append_to(mut out)
+}

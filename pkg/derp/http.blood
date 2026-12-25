@@ -1,0 +1,204 @@
+// Ported from tailscale.com/derp/derphttp/derphttp_client.go (BSD-3-Clause)
+/// The pure protocol parts of DERP-over-HTTP: the `GET /derp` Upgrade request and the incremental
+/// parser for the server's `101 Switching Protocols` response.
+///
+/// No sockets and no TLS here; the transport adapter owns those. The server-key-in-TLS-certificate
+/// (`derpkey<hex>`) meta certificate and the fast-start shortcut are an optimisation in Go and
+/// are not required for interoperability: a client can always read the FrameServerKey greeting
+/// after the 101 response. The fast-start request header is still built on request.
+namespace derp
+
+/// Parameters for [[write_upgrade_request]].
+pub struct UpgradeRequest {
+    /// Value of the `Host` header, including a non-default port if any.
+    pub host: str
+    /// Optional `Ideal-Node` header value, as Go sends for a non-ideal node.
+    pub ideal_node: Option<str> = .None
+    /// Whether to send `Derp-Fast-Start: 1`, which asks the server to skip the 101 response.
+    pub fast_start: bool = false
+}
+
+priv fn header_value_ok(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '\r' || b == '\n' || b == 0 { return false }
+    }
+    true
+}
+
+/// Appends the exact HTTP/1.1 request bytes Go's `http.Request.Write` produces for the DERP
+/// Upgrade request:
+///
+/// ```text
+/// GET /derp HTTP/1.1
+/// Host: <host>
+/// User-Agent: Go-http-client/1.1
+/// Connection: Upgrade
+/// [Derp-Fast-Start: 1]
+/// [Ideal-Node: <ideal>]
+/// Upgrade: DERP
+/// ```
+///
+/// Header order matches Go (sorted header names after Host and User-Agent). Fails
+/// `InvalidHeader` for an empty host or a CR, LF or NUL byte in a header value, leaving `out`
+/// unchanged.
+pub fn write_upgrade_request(req: UpgradeRequest, mut out: std.bytes.Bytes) fails { Error } {
+    if req.host.is_empty() || !header_value_ok(req.host) { fail Error.InvalidHeader }
+    if req.ideal_node is .Some(name) {
+        if !header_value_ok(name) { fail Error.InvalidHeader }
+    }
+    out.push_str("GET /derp HTTP/1.1\r\nHost: ")
+    out.push_str(req.host)
+    out.push_str("\r\nUser-Agent: Go-http-client/1.1\r\nConnection: Upgrade\r\n")
+    if req.fast_start {
+        out.push_str("Derp-Fast-Start: 1\r\n")
+    }
+    if req.ideal_node is .Some(name) {
+        out.push_str("Ideal-Node: ")
+        out.push_str(name)
+        out.push_str("\r\n")
+    }
+    out.push_str("Upgrade: DERP\r\n\r\n")
+}
+
+/// Outcome of [[UpgradeResponseParser.feed]].
+@derive(Copy, Eq, std.Show)
+pub enum UpgradeParseResult {
+    /// The response head is not complete yet; feed more bytes.
+    NeedMore
+    /// A `101 Switching Protocols` response head was parsed. Bytes after the head were appended
+    /// to the caller's leftover buffer.
+    SwitchingProtocols
+    /// A complete non-101 response head was parsed. Its status code is returned and any bytes
+    /// after the head (the response body, up to the caller) were appended to leftover.
+    NotSwitchingProtocols { status: u16 }
+    /// The response head is malformed.
+    BadResponse
+    /// The response head exceeded [[MAX_UPGRADE_HEAD_LEN]] bytes without ending.
+    TooLarge
+}
+
+/// Incremental parser for the HTTP response to the DERP Upgrade request. It accepts arbitrary
+/// chunking, enforces [[MAX_UPGRADE_HEAD_LEN]], and moves bytes after the head into a
+/// caller-owned leftover buffer for the DERP frame stream.
+pub struct UpgradeResponseParser {
+    priv buf: std.bytes.Bytes
+    priv done: bool
+}
+
+/// Creates an empty response parser.
+pub fn UpgradeResponseParser.new() -> UpgradeResponseParser {
+    UpgradeResponseParser { buf: std.bytes.Bytes.new(), done: false }
+}
+
+priv fn find_line_end(v: [u8], start: u64) -> Option<(u64, u64)> {
+    let i = start
+    while i < v.len() {
+        if v[i] == '\n' {
+            let end = i
+            if end > start && v[end - 1] == '\r' { end -= 1 }
+            return .Some((end, i + 1))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn scan_head_end(v: [u8], start: u64) -> Option<u64> {
+    let at = start
+    while at < v.len() {
+        let .Some((line_end, next_start)) = find_line_end(v, at) else { return .None }
+        if line_end == at { return .Some(next_start) }
+        at = next_start
+    }
+    .None
+}
+
+priv fn parse_status_line(line: [u8]) -> Option<u16> {
+    if line.len() < 12 { return .None }
+    if !(std.bytes.eq(line[0..8], b"HTTP/1.1"[..]) || std.bytes.eq(line[0..8], b"HTTP/1.0"[..])) {
+        return .None
+    }
+    if line[8] != ' ' { return .None }
+    let c0 = line[9]
+    let c1 = line[10]
+    let c2 = line[11]
+    if c0 < '0' || c0 > '9' || c1 < '0' || c1 > '9' || c2 < '0' || c2 > '9' { return .None }
+    if line.len() > 12 && line[12] != ' ' { return .None }
+    let status = (c0 - '0').to_u16() * 100 + (c1 - '0').to_u16() * 10 + (c2 - '0').to_u16()
+    .Some(status)
+}
+
+priv fn head_is_valid(v: [u8], head_end: u64) -> Option<u16> {
+    let at: u64 = 0
+    // Status line.
+    let .Some((line_end, next_start)) = find_line_end(v, at) else { return .None }
+    if line_end == at || line_end > head_end { return .None }
+    let .Some(status) = parse_status_line(v[at..line_end]) else { return .None }
+    at = next_start
+    let have_header = false
+    while at < head_end {
+        let .Some((line_end, next_start)) = find_line_end(v, at) else { return .None }
+        if next_start > head_end { return .None }
+        if line_end == at { return .Some(status) }
+        let line = v[at..line_end]
+        if line[0] == ' ' || line[0] == '\t' {
+            if !have_header { return .None }
+        } else {
+            let colon = find_colon(line)
+            if colon is .None { return .None }
+            have_header = true
+        }
+        at = next_start
+    }
+    .Some(status)
+}
+
+priv fn find_colon(line: [u8]) -> Option<u64> {
+    for i in 0..line.len() {
+        if line[i] == ':' { return .Some(i) }
+    }
+    .None
+}
+
+/// Feeds a chunk of response bytes. While it returns [[UpgradeParseResult.NeedMore]], call it
+/// again with the next chunk. Once it returns a terminal result, stop feeding the parser and
+/// pass the leftover buffer plus later reads to the DERP frame decoder. A call after `done`
+/// returns `BadResponse`.
+pub fn UpgradeResponseParser.feed(
+    mut p: UpgradeResponseParser,
+    data: [u8],
+    mut leftover: std.bytes.Bytes,
+) -> UpgradeParseResult {
+    if p.done { return .BadResponse }
+    p.buf.push_bytes(data)
+    let v: [u8] = p.buf.view_of()
+    let head_end_opt = scan_head_end(v, 0)
+    if head_end_opt is .None {
+        if p.buf.len() > MAX_UPGRADE_HEAD_LEN {
+            p.done = true
+            p.buf.clear()
+            return .TooLarge
+        }
+        return .NeedMore
+    }
+    let head_end = head_end_opt ?? 0
+    if head_end > MAX_UPGRADE_HEAD_LEN {
+        p.done = true
+        p.buf.clear()
+        return .TooLarge
+    }
+    let status_opt = head_is_valid(v, head_end)
+    if status_opt is .None {
+        p.done = true
+        p.buf.clear()
+        return .BadResponse
+    }
+    let status = status_opt ?? 0
+    if head_end < v.len() {
+        leftover.push_bytes(v[head_end..])
+    }
+    p.done = true
+    p.buf.clear()
+    if status == 101 { .SwitchingProtocols } else { .NotSwitchingProtocols { status } }
+}

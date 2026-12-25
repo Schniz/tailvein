@@ -1,2 +1,436 @@
-/// Placeholder for the DERP relay protocol package.
+// Ported from tailscale.com/derp/derp.go (BSD-3-Clause)
+// Ported from tailscale.com/derp/derp_client.go (BSD-3-Clause)
+/// The DERP relay protocol: frame codec, client state machine and HTTP upgrade handshake.
+///
+/// This package is SANS-I/O. The caller feeds received bytes and `now_ms: u64` to a [[Client]]
+/// and sends the bytes appended to caller-owned buffers. [[Client]] never opens a socket, reads
+/// a clock or sleeps. Randomness comes only from `std.sys.Random` when the ClientInfo frame is
+/// sealed.
 namespace derp
+
+/// Maximum packet payload size in a [[FRAME_SEND_PACKET]] or [[FRAME_RECV_PACKET]] frame.
+pub const MAX_PACKET_SIZE: u64 = 64 << 10
+
+/// The 8-byte DERP magic number sent in [[FRAME_SERVER_KEY]].
+pub const MAGIC: [u8; 8] = b"DERP\xf0\x9f\x94\x91"
+
+/// Length of a NaCl box nonce.
+pub const NONCE_LEN: u64 = 24
+
+/// Length of a frame header: one type byte plus a big-endian `u32` length.
+pub const FRAME_HEADER_LEN: u64 = 5
+
+/// Length of a node public key in bytes.
+pub const KEY_LEN: u64 = 32
+
+/// Maximum JSON size inside a sealed [[FRAME_SERVER_INFO]] body.
+pub const MAX_INFO_LEN: u64 = 1 << 20
+
+/// Maximum frame length accepted by the receive path, as Go's `Client.Recv` enforces.
+pub const MAX_RECV_FRAME_LEN: u64 = 1 << 20
+
+/// Maximum frame length accepted by [[push_frame]], as Go's `WriteFrame` enforces.
+pub const MAX_WRITE_FRAME_LEN: u64 = 10 << 20
+
+/// Maximum length in bytes of a [[ClientInfo.app_name]].
+pub const MAX_APP_NAME_LEN: u64 = 32
+
+/// DERP wire protocol version sent in [[ClientInfo.version]].
+pub const PROTOCOL_VERSION: u32 = 2
+
+/// Server keep-alive interval in milliseconds. The server adds jitter.
+pub const KEEP_ALIVE_MS: u64 = 60_000
+
+/// Receive watchdog timeout in milliseconds, as Go's `Client.Recv` uses 120 seconds.
+pub const RECV_TIMEOUT_MS: u64 = 120_000
+
+/// Maximum greeting frame length accepted while waiting for [[FRAME_SERVER_KEY]].
+pub const MAX_SERVER_KEY_FRAME_LEN: u64 = 1 << 10
+
+/// Maximum size of the HTTP response head accepted by [[UpgradeResponseParser]].
+pub const MAX_UPGRADE_HEAD_LEN: u64 = 1 << 20
+
+// Frame types, Go `FrameType`.
+pub const FRAME_SERVER_KEY: u8 = 0x01
+pub const FRAME_CLIENT_INFO: u8 = 0x02
+pub const FRAME_SERVER_INFO: u8 = 0x03
+pub const FRAME_SEND_PACKET: u8 = 0x04
+pub const FRAME_RECV_PACKET: u8 = 0x05
+pub const FRAME_KEEP_ALIVE: u8 = 0x06
+pub const FRAME_NOTE_PREFERRED: u8 = 0x07
+pub const FRAME_PEER_GONE: u8 = 0x08
+pub const FRAME_PEER_PRESENT: u8 = 0x09
+pub const FRAME_FORWARD_PACKET: u8 = 0x0a
+pub const FRAME_WATCH_CONNS: u8 = 0x10
+pub const FRAME_CLOSE_PEER: u8 = 0x11
+pub const FRAME_PING: u8 = 0x12
+pub const FRAME_PONG: u8 = 0x13
+pub const FRAME_HEALTH: u8 = 0x14
+pub const FRAME_RESTARTING: u8 = 0x15
+
+/// PeerGone reason bytes.
+pub const PEER_GONE_REASON_DISCONNECTED: u8 = 0x00
+pub const PEER_GONE_REASON_NOT_HERE: u8 = 0x01
+pub const PEER_GONE_REASON_MESH_CONN_BROKE: u8 = 0xf0
+
+/// PeerPresent flag bits.
+pub const PEER_PRESENT_IS_REGULAR: u8 = 1 << 0
+pub const PEER_PRESENT_IS_MESH_PEER: u8 = 1 << 1
+pub const PEER_PRESENT_IS_PROBER: u8 = 1 << 2
+pub const PEER_PRESENT_NOT_IDEAL: u8 = 1 << 3
+
+/// HTTP header carrying the ideal node name. Optional.
+pub const IDEAL_NODE_HEADER: str = "Ideal-Node"
+
+/// HTTP header that asks the server to skip the 101 response. Its value is `"1"`.
+pub const FAST_START_HEADER: str = "Derp-Fast-Start"
+
+/// Frame parse, handshake, send and HTTP failures. Nothing here echoes packet or key bytes.
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    /// The ServerKey greeting is not a valid frame, magic or key.
+    BadServerGreeting
+    /// The server key is zero or a low-order Curve25519 point.
+    LowOrderServerKey
+    /// A sealed ServerInfo frame is shorter than a nonce.
+    ServerInfoTooShort
+    /// A sealed ServerInfo frame exceeds [[MAX_INFO_LEN]] plus a nonce.
+    ServerInfoTooLong
+    /// A ServerInfo frame did not open with the server key.
+    ServerInfoOpenFailed
+    /// A ServerInfo frame opened, but its JSON is not valid.
+    ServerInfoBadJson
+    /// A receive frame length exceeds [[MAX_RECV_FRAME_LEN]].
+    FrameTooLarge
+    /// A packet passed to [[Client.send_packet]] exceeds [[MAX_PACKET_SIZE]].
+    PacketTooBig
+    /// The app name is longer than [[MAX_APP_NAME_LEN]] or not printable ASCII.
+    InvalidAppName
+    /// A frame passed to [[push_frame]] exceeds [[MAX_WRITE_FRAME_LEN]].
+    WriteFrameTooLarge
+    /// The receive watchdog deadline passed with no complete frame.
+    RecvTimeout
+    /// A send was attempted before the handshake sent ClientInfo.
+    NotReady
+    /// The client is dead; read the sticky error with [[Client.error]].
+    Dead
+    /// A mesh key text is not 64 hex digits, or its JSON is not a mesh key.
+    BadMeshKey
+    /// A JSON body is malformed or has the wrong value type.
+    BadJson
+    /// A key operation failed outside the expected low-order case.
+    CryptoFailed
+    /// The random layer failed while sealing ClientInfo.
+    RandomFailed
+    /// An HTTP header or host value contains a forbidden byte.
+    InvalidHeader
+}
+
+/// One DERP frame header: a type byte and a big-endian payload length.
+@derive(Copy, Eq)
+pub struct FrameHeader {
+    pub typ: u8
+    pub len: u32
+}
+
+/// Decodes the five header bytes.
+pub fn FrameHeader.decode(hdr: [u8; 5]) -> FrameHeader {
+    FrameHeader {
+        typ: hdr[0],
+        len: std.bytes.load_u32_be(hdr, 1),
+    }
+}
+
+/// Appends the five header bytes of `typ` with payload length `frame_len`.
+pub fn encode_frame_header(typ: u8, frame_len: u32, mut out: std.bytes.Bytes) {
+    out.push_byte(typ)
+    out.push_u32_be(frame_len)
+}
+
+/// Appends a complete frame: header plus `payload`. Fails `WriteFrameTooLarge` for payloads over
+/// [[MAX_WRITE_FRAME_LEN]], matching Go's `WriteFrame`. Leaves `out` unchanged on failure.
+pub fn push_frame(typ: u8, payload: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if payload.len() > MAX_WRITE_FRAME_LEN {
+        fail Error.WriteFrameTooLarge
+    }
+    encode_frame_header(typ, payload.len().to_u32(), mut out)
+    out.push_bytes(payload)
+}
+
+/// Returns the frame header bytes for `typ` and `frame_len`.
+pub fn frame_header_bytes(typ: u8, frame_len: u32) -> [u8; 5] {
+    let out = std.bytes.Bytes.new()
+    encode_frame_header(typ, frame_len, mut out)
+    let hdr: [u8; 5] = [0; 5]
+    let v = out.view_of()
+    for i in 0..5 { hdr[i] = v[i] }
+    hdr
+}
+
+/// Whether `name` is a valid app name: at most [[MAX_APP_NAME_LEN]] bytes of printable ASCII.
+/// Port of Go `derp.ValidAppName`.
+pub fn valid_app_name(name: str) -> bool {
+    if name.len() > MAX_APP_NAME_LEN { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < ' ' || b > '~' { return false }
+    }
+    true
+}
+
+/// A DERP mesh key: 32 bytes, 64 lowercase hex digits in text and JSON.
+@derive(Copy)
+pub struct MeshKey {
+    priv raw: [u8; 32]
+}
+
+/// The all-zero mesh key (no mesh access).
+pub fn MeshKey.zero() -> MeshKey {
+    MeshKey { raw: [0; 32] }
+}
+
+/// Builds a mesh key from 32 raw bytes.
+pub fn MeshKey.from_raw32(raw: [u8; 32]) -> MeshKey {
+    MeshKey { raw }
+}
+
+/// Builds a mesh key from a 32-byte slice. Fails `BadMeshKey` for any other length.
+pub fn MeshKey.from_bytes(raw: [u8]) -> MeshKey fails { Error } {
+    if raw.len() != 32 { fail Error.BadMeshKey }
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32 { k[i] = raw[i] }
+    MeshKey { raw: k }
+}
+
+/// Parses 64 hex digits, trimming surrounding whitespace, as Go `key.ParseDERPMesh`.
+pub fn MeshKey.from_text(text: str) -> MeshKey fails { Error } {
+    let t = text.trim()
+    if t.len() != 64 { fail Error.BadMeshKey }
+    let v = try { std.enc.hex_decode_vec(t)? } catch { std.Malformed => fail Error.BadMeshKey }
+    if v.len() != 32 { fail Error.BadMeshKey }
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32 { k[i] = v[i] }
+    MeshKey { raw: k }
+}
+
+/// The raw 32 bytes.
+pub fn MeshKey.raw32(k: MeshKey) -> [u8; 32] {
+    k.raw
+}
+
+/// Whether `k` is the zero key.
+pub fn MeshKey.is_zero(k: MeshKey) -> bool {
+    let zero: [u8; 32] = [0; 32]
+    std.crypto.ct_eq_fixed(k.raw, zero)
+}
+
+/// Constant-time key comparison.
+pub fn MeshKey.equal(k: MeshKey, other: MeshKey) -> bool {
+    std.crypto.ct_eq_fixed(k.raw, other.raw)
+}
+
+/// 64 lowercase hex digits, as Go `DERPMesh.String`.
+pub fn MeshKey.to_text(k: MeshKey) -> str {
+    let s: str = ""
+    std.enc.push_hex(mut s, k.raw, 32)
+    s
+}
+
+/// Appends the raw 32 bytes to `out`.
+pub fn MeshKey.append_to(k: MeshKey, mut out: std.bytes.Bytes) {
+    out.push_bytes(k.raw)
+}
+
+/// The information a DERP client sends to the server about itself when it connects.
+/// Port of Go `derp.ClientInfo`.
+pub struct ClientInfo {
+    /// Optional pre-shared key for trusted clients. Zero is omitted on the wire.
+    pub mesh_key: Option<MeshKey> = .None
+    /// DERP protocol version the client was built with. Zero is omitted on the wire.
+    pub version: i64 = 0
+    /// Whether the client declares it can acknowledge pings. Always written on the wire.
+    pub can_ack_pings: bool = false
+    /// Whether this client is a prober. False is omitted on the wire.
+    pub is_prober: bool = false
+    /// Opaque app name for server stats. Empty is omitted on the wire.
+    pub app_name: str = ""
+}
+
+/// Whether two ClientInfo values are equal, as Go `ClientInfo.Equal`.
+pub fn ClientInfo.equal(a: ClientInfo, b: ClientInfo) -> bool {
+    if a.version != b.version || a.can_ack_pings != b.can_ack_pings || a.is_prober != b.is_prober || a.app_name != b.app_name {
+        return false
+    }
+    if a.mesh_key is .Some(ak) {
+        if b.mesh_key is .Some(bk) { return ak.equal(bk) }
+        return ak.is_zero()
+    }
+    if b.mesh_key is .Some(bk) { return bk.is_zero() }
+    true
+}
+
+priv fn push_json_byte_escaped(mut out: std.bytes.Bytes, c: u8) {
+    if c == '"' { out.push_bytes(b"\\\"") }
+    else if c == '\\' { out.push_bytes(b"\\\\") }
+    else if c == '<' { out.push_bytes(b"\\u003c") }
+    else if c == '>' { out.push_bytes(b"\\u003e") }
+    else if c == '&' { out.push_bytes(b"\\u0026") }
+    else if c == 0x08u8 { out.push_bytes(b"\\b") }
+    else if c == 0x0cu8 { out.push_bytes(b"\\f") }
+    else if c == '\n' { out.push_bytes(b"\\n") }
+    else if c == '\r' { out.push_bytes(b"\\r") }
+    else if c == '\t' { out.push_bytes(b"\\t") }
+    else if c < 0x20u8 {
+        let s: str = "\\u00"
+        std.enc.push_hex(mut s, [c], 1)
+        out.push_str(s)
+    } else {
+        out.push_byte(c)
+    }
+}
+
+priv fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        push_json_byte_escaped(mut out, s.byte(i))
+    }
+    out.push_byte('"')
+}
+
+/// Appends the JSON encoding of `c` to `out`, matching Go `encoding/json.Marshal(ClientInfo)`:
+/// field order `meshKey`, `version`, `CanAckPings`, `IsProber`, `AppName`, with Go's `omitempty`
+/// and HTML escaping of `<`, `>` and `&`.
+pub fn ClientInfo.push_json(c: ClientInfo, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    let first = true
+    if c.mesh_key is .Some(k) {
+        if !k.is_zero() {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_str("\"meshKey\":")
+            push_json_string(mut out, k.to_text())
+        }
+    }
+    if c.version != 0 {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"version\":")
+        out.push_i64(c.version)
+    }
+    if !first { out.push_byte(',') }
+    first = false
+    out.push_str("\"CanAckPings\":")
+    if c.can_ack_pings { out.push_str("true") } else { out.push_str("false") }
+    if c.is_prober {
+        out.push_str(",\"IsProber\":true")
+    }
+    if !c.app_name.is_empty() {
+        out.push_str(",\"AppName\":")
+        push_json_string(mut out, c.app_name)
+    }
+    out.push_byte('}')
+}
+
+/// The JSON encoding of `c`, matching Go `encoding/json.Marshal(ClientInfo)`.
+pub fn ClientInfo.to_json(c: ClientInfo) -> str {
+    let out = std.bytes.Bytes.new()
+    c.push_json(mut out)
+    out.to_str() ?? ""
+}
+
+priv fn ascii_key_eq(key: [u8], want: str) -> bool {
+    if key.len() != want.len() { return false }
+    for i in 0..key.len() {
+        let a = key[i]
+        let b = want.byte(i)
+        if a >= 'A' && a <= 'Z' { a = a + 32u8 }
+        if b >= 'A' && b <= 'Z' { b = b + 32u8 }
+        if a != b { return false }
+    }
+    true
+}
+
+priv fn json_fail() -> Error {
+    Error.BadJson
+}
+
+/// Parses JSON into a [[ClientInfo]], matching Go `json.Unmarshal` key case folding, ignored
+/// unknown keys, `null` fields and hex mesh keys. Fails `BadJson` or `BadMeshKey`.
+pub fn ClientInfo.from_json(bytes: [u8]) -> ClientInfo fails { Error } {
+    let c = std.json.Cursor.new(bytes)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+    let out = ClientInfo {}
+    if kind is .Null { return out }
+    if !(kind is .Object) { fail Error.BadJson }
+    let cur = c
+    let info = ClientInfo {}
+    loop {
+        let next = try { cur.next_field()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+        let .Some(f) = next else { break }
+        let key = try { f.key_str()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+        let kb = std.bytes.of_str(key)
+        let v = f.value
+        let vk = try { v.kind()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+        if ascii_key_eq(kb.view_of(), "version") {
+            if vk is .Null { continue }
+            info.version = try { v.as_i64()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+        } else if ascii_key_eq(kb.view_of(), "meshkey") {
+            if vk is .Null { fail Error.BadMeshKey }
+            let hex = try { v.as_str()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+            // Go's DERPMesh.UnmarshalJSON does not trim whitespace.
+            if hex.len() != 64 { fail Error.BadMeshKey }
+            info.mesh_key = .Some(MeshKey.from_text(hex)?)
+        } else if ascii_key_eq(kb.view_of(), "canackpings") {
+            if vk is .Null { continue }
+            info.can_ack_pings = try { v.as_bool()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+        } else if ascii_key_eq(kb.view_of(), "isprober") {
+            if vk is .Null { continue }
+            info.is_prober = try { v.as_bool()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+        } else if ascii_key_eq(kb.view_of(), "appname") {
+            if vk is .Null { continue }
+            info.app_name = try { v.as_str()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+        }
+    }
+    if !cur.at_end() { fail Error.BadJson }
+    info
+}
+
+/// The sealed JSON server information sent in a ServerInfo frame. Port of Go `derp.ServerInfo`.
+@derive(Copy)
+pub struct ServerInfo {
+    pub version: i64 = 0
+    pub token_bucket_bytes_per_second: i64 = 0
+    pub token_bucket_bytes_burst: i64 = 0
+}
+
+/// Parses the JSON body of a sealed ServerInfo frame. Unknown keys are ignored, keys match
+/// case-insensitively like Go `encoding/json`, and `null` fields leave the zero value.
+pub fn ServerInfo.from_json(bytes: [u8]) -> ServerInfo fails { Error } {
+    let c = std.json.Cursor.new(bytes)
+    let kind = try { c.kind()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+    let out = ServerInfo {}
+    if kind is .Null { return out }
+    if !(kind is .Object) { fail Error.BadJson }
+    let cur = c
+    let info = ServerInfo {}
+    loop {
+        let next = try { cur.next_field()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+        let .Some(f) = next else { break }
+        let key = try { f.key_str()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+        let kb = std.bytes.of_str(key)
+        let v = f.value
+        let vk = try { v.kind()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+        if ascii_key_eq(kb.view_of(), "version") {
+            if vk is .Null { continue }
+            info.version = try { v.as_i64()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+        } else if ascii_key_eq(kb.view_of(), "tokenbucketbytespersecond") {
+            if vk is .Null { continue }
+            info.token_bucket_bytes_per_second = try { v.as_i64()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+        } else if ascii_key_eq(kb.view_of(), "tokenbucketbytesburst") {
+            if vk is .Null { continue }
+            info.token_bucket_bytes_burst = try { v.as_i64()? } catch { std.json.Bad { .. } => fail Error.BadJson }
+        }
+    }
+    if !cur.at_end() { fail Error.BadJson }
+    info
+}

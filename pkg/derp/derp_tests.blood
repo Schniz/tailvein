@@ -1,0 +1,455 @@
+// Ported from tailscale.com/derp/derp_test.go and derp/client_test.go (BSD-3-Clause)
+/// Golden vectors from `interop/vectors/derp.json` and tests ported from Go's derp package.
+namespace derp
+
+priv fn hex_vec(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+priv fn h32(s: str) -> [u8; 32] {
+    let v = hex_vec(s)
+    let a: [u8; 32] = [0; 32]
+    for i in 0..32 { a[i] = v[i] }
+    a
+}
+
+priv fn server_priv() -> tskey.NodePrivate {
+    tskey.NodePrivate.from_raw32(h32("98411c831d7302c2a9666593c016c6d02250959f31cbbae81bd77d62f4ff0c56"))
+}
+
+priv fn server_pub() -> tskey.NodePublic {
+    tskey.NodePublic.from_raw32(h32("7ae2b05d20106ccc3a5d9a9a255fc3badb467d7ffdde12c0900e3301c5781712"))
+}
+
+priv fn client_priv() -> tskey.NodePrivate {
+    tskey.NodePrivate.from_raw32(h32("7877cbfc753339cbc07f89d72a4ca20bea875e6114045e40cec5ec7de024025a"))
+}
+
+priv fn client_pub() -> tskey.NodePublic {
+    tskey.NodePublic.from_raw32(h32("2b30ed63ac63ee570f67b334b62960608fc0ec840f1f8ad0adb5258a4163f544"))
+}
+
+priv fn peer_priv() -> tskey.NodePrivate {
+    tskey.NodePrivate.from_raw32(h32("90d48a4f07a74907c6dc4ebd88efaacd4f16a2771a4f71623ceb7b2970c20f4c"))
+}
+
+priv fn peer_pub() -> tskey.NodePublic {
+    tskey.NodePublic.from_raw32(h32("43bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a"))
+}
+
+priv fn vector_client_info_json() -> str {
+    r#"{"version":2,"CanAckPings":true,"AppName":"interop-vectors"}"#
+}
+
+priv fn vector_frame(name: str) -> Vec<u8> {
+    if name == "server_key" {
+        return hex_vec("010000002844455250f09f94917ae2b05d20106ccc3a5d9a9a255fc3badb467d7ffdde12c0900e3301c5781712")
+    }
+    if name == "client_info" {
+        return hex_vec("02000000842b30ed63ac63ee570f67b334b62960608fc0ec840f1f8ad0adb5258a4163f544fe551b2ea321623284a55e8893508187bcaee33bc4a7af246a973ce9d4a22272ddaa3e6e9236a7e3e4551dca9c4c4bfe583c6f498cdd1b90701ddf36dc4614bc55adc57141c60fd53147e78f30fd3adc4d4c32dcbecf0fa85a49206f6f1367bd367b94db")
+    }
+    if name == "server_info" {
+        return hex_vec("0300000035d819590d3e3635156ff20739e63158b0298151f10517dcc5997142f5921b6dbb0676dc5af927f094f09bf2d18881e6c25c70e71884")
+    }
+    if name == "send_packet" {
+        return hex_vec("040000003943bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a7769726567756172642d7061636b65742d646174612d303031")
+    }
+    if name == "recv_packet" {
+        return hex_vec("050000003943bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a7769726567756172642d7061636b65742d646174612d303031")
+    }
+    if name == "forward_packet" {
+        return hex_vec("0a000000592b30ed63ac63ee570f67b334b62960608fc0ec840f1f8ad0adb5258a4163f54443bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a7769726567756172642d7061636b65742d646174612d303031")
+    }
+    if name == "keep_alive" {
+        return hex_vec("0600000000")
+    }
+    if name == "note_preferred_true" {
+        return hex_vec("070000000101")
+    }
+    if name == "note_preferred_false" {
+        return hex_vec("070000000100")
+    }
+    if name == "ping" {
+        return hex_vec("12000000081122334455667788")
+    }
+    if name == "pong" {
+        return hex_vec("13000000081122334455667788")
+    }
+    if name == "peer_gone_disconnected" {
+        return hex_vec("080000002143bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a00")
+    }
+    if name == "peer_gone_not_here" {
+        return hex_vec("080000002143bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a01")
+    }
+    if name == "peer_present" {
+        return hex_vec("090000004343bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a00000000000000000000ffffc0000205a2a9010f696e7465726f702d766563746f7273")
+    }
+    if name == "watch_conns" {
+        return hex_vec("1000000000")
+    }
+    if name == "close_peer" {
+        return hex_vec("110000002043bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a")
+    }
+    if name == "health_problem" {
+        return hex_vec("14000000146475706c696361746520636f6e6e656374696f6e")
+    }
+    if name == "health_ok" {
+        return hex_vec("1400000000")
+    }
+    if name == "restarting" {
+        return hex_vec("1500000008000005dc00001388")
+    }
+    let empty: Vec<u8> = []
+    empty
+}
+
+priv fn make_frame(typ: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    encode_frame_header(typ, payload.len().to_u32(), mut out)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn concat(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.into_vec()
+}
+
+priv fn running_client(mut out: std.bytes.Bytes) -> Client needs { std.sys.Random } fails { Error } {
+    let cfg = ClientConfig {
+        server_key: .Some(server_pub()),
+        can_ack_pings: true,
+        app_name: "interop-vectors",
+    }
+    let c = Client.new(client_priv(), cfg, 0, mut out)?
+    out.clear()
+    let events: Vec<Event> = []
+    c.on_bytes(vector_frame("server_info"), 0, mut events, mut out)?
+    assert events.len() == 1
+    assert events[0] == Event.ServerInfo { token_bucket_bytes_per_second: 0, token_bucket_bytes_burst: 0 }
+    out.clear()
+    c
+}
+
+priv fn seal_server_info_to(json_text: str, to: tskey.NodePublic) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let jb = std.bytes.of_str(json_text)
+    let sealed = std.bytes.Bytes.new()
+    try { server_priv().seal_to(to, jb.view_of(), mut sealed)? } catch {
+        tskey.Error.ZeroKey => fail Error.CryptoFailed,
+        tskey.Error.LowOrderPoint => fail Error.CryptoFailed,
+        tskey.Error.TooShort => fail Error.CryptoFailed,
+        tskey.Error.BadTag => fail Error.CryptoFailed,
+        tskey.Error.BadPrefix => fail Error.CryptoFailed,
+        tskey.Error.BadLength => fail Error.CryptoFailed,
+        tskey.Error.BadHex => fail Error.CryptoFailed,
+        std.os.Errno { .. } => fail Error.RandomFailed,
+    }
+    let out = std.bytes.Bytes.new()
+    encode_frame_header(FRAME_SERVER_INFO, sealed.len().to_u32(), mut out)
+    out.push_bytes(sealed.view_of())
+    out.into_vec()
+}
+
+priv fn try_on_bytes(
+    mut c: Client,
+    data: [u8],
+    now_ms: u64,
+    mut events: Vec<Event>,
+    mut out: std.bytes.Bytes,
+) -> Option<Error> needs { std.sys.Random } {
+    let r: Option<Error> = try {
+        c.on_bytes(data, now_ms, mut events, mut out)?
+        .None
+    } catch { e => .Some(e) }
+    r
+}
+
+priv fn client_info_fails(bytes: [u8], want: Error) -> bool {
+    try {
+        let _ = ClientInfo.from_json(bytes)?
+        false
+    } catch { e => e == want }
+}
+
+priv fn server_info_fails(bytes: [u8], want: Error) -> bool {
+    try {
+        let _ = ServerInfo.from_json(bytes)?
+        false
+    } catch { e => e == want }
+}
+
+// --- Frame codec ---
+
+test "ReadFrameHeader matches Go vectors" {
+    let a = FrameHeader.decode(frame_header_bytes(FRAME_SEND_PACKET, 1024))
+    assert a.typ == FRAME_SEND_PACKET && a.len == 1024
+    let b = FrameHeader.decode(frame_header_bytes(FRAME_KEEP_ALIVE, 0))
+    assert b.typ == FRAME_KEEP_ALIVE && b.len == 0
+    let c = FrameHeader.decode(frame_header_bytes(FRAME_RECV_PACKET, 0xffffffff))
+    assert c.typ == FRAME_RECV_PACKET && c.len == 0xffffffff
+    assert frame_header_bytes(FRAME_SEND_PACKET, 1024) == [0x04, 0x00, 0x00, 0x04, 0x00]
+    assert frame_header_bytes(FRAME_KEEP_ALIVE, 0) == [0x06, 0x00, 0x00, 0x00, 0x00]
+    assert frame_header_bytes(FRAME_RECV_PACKET, 0xffffffff) == [0x05, 0xff, 0xff, 0xff, 0xff]
+}
+
+test "push_frame encodes Go WriteFrame and enforces the 10 MiB limit" {
+    let out = std.bytes.Bytes.new()
+    push_frame(FRAME_PING, b"\x11\x22\x33\x44\x55\x66\x77\x88", mut out)?
+    assert events_equal_bytes(out.view_of(), vector_frame("ping"))
+    assert MAX_WRITE_FRAME_LEN == 10 << 20
+    let huge = Vec.filled<u8>(MAX_WRITE_FRAME_LEN + 1, 0)
+    let before = out.len()
+    let failed = try { push_frame(FRAME_HEALTH, huge.view_of(), mut out)?; false } catch { e => e == Error.WriteFrameTooLarge }
+    assert failed
+    assert out.len() == before
+}
+
+priv fn events_equal_bytes(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+// --- ClientInfo and ServerInfo JSON ---
+
+test "ClientInfo JSON encode matches Go golden vectors" {
+    let out = std.bytes.Bytes.new()
+    let c0 = ClientInfo {}
+    c0.push_json(mut out)
+    assert (out.to_str() ?? "") == r#"{"CanAckPings":false}"#
+
+    out.clear()
+    let c1 = ClientInfo { version: 5 }
+    c1.push_json(mut out)
+    assert (out.to_str() ?? "") == r#"{"version":5,"CanAckPings":false}"#
+
+    out.clear()
+    let c2 = ClientInfo { version: 2, can_ack_pings: true, app_name: "interop-vectors" }
+    c2.push_json(mut out)
+    assert (out.to_str() ?? "") == vector_client_info_json()
+
+    let mk = MeshKey.from_raw32(h32("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+    out.clear()
+    let c3 = ClientInfo { mesh_key: .Some(mk) }
+    c3.push_json(mut out)
+    assert (out.to_str() ?? "") == r#"{"meshKey":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","CanAckPings":false}"#
+
+    out.clear()
+    let c4 = ClientInfo {
+        mesh_key: .Some(mk),
+        version: 5,
+        can_ack_pings: true,
+        is_prober: true,
+        app_name: "a<b&c\"\\",
+    }
+    c4.push_json(mut out)
+    assert (out.to_str() ?? "") == r#"{"meshKey":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","version":5,"CanAckPings":true,"IsProber":true,"AppName":"a\u003cb\u0026c\"\\"}"#
+    assert c4.to_json() == (out.to_str() ?? "")
+}
+
+test "ClientInfo JSON decode matches Go TestClientInfoUnmarshal" {
+    let empty = ClientInfo.from_json(b"{}")?
+    assert empty.equal(ClientInfo {})
+
+    let hex32 = "6d529e9d4ef632d22d4a4214cb49da8f1ba1b72697061fb24e312984c35ec8d8"
+    let want_mk = MeshKey.from_text(hex32)?
+    let a = ClientInfo.from_json(b"{\"Version\":5,\"MeshKey\":\"6d529e9d4ef632d22d4a4214cb49da8f1ba1b72697061fb24e312984c35ec8d8\"}")?
+    assert a.version == 5
+    assert a.mesh_key is .Some(k) && k.equal(want_mk)
+    assert a.equal(ClientInfo { mesh_key: .Some(want_mk), version: 5 })
+
+    let b = ClientInfo.from_json(b"{\"version\":5,\"meshKey\":\"6d529e9d4ef632d22d4a4214cb49da8f1ba1b72697061fb24e312984c35ec8d8\"}")?
+    assert b.version == 5
+    assert b.mesh_key is .Some(k2) && k2.equal(want_mk)
+
+    assert client_info_fails(b"{\"version\":5,\"meshKey\":\"abcdefg\"}", Error.BadMeshKey)
+    assert client_info_fails(b"{\"version\":5,\"meshKey\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\"}", Error.BadMeshKey)
+    assert client_info_fails(b"{\"meshKey\":null}", Error.BadMeshKey)
+    assert client_info_fails(b"{\"meshKey\":\" 6d529e9d4ef632d22d4a4214cb49da8f1ba1b72697061fb24e312984c35ec8d8 \"}", Error.BadMeshKey)
+    assert client_info_fails(b"{\"version\":1.0}", Error.BadJson)
+    assert server_info_fails(b"{\"TokenBucketBytesBurst\":\"7\"}", Error.BadJson)
+
+    let null = ClientInfo.from_json(b"null")?
+    assert null.equal(ClientInfo {})
+    let nulls = ClientInfo.from_json(b"{\"version\":null,\"CanAckPings\":null}")?
+    assert nulls.equal(ClientInfo {})
+    let unknown = ClientInfo.from_json(b"{\"unknown\":{\"a\":1},\"Version\":3}")?
+    assert unknown.version == 3
+    assert ClientInfo.from_json(b"{\"version\":2,\"CanAckPings\":true,\"IsProber\":true,\"AppName\":\"interop-vectors\"}")?.equal(ClientInfo {
+        version: 2,
+        can_ack_pings: true,
+        is_prober: true,
+        app_name: "interop-vectors",
+    })
+    assert client_info_fails(b"{\"version\":2", Error.BadJson)
+    assert client_info_fails(b"{} trailing", Error.BadJson)
+}
+
+test "ServerInfo JSON decode matches Go" {
+    let empty = ServerInfo.from_json(b"{}")?
+    assert empty.version == 0 && empty.token_bucket_bytes_per_second == 0 && empty.token_bucket_bytes_burst == 0
+    let null = ServerInfo.from_json(b"null")?
+    assert null.version == 0
+    let v = ServerInfo.from_json(b"{\"version\":2}")?
+    assert v.version == 2 && v.token_bucket_bytes_per_second == 0
+    let fields = ServerInfo.from_json(b"{\"TokenBucketBytesPerSecond\":5,\"TokenBucketBytesBurst\":10}")?
+    assert fields.token_bucket_bytes_per_second == 5 && fields.token_bucket_bytes_burst == 10
+    let folded = ServerInfo.from_json(b"{\"tokenbucketbytespersecond\":5,\"TOKENBUCKETBYTESBURST\":10}")?
+    assert folded.token_bucket_bytes_per_second == 5 && folded.token_bucket_bytes_burst == 10
+    let skipped = ServerInfo.from_json(b"{\"weird\":[1,2],\"TokenBucketBytesBurst\":7}")?
+    assert skipped.token_bucket_bytes_per_second == 0 && skipped.token_bucket_bytes_burst == 7
+    let null_field = ServerInfo.from_json(b"{\"TokenBucketBytesBurst\":null}")?
+    assert null_field.token_bucket_bytes_burst == 0
+    assert server_info_fails(b"{\"TokenBucketBytesBurst\":", Error.BadJson)
+    assert server_info_fails(b"{} x", Error.BadJson)
+    assert server_info_fails(b"[]", Error.BadJson)
+}
+
+test "ValidAppName matches Go TestValidAppName" {
+    assert valid_app_name("")
+    assert valid_app_name("some-client")
+    assert valid_app_name("app with spaces 123!")
+    assert valid_app_name("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") // 32 bytes
+    assert !valid_app_name("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx") // 33 bytes
+    assert !valid_app_name("new\nline")
+    assert !valid_app_name("nul\x00")
+    assert !valid_app_name("emoji🐱")
+}
+
+// --- HTTP Upgrade request and 101 response ---
+
+test "upgrade request bytes match Go http.Request.Write" {
+    let out = std.bytes.Bytes.new()
+    write_upgrade_request(UpgradeRequest { host: "derp.example.com" }, mut out)?
+    assert (out.to_str() ?? "") == "GET /derp HTTP/1.1\r\nHost: derp.example.com\r\nUser-Agent: Go-http-client/1.1\r\nConnection: Upgrade\r\nUpgrade: DERP\r\n\r\n"
+
+    out.clear()
+    write_upgrade_request(UpgradeRequest {
+        host: "derp.example.com:3340",
+        ideal_node: .Some("derp1"),
+        fast_start: true,
+    }, mut out)?
+    assert (out.to_str() ?? "") == "GET /derp HTTP/1.1\r\nHost: derp.example.com:3340\r\nUser-Agent: Go-http-client/1.1\r\nConnection: Upgrade\r\nDerp-Fast-Start: 1\r\nIdeal-Node: derp1\r\nUpgrade: DERP\r\n\r\n"
+
+    out.clear()
+    write_upgrade_request(UpgradeRequest { host: "127.0.0.1:3340" }, mut out)?
+    assert (out.to_str() ?? "") == "GET /derp HTTP/1.1\r\nHost: 127.0.0.1:3340\r\nUser-Agent: Go-http-client/1.1\r\nConnection: Upgrade\r\nUpgrade: DERP\r\n\r\n"
+
+    out.clear()
+    let before = out.len()
+    let bad = try {
+        write_upgrade_request(UpgradeRequest { host: "x", ideal_node: .Some("a\r\nInjected: 1") }, mut out)?
+        false
+    } catch { e => e == Error.InvalidHeader }
+    assert bad
+    assert out.len() == before
+
+    let bad_host = try {
+        write_upgrade_request(UpgradeRequest { host: "" }, mut out)?
+        false
+    } catch { e => e == Error.InvalidHeader }
+    assert bad_host && out.is_empty()
+}
+
+test "101 response parser handles incremental chunks and leftover bytes" {
+    let head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\nDerp-Version: 2\r\nDerp-Public-Key: 7ae2b05d20106ccc3a5d9a9a255fc3badb467d7ffdde12c0900e3301c5781712\r\n\r\n"
+    let head_bytes = std.bytes.of_str(head)
+    let tail = vector_frame("server_key")
+    let whole = concat(head_bytes.view_of(), tail.view_of())
+
+    // One chunk.
+    {
+        let p = UpgradeResponseParser.new()
+        let leftover = std.bytes.Bytes.new()
+        let r = p.feed(whole.view_of(), mut leftover)
+        assert r == .SwitchingProtocols
+        assert std.bytes.eq(leftover.view_of(), tail.view_of())
+        assert p.feed(tail.view_of(), mut leftover) == .BadResponse
+    }
+
+    // Head byte by byte. Tail is fed separately once the head ends.
+    {
+        let p = UpgradeResponseParser.new()
+        let leftover = std.bytes.Bytes.new()
+        for i in 0..head_bytes.len() - 1 {
+            let r = p.feed(head_bytes.view_of()[i..i + 1], mut leftover)
+            assert r == .NeedMore
+            assert leftover.is_empty()
+        }
+        let last = head_bytes.len() - 1
+        let r = p.feed(head_bytes.view_of()[last..last + 1], mut leftover)
+        assert r == .SwitchingProtocols
+        assert leftover.is_empty()
+    }
+
+    // Head in one chunk with tail split after: first feed ends exactly at head.
+    {
+        let p = UpgradeResponseParser.new()
+        let leftover = std.bytes.Bytes.new()
+        assert p.feed(head_bytes.view_of(), mut leftover) == .SwitchingProtocols
+        assert leftover.is_empty()
+    }
+
+    // Feed response and frames split across two chunks, head ends inside second chunk.
+    {
+        let p = UpgradeResponseParser.new()
+        let leftover = std.bytes.Bytes.new()
+        let split = 17
+        assert p.feed(whole.view_of()[0..split], mut leftover) == .NeedMore
+        let r = p.feed(whole.view_of()[split..], mut leftover)
+        assert r == .SwitchingProtocols
+        assert std.bytes.eq(leftover.view_of(), tail.view_of())
+    }
+}
+
+test "response parser accepts bare LF and rejects bad or non-101 responses" {
+    // Bare LF.
+    let lf = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\nUpgrade: DERP\n\n")
+    let p = UpgradeResponseParser.new()
+    let leftover = std.bytes.Bytes.new()
+    assert p.feed(lf.view_of(), mut leftover) == .SwitchingProtocols
+
+    // Non-101 status, with body kept in leftover.
+    let body = std.bytes.of_str("DERP requires connection upgrade")
+    let resp = concat(std.bytes.of_str("HTTP/1.1 426 Upgrade Required\r\nContent-Length: 33\r\n\r\n").view_of(), body.view_of())
+    let p2 = UpgradeResponseParser.new()
+    let l2 = std.bytes.Bytes.new()
+    let r2 = p2.feed(resp.view_of(), mut l2)
+    assert r2 == .NotSwitchingProtocols { status: 426 }
+    assert std.bytes.eq(l2.view_of(), body.view_of())
+
+    // Malformed status line, missing colon, header before status.
+    let bads = [
+        "HTTP/1.1 abc Bad\r\n\r\n",
+        "HTTP/1.1 1010 Too long\r\n\r\n",
+        "HTTP/2.0 101 Nope\r\n\r\n",
+        "NOTHTTP 101 Nope\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\nNoColonHere\r\n\r\n",
+        "HTTP/1.1 101 Switching Protocols\r\n bad continuation\r\n\r\n",
+        " HTTP/1.1 101 Leading space\r\n\r\n",
+    ]
+    for s in bads {
+        let b = std.bytes.of_str(s)
+        let p3 = UpgradeResponseParser.new()
+        let l3 = std.bytes.Bytes.new()
+        assert p3.feed(b.view_of(), mut l3) == .BadResponse
+    }
+}
+
+test "response parser enforces the header size bound" {
+    let p = UpgradeResponseParser.new()
+    let leftover = std.bytes.Bytes.new()
+    let chunk = std.bytes.of_str("HTTP/1.1 101 OK\r\nX-Pad: ")
+    assert p.feed(chunk.view_of(), mut leftover) == .NeedMore
+    let pad = Vec.filled<u8>(MAX_UPGRADE_HEAD_LEN + 1, 'a')
+    assert p.feed(pad.view_of(), mut leftover) == .TooLarge
+
+    // A head that ends before the limit is accepted even if the same chunk has a long tail.
+    let head = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n")
+    let tail = Vec.filled<u8>(MAX_UPGRADE_HEAD_LEN + 100, 'b')
+    let whole = concat(head.view_of(), tail.view_of())
+    let p2 = UpgradeResponseParser.new()
+    let l2 = std.bytes.Bytes.new()
+    assert p2.feed(whole.view_of(), mut l2) == .SwitchingProtocols
+    assert l2.len() == tail.len()
+}

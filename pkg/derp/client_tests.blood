@@ -1,0 +1,855 @@
+// Ported from tailscale.com/derp/derp_test.go and derp/client_test.go (BSD-3-Clause)
+/// Client state machine, frame handling, rate limiting, watchdog and fake server round trips.
+namespace derp
+
+test "handshake with server key greeting sends sealed ClientInfo from Go vector keys" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+        let cfg = ClientConfig { can_ack_pings: true, app_name: "interop-vectors" }
+        let c = Client.new(client_priv(), cfg, 0, mut out)?
+        assert out.is_empty()
+        assert Client.state(c) == .AwaitServerKey
+        assert Client.public_key(c) == client_pub()
+        assert Client.server_key(c).is_zero()
+        assert Client.next_deadline(c) == .Some(RECV_TIMEOUT_MS)
+        assert !Client.is_dead(c) && Client.error(c) is .None
+
+        let events: Vec<Event> = []
+        c.on_bytes(vector_frame("server_key"), 0, mut events, mut out)?
+        assert Client.state(c) == .AwaitServerInfo
+        assert Client.server_key(c) == server_pub()
+        assert events.len() == 1
+        assert events[0] == Event.ServerKey { key: server_pub() }
+
+        // The ClientInfo frame is one frame: pubkey + nonce || box.
+        let v = out.view_of()
+        assert v.len() > 5 + 32 + NONCE_LEN + 16
+        assert v[0] == FRAME_CLIENT_INFO
+        let payload_len = std.bytes.load_u32_be(v, 1).to_u64()
+        assert payload_len + FRAME_HEADER_LEN == v.len()
+        assert std.bytes.eq(v[5..37], client_pub().raw32()[..])
+
+        let plain = std.bytes.Bytes.new()
+        server_priv().open_from(client_pub(), v[37..], mut plain)?
+        assert (plain.to_str() ?? "") == vector_client_info_json()
+        let parsed = ClientInfo.from_json(plain.view_of())?
+        assert parsed.equal(ClientInfo { version: 2, can_ack_pings: true, app_name: "interop-vectors" })
+
+        // ServerInfo transitions to Running and disables the limiter (zero fields).
+        out.clear()
+        let events2: Vec<Event> = []
+        c.on_bytes(vector_frame("server_info"), 0, mut events2, mut out)?
+        assert Client.state(c) == .Running
+        assert events2.len() == 1
+        assert events2[0] == Event.ServerInfo { token_bucket_bytes_per_second: 0, token_bucket_bytes_burst: 0 }
+        assert out.is_empty()
+        assert Client.next_deadline(c) == .Some(RECV_TIMEOUT_MS)
+    }
+}
+
+test "known server key sends ClientInfo in new and later skips the greeting" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+        let cfg = ClientConfig {
+            server_key: .Some(server_pub()),
+            can_ack_pings: false,
+            is_prober: true,
+            app_name: "test-app",
+        }
+        let c = Client.new(client_priv(), cfg, 0, mut out)?
+        assert Client.state(c) == .AwaitServerInfo
+        assert Client.server_key(c) == server_pub()
+        assert out.len() > 5
+        assert out.view_of()[0] == FRAME_CLIENT_INFO
+
+        let plain = std.bytes.Bytes.new()
+        server_priv().open_from(client_pub(), out.view_of()[37..], mut plain)?
+        let parsed = ClientInfo.from_json(plain.view_of())?
+        assert parsed.equal(ClientInfo {
+            version: 2,
+            can_ack_pings: false,
+            is_prober: true,
+            app_name: "test-app",
+        })
+        assert std.bytes.eq(std.bytes.of_str(plain.to_str() ?? "").view_of(), std.bytes.of_str(r#"{"version":2,"CanAckPings":false,"IsProber":true,"AppName":"test-app"}"#).view_of())
+
+        out.clear()
+        let events: Vec<Event> = []
+        c.on_bytes(vector_frame("server_key"), 0, mut events, mut out)?
+        assert events.is_empty()
+        assert Client.state(c) == .AwaitServerInfo
+        let events2: Vec<Event> = []
+        c.on_bytes(vector_frame("server_info"), 0, mut events2, mut out)?
+        assert Client.state(c) == .Running
+        assert events2.len() == 1
+    }
+}
+
+test "low-order server keys fail" {
+    provide { std.sys.Random.Fixed } {
+        let low_order = tskey.NodePublic.from_raw32({
+            let a: [u8; 32] = [0; 32]
+            a[0] = 1
+            a
+        })
+        let zero = tskey.NodePublic.from_raw32([0; 32])
+
+        let out = std.bytes.Bytes.new()
+        let r1 = try {
+            let _ = Client.new(client_priv(), ClientConfig { server_key: .Some(low_order) }, 0, mut out)?
+            false
+        } catch { e => e == Error.LowOrderServerKey }
+        assert r1 && out.is_empty()
+        let r2 = try {
+            let _ = Client.new(client_priv(), ClientConfig { server_key: .Some(zero) }, 0, mut out)?
+            false
+        } catch { e => e == Error.LowOrderServerKey }
+        assert r2 && out.is_empty()
+
+        for bad in [zero, low_order] {
+            let cfg = ClientConfig {}
+            let c = Client.new(client_priv(), cfg, 0, mut out)?
+            let greeting = std.bytes.Bytes.new()
+            encode_frame_header(FRAME_SERVER_KEY, 40, mut greeting)
+            greeting.push_bytes(MAGIC)
+            bad.append_to(mut greeting)
+            let events: Vec<Event> = []
+            let r = try {
+                c.on_bytes(greeting.view_of(), 0, mut events, mut out)?
+                false
+            } catch { e => e == Error.LowOrderServerKey }
+            assert r
+            assert Client.is_dead(c) && Client.error(c) == .Some(Error.LowOrderServerKey)
+        }
+    }
+}
+
+test "bad server greetings fail typed with no trap" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+
+        // Wrong type in AwaitServerKey.
+        {
+            let c = Client.new(client_priv(), ClientConfig {}, 0, mut out)?
+            let events: Vec<Event> = []
+            let r = try { c.on_bytes(vector_frame("keep_alive"), 0, mut events, mut out)?; false } catch { e => e == Error.BadServerGreeting }
+            assert r && Client.is_dead(c)
+        }
+        // Bad magic.
+        {
+            let c = Client.new(client_priv(), ClientConfig {}, 0, mut out)?
+            let greeting = std.bytes.Bytes.new()
+            encode_frame_header(FRAME_SERVER_KEY, 40, mut greeting)
+            greeting.push_bytes(b"NOTDERP\x00")
+            server_pub().append_to(mut greeting)
+            let events: Vec<Event> = []
+            let r = try { c.on_bytes(greeting.view_of(), 0, mut events, mut out)?; false } catch { e => e == Error.BadServerGreeting }
+            assert r
+        }
+        // Too short (< 40 payload).
+        {
+            let c = Client.new(client_priv(), ClientConfig {}, 0, mut out)?
+            let greeting = std.bytes.Bytes.new()
+            encode_frame_header(FRAME_SERVER_KEY, 39, mut greeting)
+            greeting.push_bytes(MAGIC)
+            let _ = make_frame(FRAME_SERVER_KEY, b"");
+            let payload = Vec.filled<u8>(39, 0)
+            greeting.push_bytes(payload.view_of())
+            let events: Vec<Event> = []
+            let r = try { c.on_bytes(greeting.view_of(), 0, mut events, mut out)?; false } catch { e => e == Error.BadServerGreeting }
+            assert r
+        }
+        // Greeting over 1024 bytes is rejected at the header.
+        {
+            let c = Client.new(client_priv(), ClientConfig {}, 0, mut out)?
+            let hdr = frame_header_bytes(FRAME_SERVER_KEY, (MAX_SERVER_KEY_FRAME_LEN + 1).to_u32())
+            let events: Vec<Event> = []
+            let r = try { c.on_bytes(hdr, 0, mut events, mut out)?; false } catch { e => e == Error.BadServerGreeting }
+            assert r
+        }
+        // Extra greeting bytes beyond 40 are allowed for forward compatibility.
+        {
+            let c = Client.new(client_priv(), ClientConfig {}, 0, mut out)?
+            let greeting = std.bytes.Bytes.new()
+            encode_frame_header(FRAME_SERVER_KEY, 48, mut greeting)
+            greeting.push_bytes(MAGIC)
+            server_pub().append_to(mut greeting)
+            greeting.push_bytes(b"\x00\x01\x02\x03\x04\x05\x06\x07")
+            let events: Vec<Event> = []
+            c.on_bytes(greeting.view_of(), 0, mut events, mut out)?
+            assert events.len() == 1
+            assert Client.server_key(c) == server_pub()
+        }
+    }
+}
+
+test "vector server frames decode into events" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+
+        // keepalive
+        {
+            let c = running_client(mut out)?
+            let events: Vec<Event> = []
+            c.on_bytes(vector_frame("keep_alive"), 0, mut events, mut out)?
+            assert events.len() == 1 && events[0] == Event.KeepAlive
+            assert out.is_empty()
+        }
+        // ping auto-pongs with the pong vector frame
+        {
+            let c = running_client(mut out)?
+            let events: Vec<Event> = []
+            c.on_bytes(vector_frame("ping"), 0, mut events, mut out)?
+            assert events.len() == 1
+            assert events[0] == Event.Ping { data: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88] }
+            assert std.bytes.eq(out.view_of(), vector_frame("pong").view_of())
+            out.clear()
+        }
+        // pong
+        {
+            let c = running_client(mut out)?
+            let events: Vec<Event> = []
+            c.on_bytes(vector_frame("pong"), 0, mut events, mut out)?
+            assert events.len() == 1
+            assert events[0] == Event.Pong { data: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88] }
+        }
+        // peer gone disconnected and not here
+        {
+            let c = running_client(mut out)?
+            let events: Vec<Event> = []
+            c.on_bytes(vector_frame("peer_gone_disconnected"), 0, mut events, mut out)?
+            assert events.len() == 1
+            assert events[0] == Event.PeerGone { peer: peer_pub(), reason: PEER_GONE_REASON_DISCONNECTED }
+            events.clear()
+            c.on_bytes(vector_frame("peer_gone_not_here"), 0, mut events, mut out)?
+            assert events.len() == 1
+            assert events[0] == Event.PeerGone { peer: peer_pub(), reason: PEER_GONE_REASON_NOT_HERE }
+        }
+        // peer present
+        {
+            let c = running_client(mut out)?
+            let events: Vec<Event> = []
+            c.on_bytes(vector_frame("peer_present"), 0, mut events, mut out)?
+            assert events.len() == 1
+            let .PeerPresent { key, ip_port, flags, app_name_off, app_name_len } = events[0] else { assert false; return }
+            assert key == peer_pub()
+            assert ip_port == .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([192, 0, 2, 5]), 41641))
+            assert flags == PEER_PRESENT_IS_REGULAR
+            assert (Client.event_text(c, app_name_off, app_name_len) ?? "") == "interop-vectors"
+        }
+        // recv packet
+        {
+            let c = running_client(mut out)?
+            let events: Vec<Event> = []
+            c.on_bytes(vector_frame("recv_packet"), 0, mut events, mut out)?
+            assert events.len() == 1
+            let .ReceivedPacket { source, data_off, data_len } = events[0] else { assert false; return }
+            assert source == peer_pub()
+            assert std.bytes.eq(Client.event_bytes(c, data_off, data_len), b"wireguard-packet-data-001"[..])
+        }
+        // health problem and healthy
+        {
+            let c = running_client(mut out)?
+            let events: Vec<Event> = []
+            c.on_bytes(vector_frame("health_problem"), 0, mut events, mut out)?
+            assert events.len() == 1
+            let .Health { problem_off, problem_len } = events[0] else { assert false; return }
+            assert (Client.event_text(c, problem_off, problem_len) ?? "") == "duplicate connection"
+            events.clear()
+            c.on_bytes(vector_frame("health_ok"), 0, mut events, mut out)?
+            assert events.len() == 1
+            let .Health { problem_off: h_off, problem_len: h_len } = events[0] else { assert false; return }
+            assert h_len == 0
+            assert Client.event_bytes(c, h_off, h_len).len() == 0
+        }
+        // restarting
+        {
+            let c = running_client(mut out)?
+            let events: Vec<Event> = []
+            c.on_bytes(vector_frame("restarting"), 0, mut events, mut out)?
+            assert events.len() == 1
+            assert events[0] == Event.ServerRestarting { reconnect_in_ms: 1500, try_for_ms: 5000 }
+        }
+    }
+}
+
+test "client send frames match Go vectors" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+        let c = running_client(mut out)?
+
+        c.send_packet(peer_pub(), b"wireguard-packet-data-001"[..], 0, mut out)?
+        assert std.bytes.eq(out.view_of(), vector_frame("send_packet").view_of())
+        out.clear()
+
+        c.note_preferred(true, mut out)?
+        assert std.bytes.eq(out.view_of(), vector_frame("note_preferred_true").view_of())
+        out.clear()
+        c.note_preferred(false, mut out)?
+        assert std.bytes.eq(out.view_of(), vector_frame("note_preferred_false").view_of())
+        out.clear()
+
+        c.send_ping([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88], mut out)?
+        assert std.bytes.eq(out.view_of(), vector_frame("ping").view_of())
+        out.clear()
+        c.send_pong([0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88], mut out)?
+        assert std.bytes.eq(out.view_of(), vector_frame("pong").view_of())
+        out.clear()
+
+        c.watch_connection_changes(mut out)?
+        assert std.bytes.eq(out.view_of(), vector_frame("watch_conns").view_of())
+        out.clear()
+        c.close_peer(peer_pub(), mut out)?
+        assert std.bytes.eq(out.view_of(), vector_frame("close_peer").view_of())
+        out.clear()
+
+        // Packet too big fails without output; exactly MaxPacketSize is accepted.
+        let big = Vec.filled<u8>(MAX_PACKET_SIZE + 1, 0)
+        let r = try { c.send_packet(peer_pub(), big.view_of(), 0, mut out)?; false } catch { e => e == Error.PacketTooBig }
+        assert r && out.is_empty()
+        let max = Vec.filled<u8>(MAX_PACKET_SIZE, 0x5a)
+        c.send_packet(peer_pub(), max.view_of(), 0, mut out)?
+        assert out.len() == FRAME_HEADER_LEN + KEY_LEN + MAX_PACKET_SIZE
+        out.clear()
+    }
+}
+
+test "PeerPresent parses old and newer server layouts (Go TestClientRecvPeerPresent)" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+        let keyb = Vec.filled<u8>(KEY_LEN, 1)
+        let k = tskey.NodePublic.from_raw32(raw32_from_vec(keyb.view_of()))
+        let ip_port_bytes: [u8; 18] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4, 0x12, 0x34]
+        let want_ip = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([1, 2, 3, 4]), 4660)
+
+        // key only
+        {
+            let c = running_client(mut out)?
+            let events: Vec<Event> = []
+            c.on_bytes(make_frame(FRAME_PEER_PRESENT, keyb.view_of()).view_of(), 0, mut events, mut out)?
+            assert events.len() == 1
+            let .PeerPresent { key, ip_port, flags, app_name_len, .. } = events[0] else { assert false; return }
+            assert key == k && ip_port is .None && flags == 0 && app_name_len == 0
+        }
+        // ip_port
+        {
+            let c = running_client(mut out)?
+            let p = concat(keyb.view_of(), ip_port_bytes[..])
+            let frame = make_frame(FRAME_PEER_PRESENT, p.view_of())
+            let events: Vec<Event> = []
+            c.on_bytes(frame.view_of(), 0, mut events, mut out)?
+            let .PeerPresent { key, ip_port, flags, app_name_len, .. } = events[0] else { assert false; return }
+            assert key == k && ip_port == .Some(want_ip) && flags == 0 && app_name_len == 0
+        }
+        // flags
+        {
+            let c = running_client(mut out)?
+            let p = concat(keyb.view_of(), ip_port_bytes[..])
+            let p2 = concat(p.view_of(), b"\x01"[..])
+            let frame = make_frame(FRAME_PEER_PRESENT, p2.view_of())
+            let events: Vec<Event> = []
+            c.on_bytes(frame.view_of(), 0, mut events, mut out)?
+            let .PeerPresent { ip_port, flags, app_name_len, .. } = events[0] else { assert false; return }
+            assert ip_port == .Some(want_ip) && flags == PEER_PRESENT_IS_REGULAR && app_name_len == 0
+        }
+        // app name
+        {
+            let c = running_client(mut out)?
+            let p = concat(keyb.view_of(), ip_port_bytes[..])
+            let p2 = concat(p.view_of(), b"\x01"[..])
+            let p3 = concat(p2.view_of(), b"\x03abc"[..])
+            let frame = make_frame(FRAME_PEER_PRESENT, p3.view_of())
+            let events: Vec<Event> = []
+            c.on_bytes(frame.view_of(), 0, mut events, mut out)?
+            let .PeerPresent { ip_port, flags, app_name_off, app_name_len, .. } = events[0] else { assert false; return }
+            assert ip_port == .Some(want_ip) && flags == PEER_PRESENT_IS_REGULAR
+            assert (Client.event_text(c, app_name_off, app_name_len) ?? "") == "abc"
+        }
+        // extra fields from newer server ignored
+        {
+            let c = running_client(mut out)?
+            let p = concat(keyb.view_of(), ip_port_bytes[..])
+            let p2 = concat(p.view_of(), b"\x01"[..])
+            let p3 = concat(p2.view_of(), b"\x03abc"[..])
+            let p4 = concat(p3.view_of(), b"\xde\xad"[..])
+            let frame = make_frame(FRAME_PEER_PRESENT, p4.view_of())
+            let events: Vec<Event> = []
+            c.on_bytes(frame.view_of(), 0, mut events, mut out)?
+            let .PeerPresent { flags, app_name_off, app_name_len, .. } = events[0] else { assert false; return }
+            assert flags == PEER_PRESENT_IS_REGULAR
+            assert (Client.event_text(c, app_name_off, app_name_len) ?? "") == "abc"
+        }
+        // truncated app name ignored
+        {
+            let c = running_client(mut out)?
+            let p = concat(keyb.view_of(), ip_port_bytes[..])
+            let p2 = concat(p.view_of(), b"\x01"[..])
+            let p3 = concat(p2.view_of(), b"\xc8abc"[..])
+            let frame = make_frame(FRAME_PEER_PRESENT, p3.view_of())
+            let events: Vec<Event> = []
+            c.on_bytes(frame.view_of(), 0, mut events, mut out)?
+            let .PeerPresent { ip_port, flags, app_name_len, .. } = events[0] else { assert false; return }
+            assert ip_port == .Some(want_ip) && flags == PEER_PRESENT_IS_REGULAR && app_name_len == 0
+        }
+        // invalid app name ignored
+        {
+            let c = running_client(mut out)?
+            let p = concat(keyb.view_of(), ip_port_bytes[..])
+            let p2 = concat(p.view_of(), b"\x01"[..])
+            let p3 = concat(p2.view_of(), b"\x03\x01\x02\x03"[..])
+            let frame = make_frame(FRAME_PEER_PRESENT, p3.view_of())
+            let events: Vec<Event> = []
+            c.on_bytes(frame.view_of(), 0, mut events, mut out)?
+            let .PeerPresent { ip_port, flags, app_name_len, .. } = events[0] else { assert false; return }
+            assert ip_port == .Some(want_ip) && flags == PEER_PRESENT_IS_REGULAR && app_name_len == 0
+        }
+    }
+}
+
+priv fn raw32_from_vec(v: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = v[i] }
+    out
+}
+
+test "send rate limiting matches Go (token bucket, silent drop)" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+        let c = running_client(mut out)?
+        let pkt = Vec.filled<u8>(1000, 0x42)
+        let frame_len = FRAME_HEADER_LEN + KEY_LEN + 1000
+
+        // No limiter: all 1000 sends append one frame each.
+        for _ in 0..1000 {
+            c.send_packet(peer_pub(), pkt.view_of(), 0, mut out)?
+        }
+        assert out.len() == 1000 * frame_len
+        out.clear()
+
+        // Limiter: 1 byte/s, burst 2 frames, clock frozen at 0 -> two frames pass, rest drop.
+        let events: Vec<Event> = []
+        c.on_bytes(seal_server_info_to("{\"TokenBucketBytesPerSecond\":1,\"TokenBucketBytesBurst\":2074}", client_pub())?.view_of(), 0, mut events, mut out)?
+        assert events.len() == 1
+        assert events[0] == Event.ServerInfo { token_bucket_bytes_per_second: 1, token_bucket_bytes_burst: 2074 }
+        out.clear()
+        for _ in 0..1000 {
+            c.send_packet(peer_pub(), pkt.view_of(), 0, mut out)?
+        }
+        assert out.len() == 2 * frame_len
+
+        // Refill with time as a parameter.
+        out.clear()
+        let events2: Vec<Event> = []
+        c.on_bytes(seal_server_info_to("{\"TokenBucketBytesPerSecond\":1000,\"TokenBucketBytesBurst\":1037}", client_pub())?.view_of(), 0, mut events2, mut out)?
+        assert events2[0] == Event.ServerInfo { token_bucket_bytes_per_second: 1000, token_bucket_bytes_burst: 1037 }
+        out.clear()
+        c.send_packet(peer_pub(), pkt.view_of(), 0, mut out)?
+        assert out.len() == frame_len
+        c.send_packet(peer_pub(), pkt.view_of(), 0, mut out)?
+        assert out.len() == frame_len // denied, no state change
+        c.send_packet(peer_pub(), pkt.view_of(), 1036, mut out)?
+        assert out.len() == frame_len // 1036 tokens < 1037
+        c.send_packet(peer_pub(), pkt.view_of(), 1037, mut out)?
+        assert out.len() == 2 * frame_len // 1037 tokens available
+
+        // Burst smaller than the frame drops everything, matching Go.
+        out.clear()
+        let events3: Vec<Event> = []
+        c.on_bytes(seal_server_info_to("{\"TokenBucketBytesPerSecond\":100,\"TokenBucketBytesBurst\":50}", client_pub())?.view_of(), 1037, mut events3, mut out)?
+        out.clear()
+        c.send_packet(peer_pub(), pkt.view_of(), 1037, mut out)?
+        assert out.is_empty()
+
+        // Zero bytes per second disables the limiter again.
+        let events4: Vec<Event> = []
+        c.on_bytes(seal_server_info_to("{\"TokenBucketBytesPerSecond\":0,\"TokenBucketBytesBurst\":0}", client_pub())?.view_of(), 1037, mut events4, mut out)?
+        out.clear()
+        c.send_packet(peer_pub(), pkt.view_of(), 1037, mut out)?
+        assert out.len() == frame_len
+    }
+}
+
+test "server info errors are typed and sticky" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+
+        // Short sealed payload (< 24).
+        {
+            let c = running_client(mut out)?
+            let frame = make_frame(FRAME_SERVER_INFO, Vec.filled<u8>(23, 0).view_of())
+            let events: Vec<Event> = []
+            let e = try_on_bytes(mut c, frame.view_of(), 0, mut events, mut out)
+            assert e == .Some(Error.ServerInfoTooShort)
+            assert Client.is_dead(c) && Client.error(c) == .Some(Error.ServerInfoTooShort)
+            // Sticky for later receives and sends.
+            let e2 = try_on_bytes(mut c, vector_frame("keep_alive").view_of(), 0, mut events, mut out)
+            assert e2 == .Some(Error.ServerInfoTooShort)
+            assert (try { c.send_ping([0; 8], mut out)?; false } catch { ee => ee == Error.ServerInfoTooShort })
+        }
+        // Tampered box.
+        {
+            let c = running_client(mut out)?
+            let bx = std.bytes.Bytes.new()
+            bx.push_bytes(vector_frame("server_info").view_of())
+            let last = bx.len() - 1
+            let victim = bx.slice_mut(last, bx.len())
+            victim[0] = victim[0] ^ 1
+            let events: Vec<Event> = []
+            let e = try_on_bytes(mut c, bx.view_of(), 0, mut events, mut out)
+            assert e == .Some(Error.ServerInfoOpenFailed)
+        }
+        // Valid box, invalid JSON.
+        {
+            let c = running_client(mut out)?
+            let frame = seal_server_info_to("not json", client_pub())?
+            let events: Vec<Event> = []
+            let e = try_on_bytes(mut c, frame.view_of(), 0, mut events, mut out)
+            assert e == .Some(Error.BadJson)
+        }
+        // Frame length over 1 MiB fails before reading the body.
+        {
+            let c = running_client(mut out)?
+            let hdr = frame_header_bytes(FRAME_SERVER_INFO, (MAX_RECV_FRAME_LEN + 1).to_u32())
+            let events: Vec<Event> = []
+            let e = try_on_bytes(mut c, hdr, 0, mut events, mut out)
+            assert e == .Some(Error.FrameTooLarge)
+        }
+        // Short sealed frame (10 bytes, less than a nonce) fails ServerInfoTooShort.
+        {
+            let c = running_client(mut out)?
+            let payload = Vec.filled<u8>(10, 0)
+            let frame = make_frame(FRAME_SERVER_INFO, payload.view_of())
+            let events: Vec<Event> = []
+            let e = try_on_bytes(mut c, frame.view_of(), 0, mut events, mut out)
+            assert e == .Some(Error.ServerInfoTooShort)
+        }
+    }
+}
+
+test "unknown and short frames are skipped, oversized frames fail" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+        let c = running_client(mut out)?
+        let events: Vec<Event> = []
+
+        // Unknown frame type 0x7f skipped.
+        let unknown = make_frame(0x7f, b"\x01\x02\x03"[..])
+        c.on_bytes(concat(unknown.view_of(), vector_frame("keep_alive").view_of()).view_of(), 0, mut events, mut out)?
+        assert events.len() == 1 && events[0] == Event.KeepAlive
+
+        // Every short server message is skipped; a following keepalive still arrives.
+        events.clear()
+        let shorts = [
+            make_frame(FRAME_PEER_GONE, Vec.filled<u8>(31, 1).view_of()),
+            make_frame(FRAME_PEER_PRESENT, Vec.filled<u8>(31, 1).view_of()),
+            make_frame(FRAME_RECV_PACKET, Vec.filled<u8>(31, 1).view_of()),
+            make_frame(FRAME_PING, Vec.filled<u8>(7, 1).view_of()),
+            make_frame(FRAME_PONG, Vec.filled<u8>(7, 1).view_of()),
+            make_frame(FRAME_RESTARTING, Vec.filled<u8>(7, 1).view_of()),
+        ]
+        let stream = std.bytes.Bytes.new()
+        for s in shorts { stream.push_bytes(s.view_of()) }
+        stream.push_bytes(vector_frame("keep_alive").view_of())
+        c.on_bytes(stream.view_of(), 0, mut events, mut out)?
+        assert events.len() == 1 && events[0] == Event.KeepAlive
+        assert out.is_empty()
+
+        // Oversized frame header fails with FrameTooLarge before any payload arrives.
+        let c2 = running_client(mut out)?
+        let events2: Vec<Event> = []
+        let hdr = frame_header_bytes(0x7f, (MAX_RECV_FRAME_LEN + 1).to_u32())
+        let e = try_on_bytes(mut c2, hdr, 0, mut events2, mut out)
+        assert e == .Some(Error.FrameTooLarge)
+        assert Client.is_dead(c2)
+    }
+}
+
+@derive(Copy)
+priv struct StreamAcc {
+    keep: bool = false
+    packet: bool = false
+    ping: bool = false
+}
+
+priv fn absorb_stream_events(
+    c: Client,
+    events: Vec<Event>,
+    mut acc: StreamAcc,
+    pkt: [u8],
+) -> bool {
+    for e in events {
+        if e is Event.KeepAlive {
+            acc.keep = true
+        } else if e is Event.Ping {
+            let .Ping { data } = e else { return false }
+            if data != [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88] { return false }
+            acc.ping = true
+        } else if e is Event.ReceivedPacket {
+            let .ReceivedPacket { source, data_off, data_len } = e else { return false }
+            if source != peer_pub() { return false }
+            if !std.bytes.eq(Client.event_bytes(c, data_off, data_len), pkt) { return false }
+            acc.packet = true
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+test "arbitrary chunking and truncation at every length" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+        let pkt = b"hello incremental"[..]
+        let recv_payload = concat(peer_pub().raw32()[..], pkt)
+        let recv_frame = make_frame(FRAME_RECV_PACKET, recv_payload.view_of())
+        let stream = concat(concat(vector_frame("keep_alive").view_of(), recv_frame.view_of()).view_of(), vector_frame("ping").view_of())
+
+        // Every split point between two chunks.
+        for split in 0..=stream.len() {
+            let c = running_client(mut out)?
+            let events: Vec<Event> = []
+            let acc = StreamAcc {}
+            c.on_bytes(stream.view_of()[0..split], 0, mut events, mut out)?
+            if !absorb_stream_events(c, events, mut acc, pkt) { assert false; return }
+            events.clear()
+            c.on_bytes(stream.view_of()[split..], 0, mut events, mut out)?
+            if !absorb_stream_events(c, events, mut acc, pkt) { assert false; return }
+            assert acc.keep && acc.packet && acc.ping
+            assert std.bytes.eq(out.view_of(), vector_frame("pong").view_of())
+            out.clear()
+        }
+
+        // Byte by byte.
+        {
+            let c = running_client(mut out)?
+            let events: Vec<Event> = []
+            let acc = StreamAcc {}
+            for i in 0..stream.len() {
+                events.clear()
+                c.on_bytes(stream.view_of()[i..i + 1], 0, mut events, mut out)?
+                if !absorb_stream_events(c, events, mut acc, pkt) { assert false; return }
+            }
+            assert acc.keep && acc.packet && acc.ping
+        }
+
+        // Every prefix of the stream up to the end of the first frame emits nothing and does not fail.
+        for n in 0..vector_frame("keep_alive").len() {
+            let c = running_client(mut out)?
+            let events: Vec<Event> = []
+            c.on_bytes(stream.view_of()[0..n], 0, mut events, mut out)?
+            assert events.is_empty()
+            out.clear()
+        }
+    }
+}
+
+test "watchdog deadline fires and partial frames do not extend it" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+        let c = Client.new(client_priv(), ClientConfig { server_key: .Some(server_pub()) }, 100, mut out)?
+        assert Client.next_deadline(c) == .Some(100 + RECV_TIMEOUT_MS)
+        out.clear()
+        c.on_timer(100 + RECV_TIMEOUT_MS - 1)?
+        assert !Client.is_dead(c)
+
+        // Partial frames do not extend the deadline.
+        let events: Vec<Event> = []
+        c.on_bytes(b"\x06\x00"[..], 100 + 500, mut events, mut out)?
+        assert Client.next_deadline(c) == .Some(100 + RECV_TIMEOUT_MS)
+        c.on_bytes(b"\x00\x00"[..], 100 + 500, mut events, mut out)?
+        assert events.is_empty()
+        assert Client.next_deadline(c) == .Some(100 + RECV_TIMEOUT_MS)
+
+        // A complete frame resets it from the frame's time.
+        let events2: Vec<Event> = []
+        let c2 = running_client(mut out)?
+        c2.on_bytes(vector_frame("keep_alive").view_of(), 1000, mut events2, mut out)?
+        assert Client.next_deadline(c2) == .Some(1000 + RECV_TIMEOUT_MS)
+        c2.on_bytes(vector_frame("ping").view_of(), 1000, mut events2, mut out)?
+        assert Client.next_deadline(c2) == .Some(1000 + RECV_TIMEOUT_MS)
+
+        let e = try { c.on_timer(100 + RECV_TIMEOUT_MS)?; Error.Dead } catch { ee => ee }
+        assert e == Error.RecvTimeout
+        assert Client.is_dead(c) && Client.error(c) == .Some(Error.RecvTimeout)
+        assert Client.next_deadline(c) is .None
+        // Sticky on later bytes and sends.
+        let e2 = try_on_bytes(mut c, vector_frame("keep_alive").view_of(), 200000, mut events, mut out)
+        assert e2 == .Some(Error.RecvTimeout)
+        assert (try { c.note_preferred(true, mut out)?; false } catch { ee => ee == Error.RecvTimeout })
+
+        // Bytes arriving after the deadline also fail.
+        let c3 = running_client(mut out)?
+        let events3: Vec<Event> = []
+        let e3 = try_on_bytes(mut c3, vector_frame("keep_alive").view_of(), RECV_TIMEOUT_MS, mut events3, mut out)
+        assert e3 == .Some(Error.RecvTimeout)
+        assert Client.is_dead(c3)
+    }
+}
+
+test "send before ClientInfo is sent fails NotReady" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+        let c = Client.new(client_priv(), ClientConfig {}, 0, mut out)?
+        assert Client.state(c) == .AwaitServerKey
+        assert (try { c.send_ping([0; 8], mut out)?; false } catch { e => e == Error.NotReady })
+        assert (try { c.send_packet(peer_pub(), b"x"[..], 0, mut out)?; false } catch { e => e == Error.NotReady })
+        assert out.is_empty()
+    }
+}
+
+test "fuzzed input never traps the client" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+        for i in 0..200 {
+            let c = running_client(mut out)?
+            let n = i % 64 + 1
+            let bytes = std.rand.stream_bytes(i * 7919 + 13, n)
+            let events: Vec<Event> = []
+            // Any typed error or OK result is fine; a trap fails the test.
+            let _ = try_on_bytes(mut c, bytes.view_of(), 0, mut events, mut out)
+            assert out.len() <= 13 // at most one automatic pong frame
+            out.clear()
+        }
+    }
+}
+
+test "fake server routes packets between two clients" {
+    provide { std.sys.Random.Fixed } {
+        let a_out = std.bytes.Bytes.new()
+        let b_out = std.bytes.Bytes.new()
+        let a_cfg = ClientConfig {
+            server_key: .Some(server_pub()),
+            can_ack_pings: true,
+            app_name: "client-a",
+        }
+        let b_cfg = ClientConfig {
+            server_key: .Some(server_pub()),
+            app_name: "client-b",
+        }
+        let a = Client.new(client_priv(), a_cfg, 0, mut a_out)?
+        let b = Client.new(peer_priv(), b_cfg, 0, mut b_out)?
+
+        // Fake server checks both ClientInfo frames.
+        let a_info = fake_server_open_client_info(a_out.view_of(), client_pub())?
+        assert a_info.equal(ClientInfo { version: 2, can_ack_pings: true, app_name: "client-a" })
+        let b_info = fake_server_open_client_info(b_out.view_of(), peer_pub())?
+        assert b_info.equal(ClientInfo { version: 2, app_name: "client-b" })
+        a_out.clear()
+        b_out.clear()
+
+        // Fake server sends ServerInfo to each.
+        let events_a: Vec<Event> = []
+        let events_b: Vec<Event> = []
+        a.on_bytes(seal_server_info_to("{\"version\":2}", client_pub())?.view_of(), 0, mut events_a, mut a_out)?
+        b.on_bytes(seal_server_info_to("{\"version\":2}", peer_pub())?.view_of(), 0, mut events_b, mut b_out)?
+        assert Client.state(a) == .Running && Client.state(b) == .Running
+        events_a.clear()
+        events_b.clear()
+
+        // A sends a packet to B through the fake server.
+        let msg_ab = b"hello from a to b"[..]
+        a.send_packet(peer_pub(), msg_ab, 0, mut a_out)?
+        let frame_ab = parse_client_frame(a_out.view_of())?
+        assert frame_ab.typ == FRAME_SEND_PACKET
+        assert frame_ab.dst == peer_pub()
+        assert std.bytes.eq(a_out.view_of()[frame_ab.payload_off..frame_ab.payload_off + frame_ab.payload_len], msg_ab)
+        a_out.clear()
+
+        // Fake server relays it as a FrameRecvPacket with source A.
+        let relay = std.bytes.Bytes.new()
+        encode_frame_header(FRAME_RECV_PACKET, (KEY_LEN + msg_ab.len()).to_u32(), mut relay)
+        client_pub().append_to(mut relay)
+        relay.push_bytes(msg_ab)
+        b.on_bytes(relay.view_of(), 0, mut events_b, mut b_out)?
+        assert events_b.len() == 1
+        let .ReceivedPacket { source, data_off, data_len } = events_b[0] else { assert false; return }
+        assert source == client_pub()
+        assert std.bytes.eq(Client.event_bytes(b, data_off, data_len), msg_ab)
+
+        // B sends a reply back to A.
+        events_a.clear()
+        let msg_ba = b"reply from b"[..]
+        b.send_packet(client_pub(), msg_ba, 0, mut b_out)?
+        let frame_ba = parse_client_frame(b_out.view_of())?
+        assert frame_ba.typ == FRAME_SEND_PACKET
+        assert frame_ba.dst == client_pub()
+        assert std.bytes.eq(b_out.view_of()[frame_ba.payload_off..frame_ba.payload_off + frame_ba.payload_len], msg_ba)
+        b_out.clear()
+        let relay2 = std.bytes.Bytes.new()
+        encode_frame_header(FRAME_RECV_PACKET, (KEY_LEN + msg_ba.len()).to_u32(), mut relay2)
+        peer_pub().append_to(mut relay2)
+        relay2.push_bytes(msg_ba)
+        a.on_bytes(relay2.view_of(), 0, mut events_a, mut a_out)?
+        let .ReceivedPacket { source: source2, data_off: off2, data_len: len2 } = events_a[0] else { assert false; return }
+        assert source2 == peer_pub()
+        assert std.bytes.eq(Client.event_bytes(a, off2, len2), msg_ba)
+
+        // Ping from server to A yields an automatic pong frame on A's output.
+        let ping_data: [u8; 8] = [9, 8, 7, 6, 5, 4, 3, 2]
+        let ping = std.bytes.Bytes.new()
+        encode_frame_header(FRAME_PING, 8, mut ping)
+        ping.push_bytes(ping_data)
+        events_a.clear()
+        a.on_bytes(ping.view_of(), 0, mut events_a, mut a_out)?
+        assert events_a.len() == 1
+        assert events_a[0] == Event.Ping { data: ping_data }
+        let pong_bytes = a_out.view_of()
+        assert pong_bytes.len() == 13
+        assert pong_bytes[0] == FRAME_PONG
+        assert std.bytes.eq(pong_bytes[5..13], ping_data[..])
+    }
+}
+
+@derive(Copy)
+priv struct ParsedClientFrame {
+    typ: u8
+    dst: tskey.NodePublic
+    payload_off: u64
+    payload_len: u64
+}
+
+priv fn fake_server_open_client_info(frame: [u8], from: tskey.NodePublic) -> ClientInfo fails { Error, tskey.Error } {
+    if frame.len() < FRAME_HEADER_LEN + KEY_LEN { fail Error.BadJson }
+    if frame[0] != FRAME_CLIENT_INFO { fail Error.BadJson }
+    let flen = std.bytes.load_u32_be(frame, 1).to_u64()
+    if flen + FRAME_HEADER_LEN != frame.len() { fail Error.BadJson }
+    let plain = std.bytes.Bytes.new()
+    server_priv().open_from(from, frame[FRAME_HEADER_LEN + KEY_LEN..], mut plain)?
+    ClientInfo.from_json(plain.view_of())?
+}
+
+priv fn parse_client_frame(frame: [u8]) -> ParsedClientFrame fails { Error } {
+    let f = frame
+    if f.len() < FRAME_HEADER_LEN + KEY_LEN { fail Error.BadJson }
+    let typ = f[0]
+    let flen = std.bytes.load_u32_be(f, 1).to_u64()
+    if flen + FRAME_HEADER_LEN != f.len() { fail Error.BadJson }
+    if flen < KEY_LEN { fail Error.BadJson }
+    let dst = tskey.NodePublic.from_raw32(raw32_from_vec(f[FRAME_HEADER_LEN..FRAME_HEADER_LEN + KEY_LEN]))
+    ParsedClientFrame {
+        typ,
+        dst,
+        payload_off: FRAME_HEADER_LEN + KEY_LEN,
+        payload_len: flen - KEY_LEN,
+    }
+}
+
+test "event byte accessors bound their range and reject invalid UTF-8" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+        let c = running_client(mut out)?
+        let events: Vec<Event> = []
+        let bad = make_frame(FRAME_HEALTH, b"\xff\xfe"[..])
+        c.on_bytes(bad.view_of(), 0, mut events, mut out)?
+        assert events.len() == 1
+        let .Health { problem_off, problem_len } = events[0] else { assert false; return }
+        assert problem_len == 2
+        assert Client.event_text(c, problem_off, problem_len) is .None
+        assert std.bytes.eq(Client.event_bytes(c, problem_off, problem_len), b"\xff\xfe"[..])
+        // Out-of-range and overflowing offsets return an empty slice without trapping.
+        assert Client.event_bytes(c, std.u64.MAX, std.u64.MAX).len() == 0
+        assert Client.event_bytes(c, std.u64.MAX - 1, 10).len() == 0
+        let whole = Client.event_bytes(c, 0, std.u64.MAX)
+        assert whole.len() == bad.len()
+    }
+}
