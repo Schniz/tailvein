@@ -188,6 +188,16 @@ pub fn MachinePrivate.from_text(text: str) -> MachinePrivate fails { Error } {
     MachinePrivate { k: parse_key_text("privkey:", text)? }
 }
 
+/// The raw 32 bytes.
+pub fn MachinePrivate.raw32(k: MachinePrivate) -> [u8; 32] {
+    k.k
+}
+
+/// Builds a machine private key from 32 raw bytes.
+pub fn MachinePrivate.from_raw32(raw: [u8; 32]) -> MachinePrivate {
+    MachinePrivate { k: raw }
+}
+
 /// Unprefixed 32 raw bytes.
 pub fn MachinePrivate.untyped_bytes(k: MachinePrivate) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity<u8>(32)
@@ -288,6 +298,11 @@ pub struct MachinePublic {
 /// Builds a public key from 32 raw bytes.
 pub fn MachinePublic.from_raw32(raw: [u8; 32]) -> MachinePublic {
     MachinePublic { k: raw }
+}
+
+/// The raw 32 bytes.
+pub fn MachinePublic.raw32(k: MachinePublic) -> [u8; 32] {
+    k.k
 }
 
 /// Parses an untyped 64-character hex string.

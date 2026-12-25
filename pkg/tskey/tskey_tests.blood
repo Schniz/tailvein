@@ -214,6 +214,25 @@ test "untyped hex and raw bytes round trip" {
     assert nk.untyped_hex_string() == "40ab1b58e9076c7a4d9d07291f5edf9d1aa017eb949624ba683317f48a640369"
 }
 
+test "machine raw32 accessors round trip" {
+    let k = MachinePrivate.from_text(
+        "privkey:40ab1b58e9076c7a4d9d07291f5edf9d1aa017eb949624ba683317f48a640369",
+    ) catch { e => assert false }
+    let raw = k.raw32()
+    assert raw[0] == 0x40
+    assert raw[31] == 0x69
+    let k2 = MachinePrivate.from_raw32(raw)
+    assert k2.equal(k)
+    assert k2.to_text() == k.to_text()
+    let p = k.public() catch { e => assert false }
+    let praw = p.raw32()
+    assert praw[0] == 0x50
+    let p2 = MachinePublic.from_raw32(praw)
+    assert p2 == p
+    let zero = MachinePrivate.from_raw32([0; 32])
+    assert zero.is_zero()
+}
+
 test "NodePublic binary encoding round trips" {
     let p = NodePublic.from_text("nodekey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765") catch { e => assert false }
     let bin = p.to_binary()
