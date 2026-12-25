@@ -444,3 +444,130 @@ test "file store parser decodes \\uXXXX escapes and encoder round-trips them" {
         assert r == 1u64
     }
 }
+
+test "poller token ranges never collide with waker or timer tokens" {
+    assert valid_backend_token(engine_token(1u64).raw)
+    assert valid_backend_token(control_token(1u64).raw)
+    assert valid_backend_token(magicsock_token(1u64).raw)
+    assert !valid_backend_token(0u64)
+    assert !valid_backend_token(std.sys.WAKE_TOKEN.raw)
+    assert !valid_backend_token(std.sys.WAKE_CHANNEL_TOKEN.raw)
+    assert !valid_backend_token(std.sys.timer_token(1u64).raw)
+    assert !valid_backend_token(std.sys.TIMER_TOKEN_TAG)
+    assert control_token(1u64).raw > TOKEN_ENGINE_END
+    assert magicsock_token(1u64).raw > TOKEN_CONTROL_END
+    assert TOKEN_BACKEND_CEILING == std.sys.TIMER_TOKEN_TAG
+}
+
+test "dns worker resolves off the engine thread, posts a reply and wakes the poller" {
+    provide { std.sys.Dns.Memory, std.tasks.PoolTasks, std.sys.Poll.Live, std.sys.Clock.Live } {
+        std.sys.DnsTable.set("example.test", ["100.64.0.5"])
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(std.sys.WAKE_TOKEN)?
+        let requests = std.sync.Channel.unbounded<DnsRequest>()
+        let requests_sink = requests.sink()
+        let results = std.sync.Channel.unbounded<DnsReply>()
+        let results_sink = results.sink()
+        let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        let got = scope {
+            let t = fork { dns_worker(requests, results_sink, waker) }
+            let sr = std.sync.Sink.try_send<DnsRequest>(requests_sink, DnsRequest { id: 7u64, host: "example.test", port: 8080u16 })
+            match sr {
+                .Ok(()) => {}
+                .Err(.Closed { item }) => {
+                    let _ = item
+                }
+                .Err(.Full { item }) => {
+                    let _ = item
+                }
+            }
+            let waited: Result<u64, std.sys.IoError> = try { std.sys.Poll.wait(mut poll, mut ready, Option.Some(2_000_000_000u64))? }
+            let n = match waited {
+                .Ok(v) => v
+                .Err(_) => 0u64
+            }
+            let reply: DnsReply = match results.recv_timeout(1_000_000_000u64) {
+                .Ok(r) => r
+                .Err(std.sync.RecvTimeoutError.Timeout) => DnsReply { id: 0u64, addresses: [], ok: false }
+                .Err(std.sync.RecvTimeoutError.Closed) => DnsReply { id: 0u64, addresses: [], ok: false }
+            }
+            std.sync.Sink.release<DnsRequest>(move requests_sink)
+            std.tasks.Task.join_ok(move t)
+            (n, reply.id, reply.ok, reply.addresses.len(), if reply.addresses.len() > 0u64 { reply.addresses[0].port() } else { 0u16 })
+        }
+        assert got.0 >= 1u64 && got.1 == 7u64 && got.2 && got.3 == 1u64 && got.4 == 8080u16
+        waker.release()
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sync.Sink.release<DnsReply>(move results_sink)
+        std.sync.Channel.close_drain<DnsReply>(move results, |move r: DnsReply| { let _ = r })
+        std.sync.Channel.close_drain<DnsRequest>(move requests, |move r: DnsRequest| { let _ = r })
+    }
+}
+
+test "engine identity persists in Go state format across restart" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("tsnet-ident")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.join(td, "state")?
+        let node4 = test_node4()?
+        let node6 = test_node6()?
+
+        let b1 = FakeBackend.new(node4, node6, true, "t")
+        let ctl1 = FakeBackend.share(b1)
+        defer FakeBackend.release(move ctl1)
+        let started1 = Server.start(Config { dir: dir.clone(), store: StoreKind.File }, move b1)?
+        let (s1, t1) = started1
+        let node_pub1 = ctl1.node_pub() ?? [0u8; 32]
+        let machine_pub1 = ctl1.machine_pub() ?? [0u8; 32]
+        assert node_pub1 != [0u8; 32] && machine_pub1 != [0u8; 32]
+        Server.close_join(move s1, move t1)
+
+        let path = std.path.join(dir.clone(), "tailscaled.state")
+        provide { StateStore.File(path.clone()) } {
+            StateStore.open()?
+            let mk: Vec<u8> = StateStore.read("_machinekey")? ?? []
+            let mk_text = std.text.from_utf8_slice(mk.view_of())?
+            assert mk_text.starts_with("privkey:") && mk_text.len() == 72u64
+            let cur: Vec<u8> = StateStore.read("_current-profile")? ?? []
+            assert std.text.from_utf8_slice(cur.view_of())? == "profile-default"
+            let prefs: Vec<u8> = StateStore.read("profile-default")? ?? []
+            let prefs_text = std.text.from_utf8_slice(prefs.view_of())?
+            assert prefs_text.contains("\"Config\"") && prefs_text.contains("\"PrivateNodeKey\":\"privkey:")
+            let profile_list: Vec<u8> = StateStore.read("_profiles")? ?? []
+            assert std.text.from_utf8_slice(profile_list.view_of())?.contains("profile-default")
+        }
+
+        let b2 = FakeBackend.new(node4, node6, true, "t")
+        let ctl2 = FakeBackend.share(b2)
+        defer FakeBackend.release(move ctl2)
+        let started2 = Server.start(Config { dir: dir.clone(), store: StoreKind.File }, move b2)?
+        let (s2, t2) = started2
+        assert (ctl2.node_pub() ?? [0u8; 32]) == node_pub1
+        assert (ctl2.machine_pub() ?? [0u8; 32]) == machine_pub1
+        Server.close_join(move s2, move t2)
+    }
+}
+
+test "corrupt stored identity fails StoreCorrupt and is not overwritten" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("tsnet-badident")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.join(td, "state")?
+        std.sys.Fs.make_dir_all(dir)?
+        let path = std.path.join(dir.clone(), "tailscaled.state")
+        let bad = "{\"_machinekey\":\"not-a-key\"}"
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(bad))?
+        let b = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
+        let started: Result<(Server, std.sys.Thread<()>), Error> = try { Server.start(Config { dir, store: StoreKind.File }, move b)? }
+        let code = match move started {
+            .Ok(pair) => {
+                let (s, t) = pair
+                Server.close_join(move s, move t)
+                0u64
+            }
+            .Err(e) => if e == Error.StoreCorrupt { 1u64 } else { 2u64 }
+        }
+        assert code == 1u64
+        assert std.sys.Fs.read_text(path)? == bad
+    }
+}

@@ -621,6 +621,7 @@ priv struct EngineArgs<B: std.Portable> {
     startup: std.sync.Sink<Startup>
     resolved: Resolved
     backend: B
+    store: EngineStore
 }
 
 priv fn discard_startup(move s: Startup) {
@@ -647,21 +648,32 @@ priv fn close_poll_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
     let _ = std.sys.Poll.close(mut p) ?? ()
 }
 
-priv fn engine_thread_entry<B: Backend + ?Discard + std.Portable>(move a: EngineArgs<B>) needs { std.sys.Poll, std.sys.Clock } {
-    let EngineArgs { cmds, startup, resolved, backend } = move a
-    engine_main(move cmds, move startup, resolved, move backend)
+priv fn engine_thread_entry<B: Backend + ?Discard + std.Portable>(move a: EngineArgs<B>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let EngineArgs { cmds, startup, resolved, backend, store } = move a
+    engine_main(move cmds, move startup, resolved, move backend, move store)
+}
+
+priv fn min_timeout(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a {
+        .None => b
+        .Some(x) => match b {
+            .None => Option.Some(x)
+            .Some(y) => if y < x { Option.Some(y) } else { Option.Some(x) }
+        }
+    }
 }
 
 /// Per-turn service bounds so command or event floods cannot starve timers and reads.
 priv const COMMAND_BUDGET: u64 = 64u64
 priv const EVENT_BUDGET: u64 = 64u64
 
-priv fn engine_main<B: Backend + ?Discard + std.Portable>(move cmds: std.sync.Channel<Cmd>, move startup: std.sync.Sink<Startup>, resolved: Resolved, move backend: B)
-    needs { std.sys.Poll, std.sys.Clock } {
+priv fn engine_main<B: Backend + ?Discard + std.Portable>(move cmds: std.sync.Channel<Cmd>, move startup: std.sync.Sink<Startup>, resolved: Resolved, move backend: B, move store: EngineStore)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let poll_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
     let .Ok(poll0) = poll_res else {
         startup_send(move startup, Startup.Failed { err: Error.Io })
         close_cmds_quiet(move cmds)
+        EngineStore.release(move store)
         backend.shutdown()
         return
     }
@@ -670,9 +682,38 @@ priv fn engine_main<B: Backend + ?Discard + std.Portable>(move cmds: std.sync.Ch
         close_poll_quiet(mut poll0)
         startup_send(move startup, Startup.Failed { err: Error.Io })
         close_cmds_quiet(move cmds)
+        EngineStore.release(move store)
         backend.shutdown()
         return
     }
+    // Persist/load the node identity before announcing readiness: the store travels into the
+    // engine through EngineArgs, never through a caller provide frame.
+    let identity_res: Result<Identity, Error> = try { load_identity(store)? }
+    EngineStore.release(move store)
+    let identity = match identity_res {
+        .Ok(id) => id
+        .Err(err) => {
+            startup_send(move startup, Startup.Failed { err })
+            engine_waker.release()
+            close_poll_quiet(mut poll0)
+            close_cmds_quiet(move cmds)
+            backend.shutdown()
+            return
+        }
+    }
+    match try { backend.set_identity(identity.machine_key, identity.node_key)? } {
+        .Ok(()) => {}
+        .Err(err) => {
+            startup_send(move startup, Startup.Failed { err })
+            engine_waker.release()
+            close_poll_quiet(mut poll0)
+            close_cmds_quiet(move cmds)
+            backend.shutdown()
+            return
+        }
+    }
+    // Backend owns sockets on this poller; token ranges are in backend.blood.
+    let poll0 = backend.start(move poll0)
     startup_send(move startup, Startup.Ready { waker: engine_waker.share() })
 
     let st = EngineState.new()
@@ -722,17 +763,28 @@ priv fn engine_main<B: Backend + ?Discard + std.Portable>(move cmds: std.sync.Ch
         }
         let more_events = event_cursor < events.len()
         let now = std.sys.Clock.now()
+        let now_ms = now / 1_000_000u64
+        let wall_ns = std.time.wall_ns()
+        let wall_ms: u64 = if wall_ns > 0i64 { (wall_ns / 1_000_000i64).to_u64() } else { 0u64 }
+        backend.on_timer(now_ms, wall_ms)
         expire_timers(mut st, backend, resolved, now)
         // Do not sleep while a bounded turn left commands or events for the next one.
         if commands_budget_hit || more_events { continue }
-        let timeout: Option<u64> = match std.sys.TimerHeap.next(st.timers) {
+        let own_timeout: Option<u64> = match std.sys.TimerHeap.next(st.timers) {
             .Some(due) => if due > now { Option.Some(due - now) } else { Option.Some(0u64) }
             .None => Option.None
         }
+        let backend_timeout: Option<u64> = match backend.next_deadline(now_ms) {
+            .Some(due_ms) => if due_ms > now_ms { Option.Some((due_ms - now_ms) * 1_000_000u64) } else { Option.Some(0u64) }
+            .None => Option.None
+        }
+        let timeout = min_timeout(own_timeout, backend_timeout)
         if timeout is .Some(0u64) { continue }
         let waited: Result<u64, std.sys.IoError> = try { std.sys.Poll.wait(mut poll0, mut ready, timeout)? }
         match waited {
-            .Ok(_) => {}
+            .Ok(_) => {
+                backend.on_ready(ready)
+            }
             .Err(err) => {
                 if err.is_interrupted() { continue }
                 // A real poll failure ends the engine; shutdown_engine replies Closed to every
@@ -1840,7 +1892,7 @@ priv fn submit(sink: std.sync.Sink<Cmd>, waker: std.sys.Waker, move cmd: Cmd, mo
 }
 
 pub fn Server.start<B: Backend + ?Discard + std.Portable>(config: Config, move backend: B) -> (Server, std.sys.Thread<()>)
-    needs { std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+    needs { std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
     let env = EnvValues.from_env()
     let resolved = match try { config.resolve(env)? } {
         .Ok(r) => r
@@ -1849,26 +1901,30 @@ pub fn Server.start<B: Backend + ?Discard + std.Portable>(config: Config, move b
             fail e
         }
     }
-    if resolved.store is StoreKind.File {
-        let path = resolved.state_path()
-        match try { open_state_file(path)? } {
-            .Ok(()) => {}
-            .Err(e) => {
-                backend.shutdown()
-                fail e
-            }
+    let store: EngineStore = if resolved.store is StoreKind.File {
+        EngineStore.file(resolved.state_path())
+    } else {
+        EngineStore.memory()
+    }
+    match try { EngineStore.open(store)? } {
+        .Ok(()) => {}
+        .Err(e) => {
+            EngineStore.release(move store)
+            backend.shutdown()
+            fail e
         }
     }
     let cmds = std.sync.Channel.unbounded<Cmd>()
     let sink = cmds.sink()
     let startup = std.sync.Channel.new<Startup>(1)
     let start_sink = startup.sink()
-    let args = EngineArgs { cmds, startup: start_sink, resolved, backend }
+    let args = EngineArgs { cmds, startup: start_sink, resolved, backend, store }
     let spawned = std.sys.Thread.spawn<EngineArgs<B>, ()>(move args, std.sys.Thread.Options {}, { move a => engine_thread_entry(move a) })
     let thread = match spawned {
         .Ok(t) => t
         .Err(e) => {
-            let EngineArgs { cmds: c, startup: s, resolved: _, backend: b } = move e.arg
+            let EngineArgs { cmds: c, startup: s, resolved: _, backend: b, store: st } = move e.arg
+            EngineStore.release(move st)
             std.sync.Sink.release<Startup>(move s)
             close_cmds_quiet(move c)
             std.sync.Channel.close_drain<Startup>(move startup, |move x: Startup| discard_startup(move x))

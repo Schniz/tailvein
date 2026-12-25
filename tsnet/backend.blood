@@ -97,7 +97,52 @@ pub struct Status {
     pub tailnet: str
 }
 
+/// Poller token ranges. `WAKE_TOKEN` (`u64::MAX`) and the wake channel (`u64::MAX - 255`)
+/// belong to std; the timer tag `0xffff_fffe_0000_0000` is reserved by std.sys.TimerHeap.
+/// Backend tokens live below that tag, in disjoint high-word ranges:
+///   engine/ipstack 0x0000_0000_0000_0000 .. 0x0fff_ffff_ffff_ffff
+///   control        0x1000_0000_0000_0000 .. 0x1fff_ffff_ffff_ffff
+///   magicsock      0x2000_0000_0000_0000 .. 0x2fff_ffff_ffff_ffff
+///   future         0x3000_0000_0000_0000 .. 0xdfff_ffff_ffff_ffff
+/// Only 0 is reserved as "no token"; real descriptors use ids starting at 1.
+pub const TOKEN_ENGINE_BASE: u64 = 0u64
+pub const TOKEN_ENGINE_END: u64 = 0x0fff_ffff_ffff_ffffu64
+pub const TOKEN_CONTROL_BASE: u64 = 0x1000_0000_0000_0000u64
+pub const TOKEN_CONTROL_END: u64 = 0x1fff_ffff_ffff_ffffu64
+pub const TOKEN_MAGICSOCK_BASE: u64 = 0x2000_0000_0000_0000u64
+pub const TOKEN_MAGICSOCK_END: u64 = 0x2fff_ffff_ffff_ffffu64
+pub const TOKEN_BACKEND_CEILING: u64 = 0xffff_fffe_0000_0000u64
+
+pub fn control_token(index: u64) -> std.sys.Token requires index > 0u64 && index <= TOKEN_CONTROL_END - TOKEN_CONTROL_BASE {
+    std.sys.Token { raw: TOKEN_CONTROL_BASE + index }
+}
+
+pub fn magicsock_token(index: u64) -> std.sys.Token requires index > 0u64 && index <= TOKEN_MAGICSOCK_END - TOKEN_MAGICSOCK_BASE {
+    std.sys.Token { raw: TOKEN_MAGICSOCK_BASE + index }
+}
+
+pub fn engine_token(index: u64) -> std.sys.Token requires index > 0u64 && index <= TOKEN_ENGINE_END - TOKEN_ENGINE_BASE {
+    std.sys.Token { raw: TOKEN_ENGINE_BASE + index }
+}
+
+/// True when `raw` is a valid backend poller token (never a waker, wake channel or timer tag).
+pub fn valid_backend_token(raw: u64) -> bool {
+    raw > 0u64 && raw < TOKEN_BACKEND_CEILING && raw != std.sys.WAKE_TOKEN.raw && raw != std.sys.WAKE_CHANNEL_TOKEN.raw
+}
+
 pub trait Backend {
+    /// Gives the backend the engine's poller for its sockets and returns it. Phase C boundary:
+    /// the real backend registers control, magicsock and DNS-worker descriptors here under the
+    /// token ranges above; pure test backends return the poller unchanged.
+    fn start(b: Self, move poller: std.sys.Poller) -> std.sys.Poller;
+    /// Delivers this turn's ready poll events to the backend (after Poll.wait).
+    fn on_ready(b: Self, events: Vec<std.sys.PollEvent>);
+    /// Advances backend timers at monotonic `now_ms` and wall-clock `wall_ms`.
+    fn on_timer(b: Self, now_ms: u64, wall_ms: u64);
+    /// Absolute monotonic deadline in ms, or None when the backend has no timer armed.
+    fn next_deadline(b: Self, now_ms: u64) -> Option<u64>;
+    /// Receives the persisted machine and node identities at startup.
+    fn set_identity(b: Self, machine: tskey.MachinePrivate, node: tskey.NodePrivate) -> () fails { Error };
     /// Binds a TCP listener or UDP packet socket on `ip` (None = wildcard) and `port`.
     fn listen(b: Self, kind: NetKind, ip: Option<std.sys.IpAddr>, port: u16) -> u64 fails { Error };
     /// Releases a listener or packet socket bound by `listen`. Contract: closes every

@@ -1,0 +1,219 @@
+// Ported from tailscale.com/ipn/store, tailscale.com/types/persist and
+// tailscale.com/ipn/ipnlocal/profiles.go (BSD-3-Clause)
+/// Engine-owned state store handle and node identity persistence.
+///
+/// The store travels into the engine thread through `EngineArgs` (a `Shared<Mutex<..>>`
+/// handle), because a dedicated thread cannot reach a stateful `provide` frame on the caller.
+/// It writes the Go state keys: `_machinekey` (MachinePrivate text `privkey:<hex>`),
+/// `_current-profile` (profile key `profile-default`), `_profiles` (map of LoginProfile JSON)
+/// and the profile prefs JSON with `Config.PrivateNodeKey` (`privkey:<hex>`).
+namespace tsnet
+
+priv struct EngineStoreState {
+    file: bool
+    path: str
+    cache: Map<str, Vec<u8>>
+}
+
+pub struct EngineStore {
+    priv inner: Shared<Mutex<EngineStoreState>>
+}
+
+pub fn EngineStore.memory() -> EngineStore {
+    EngineStore {
+        inner: Shared.new_mutex<EngineStoreState>(EngineStoreState { file: false, path: "", cache: Map.new<str, Vec<u8>>() })
+    }
+}
+
+pub fn EngineStore.file(path: str) -> EngineStore {
+    EngineStore {
+        inner: Shared.new_mutex<EngineStoreState>(EngineStoreState { file: true, path: path.clone(), cache: Map.new<str, Vec<u8>>() })
+    }
+}
+
+pub fn EngineStore.share(s: EngineStore) -> EngineStore {
+    EngineStore { inner: Shared.share<Mutex<EngineStoreState>>(s.inner) }
+}
+
+pub fn EngineStore.release(move s: EngineStore) {
+    Shared.release_mutex<EngineStoreState>(move s.inner)
+}
+
+/// Validates/creates the backing file (if file-backed) and loads its entries into cache.
+pub fn EngineStore.open(s: EngineStore) needs { std.sys.Fs } fails { Error } {
+    let info: Option<(bool, str)> = Shared.with_mutex<EngineStoreState, Option<(bool, str)>>(s.inner, |mut st: EngineStoreState| -> Option<(bool, str)> {
+        if st.file { Option.Some((true, st.path.clone())) } else { Option.None }
+    })
+    match info {
+        .None => {}
+        .Some(pair) => {
+            let entries = load_state_file(pair.1)?
+            Shared.with_mutex<EngineStoreState, ()>(s.inner, |mut st: EngineStoreState| {
+                st.cache = entries.clone()
+            })
+        }
+    }
+}
+
+pub fn EngineStore.read(s: EngineStore, key: str) -> Option<Vec<u8>> {
+    Shared.with_mutex<EngineStoreState, Option<Vec<u8>>>(s.inner, |mut st: EngineStoreState| -> Option<Vec<u8>> {
+        match st.cache.get_view(key) {
+            .Some(v) => {
+                let out: Vec<u8> = Vec.with_capacity<u8>(v.len())
+                out.push_bytes(v.view_of())
+                Option.Some(out)
+            }
+            .None => Option.None
+        }
+    })
+}
+
+pub fn EngineStore.write(s: EngineStore, key: str, value: Option<Vec<u8>>) needs { std.sys.Fs } fails { Error } {
+    let snapshot: Option<(bool, str, Map<str, Vec<u8>>)> = Shared.with_mutex<EngineStoreState, Option<(bool, str, Map<str, Vec<u8>>)>>(s.inner, |mut st: EngineStoreState| -> Option<(bool, str, Map<str, Vec<u8>>)> {
+        match value {
+            .Some(v) => {
+                let copy: Vec<u8> = Vec.with_capacity<u8>(v.len())
+                copy.push_bytes(v.view_of())
+                st.cache.insert(key.clone(), copy)
+            }
+            .None => {
+                let _ = st.cache.remove(key)
+            }
+        }
+        if st.file {
+            let snap: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+            for k in st.cache.keys_view() {
+                match st.cache.get_view(k) {
+                    .Some(v) => {
+                        let c: Vec<u8> = Vec.with_capacity<u8>(v.len())
+                        c.push_bytes(v.view_of())
+                        snap.insert(k.clone(), c)
+                    }
+                    .None => {}
+                }
+            }
+            Option.Some((true, st.path.clone(), snap))
+        } else {
+            Option.None
+        }
+    })
+    match snapshot {
+        .None => {}
+        .Some(pair) => save_state_file(pair.1, pair.2)?
+    }
+}
+
+/// The node's Curve25519 identities loaded from or created for the state store.
+pub struct Identity {
+    pub machine_key: tskey.MachinePrivate
+    pub node_key: tskey.NodePrivate
+}
+
+pub const DEFAULT_PROFILE_KEY: str = "profile-default"
+
+priv fn key_write(store: EngineStore, key: str, value: str) needs { std.sys.Fs } fails { Error } {
+    let raw: Vec<u8> = std.bytes.of_str(value)
+    store.write(key, Option.Some(raw))?
+}
+
+priv fn profile_prefs_json(node_text: str) -> str {
+    let out: str = "{\"Config\":{\"PrivateNodeKey\":"
+    std.text.push_quoted(mut out, node_text)
+    out.push(",\"UserProfile\":{\"ID\":0,\"LoginName\":\"\",\"DisplayName\":\"\",\"ProfilePicURL\":\"\"},\"NodeID\":\"\"}}")
+    out
+}
+
+priv fn known_profiles_json() -> str {
+    "{\"profile-default\":{\"ID\":\"default\",\"Name\":\"\",\"Key\":\"profile-default\",\"UserProfile\":{\"ID\":0,\"LoginName\":\"\",\"DisplayName\":\"\",\"ProfilePicURL\":\"\"},\"NodeID\":\"\"}}"
+}
+
+priv fn parse_prefs_node_key(bytes: Vec<u8>) -> Option<str> fails { Error } {
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { at: _ } => fail Error.StoreCorrupt
+    }
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail Error.StoreCorrupt
+    }
+    let cfg = match val.get_view("Config") {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    let key_val = match cfg.get_view("PrivateNodeKey") {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    match std.json.Value.as_str_view(key_val) {
+        .Some(s) => Option.Some(s.to_owned())
+        .None => fail Error.StoreCorrupt
+    }
+}
+
+/// Loads the machine key and node key from the store, creating and persisting missing ones.
+/// A corrupt stored key or prefs JSON fails StoreCorrupt; it is never silently replaced.
+pub fn load_identity(store: EngineStore) -> Identity needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    // Machine key: Go MarshalText of key.MachinePrivate is `privkey:<64 hex>`.
+    let machine_bytes = store.read(KEY_MACHINE)
+    let machine_key: tskey.MachinePrivate = match machine_bytes {
+        .Some(b) => {
+            let text = std.text.from_utf8_slice(b.view_of()) catch {
+                std.Malformed { at: _ } => fail Error.StoreCorrupt
+            }
+            tskey.MachinePrivate.from_text(text) catch {
+                tskey.Error.ZeroKey => fail Error.StoreCorrupt,
+                tskey.Error.LowOrderPoint => fail Error.StoreCorrupt,
+                tskey.Error.TooShort => fail Error.StoreCorrupt,
+                tskey.Error.BadTag => fail Error.StoreCorrupt,
+                tskey.Error.BadPrefix => fail Error.StoreCorrupt,
+                tskey.Error.BadLength => fail Error.StoreCorrupt,
+                tskey.Error.BadHex => fail Error.StoreCorrupt
+            }
+        }
+        .None => {
+            let k = tskey.MachinePrivate.new() catch {
+                std.os.Errno { code: _ } => fail Error.Io
+            }
+            key_write(store, KEY_MACHINE, k.to_text())?
+            k
+        }
+    }
+    // Current profile key: plain bytes of the profile StateKey.
+    let profile_key: str = match store.read(KEY_CURRENT_PROFILE) {
+        .Some(b) => {
+            let text = std.text.from_utf8_slice(b.view_of()) catch {
+                std.Malformed { at: _ } => fail Error.StoreCorrupt
+            }
+            if text.len() == 0 { DEFAULT_PROFILE_KEY.clone() } else { text.clone() }
+        }
+        .None => {
+            key_write(store, KEY_CURRENT_PROFILE, DEFAULT_PROFILE_KEY)?
+            key_write(store, KEY_KNOWN_PROFILES, known_profiles_json())?
+            DEFAULT_PROFILE_KEY.clone()
+        }
+    }
+    // Node key lives in the profile prefs JSON: Config.PrivateNodeKey.
+    let prefs = store.read(profile_key)
+    let node_text: Option<str> = match prefs {
+        .Some(b) => parse_prefs_node_key(b)?,
+        .None => Option.None
+    }
+    let node_key: tskey.NodePrivate = match node_text {
+        .Some(text) => tskey.NodePrivate.from_text(text) catch {
+            tskey.Error.ZeroKey => fail Error.StoreCorrupt,
+            tskey.Error.LowOrderPoint => fail Error.StoreCorrupt,
+            tskey.Error.TooShort => fail Error.StoreCorrupt,
+            tskey.Error.BadTag => fail Error.StoreCorrupt,
+            tskey.Error.BadPrefix => fail Error.StoreCorrupt,
+            tskey.Error.BadLength => fail Error.StoreCorrupt,
+            tskey.Error.BadHex => fail Error.StoreCorrupt
+        }
+        .None => {
+            let k = tskey.NodePrivate.new() catch {
+                std.os.Errno { code: _ } => fail Error.Io
+            }
+            let json = profile_prefs_json(k.to_text())
+            key_write(store, profile_key, json)?
+            k
+        }
+    }
+    Identity { machine_key, node_key }
+}

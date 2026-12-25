@@ -49,6 +49,8 @@ priv struct FakeState {
     node6: std.sys.IpAddr
     ready: bool
     tailnet: str
+    machine_pub: Option<[u8; 32]> = Option.None
+    node_pub: Option<[u8; 32]> = Option.None
     listeners: Map<u64, FakeListener>
     conns: Map<u64, FakeConn>
     pending_dials: Vec<FakePendingDial>
@@ -198,7 +200,66 @@ priv fn fake_find_listener(s: FakeState, kind: NetKind, ip: std.sys.IpAddr, port
     Option.None
 }
 
+pub fn FakeBackend.node_pub(b: FakeBackend) -> Option<[u8; 32]> {
+    Shared.with_mutex<FakeState, Option<[u8; 32]>>(b.state, |mut s: FakeState| -> Option<[u8; 32]> {
+        match s.node_pub {
+            .Some(v) => Option.Some(v),
+            .None => Option.None
+        }
+    })
+}
+
+pub fn FakeBackend.machine_pub(b: FakeBackend) -> Option<[u8; 32]> {
+    Shared.with_mutex<FakeState, Option<[u8; 32]>>(b.state, |mut s: FakeState| -> Option<[u8; 32]> {
+        match s.machine_pub {
+            .Some(v) => Option.Some(v),
+            .None => Option.None
+        }
+    })
+}
+
 impl Backend for FakeBackend {
+    fn start(b: FakeBackend, move poller: std.sys.Poller) -> std.sys.Poller {
+        poller
+    }
+    fn on_ready(b: FakeBackend, events: Vec<std.sys.PollEvent>) {
+        let _ = b
+        let _ = events
+    }
+    fn on_timer(b: FakeBackend, now_ms: u64, wall_ms: u64) {
+        let _ = b
+        let _ = now_ms
+        let _ = wall_ms
+    }
+    fn next_deadline(b: FakeBackend, now_ms: u64) -> Option<u64> {
+        let _ = b
+        let _ = now_ms
+        Option.None
+    }
+    fn set_identity(b: FakeBackend, machine: tskey.MachinePrivate, node: tskey.NodePrivate) -> () fails { Error } {
+        let m = machine.public() catch {
+            tskey.Error.ZeroKey => fail Error.BadConfig,
+            tskey.Error.LowOrderPoint => fail Error.BadConfig,
+            tskey.Error.TooShort => fail Error.BadConfig,
+            tskey.Error.BadTag => fail Error.BadConfig,
+            tskey.Error.BadPrefix => fail Error.BadConfig,
+            tskey.Error.BadLength => fail Error.BadConfig,
+            tskey.Error.BadHex => fail Error.BadConfig
+        }
+        let n = node.public() catch {
+            tskey.Error.ZeroKey => fail Error.BadConfig,
+            tskey.Error.LowOrderPoint => fail Error.BadConfig,
+            tskey.Error.TooShort => fail Error.BadConfig,
+            tskey.Error.BadTag => fail Error.BadConfig,
+            tskey.Error.BadPrefix => fail Error.BadConfig,
+            tskey.Error.BadLength => fail Error.BadConfig,
+            tskey.Error.BadHex => fail Error.BadConfig
+        }
+        Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+            s.machine_pub = Option.Some(m.raw32())
+            s.node_pub = Option.Some(n.raw32())
+        })
+    }
     fn listen(b: FakeBackend, kind: NetKind, ip: Option<std.sys.IpAddr>, port: u16) -> u64 fails { Error } {
         Shared.with_mutex<FakeState, u64>(b.state, |mut s: FakeState| -> u64 {
             let id = s.next_listener
@@ -1021,7 +1082,7 @@ priv fn is_closed_u64(r: Result<u64, Error>) -> bool {
     }
 }
 
-priv fn close_wake_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn close_wake_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
     let backend = FakeBackend.new(node4, node6, false, "t")
     let started = Server.start(mem_config(1024u64), move backend)?
     let (server, thread) = started
@@ -1057,7 +1118,7 @@ test "server close wakes blocked read, accept, dial and up with Closed and joins
     }
 }
 
-priv fn up_wait_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn up_wait_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error } {
     let backend = FakeBackend.new(node4, node6, false, "tailnet-1")
     let ctl = FakeBackend.share(backend)
     defer FakeBackend.release(move ctl)

@@ -1,0 +1,448 @@
+// Ported from tailscale.com/wgengine (userspace.go DataPlane, filter wiring, peer expiry)
+// (BSD-3-Clause)
+/// Sans-I/O data plane: owns the WireGuard device, the packet filter (with its flow state), the
+/// netmap peer/route table and the self addresses. Outbound: IP packet -> filter.run_out ->
+/// wg.encrypt -> datagrams (by peer key). Inbound: datagram -> wg.decrypt (which enforces the
+/// source IP against the peer's allowed IPs) -> DataPlane source check -> filter.run_in ->
+/// accepted IP packets. `wg.Event.UnknownPeerInitiation` is only forwarded to the caller as an
+/// unauthenticated hint; a peer is never added from it (peers come only from the netmap).
+namespace tsnet
+
+@derive(Copy, Eq, std.Show)
+pub enum DataEvent {
+    PeerAdded(i64)
+    PeerChanged(i64)
+    PeerRemoved(i64)
+}
+
+priv struct ActivePeer {
+    key: tskey.NodePublic
+    allowed: Vec<wg.Prefix>
+    node: tailcfg.Node
+}
+
+pub struct DataPlane {
+    priv dev: wg.Device
+    priv filter: pktfilter.Filter
+    priv rules: Vec<tailcfg.FilterRule>
+    priv local_prefixes: Vec<tailcfg.Prefix>
+    priv self_node: Option<tailcfg.Node>
+    priv self_v4: Option<std.sys.IpAddr>
+    priv self_v6: Option<std.sys.IpAddr>
+    priv self_expired: bool
+    priv ready: bool
+    priv wall_now_ms: i64
+    priv all_peers: Map<i64, tailcfg.Node>
+    priv peers: Map<i64, ActivePeer>
+    priv routes: wg.AllowedIps
+    priv users: Map<i64, tailcfg.UserProfile>
+}
+
+pub fn DataPlane.new(node_key: tskey.NodePrivate) -> DataPlane needs { std.sys.Random } fails { Error } {
+    let dev = wg.Device.new() catch {
+        std.os.Errno { code: _ } => fail Error.Io
+    }
+    dev.set_private_key(node_key) catch {
+        wg.Error.NoPrivateKey => fail Error.BadConfig,
+        wg.Error.BadKey => fail Error.BadConfig,
+        wg.Error.TooManyPeers => fail Error.BadConfig,
+        wg.Error.UnknownPeer => fail Error.BadConfig
+    }
+    DataPlane {
+        dev,
+        filter: pktfilter.Filter.new_shields_up([]),
+        rules: [],
+        local_prefixes: [],
+        self_node: Option.None,
+        self_v4: Option.None,
+        self_v6: Option.None,
+        self_expired: false,
+        ready: false,
+        wall_now_ms: 0i64,
+        all_peers: Map.new<i64, tailcfg.Node>(),
+        peers: Map.new<i64, ActivePeer>(),
+        routes: wg.AllowedIps.new(),
+        users: Map.new<i64, tailcfg.UserProfile>(),
+    }
+}
+
+pub fn DataPlane.node_public_key(dp: DataPlane) -> tskey.NodePublic {
+    dp.dev.public_key()
+}
+
+pub fn DataPlane.self_expired(dp: DataPlane) -> bool { dp.self_expired }
+
+pub fn DataPlane.ready(dp: DataPlane) -> bool { dp.ready }
+
+pub fn DataPlane.self_addresses(dp: DataPlane) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>) {
+    (dp.self_v4, dp.self_v6)
+}
+
+pub fn DataPlane.active_peer_count(dp: DataPlane) -> u64 {
+    dp.dev.peer_count()
+}
+
+pub fn DataPlane.flow_state_len(dp: DataPlane) -> u64 {
+    pktfilter.Filter.state_copy(dp.filter).len()
+}
+
+pub fn DataPlane.wipe(mut dp: DataPlane) {
+    dp.dev.wipe()
+}
+
+priv fn tc_to_wg(p: tailcfg.Prefix) -> wg.Prefix {
+    wg.Prefix { addr: p.addr, bits: p.bits }
+}
+
+/// Go capver 112 rule: nil AllowedIPs means Addresses.
+priv fn peer_allowed(node: tailcfg.Node) -> Vec<wg.Prefix> {
+    let out: Vec<wg.Prefix> = []
+    match node.allowed_ips {
+        .Some(ps) => {
+            for p in ps { out.push(tc_to_wg(p)) }
+        }
+        .None => {
+            for p in node.addresses { out.push(tc_to_wg(p)) }
+        }
+    }
+    out
+}
+
+priv fn prefixes_eq(a: Vec<wg.Prefix>, b: Vec<wg.Prefix>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !(a[i] == b[i]) { return false }
+    }
+    true
+}
+
+priv fn tc_prefixes_eq(a: Vec<tailcfg.Prefix>, b: Vec<tailcfg.Prefix>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !(a[i] == b[i]) { return false }
+    }
+    true
+}
+
+priv fn tc_rules_eq(a: Vec<tailcfg.FilterRule>, b: Vec<tailcfg.FilterRule>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !(a[i] == b[i]) { return false }
+    }
+    true
+}
+
+/// Go expiry: explicit Expired or a non-zero KeyExpiry not after control now (wall clock).
+priv fn node_expired(node: tailcfg.Node, now_wall_ms: i64) -> bool {
+    if node.expired { return true }
+    if tailcfg.Time.is_zero(node.key_expiry) { return false }
+    match tailcfg.Time.unix_nanos(node.key_expiry) {
+        .Some(ns) => ns <= now_wall_ms * 1_000_000i64
+        .None => false
+    }
+}
+
+priv fn self_addrs(node: tailcfg.Node) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>) {
+    let v4: Option<std.sys.IpAddr> = Option.None
+    let v6: Option<std.sys.IpAddr> = Option.None
+    for p in node.addresses {
+        if p.addr is .V4(_) {
+            if v4 is .None { v4 = Option.Some(p.addr) }
+        } else {
+            if v6 is .None { v6 = Option.Some(p.addr) }
+        }
+    }
+    (v4, v6)
+}
+
+/// Applies a new netmap snapshot incrementally: peers are compared before touching WireGuard so
+/// unchanged peers keep their sessions and handshake state; self addresses and filter rules are
+/// replaced, keeping the filter's flow state across rebuilds. Expired peers and an expired self
+/// key are treated like Go's flagExpiredPeers / keyExpired checks.
+pub fn DataPlane.apply_netmap(mut dp: DataPlane, state: tailcfg.NetmapState, now_wall_ms: i64) -> Vec<DataEvent> fails { Error } {
+    dp.wall_now_ms = now_wall_ms
+    // Self node and filter.
+    let self_opt: Option<tailcfg.Node> = state.self_node.clone()
+    match move self_opt {
+        .None => {
+            dp.self_node = Option.None
+            dp.self_v4 = Option.None
+            dp.self_v6 = Option.None
+            dp.self_expired = false
+            dp.ready = false
+        }
+        .Some(n) => {
+            let node = n
+            dp.ready = true
+            dp.self_expired = node_expired(node, now_wall_ms)
+            let addrs = self_addrs(node)
+            dp.self_v4 = addrs.0
+            dp.self_v6 = addrs.1
+            let local: Vec<tailcfg.Prefix> = node.addresses.clone()
+            let new_rules: Vec<tailcfg.FilterRule> = state.packet_filter_rules.clone()
+            let filter_changed = !tc_rules_eq(dp.rules, new_rules) || !tc_prefixes_eq(dp.local_prefixes, local)
+            if filter_changed {
+                let flow = pktfilter.Filter.state_copy(dp.filter)
+                let mr = pktfilter.matches_from_filter_rules(new_rules.clone())
+                let next_filter: pktfilter.Filter = match mr.error {
+                    .Some(_) => pktfilter.Filter.new_shields_up_with_state(local.clone(), flow),
+                    .None => pktfilter.Filter.with_state(mr.matches, local.clone(), flow)
+                }
+                dp.filter = move next_filter
+                dp.rules = move new_rules
+                dp.local_prefixes = move local
+            }
+            dp.self_node = Option.Some(node)
+        }
+    }
+    // Peer snapshots and user profiles.
+    let users: Map<i64, tailcfg.UserProfile> = Map.new<i64, tailcfg.UserProfile>()
+    for uid in state.user_profiles.keys() {
+        if state.user_profiles.lookup(uid) is .Some(u) { users.insert(uid, u) }
+    }
+    dp.users = move users
+    let all: Map<i64, tailcfg.Node> = Map.new<i64, tailcfg.Node>()
+    let sorted = state.sorted_peers()
+    for n in sorted {
+        all.insert(n.id, n.clone())
+    }
+    dp.all_peers = move all
+    sync_peers(mut dp, now_wall_ms)?
+}
+
+/// Re-evaluates peer and self expiry at a later wall-clock time without a new netmap.
+pub fn DataPlane.refresh_expiry(mut dp: DataPlane, now_wall_ms: i64) -> Vec<DataEvent> fails { Error } {
+    dp.wall_now_ms = now_wall_ms
+    match dp.self_node {
+        .Some(n) => {
+            let node = n
+            dp.self_expired = node_expired(node, now_wall_ms)
+        }
+        .None => {}
+    }
+    sync_peers(mut dp, now_wall_ms)?
+}
+
+priv fn sync_peers(mut dp: DataPlane, now_wall_ms: i64) -> Vec<DataEvent> fails { Error } {
+    let events: Vec<DataEvent> = []
+    // Active peers that are gone, expired, or whose key changed are removed from wg/routes.
+    let active_ids: Vec<i64> = dp.peers.keys()
+    for id in active_ids {
+        let desired_node: Option<tailcfg.Node> = match dp.all_peers.lookup(id) {
+            .Some(n) => {
+                if node_expired(n, now_wall_ms) { Option.None } else { Option.Some(n) }
+            }
+            .None => Option.None
+        }
+        let keep: bool = match desired_node {
+            .Some(n) => match dp.peers.get_view(id) {
+                .Some(p) => p.key == n.key
+                .None => false
+            }
+            .None => false
+        }
+        if !keep {
+            match dp.peers.lookup(id) {
+                .Some(old) => {
+                    dp.dev.remove_peer(old.key)
+                    dp.routes.remove_by_peer(id.to_u64())
+                    let _ = dp.peers.remove(id)
+                    events.push(DataEvent.PeerRemoved(id))
+                }
+                .None => {}
+            }
+        }
+    }
+    // Add new peers and update changed allowed IPs / metadata.
+    let desired_ids: Vec<i64> = dp.all_peers.keys()
+    for id in desired_ids {
+        let node_opt = dp.all_peers.lookup(id)
+        let .Some(node) = node_opt else { continue }
+        if node_expired(node, now_wall_ms) { continue }
+        let allowed = peer_allowed(node)
+        match dp.peers.lookup(id) {
+            .None => {
+                let conf = wg.PeerConfig {
+                    public_key: node.key,
+                    allowed_ips: allowed.clone(),
+                    preshared_key: Option.None,
+                    persistent_keepalive: 0u16,
+                }
+                dp.dev.upsert_peer(conf) catch {
+                    wg.Error.NoPrivateKey => fail Error.BadConfig,
+                    wg.Error.BadKey => fail Error.BadConfig,
+                    wg.Error.TooManyPeers => fail Error.BadConfig,
+                    wg.Error.UnknownPeer => fail Error.BadConfig
+                }
+                for pref in allowed {
+                    dp.routes.insert(pref, id.to_u64())
+                }
+                dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                events.push(DataEvent.PeerAdded(id))
+            }
+            .Some(prev) => {
+                let same_allowed = prefixes_eq(prev.allowed, allowed)
+                if !same_allowed {
+                    dp.routes.remove_by_peer(id.to_u64())
+                    let conf = wg.PeerConfig {
+                        public_key: node.key,
+                        allowed_ips: allowed.clone(),
+                        preshared_key: Option.None,
+                        persistent_keepalive: 0u16,
+                    }
+                    dp.dev.upsert_peer(conf) catch {
+                        wg.Error.NoPrivateKey => fail Error.BadConfig,
+                        wg.Error.BadKey => fail Error.BadConfig,
+                        wg.Error.TooManyPeers => fail Error.BadConfig,
+                        wg.Error.UnknownPeer => fail Error.BadConfig
+                    }
+                    for pref in allowed {
+                        dp.routes.insert(pref, id.to_u64())
+                    }
+                    dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                    events.push(DataEvent.PeerChanged(id))
+                } else if !(prev.node == node) {
+                    dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                }
+            }
+        }
+    }
+    events
+}
+
+priv fn expiry_due_ms(n: tailcfg.Node, wall_now_ms: i64) -> Option<i64> {
+    if n.expired { return Option.None }
+    if tailcfg.Time.is_zero(n.key_expiry) { return Option.None }
+    match tailcfg.Time.unix_nanos(n.key_expiry) {
+        .None => Option.None
+        .Some(ns) => {
+            let ms = ns / 1_000_000i64
+            if ms <= wall_now_ms { Option.Some(wall_now_ms) } else { Option.Some(ms) }
+        }
+    }
+}
+
+/// Earliest wall-clock millisecond at which a self or peer key expiry needs checking.
+pub fn DataPlane.next_expiry_wall_ms(dp: DataPlane) -> Option<i64> {
+    let best: Option<i64> = Option.None
+    match dp.self_node {
+        .Some(n) => {
+            match expiry_due_ms(n, dp.wall_now_ms) {
+                .Some(ms) => best = Option.Some(ms)
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let ids = dp.all_peers.keys()
+    for id in ids {
+        match dp.all_peers.lookup(id) {
+            .Some(n) => {
+                match expiry_due_ms(n, dp.wall_now_ms) {
+                    .Some(ms) => {
+                        match best {
+                            .None => best = Option.Some(ms)
+                            .Some(cur) => {
+                                if ms < cur { best = Option.Some(ms) }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    best
+}
+
+priv fn addr_in_prefixes(ps: Vec<tailcfg.Prefix>, ip: std.sys.IpAddr) -> bool {
+    for p in ps {
+        if p.contains(ip) { return true }
+    }
+    false
+}
+
+/// WhoIs: maps a tailnet IP to the peer's identity using the route table and netmap profiles.
+pub fn DataPlane.whois(dp: DataPlane, ip: std.sys.IpAddr) -> Option<PeerIdentity> {
+    let peer_u64 = match dp.routes.lookup(ip) {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    let id = peer_u64.to_i64()
+    let node = match dp.peers.lookup(id) {
+        .Some(p) => p.node
+        .None => return Option.None
+    }
+    let login: str = match dp.users.get_view(node.user) {
+        .Some(u) => u.login_name.clone()
+        .None => ""
+    }
+    let name: str = if node.computed_name.len() > 0 { node.computed_name.clone() } else { node.name.clone() }
+    let ips: Vec<std.sys.IpAddr> = []
+    for p in node.addresses { ips.push(p.addr) }
+    Option.Some(PeerIdentity { user_login: login, node_name: name, tailscale_ips: ips })
+}
+
+/// Outbound IP packet: filter.run_out -> wg.encrypt. Returns the filter verdict; datagrams are
+/// appended to `out` (the caller clears it first). Packets are dropped while unready/expired.
+pub fn DataPlane.outbound(mut dp: DataPlane, ip_packet: [u8], now_ms: u64, wall_ms: u64, mut out: wg.DatagramArena) -> pktfilter.Response needs { std.sys.Random } fails { Error } {
+    if !dp.ready || dp.self_expired { return pktfilter.Response.Drop }
+    let verdict = dp.filter.run_out(ip_packet)
+    if verdict.is_drop() { return verdict }
+    dp.dev.encrypt(ip_packet, now_ms, wall_ms, mut out) catch {
+        std.os.Errno { code: _ } => fail Error.Io
+    }
+    verdict
+}
+
+/// Inbound WireGuard datagram. Handshake responses land in `out`, wg events in `events`, and
+/// accepted IP packets appended to `accepted` (caller clears arenas first). Returns the number of
+/// accepted IP packets. UnknownPeerInitiation events are forwarded but never add a peer.
+pub fn DataPlane.inbound(mut dp: DataPlane, datagram: [u8], src: std.sys.SocketAddr, now_ms: u64, wall_ms: u64, mut packets: wg.PacketArena, mut out: wg.DatagramArena, mut events: Vec<wg.Event>, mut accepted: wg.PacketArena) -> u64 needs { std.sys.Random } fails { Error } {
+    if !dp.ready || dp.self_expired { return 0u64 }
+    dp.dev.decrypt(datagram, src, now_ms, wall_ms, mut packets, mut out, mut events) catch {
+        std.os.Errno { code: _ } => fail Error.Io
+    }
+    let count: u64 = 0u64
+    for i in 0..packets.items.len() {
+        let item = packets.items[i]
+        let plain = wg.PacketArena.view(packets, item)
+        // WireGuard's decrypt already checks the source IP against allowed IPs; repeat the check
+        // against the current route table and configured peer so a stale/unknown peer is dropped.
+        let parsed = pktfilter.parse_packet(plain)
+        let peer_id_opt: Option<i64> = match dp.routes.lookup(parsed.src.addr) {
+            .Some(v) => Option.Some(v.to_i64())
+            .None => Option.None
+        }
+        let peer_ok = match peer_id_opt {
+            .Some(pid) => match dp.peers.lookup(pid) {
+                .Some(p) => p.key == item.peer
+                .None => false
+            }
+            .None => false
+        }
+        if !peer_ok { continue }
+        let verdict = dp.filter.run_in(plain)
+        if verdict.is_drop() { continue }
+        let off = accepted.bytes.len()
+        accepted.bytes.push_bytes(plain)
+        accepted.items.push(wg.InPacket { peer: item.peer, off, len: plain.len() })
+        count += 1u64
+    }
+    count
+}
+
+/// Advances WireGuard timers; datagrams append to `out`, events to `events`.
+pub fn DataPlane.on_timer(mut dp: DataPlane, now_ms: u64, wall_ms: u64, mut out: wg.DatagramArena, mut events: Vec<wg.Event>) needs { std.sys.Random } fails { Error } {
+    if !dp.ready { return () }
+    dp.dev.on_timer(now_ms, wall_ms, mut out, mut events) catch {
+        std.os.Errno { code: _ } => fail Error.Io
+    }
+}
+
+pub fn DataPlane.next_deadline(dp: DataPlane, now_ms: u64) -> Option<u64> {
+    let _ = now_ms
+    if !dp.ready { return Option.None }
+    dp.dev.next_deadline()
+}

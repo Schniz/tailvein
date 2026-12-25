@@ -1,0 +1,49 @@
+// Ported from tailscale.com/tsnet/tsnet.go (DNS resolver worker boundary) (BSD-3-Clause)
+/// DNS worker contract: lookups run off the engine thread on a worker task. The worker blocks
+/// on the request channel, resolves through `std.sys.Dns`, posts a `DnsReply` to the results
+/// channel and calls the engine's `std.sys.Waker`; the engine drains the results channel on its
+/// next turn. No poller token is used for DNS (it is a channel wake, not a descriptor).
+namespace tsnet
+
+pub struct DnsRequest {
+    pub id: u64
+    pub host: str
+    pub port: u16
+}
+
+pub struct DnsReply {
+    pub id: u64
+    pub addresses: Vec<std.sys.SocketAddr>
+    pub ok: bool
+}
+
+/// Worker loop. Runs until every request `Sink` is dropped (`ChannelClosed`). The caller owns
+/// the `Sink<DnsReply>` and releases it after the worker ends.
+pub fn dns_worker(requests: std.sync.Channel<DnsRequest>, results: std.sync.Sink<DnsReply>, waker: std.sys.Waker) needs { std.sys.Dns } {
+    loop {
+        let got: Result<DnsRequest, std.sync.ChannelClosed> = try { requests.recv()? }
+        match move got {
+            .Err(_) => break
+            .Ok(req) => {
+                let addrs: Vec<std.sys.SocketAddr> = []
+                let ok: bool = true
+                let resolved: Result<Vec<str>, std.sys.DnsError> = try { std.sys.Dns.resolve(req.host)? }
+                match resolved {
+                    .Ok(hosts) => {
+                        for h in hosts {
+                            let parsed: Result<std.sys.IpAddr, std.Malformed> = try { std.sys.IpAddr.parse(h)? }
+                            match parsed {
+                                .Ok(ip) => addrs.push(std.sys.SocketAddr.from_ip(ip, req.port))
+                                .Err(_) => ok = false
+                            }
+                        }
+                    }
+                    .Err(_) => ok = false
+                }
+                let reply = DnsReply { id: req.id, addresses: addrs, ok }
+                let _ = std.sync.Sink.try_send<DnsReply>(results, move reply)
+                waker.wake()
+            }
+        }
+    }
+}
