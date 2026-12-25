@@ -1,0 +1,250 @@
+namespace ipstack
+
+test "ipv4 header checksum matches RFC 1071 example" {
+    let hdr: [u8] = [
+        0x45, 0x00, 0x00, 0x73, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x00, 0x00,
+        0xc0, 0xa8, 0x00, 0x01, 0xc0, 0xa8, 0x00, 0xc7,
+    ]
+    assert checksum(hdr) == 0xb861
+}
+
+test "ipv4 roundtrip and parse fields" {
+    let out = std.bytes.Bytes.new()
+    let src = std.sys.Ipv4Addr.parse("10.0.0.1")?
+    let dst = std.sys.Ipv4Addr.parse("10.0.0.2")?
+    build_ipv4(mut out, src, dst, PROTO_UDP, 64, 0x1234, b"hello")?
+    let pkt = out.view_of()
+    let h = parse_ipv4(pkt)?
+    assert h.src == src
+    assert h.dst == dst
+    assert h.protocol == PROTO_UDP
+    assert h.ttl == 64
+    assert h.id == 0x1234
+    assert h.header_len == 20
+    assert h.total_len == 25
+    assert h.payload_len == 5
+    assert pkt[h.payload_off..h.payload_off + h.payload_len] == b"hello"
+    // Bad checksum.
+    let bad: Vec<u8> = std.slice.to_vec(pkt)
+    bad[10] = bad[10] ^ 0xff
+    let r = try parse_ipv4(bad)
+    assert r.is_err()
+}
+
+test "ipv6 roundtrip and extension skip" {
+    let out = std.bytes.Bytes.new()
+    let src = std.sys.Ipv6Addr.parse("fd00::1")?
+    let dst = std.sys.Ipv6Addr.parse("fd00::2")?
+    build_ipv6(mut out, src, dst, PROTO_UDP, 64, b"abcd")?
+    let pkt = out.view_of()
+    let h = parse_ipv6(pkt)?
+    assert h.src == src
+    assert h.dst == dst
+    assert h.next_header == PROTO_UDP
+    assert h.payload_len == 4
+    assert pkt[h.payload_off..h.payload_off + 4] == b"abcd"
+    // Truncate at every length.
+    for n in 0..pkt.len() {
+        let r = try parse_ipv6(pkt[0..n])
+        assert r.is_err()
+    }
+}
+
+test "udp checksum and roundtrip both families" {
+    let s4 = std.sys.Ipv4Addr.parse("192.168.1.1")?
+    let d4 = std.sys.Ipv4Addr.parse("192.168.1.2")?
+    let out = std.bytes.Bytes.new()
+    build_udp(mut out, .V4(s4), .V4(d4), 53, 4444, b"query")?
+    let seg = out.view_of()
+    let h = parse_udp(seg, .V4(s4), .V4(d4), false)?
+    assert h.src_port == 53
+    assert h.dst_port == 4444
+    assert h.length == 13
+    assert h.payload_len == 5
+    assert seg[h.payload_off..h.payload_off + 5] == b"query"
+    let bad: Vec<u8> = std.slice.to_vec(seg)
+    bad[10] = bad[10] ^ 1
+    assert (try parse_udp(bad, .V4(s4), .V4(d4), false)).is_err()
+    // IPv6 and zero checksum translation.
+    let s6 = std.sys.Ipv6Addr.parse("fd00::1")?
+    let d6 = std.sys.Ipv6Addr.parse("fd00::2")?
+    let out6 = std.bytes.Bytes.new()
+    build_udp(mut out6, .V6(s6), .V6(d6), 1, 2, b"")?
+    let seg6 = out6.view_of()
+    assert std.bytes.load_u16_be(seg6, 6) != 0
+    let h6 = parse_udp(seg6, .V6(s6), .V6(d6), true)?
+    assert h6.payload_len == 0
+}
+
+test "tcp options roundtrip" {
+    let s4 = std.sys.Ipv4Addr.parse("10.1.1.1")?
+    let d4 = std.sys.Ipv4Addr.parse("10.1.1.2")?
+    let out = std.bytes.Bytes.new()
+    let seg = TcpSegment {
+        src_port: 1234
+        dst_port: 80
+        seq: 0x1234_5678
+        ack: 0x9abc_def0
+        flags: TCP_SYN | TCP_ACK
+        window: 65535
+        mss: 1220
+        has_wscale: true
+        wscale: 7
+        sack_permitted: true
+        has_timestamps: true
+        ts_val: 111
+        ts_ecr: 222
+        sack_count: 2
+        sack: [[10, 20], [30, 40], [0, 0], [0, 0]]
+    }
+    build_tcp(mut out, .V4(s4), .V4(d4), seg, b"xyz")?
+    let raw = out.view_of()
+    let h = parse_tcp(raw, .V4(s4), .V4(d4))?
+    assert h.src_port == 1234
+    assert h.dst_port == 80
+    assert h.seq == 0x1234_5678
+    assert h.ack == 0x9abc_def0
+    assert h.flags == (TCP_SYN | TCP_ACK)
+    assert h.window == 65535
+    assert h.options.mss == 1220
+    assert h.options.has_wscale && h.options.wscale == 7
+    assert h.options.sack_permitted
+    assert h.options.has_timestamps && h.options.ts_val == 111 && h.options.ts_ecr == 222
+    assert h.options.sack_count == 2
+    assert h.options.sack[0] == [10u32, 20u32]
+    assert h.options.sack[1] == [30u32, 40u32]
+    assert h.payload_len == 3
+    assert raw[h.payload_off..h.payload_off + 3] == b"xyz"
+    let data_off: u64 = h.data_off
+    for n in 0..data_off {
+        let r = try parse_tcp(raw[0..n], .V4(s4), .V4(d4))
+        assert r.is_err()
+    }
+}
+
+test "tcp malformed options never trap" {
+    let s4 = std.sys.Ipv4Addr.parse("10.1.1.1")?
+    let d4 = std.sys.Ipv4Addr.parse("10.1.1.2")?
+    let out = std.bytes.Bytes.new()
+    let seg = TcpSegment {
+        src_port: 1
+        dst_port: 2
+        seq: 3
+        ack: 4
+        flags: TCP_ACK
+        window: 100
+        mss: 1000
+        has_wscale: true
+        wscale: 2
+    }
+    build_tcp(mut out, .V4(s4), .V4(d4), seg, b"")?
+    let good = out.view_of()
+    // Corrupt every option byte, then fix the TCP checksum so parsing reaches the options.
+    for pos in 20..good.len() {
+        let bad: Vec<u8> = std.slice.to_vec(good)
+        bad[pos] = 0xff
+        bad[16] = 0
+        bad[17] = 0
+        let ck = pseudo_checksum(.V4(s4), .V4(d4), PROTO_TCP, bad)
+        bad[16] = (ck >> 8).to_u8()
+        bad[17] = ck.to_u8()
+        let r = try parse_tcp(bad, .V4(s4), .V4(d4))
+        let _ = r.is_ok()
+    }
+    assert true
+}
+
+test "icmp echo checksum and parse" {
+    let s4 = std.sys.Ipv4Addr.parse("10.0.0.1")?
+    let d4 = std.sys.Ipv4Addr.parse("10.0.0.2")?
+    let out = std.bytes.Bytes.new()
+    build_icmp_echo(mut out, .V4(s4), .V4(d4), false, true, 7, 9, b"ping")
+    let msg = out.view_of()
+    let h = parse_icmp(msg, .V4(s4), .V4(d4), false)?
+    assert h.kind == ICMP_ECHO_REQUEST
+    assert h.rest == ((7u32 << 16) | 9u32)
+    assert msg[h.payload_off..] == b"ping"
+    let s6 = std.sys.Ipv6Addr.parse("fd00::1")?
+    let d6 = std.sys.Ipv6Addr.parse("fd00::2")?
+    let out6 = std.bytes.Bytes.new()
+    build_icmp_echo(mut out6, .V6(s6), .V6(d6), true, false, 1, 2, b"pong")
+    let msg6 = out6.view_of()
+    let h6 = parse_icmp(msg6, .V6(s6), .V6(d6), true)?
+    assert h6.kind == ICMPV6_ECHO_REPLY
+}
+
+test "ipv4 fragment reassembly streams out of order with duplicates" {
+    let r = Reassembler.new()
+    let payload: Vec<u8> = std.slice.to_vec([0u8; 2500])
+    for i in 0..2500 { payload[i] = (i % 251).to_u8() }
+    let key = FragKey { v6: false, src: .V4(std.sys.Ipv4Addr.parse("10.0.0.1")?), dst: .V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), proto: PROTO_UDP, id: 42 }
+    // Middle fragment first, then last, duplicate middle, then first.
+    let mid = r.push(100, key, 800, true, payload[800..1600])?
+    assert mid.is_none()
+    let last = r.push(100, key, 1600, false, payload[1600..2500])?
+    assert last.is_none()
+    let dup = r.push(100, key, 800, true, payload[800..1600])?
+    assert dup.is_none()
+    let done = r.push(100, key, 0, true, payload[0..800])?
+    if done is .Some(c) {
+        assert c.payload.len() == 2500
+        assert c.payload == payload
+    } else {
+        assert false
+    }
+}
+
+test "ipv6 fragment reassembly and expiry bound" {
+    let r = Reassembler.with_limits(2, 100000, 1000)
+    let key = FragKey { v6: true, src: .V6(std.sys.Ipv6Addr.parse("fd00::1")?), dst: .V6(std.sys.Ipv6Addr.parse("fd00::2")?), proto: PROTO_UDP, id: 1 }
+    let a = r.push(0, key, 0, true, b"12345678")?
+    assert a.is_none()
+    // Expire it.
+    r.expire(1000)
+    let b = r.push(1001, key, 0, false, b"abcdefgh")?
+    if b is .Some(c) {
+        assert c.payload.len() == 8
+    } else {
+        assert false
+    }
+    // Over-limit assembly is dropped.
+    let r2 = Reassembler.with_limits(1, 100, 1000)
+    let big = r2.push(0, key, 0, true, [0u8; 64])?
+    assert big.is_none()
+    let over = try r2.push(0, key, 64, true, [0u8; 64])
+    assert over.is_err()
+}
+
+test "ip info parses v4 fragments" {
+    let out = std.bytes.Bytes.new()
+    let s = std.sys.Ipv4Addr.parse("10.0.0.1")?
+    let d = std.sys.Ipv4Addr.parse("10.0.0.2")?
+    build_ipv4_fragment(mut out, s, d, PROTO_UDP, 64, 9, 8, true, b"12345678")?
+    let info = parse_ip(out.view_of())?
+    assert info.version == 4
+    assert info.fragmentation
+    assert info.frag_offset == 8
+    assert info.more_fragments
+    assert info.frag_id == 9
+}
+
+test "checksum fuzz does not trap" {
+    let x: u64 = 0x123456789abcdef
+    for n in 0..64 {
+        let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+        for _ in 0..n {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            buf.push(x.to_u8())
+        }
+        let _ = checksum(buf)
+        let _ = try parse_ip(buf)
+        let _ = try parse_ipv4(buf)
+        let _ = try parse_ipv6(buf)
+        let s4 = std.sys.Ipv4Addr.from_bits(0x0a000001)
+        let d4 = std.sys.Ipv4Addr.from_bits(0x0a000002)
+        let _ = try parse_udp(buf, .V4(s4), .V4(d4), false)
+        let _ = try parse_tcp(buf, .V4(s4), .V4(d4))
+        let _ = try parse_icmp(buf, .V4(s4), .V4(d4), false)
+    }
+    assert true
+}

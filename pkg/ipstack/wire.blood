@@ -1,0 +1,964 @@
+/// Wire formats and parsers for IPv4, IPv6, TCP, UDP and ICMP, plus bounded fragment
+/// reassembly. Nothing here does I/O. Parsers bounds-check every field and fail with [[Error]].
+namespace ipstack
+
+/// Wire and socket errors.
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    Truncated
+    BadVersion
+    BadLength
+    BadChecksum
+    BadHeader
+    BadFragment
+    Unsupported
+    TooLarge
+    TooManyAssemblies
+    BadHandle
+    BadAddress
+    BadPort
+    NoSpace
+    NotConnected
+    AlreadyConnected
+    InvalidState
+    WouldBlock
+    NotFound
+    QueueFull
+    BufferFull
+}
+
+/// IP protocol numbers.
+pub const PROTO_ICMP: u8 = 1
+pub const PROTO_TCP: u8 = 6
+pub const PROTO_UDP: u8 = 17
+pub const PROTO_ICMPV6: u8 = 58
+pub const PROTO_IPV6_FRAG: u8 = 44
+
+/// Minimum IPv6 MTU from RFC 8200. The stack derives its default TCP MSS from this.
+pub const MIN_MTU: u64 = 1280
+
+/// TCP flag bits in the 9-bit flags field.
+pub const TCP_FIN: u16 = 0x001
+pub const TCP_SYN: u16 = 0x002
+pub const TCP_RST: u16 = 0x004
+pub const TCP_PSH: u16 = 0x008
+pub const TCP_ACK: u16 = 0x010
+pub const TCP_URG: u16 = 0x020
+pub const TCP_ECE: u16 = 0x040
+pub const TCP_CWR: u16 = 0x080
+pub const TCP_NS: u16 = 0x100
+
+/// ICMPv4 and ICMPv6 message types used by the stack.
+pub const ICMP_ECHO_REPLY: u8 = 0
+pub const ICMP_DEST_UNREACHABLE: u8 = 3
+pub const ICMP_ECHO_REQUEST: u8 = 8
+pub const ICMP_TIME_EXCEEDED: u8 = 11
+pub const ICMPV6_DEST_UNREACHABLE: u8 = 1
+pub const ICMPV6_PACKET_TOO_BIG: u8 = 2
+pub const ICMPV6_ECHO_REQUEST: u8 = 128
+pub const ICMPV6_ECHO_REPLY: u8 = 129
+
+/// Folds a 32-bit one's-complement sum and complements it.
+@inline(always)
+@overflow(wrap)
+priv fn fold_checksum(sum0: u64) -> u16 {
+    let sum = sum0
+    while (sum >> 16) != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    ((sum & 0xffff).to_u16()) ^ 0xffff
+}
+
+/// The 16-bit one's-complement checksum of `data` (RFC 1071).
+@overflow(wrap)
+pub fn checksum(data: [u8]) -> u16 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    let n = data.len()
+    while i + 1 < n {
+        sum += ((data[i].to_u64() << 8) | data[i + 1].to_u64())
+        i += 2
+    }
+    if i < n { sum += data[i].to_u64() << 8 }
+    fold_checksum(sum)
+}
+
+/// Accumulates the bytes of `data` as big-endian 16-bit words into a 64-bit partial sum.
+@overflow(wrap)
+priv fn add_words(sum0: u64, data: [u8]) -> u64 {
+    let sum = sum0
+    let i: u64 = 0
+    let n = data.len()
+    while i + 1 < n {
+        sum += ((data[i].to_u64() << 8) | data[i + 1].to_u64())
+        i += 2
+    }
+    if i < n { sum += data[i].to_u64() << 8 }
+    sum
+}
+
+/// The checksum of `data` under the IPv4 or IPv6 pseudo header for `proto`. `data` includes
+/// the transport header. Both address families have even-length pseudo headers, so words stay
+/// aligned with `data`.
+@overflow(wrap)
+pub fn pseudo_checksum(src: std.sys.IpAddr, dst: std.sys.IpAddr, proto: u8, data: [u8]) -> u16 {
+    let sum: u64 = 0
+    match src {
+        .V4(a) => {
+            match dst {
+                .V4(b) => {
+                    sum = add_words(sum, a.octets())
+                    sum = add_words(sum, b.octets())
+                }
+                .V6(_) => return 0,
+            }
+        }
+        .V6(a) => {
+            match dst {
+                .V6(b) => {
+                    sum = add_words(sum, a.octets())
+                    sum = add_words(sum, b.octets())
+                }
+                .V4(_) => return 0,
+            }
+        }
+    }
+    sum += proto.to_u64()
+    sum += data.len()
+    sum = add_words(sum, data)
+    fold_checksum(sum)
+}
+
+// --- IPv4 ---
+
+/// Parsed IPv4 header fields.
+@derive(Copy, Eq, std.Show)
+pub struct Ipv4Header {
+    pub src: std.sys.Ipv4Addr
+    pub dst: std.sys.Ipv4Addr
+    pub protocol: u8
+    pub ttl: u8
+    pub id: u16
+    pub dont_fragment: bool
+    pub more_fragments: bool
+    pub frag_offset: u64
+    pub header_len: u64
+    pub total_len: u64
+    pub payload_off: u64
+    pub payload_len: u64
+}
+
+/// Parses and validates an IPv4 packet (header checksum included).
+pub fn parse_ipv4(pkt: [u8]) -> Ipv4Header fails { Error } {
+    if pkt.len() < 20 { fail Error.Truncated }
+    let b0 = pkt[0]
+    if (b0 >> 4) != 4 { fail Error.BadVersion }
+    let ihl: u64 = (b0 & 15).to_u64() * 4
+    if ihl < 20 { fail Error.BadHeader }
+    if pkt.len() < ihl { fail Error.Truncated }
+    let total: u64 = std.bytes.load_u16_be(pkt, 2).to_u64()
+    if total < ihl { fail Error.BadLength }
+    if total > pkt.len() { fail Error.Truncated }
+    if checksum(pkt[0..ihl]) != 0 { fail Error.BadChecksum }
+    let flags_frag = std.bytes.load_u16_be(pkt, 6)
+    let more = (flags_frag & 0x2000) != 0
+    let frag_offset = ((flags_frag & 0x1fff).to_u64()) * 8
+    let payload_len = total - ihl
+    if more && (payload_len % 8) != 0 { fail Error.BadFragment }
+    if frag_offset > 65535 { fail Error.BadFragment }
+    let s4: [u8; 4] = [pkt[12], pkt[13], pkt[14], pkt[15]]
+    let d4: [u8; 4] = [pkt[16], pkt[17], pkt[18], pkt[19]]
+    Ipv4Header {
+        src: std.sys.Ipv4Addr.from_octets(s4)
+        dst: std.sys.Ipv4Addr.from_octets(d4)
+        protocol: pkt[9]
+        ttl: pkt[8]
+        id: std.bytes.load_u16_be(pkt, 4)
+        dont_fragment: (flags_frag & 0x4000) != 0
+        more_fragments: more
+        frag_offset
+        header_len: ihl
+        total_len: total
+        payload_off: ihl
+        payload_len
+    }
+}
+
+/// Appends an IPv4 packet (20-byte header plus `payload`) to `out`.
+pub fn build_ipv4(
+    mut out: std.bytes.Bytes,
+    src: std.sys.Ipv4Addr,
+    dst: std.sys.Ipv4Addr,
+    proto: u8,
+    ttl: u8,
+    id: u16,
+    payload: [u8],
+) fails { Error } {
+    if 20 + payload.len() > 65535 { fail Error.TooLarge }
+    let start = out.len()
+    out.push_byte(0x45)
+    out.push_byte(0)
+    out.push_u16_be((20 + payload.len()).to_u16())
+    out.push_u16_be(id)
+    out.push_u16_be(0)
+    out.push_byte(ttl)
+    out.push_byte(proto)
+    out.push_u16_be(0)
+    out.push_bytes(src.octets())
+    out.push_bytes(dst.octets())
+    out.push_bytes(payload)
+    let sum = checksum(out.view_range(start, start + 20))
+    out.put_u16_be(start + 10, sum)
+}
+
+/// Appends one IPv4 fragment starting at `frag_offset` bytes into the original payload.
+/// `more` sets MF. Offsets and lengths must be 8-byte aligned unless `more` is false.
+pub fn build_ipv4_fragment(
+    mut out: std.bytes.Bytes,
+    src: std.sys.Ipv4Addr,
+    dst: std.sys.Ipv4Addr,
+    proto: u8,
+    ttl: u8,
+    id: u16,
+    frag_offset: u64,
+    more: bool,
+    payload: [u8],
+) fails { Error } {
+    if frag_offset > 65535 || (frag_offset % 8) != 0 { fail Error.BadFragment }
+    if more && (payload.len() % 8) != 0 { fail Error.BadFragment }
+    if frag_offset + payload.len() > 65535 { fail Error.TooLarge }
+    let flags: u16 = if more { 0x2000 } else { 0 } | ((frag_offset / 8).to_u16())
+    let start = out.len()
+    out.push_byte(0x45)
+    out.push_byte(0)
+    out.push_u16_be((20 + payload.len()).to_u16())
+    out.push_u16_be(id)
+    out.push_u16_be(flags)
+    out.push_byte(ttl)
+    out.push_byte(proto)
+    out.push_u16_be(0)
+    out.push_bytes(src.octets())
+    out.push_bytes(dst.octets())
+    out.push_bytes(payload)
+    let sum = checksum(out.view_range(start, start + 20))
+    out.put_u16_be(start + 10, sum)
+}
+
+// --- IPv6 ---
+
+/// Parsed IPv6 header after skipping extension headers and the fragment header.
+@derive(Copy, Eq, std.Show)
+pub struct Ipv6Header {
+    pub src: std.sys.Ipv6Addr
+    pub dst: std.sys.Ipv6Addr
+    pub next_header: u8
+    pub hop_limit: u8
+    pub payload_off: u64
+    pub payload_len: u64
+    pub fragmented: bool
+    pub more_fragments: bool
+    pub frag_offset: u64
+    pub fragment_id: u32
+}
+
+/// Parses an IPv6 packet, skipping hop-by-hop, routing and destination options headers and the
+/// fragment header. Rejects jumbograms and packets shorter than their payload length.
+pub fn parse_ipv6(pkt: [u8]) -> Ipv6Header fails { Error } {
+    if pkt.len() < 40 { fail Error.Truncated }
+    if (pkt[0] >> 4) != 6 { fail Error.BadVersion }
+    let plen: u64 = std.bytes.load_u16_be(pkt, 4).to_u64()
+    if plen == 0 { fail Error.Unsupported }
+    let end: u64 = 40 + plen
+    if end > pkt.len() { fail Error.Truncated }
+    let s6: [u8; 16] = [
+        pkt[8], pkt[9], pkt[10], pkt[11], pkt[12], pkt[13], pkt[14], pkt[15],
+        pkt[16], pkt[17], pkt[18], pkt[19], pkt[20], pkt[21], pkt[22], pkt[23],
+    ]
+    let d6: [u8; 16] = [
+        pkt[24], pkt[25], pkt[26], pkt[27], pkt[28], pkt[29], pkt[30], pkt[31],
+        pkt[32], pkt[33], pkt[34], pkt[35], pkt[36], pkt[37], pkt[38], pkt[39],
+    ]
+    let proto: u8 = pkt[6]
+    let off: u64 = 40
+    let fragmented: bool = false
+    let more: bool = false
+    let frag_offset: u64 = 0
+    let fragment_id: u32 = 0
+    let steps: u64 = 0
+    while steps < 8 {
+        steps += 1
+        if proto == 0 || proto == 43 || proto == 60 {
+            if off + 8 > end { fail Error.Truncated }
+            let nh = pkt[off]
+            let ext_len = (pkt[off + 1].to_u64() + 1) * 8
+            if off + ext_len > end { fail Error.Truncated }
+            off += ext_len
+            proto = nh
+        } else if proto == PROTO_IPV6_FRAG {
+            if off + 8 > end { fail Error.Truncated }
+            if fragmented { fail Error.BadFragment }
+            fragmented = true
+            let nh = pkt[off]
+            let fo = std.bytes.load_u16_be(pkt, off + 2)
+            frag_offset = ((fo >> 3).to_u64()) * 8
+            more = (fo & 1) != 0
+            fragment_id = std.bytes.load_u32_be(pkt, off + 4)
+            off += 8
+            proto = nh
+        } else {
+            break
+        }
+    }
+    if fragmented && more && ((end - off) % 8) != 0 { fail Error.BadFragment }
+    Ipv6Header {
+        src: std.sys.Ipv6Addr.from_octets(s6)
+        dst: std.sys.Ipv6Addr.from_octets(d6)
+        next_header: proto
+        hop_limit: pkt[7]
+        payload_off: off
+        payload_len: end - off
+        fragmented
+        more_fragments: more
+        frag_offset
+        fragment_id
+    }
+}
+
+/// Appends an IPv6 packet (40-byte header plus `payload`) to `out`.
+pub fn build_ipv6(
+    mut out: std.bytes.Bytes,
+    src: std.sys.Ipv6Addr,
+    dst: std.sys.Ipv6Addr,
+    next: u8,
+    hop_limit: u8,
+    payload: [u8],
+) fails { Error } {
+    if payload.len() > 65535 { fail Error.TooLarge }
+    out.push_byte(0x60)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u16_be(payload.len().to_u16())
+    out.push_byte(next)
+    out.push_byte(hop_limit)
+    out.push_bytes(src.octets())
+    out.push_bytes(dst.octets())
+    out.push_bytes(payload)
+}
+
+/// Appends an IPv6 packet with one fragment header (`next_header` is the upper protocol).
+pub fn build_ipv6_fragment(
+    mut out: std.bytes.Bytes,
+    src: std.sys.Ipv6Addr,
+    dst: std.sys.Ipv6Addr,
+    next_header: u8,
+    hop_limit: u8,
+    fragment_id: u32,
+    frag_offset: u64,
+    more: bool,
+    payload: [u8],
+) fails { Error } {
+    if frag_offset > 65535 || (frag_offset % 8) != 0 { fail Error.BadFragment }
+    if more && (payload.len() % 8) != 0 { fail Error.BadFragment }
+    if 8 + payload.len() > 65535 { fail Error.TooLarge }
+    out.push_byte(0x60)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u16_be((8 + payload.len()).to_u16())
+    out.push_byte(PROTO_IPV6_FRAG)
+    out.push_byte(hop_limit)
+    out.push_bytes(src.octets())
+    out.push_bytes(dst.octets())
+    out.push_byte(next_header)
+    out.push_byte(0)
+    let fo: u16 = ((frag_offset / 8).to_u16() << 3) | (if more { 1 } else { 0 })
+    out.push_u16_be(fo)
+    out.push_u32_be(fragment_id)
+    out.push_bytes(payload)
+}
+
+// --- Unified IP parse ---
+
+/// A parsed IP packet (IPv4 or IPv6) with its upper-layer protocol and fragment fields.
+@derive(Copy, Eq, std.Show)
+pub struct IpInfo {
+    pub version: u8
+    pub src: std.sys.IpAddr
+    pub dst: std.sys.IpAddr
+    pub protocol: u8
+    pub ttl: u8
+    pub fragmentation: bool
+    pub more_fragments: bool
+    pub frag_offset: u64
+    pub frag_id: u32
+    pub dont_fragment: bool
+    pub payload_off: u64
+    pub payload_len: u64
+}
+
+/// Parses an IPv4 or IPv6 packet and returns the upper-layer payload location and fragment
+/// metadata. Fragmented packets have `fragmentation == true` and `payload_off` pointing at
+/// the fragment's piece of the upper-layer payload.
+pub fn parse_ip(pkt: [u8]) -> IpInfo fails { Error } {
+    if pkt.len() < 1 { fail Error.Truncated }
+    let ver = pkt[0] >> 4
+    if ver == 4 {
+        let h = parse_ipv4(pkt)?
+        let frag = h.more_fragments || h.frag_offset != 0
+        IpInfo {
+            version: 4
+            src: .V4(h.src)
+            dst: .V4(h.dst)
+            protocol: h.protocol
+            ttl: h.ttl
+            fragmentation: frag
+            more_fragments: h.more_fragments
+            frag_offset: h.frag_offset
+            frag_id: h.id.to_u32()
+            dont_fragment: h.dont_fragment
+            payload_off: h.payload_off
+            payload_len: h.payload_len
+        }
+    } else if ver == 6 {
+        let h = parse_ipv6(pkt)?
+        IpInfo {
+            version: 6
+            src: .V6(h.src)
+            dst: .V6(h.dst)
+            protocol: h.next_header
+            ttl: h.hop_limit
+            fragmentation: h.fragmented
+            more_fragments: h.more_fragments
+            frag_offset: h.frag_offset
+            frag_id: h.fragment_id
+            dont_fragment: true
+            payload_off: h.payload_off
+            payload_len: h.payload_len
+        }
+    } else {
+        fail Error.BadVersion
+    }
+}
+
+// --- Fragment reassembly ---
+
+/// Key that groups fragments of one datagram.
+@derive(Copy, Eq)
+pub struct FragKey {
+    pub v6: bool
+    pub src: std.sys.IpAddr
+    pub dst: std.sys.IpAddr
+    pub proto: u8
+    pub id: u32
+}
+
+/// One completed reassembled payload.
+pub struct Completed {
+    pub key: FragKey
+    pub payload: Vec<u8>
+}
+
+struct Assembly {
+    key: FragKey
+    expire_ms: u64
+    total_len: u64
+    have_total: bool
+    data: Vec<u8>
+    present: Vec<u8>
+    received: u64
+}
+
+/// Bounded IPv4/IPv6 fragment reassembler. Every assembly, total byte count and timeout has a
+/// hard limit, and an assembly with a `total_len` above 65535 is refused.
+pub struct Reassembler {
+    pub max_assemblies: u64
+    pub max_total_bytes: u64
+    pub timeout_ms: u64
+    assemblies: Vec<Assembly>
+    total_bytes: u64
+}
+
+/// Creates a reassembler with generous but bounded defaults: 32 assemblies, 1 MiB of
+/// fragment data, 30 second timeout.
+pub fn Reassembler.new() -> Reassembler {
+    Reassembler {
+        max_assemblies: 32
+        max_total_bytes: 1024 * 1024
+        timeout_ms: 30_000
+        assemblies: []
+        total_bytes: 0
+    }
+}
+
+/// Creates a reassembler with explicit limits.
+pub fn Reassembler.with_limits(max_assemblies: u64, max_total_bytes: u64, timeout_ms: u64) -> Reassembler {
+    Reassembler { max_assemblies, max_total_bytes, timeout_ms, assemblies: [], total_bytes: 0 }
+}
+
+/// Drops assemblies whose deadline has passed.
+pub fn Reassembler.expire(mut r: Reassembler, now_ms: u64) {
+    let i: u64 = 0
+    while i < r.assemblies.len() {
+        if now_ms >= r.assemblies[i].expire_ms {
+            if r.assemblies.try_remove(i) is .Some(a) { r.total_bytes -= a.data.len() }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Drops the oldest assembly to make room.
+priv fn drop_oldest(mut r: Reassembler) {
+    if r.assemblies.len() == 0 { return }
+    let oldest: u64 = 0
+    let best: u64 = r.assemblies[0].expire_ms
+    let i: u64 = 1
+    while i < r.assemblies.len() {
+        if r.assemblies[i].expire_ms < best {
+            best = r.assemblies[i].expire_ms
+            oldest = i
+        }
+        i += 1
+    }
+    if r.assemblies.try_remove(oldest) is .Some(a) { r.total_bytes -= a.data.len() }
+}
+
+/// Adds one fragment. Returns a completed payload when every byte of the datagram is present.
+/// Overlapping and duplicate fragments are handled. An assembly that exceeds the byte limit or
+/// offset bound is dropped and fails with [[Error.TooManyAssemblies]].
+pub fn Reassembler.push(
+    mut r: Reassembler,
+    now_ms: u64,
+    key: FragKey,
+    frag_offset: u64,
+    more: bool,
+    piece: [u8],
+) -> Option<Completed> fails { Error } {
+    r.expire(now_ms)
+    if frag_offset + piece.len() > 65535 { fail Error.TooLarge }
+    if more && (piece.len() % 8) != 0 { fail Error.BadFragment }
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < r.assemblies.len() {
+        if r.assemblies[i].key == key { idx = .Some(i); break }
+        i += 1
+    }
+    if idx is .None {
+        if r.assemblies.len() >= r.max_assemblies { drop_oldest(mut r) }
+        if r.assemblies.len() >= r.max_assemblies { fail Error.TooManyAssemblies }
+        r.assemblies.push(Assembly {
+            key
+            expire_ms: now_ms + r.timeout_ms
+            total_len: 0
+            have_total: false
+            data: []
+            present: []
+            received: 0
+        })
+        idx = .Some(r.assemblies.len() - 1)
+    }
+    let .Some(at) = idx else { fail Error.BadFragment }
+    let end = frag_offset + piece.len()
+    let need: u64 = if more { end } else { if end > r.assemblies[at].total_len { end } else { r.assemblies[at].total_len } }
+    let old_len = r.assemblies[at].data.len()
+    let grow: u64 = if need > old_len { need - old_len } else { 0 }
+    if r.total_bytes + grow > r.max_total_bytes {
+        if r.assemblies.try_remove(at) is .Some(a) { r.total_bytes -= a.data.len() }
+        fail Error.TooManyAssemblies
+    }
+    if !more {
+        r.assemblies[at].have_total = true
+        r.assemblies[at].total_len = end
+        if frag_offset > 0 && r.assemblies[at].data.len() > end {
+            // Already have bytes beyond the new total: overlapping fragments disagree.
+            if r.assemblies.try_remove(at) is .Some(a) { r.total_bytes -= a.data.len() }
+            fail Error.BadFragment
+        }
+    }
+    while r.assemblies[at].data.len() < need { r.assemblies[at].data.push(0) }
+    while r.assemblies[at].present.len() < need { r.assemblies[at].present.push(0) }
+    r.total_bytes += grow
+    for j in 0..piece.len() {
+        let pos = frag_offset + j
+        if r.assemblies[at].present[pos] == 0 {
+            r.assemblies[at].present[pos] = 1
+            r.assemblies[at].data[pos] = piece[j]
+            r.assemblies[at].received += 1
+        }
+    }
+    if r.assemblies[at].have_total && r.assemblies[at].received == r.assemblies[at].total_len {
+        if r.assemblies.try_remove(at) is .Some(a2) {
+            r.total_bytes -= a2.data.len()
+            let out_data = a2.data.clone()
+            return .Some(Completed { key: a2.key, payload: out_data })
+        }
+    }
+    .None
+}
+
+// --- UDP ---
+
+/// Parsed UDP header.
+@derive(Copy, Eq, std.Show)
+pub struct UdpHeader {
+    pub src_port: u16
+    pub dst_port: u16
+    pub length: u16
+    pub checksum: u16
+    pub payload_off: u64
+    pub payload_len: u64
+}
+
+/// Parses and validates a UDP datagram. IPv4 checksum zero means "not computed"; IPv6 requires
+/// a valid checksum.
+pub fn parse_udp(seg: [u8], src: std.sys.IpAddr, dst: std.sys.IpAddr, v6: bool) -> UdpHeader fails { Error } {
+    if seg.len() < 8 { fail Error.Truncated }
+    let ulen: u64 = std.bytes.load_u16_be(seg, 4).to_u64()
+    if ulen < 8 || ulen > seg.len() { fail Error.BadLength }
+    let ck = std.bytes.load_u16_be(seg, 6)
+    if v6 && ck == 0 { fail Error.BadChecksum }
+    if ck != 0 {
+        let msg = seg[0..ulen]
+        let want = pseudo_checksum(src, dst, PROTO_UDP, msg)
+        if want != 0 { fail Error.BadChecksum }
+    }
+    UdpHeader {
+        src_port: std.bytes.load_u16_be(seg, 0)
+        dst_port: std.bytes.load_u16_be(seg, 2)
+        length: ulen.to_u16()
+        checksum: ck
+        payload_off: 8
+        payload_len: ulen - 8
+    }
+}
+
+/// Appends a UDP datagram (header and payload) with its checksum.
+pub fn build_udp(
+    mut out: std.bytes.Bytes,
+    src: std.sys.IpAddr,
+    dst: std.sys.IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    payload: [u8],
+) fails { Error } {
+    if 8 + payload.len() > 65535 { fail Error.TooLarge }
+    let start = out.len()
+    out.push_u16_be(src_port)
+    out.push_u16_be(dst_port)
+    out.push_u16_be((8 + payload.len()).to_u16())
+    out.push_u16_be(0)
+    out.push_bytes(payload)
+    let sum = pseudo_checksum(src, dst, PROTO_UDP, out.view_range(start, out.len()))
+    if sum == 0 { sum = 0xffff }
+    out.put_u16_be(start + 6, sum)
+}
+
+// --- TCP ---
+
+/// Parsed TCP options. All fields default to zero/false when absent.
+@derive(Copy, Eq, std.Show)
+pub struct TcpOptions {
+    pub mss: u16 = 0
+    pub has_wscale: bool = false
+    pub wscale: u8 = 0
+    pub sack_permitted: bool = false
+    pub has_timestamps: bool = false
+    pub ts_val: u32 = 0
+    pub ts_ecr: u32 = 0
+    pub sack_count: u8 = 0
+    pub sack: [[u32; 2]; 4] = [[0, 0], [0, 0], [0, 0], [0, 0]]
+}
+
+/// Parsed TCP header.
+@derive(Copy, Eq, std.Show)
+pub struct TcpHeader {
+    pub src_port: u16
+    pub dst_port: u16
+    pub seq: u32
+    pub ack: u32
+    pub flags: u16
+    pub window: u16
+    pub checksum: u16
+    pub urgent: u16
+    pub options: TcpOptions
+    pub data_off: u64
+    pub payload_off: u64
+    pub payload_len: u64
+}
+
+/// Parses and validates a TCP segment (checksum included).
+pub fn parse_tcp(seg: [u8], src: std.sys.IpAddr, dst: std.sys.IpAddr) -> TcpHeader fails { Error } {
+    if seg.len() < 20 { fail Error.Truncated }
+    let data_off: u64 = ((seg[12] >> 4).to_u64()) * 4
+    if data_off < 20 { fail Error.BadHeader }
+    if data_off > seg.len() { fail Error.Truncated }
+    let ck = std.bytes.load_u16_be(seg, 16)
+    let want = pseudo_checksum(src, dst, PROTO_TCP, seg)
+    if want != 0 { fail Error.BadChecksum }
+    let opts = TcpOptions {}
+    let i: u64 = 20
+    let oks: bool = true
+    while i < data_off {
+        let kind = seg[i]
+        if kind == 0 { break }
+        if kind == 1 { i += 1; continue }
+        if i + 1 >= data_off { oks = false; break }
+        let olen: u64 = seg[i + 1].to_u64()
+        if olen < 2 || i + olen > data_off { oks = false; break }
+        if kind == 2 {
+            if olen != 4 { oks = false; break }
+            opts.mss = std.bytes.load_u16_be(seg, i + 2)
+        } else if kind == 3 {
+            if olen != 3 { oks = false; break }
+            opts.has_wscale = true
+            opts.wscale = seg[i + 2]
+            if opts.wscale > 14 { opts.wscale = 14 }
+        } else if kind == 4 {
+            if olen != 2 { oks = false; break }
+            opts.sack_permitted = true
+        } else if kind == 5 {
+            if olen < 10 || ((olen - 2) % 8) != 0 { oks = false; break }
+            let n: u64 = (olen - 2) / 8
+            let count: u64 = if n > 4 { 4 } else { n }
+            opts.sack_count = count.to_u8()
+            for k in 0..count {
+                let b = i + 2 + k * 8
+                opts.sack[k][0] = std.bytes.load_u32_be(seg, b)
+                opts.sack[k][1] = std.bytes.load_u32_be(seg, b + 4)
+            }
+        } else if kind == 8 {
+            if olen != 10 { oks = false; break }
+            opts.has_timestamps = true
+            opts.ts_val = std.bytes.load_u32_be(seg, i + 2)
+            opts.ts_ecr = std.bytes.load_u32_be(seg, i + 6)
+        }
+        i += olen
+    }
+    if !oks { fail Error.BadHeader }
+    let flags: u16 = std.bytes.load_u16_be(seg, 12) & 0x01ff
+    TcpHeader {
+        src_port: std.bytes.load_u16_be(seg, 0)
+        dst_port: std.bytes.load_u16_be(seg, 2)
+        seq: std.bytes.load_u32_be(seg, 4)
+        ack: std.bytes.load_u32_be(seg, 8)
+        flags
+        window: std.bytes.load_u16_be(seg, 14)
+        checksum: ck
+        urgent: std.bytes.load_u16_be(seg, 18)
+        options: opts
+        data_off
+        payload_off: data_off
+        payload_len: seg.len() - data_off
+    }
+}
+
+/// Fields for building a TCP segment. Zero/false values omit the optional kinds.
+@derive(Copy)
+pub struct TcpSegment {
+    pub src_port: u16
+    pub dst_port: u16
+    pub seq: u32
+    pub ack: u32
+    pub flags: u16
+    pub window: u16
+    pub urgent: u16 = 0
+    pub mss: u16 = 0
+    pub has_wscale: bool = false
+    pub wscale: u8 = 0
+    pub sack_permitted: bool = false
+    pub has_timestamps: bool = false
+    pub ts_val: u32 = 0
+    pub ts_ecr: u32 = 0
+    pub sack_count: u8 = 0
+    pub sack: [[u32; 2]; 4] = [[0, 0], [0, 0], [0, 0], [0, 0]]
+}
+
+/// Number of option bytes a segment will carry, before padding.
+priv fn tcp_option_len(seg: TcpSegment) -> u64 {
+    let n: u64 = 0
+    if seg.mss != 0 { n += 4 }
+    if seg.sack_permitted { n += 2 }
+    if seg.has_timestamps { n += 10 }
+    if seg.has_wscale { n += 3 }
+    if seg.sack_count > 0 {
+        let c: u64 = if seg.sack_count > 4 { 4 } else { seg.sack_count.to_u64() }
+        n += 2 + 8 * c
+    }
+    n
+}
+
+/// Appends a TCP segment with options, payload and checksum.
+pub fn build_tcp(
+    mut out: std.bytes.Bytes,
+    src: std.sys.IpAddr,
+    dst: std.sys.IpAddr,
+    seg: TcpSegment,
+    payload: [u8],
+) fails { Error } {
+    let raw_opts = tcp_option_len(seg)
+    let ol: u64 = ((raw_opts + 3) / 4) * 4
+    let data_off: u64 = 20 + ol
+    if data_off > 60 { fail Error.BadHeader }
+    let start = out.len()
+    out.push_u16_be(seg.src_port)
+    out.push_u16_be(seg.dst_port)
+    out.push_u32_be(seg.seq)
+    out.push_u32_be(seg.ack)
+    out.push_byte(((data_off / 4).to_u8() << 4) | (if (seg.flags & TCP_NS) != 0 { 1 } else { 0 }))
+    out.push_byte((seg.flags & 0xff).to_u8())
+    out.push_u16_be(seg.window)
+    out.push_u16_be(0)
+    out.push_u16_be(seg.urgent)
+    let og_start = out.len()
+    if seg.mss != 0 {
+        out.push_byte(2)
+        out.push_byte(4)
+        out.push_u16_be(seg.mss)
+    }
+    if seg.sack_permitted {
+        out.push_byte(4)
+        out.push_byte(2)
+    }
+    if seg.has_timestamps {
+        out.push_byte(8)
+        out.push_byte(10)
+        out.push_u32_be(seg.ts_val)
+        out.push_u32_be(seg.ts_ecr)
+    }
+    if seg.has_wscale {
+        out.push_byte(3)
+        out.push_byte(3)
+        out.push_byte(seg.wscale)
+    }
+    if seg.sack_count > 0 {
+        let c: u64 = if seg.sack_count > 4 { 4 } else { seg.sack_count.to_u64() }
+        out.push_byte(5)
+        out.push_byte((2 + 8 * c).to_u8())
+        for k in 0..c {
+            out.push_u32_be(seg.sack[k][0])
+            out.push_u32_be(seg.sack[k][1])
+        }
+    }
+    let written = out.len() - og_start
+    let pad = ol - written
+    for _ in 0..pad { out.push_byte(1) }
+    out.push_bytes(payload)
+    let sum = pseudo_checksum(src, dst, PROTO_TCP, out.view_range(start, out.len()))
+    out.put_u16_be(start + 16, sum)
+}
+
+// --- ICMP ---
+
+/// Parsed ICMPv4/ICMPv6 message. `rest` is the 4-byte "rest of header" word (echo id/seq,
+/// MTU, or unused).
+@derive(Copy, Eq, std.Show)
+pub struct IcmpHeader {
+    pub kind: u8
+    pub code: u8
+    pub checksum: u16
+    pub rest: u32
+    pub payload_off: u64
+    pub payload_len: u64
+}
+
+/// Parses and validates an ICMPv4 or ICMPv6 message. `src` and `dst` select the checksum
+/// form: plain for IPv4, pseudo-header for IPv6.
+pub fn parse_icmp(seg: [u8], src: std.sys.IpAddr, dst: std.sys.IpAddr, v6: bool) -> IcmpHeader fails { Error } {
+    if seg.len() < 8 { fail Error.Truncated }
+    if v6 {
+        let want = pseudo_checksum(src, dst, PROTO_ICMPV6, seg)
+        if want != 0 { fail Error.BadChecksum }
+    } else {
+        if checksum(seg) != 0 { fail Error.BadChecksum }
+    }
+    IcmpHeader {
+        kind: seg[0]
+        code: seg[1]
+        checksum: std.bytes.load_u16_be(seg, 2)
+        rest: std.bytes.load_u32_be(seg, 4)
+        payload_off: 8
+        payload_len: seg.len() - 8
+    }
+}
+
+/// Appends an ICMP echo request or reply.
+pub fn build_icmp_echo(
+    mut out: std.bytes.Bytes,
+    src: std.sys.IpAddr,
+    dst: std.sys.IpAddr,
+    v6: bool,
+    request: bool,
+    id: u16,
+    seq: u16,
+    payload: [u8],
+) -> () {
+    let start = out.len()
+    let kind: u8 = if v6 {
+        if request { ICMPV6_ECHO_REQUEST } else { ICMPV6_ECHO_REPLY }
+    } else {
+        if request { ICMP_ECHO_REQUEST } else { ICMP_ECHO_REPLY }
+    }
+    out.push_byte(kind)
+    out.push_byte(0)
+    out.push_u16_be(0)
+    out.push_u16_be(id)
+    out.push_u16_be(seq)
+    out.push_bytes(payload)
+    let sum = if v6 {
+        pseudo_checksum(src, dst, PROTO_ICMPV6, out.view_range(start, out.len()))
+    } else {
+        checksum(out.view_range(start, out.len()))
+    }
+    out.put_u16_be(start + 2, sum)
+}
+
+/// Appends an ICMP destination-unreachable message embedding `embedded` (the original IP
+/// header plus at least 8 bytes when available).
+pub fn build_icmp_unreachable(
+    mut out: std.bytes.Bytes,
+    src: std.sys.IpAddr,
+    dst: std.sys.IpAddr,
+    v6: bool,
+    code: u8,
+    mtu: u32,
+    embedded: [u8],
+) -> () {
+    let start = out.len()
+    let kind: u8 = if v6 { ICMPV6_DEST_UNREACHABLE } else { ICMP_DEST_UNREACHABLE }
+    out.push_byte(kind)
+    out.push_byte(code)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    if v6 {
+        // MTU (or unused) lives in the 4-byte rest field.
+        out.push_u32_be(mtu)
+    } else {
+        // IPv4 RFC 1191: unused 2 bytes then next-hop MTU 2 bytes; code 4 only.
+        out.push_u16_be(0)
+        out.push_u16_be(mtu.to_u16())
+    }
+    out.push_bytes(embedded)
+    let sum = if v6 {
+        pseudo_checksum(src, dst, PROTO_ICMPV6, out.view_range(start, out.len()))
+    } else {
+        checksum(out.view_range(start, out.len()))
+    }
+    out.put_u16_be(start + 2, sum)
+}
+
+/// Appends an ICMPv6 Packet Too Big message with `mtu`.
+pub fn build_icmpv6_packet_too_big(
+    mut out: std.bytes.Bytes,
+    src: std.sys.IpAddr,
+    dst: std.sys.IpAddr,
+    mtu: u32,
+    embedded: [u8],
+) -> () {
+    let start = out.len()
+    out.push_byte(ICMPV6_PACKET_TOO_BIG)
+    out.push_byte(0)
+    out.push_u16_be(0)
+    out.push_u32_be(mtu)
+    out.push_bytes(embedded)
+    let sum = pseudo_checksum(src, dst, PROTO_ICMPV6, out.view_range(start, out.len()))
+    out.put_u16_be(start + 2, sum)
+}
