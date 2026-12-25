@@ -1,0 +1,1781 @@
+// Ported from tailscale.com/control/controlclient/{direct,auto,map}.go (BSD-3-Clause)
+/// The control client state machine: login/register, map stream, lite updates, ping, logout.
+namespace control
+
+@derive(Copy, Eq, std.Show)
+priv enum LinkStage {
+    Closed
+    Resolve
+    TcpConnecting
+    TlsHandshake
+    Open
+}
+
+@derive(Copy, Eq, std.Show)
+priv enum AuxRole {
+    None
+    KeyFetch
+    HeadPing
+}
+
+/// One control-plane client. Linear because it owns sockets and TLS streams; consume it with
+/// [[Client.close]].
+pub struct Client {
+    priv cfg: Config,
+    priv ctl: ParsedUrl,
+    priv base_path: str,
+    priv roots: tls.TrustStore,
+    priv server_key: Option<tskey.MachinePublic>,
+    priv legacy_key: Option<tskey.MachinePublic>,
+    priv node_key: tskey.NodePrivate,
+    priv old_node_key: Option<tskey.NodePrivate>,
+    priv trying_node_key: Option<tskey.NodePrivate>,
+    priv hostinfo: Option<tailcfg.Hostinfo>,
+    priv netinfo: Option<tailcfg.NetInfo>,
+    priv endpoints: Vec<Endpoint>,
+    priv disco_key: Option<tskey.DiscoPublic>,
+    priv started: bool = false,
+    priv logged_in: bool = false,
+    priv registering: bool = false,
+    priv machine_authorized: bool = true,
+    priv pending_logout: bool = false,
+    priv state: State,
+    priv retry_at: Option<u64> = .None,
+    priv update_retry_at: Option<u64> = .None,
+    priv auth_backoff_n: u64 = 0,
+    priv map_backoff_n: u64 = 0,
+    priv update_backoff_n: u64 = 0,
+    priv regen_used: bool = false,
+    priv followup_url: str = "",
+    priv followup_send: bool = false,
+    priv followup_pending: bool = false,
+    priv register_is_followup: bool = false,
+    priv netmap: tailcfg.NetmapState,
+    priv framer: tailcfg.MapStreamFramer,
+    priv got_non_keepalive: bool = false,
+    priv last_ping_url: str = "",
+    priv map_stream: u32 = 0,
+    priv watchdog_at: Option<u64> = .None,
+    priv register_stream: u32 = 0,
+    priv register_deadline: Option<u64> = .None,
+    priv update_stream: u32 = 0,
+    priv update_deadline: Option<u64> = .None,
+    priv head_stream: u32 = 0,
+    priv head_deadline: Option<u64> = .None,
+    priv update_needed: bool = false,
+    priv update_dirty: bool = false,
+    priv events: Vec<Event>,
+    priv main_stage: LinkStage,
+    priv main_deadline: Option<u64> = .None,
+    priv main_dial_deadline: Option<u64> = .None,
+    priv main_host: str = "",
+    priv main_addrs: Vec<std.sys.SocketAddr>,
+    priv main_addr_idx: u64 = 0,
+    priv main_raw_fd: i32 = -1,
+    priv main_want_read: bool = false,
+    priv main_want_write: bool = false,
+    priv main_registered: bool = false,
+    priv main_token: u64,
+    priv main_rx: std.bytes.Bytes,
+    priv main_tx: std.bytes.Bytes,
+    priv main_tx_at: u64 = 0,
+    priv main_fd_owned: bool = false,
+    priv main_hs: Option<tls.io.Handshake> = .None,
+    priv main_tls: Option<tls.io.Stream> = .None,
+    priv proto: Option<Proto> = .None,
+    priv aux_stage: LinkStage,
+    priv aux_role: AuxRole,
+    priv aux_url: Option<ParsedUrl> = .None,
+    priv aux_deadline: Option<u64> = .None,
+    priv aux_dial_deadline: Option<u64> = .None,
+    priv aux_host: str = "",
+    priv aux_addrs: Vec<std.sys.SocketAddr>,
+    priv aux_addr_idx: u64 = 0,
+    priv aux_raw_fd: i32 = -1,
+    priv aux_want_read: bool = false,
+    priv aux_want_write: bool = false,
+    priv aux_registered: bool = false,
+    priv aux_token: u64,
+    priv aux_rx: std.bytes.Bytes,
+    priv aux_tx: std.bytes.Bytes,
+    priv aux_tx_at: u64 = 0,
+    priv aux_fd_owned: bool = false,
+    priv aux_hs: Option<tls.io.Handshake> = .None,
+    priv aux_tls: Option<tls.io.Stream> = .None,
+    priv aux_head_len: u64 = 0,
+    priv aux_head_done: bool = false,
+    priv aux_status: u16 = 0,
+    priv aux_content_length: Option<u64> = .None,
+    priv aux_eof: bool = false,
+}
+
+/// Creates a client. Fails on a bad control URL, unknown-invalid keys, or unsupported auth-key
+/// kinds (OAuth client secret, identity federation JWT). Reads the trust store (`std.sys.Fs`).
+pub fn Client.new(config: Config) -> Client needs { std.sys.TlsRoots } fails { Error } {
+    let cfg = config
+    if cfg.control_url.len == 0u64 { fail Error.BadUrl }
+    let ctl_opt: Option<ParsedUrl> = try {
+        Option.Some(parse_url(cfg.control_url, false)?)
+    } catch {
+        UrlError.Bad => Option.None,
+    }
+    let .Some(ctl) = ctl_opt else { fail Error.BadUrl }
+    if cfg.machine_key.is_zero() { fail Error.MissingMachineKey }
+    if cfg.node_key.is_zero() { fail Error.MissingNodeKey }
+    let auth_kind: Option<AuthKeyKind> = unsupported_auth_key(cfg.auth_key)
+    if auth_kind is .Some(kind) {
+        fail Error.AuthKeyNotSupported { kind }
+    }
+    let roots: tls.TrustStore = if cfg.extra_roots_pem.len > 0u64 {
+        let pem_v: Vec<u8> = std.bytes.of_str(cfg.extra_roots_pem)
+        tls.TrustStore.from_pem(pem_v.view_of()) catch {
+            tls.Error.Cert { fault: _, depth: _ } | tls.Error.Alert { code: _, at: _ }
+                | tls.Error.Protocol { rule: _, at: _ } | tls.Error.Truncated { at: _ }
+                | tls.Error.Io { fault: _ } => fail Error.TlsConfig,
+        }
+    } else {
+        tls.TrustStore.system() catch {
+            tls.Error.Cert { fault: _, depth: _ } | tls.Error.Alert { code: _, at: _ }
+                | tls.Error.Protocol { rule: _, at: _ } | tls.Error.Truncated { at: _ }
+                | tls.Error.Io { fault: _ } => fail Error.TlsConfig,
+        }
+    }
+    let base_path: str = base_path_of(ctl.target)
+    Client {
+        cfg: cfg.clone(),
+        ctl,
+        base_path,
+        roots,
+        server_key: .None,
+        legacy_key: .None,
+        node_key: cfg.node_key,
+        old_node_key: cfg.old_node_key,
+        trying_node_key: .None,
+        hostinfo: cfg.hostinfo.clone(),
+        netinfo: cfg.netinfo.clone(),
+        endpoints: cfg.endpoints.clone(),
+        disco_key: cfg.disco_key,
+        started: false,
+        logged_in: false,
+        registering: false,
+        machine_authorized: true,
+        pending_logout: false,
+        state: State.Idle,
+        retry_at: .None,
+        update_retry_at: .None,
+        auth_backoff_n: 0,
+        map_backoff_n: 0,
+        update_backoff_n: 0,
+        regen_used: false,
+        followup_url: "",
+        followup_send: false,
+        followup_pending: false,
+        register_is_followup: false,
+        netmap: tailcfg.NetmapState.new(),
+        framer: tailcfg.MapStreamFramer.new(),
+        got_non_keepalive: false,
+        last_ping_url: "",
+        map_stream: 0,
+        watchdog_at: .None,
+        register_stream: 0,
+        register_deadline: .None,
+        update_stream: 0,
+        update_deadline: .None,
+        head_stream: 0,
+        head_deadline: .None,
+        update_needed: false,
+        update_dirty: false,
+        events: Vec.new<Event>(),
+        main_stage: LinkStage.Closed,
+        main_deadline: .None,
+        main_dial_deadline: .None,
+        main_host: "",
+        main_addrs: [],
+        main_addr_idx: 0,
+        main_raw_fd: -1,
+        main_want_read: false,
+        main_want_write: false,
+        main_registered: false,
+        main_token: cfg.token_base + 1u64,
+        main_rx: std.bytes.Bytes.new(),
+        main_tx: std.bytes.Bytes.new(),
+        main_tx_at: 0,
+        main_fd_owned: false,
+        main_hs: .None,
+        main_tls: .None,
+        proto: .None,
+        aux_stage: LinkStage.Closed,
+        aux_role: AuxRole.None,
+        aux_url: .None,
+        aux_deadline: .None,
+        aux_dial_deadline: .None,
+        aux_host: "",
+        aux_addrs: [],
+        aux_addr_idx: 0,
+        aux_raw_fd: -1,
+        aux_want_read: false,
+        aux_want_write: false,
+        aux_registered: false,
+        aux_token: cfg.token_base + 2u64,
+        aux_rx: std.bytes.Bytes.new(),
+        aux_tx: std.bytes.Bytes.new(),
+        aux_tx_at: 0,
+        aux_fd_owned: false,
+        aux_hs: .None,
+        aux_tls: .None,
+        aux_head_len: 0,
+        aux_head_done: false,
+        aux_status: 0,
+        aux_content_length: .None,
+        aux_eof: false,
+    }
+}
+
+/// Releases every descriptor, TLS stream and the Noise connection.
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client {
+        main_raw_fd,
+        main_fd_owned,
+        main_hs,
+        main_tls,
+        aux_raw_fd,
+        aux_fd_owned,
+        aux_hs,
+        aux_tls,
+        ..
+    } = c
+    if move main_hs is .Some(h) { h.close() }
+    if move main_tls is .Some(s) { s.close() }
+    if main_fd_owned && main_raw_fd >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(main_raw_fd))
+    }
+    if move aux_hs is .Some(h) { h.close() }
+    if move aux_tls is .Some(s) { s.close() }
+    if aux_fd_owned && aux_raw_fd >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(aux_raw_fd))
+    }
+}
+
+/// Owner-visible state.
+pub fn Client.state(c: Client) -> State {
+    c.state.clone()
+}
+
+/// Current node public key.
+pub fn Client.node_public(c: Client) -> Option<tskey.NodePublic> {
+    let key_opt: Option<tskey.NodePublic> = try {
+        Option.Some(c.node_key.public()?)
+    } catch {
+        tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+            | tskey.Error.LowOrderPoint => Option.None,
+    }
+    key_opt
+}
+
+/// Machine public key.
+pub fn Client.machine_public(c: Client) -> Option<tskey.MachinePublic> {
+    let key_opt: Option<tskey.MachinePublic> = try {
+        Option.Some(c.cfg.machine_key.public()?)
+    } catch {
+        tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+            | tskey.Error.LowOrderPoint => Option.None,
+    }
+    key_opt
+}
+
+/// The live network map state. Read-only view tied to the client lifetime.
+pub fn Client.netmap(c: Client) -> view tailcfg.NetmapState from { c } {
+    c.netmap
+}
+
+/// Number of peers in the current netmap.
+pub fn Client.peers_len(c: Client) -> u64 {
+    c.netmap.peers_len()
+}
+
+/// Sorted peer node IDs of the current netmap.
+pub fn Client.sorted_peer_ids(c: Client) -> Vec<i64> {
+    c.netmap.sorted_peer_ids()
+}
+
+/// Clone of one peer node by ID.
+pub fn Client.peer(c: Client, id: i64) -> Option<tailcfg.Node> {
+    c.netmap.peer(id)
+}
+
+/// Clone of the self node, when a netmap has arrived.
+pub fn Client.self_node(c: Client) -> Option<tailcfg.Node> {
+    let n_opt: Option<tailcfg.Node> = c.netmap.self_node.clone()
+    n_opt
+}
+
+/// Appends pending events to `out` in order and clears the client queue.
+pub fn Client.drain_events(mut c: Client, mut out: Vec<Event>) {
+    if c.events.len() == 0u64 { return }
+    let evs: Vec<Event> = []
+    std.mem.swap(mut c.events, mut evs)
+    for e in move evs { out.push(e) }
+}
+
+/// Earliest timer the owner must schedule, in monotonic milliseconds. The owner must always
+/// keep a timer for this deadline (or wake on fd readiness) and call [[Client.on_timer]].
+pub fn Client.next_deadline(c: Client) -> Option<u64> {
+    let d: Option<u64> = .None
+    d = min_deadline(d, c.retry_at)
+    d = min_deadline(d, c.update_retry_at)
+    if !(c.main_stage is .Closed) {
+        d = min_deadline(d, c.main_deadline)
+        if c.main_stage is .TcpConnecting {
+            d = min_deadline(d, c.main_dial_deadline)
+        }
+    }
+    if !(c.aux_stage is .Closed) {
+        d = min_deadline(d, c.aux_deadline)
+        if c.aux_stage is .TcpConnecting {
+            d = min_deadline(d, c.aux_dial_deadline)
+        }
+    }
+    d = min_deadline(d, c.register_deadline)
+    d = min_deadline(d, c.update_deadline)
+    d = min_deadline(d, c.head_deadline)
+    d = min_deadline(d, c.watchdog_at)
+    d
+}
+
+/// Starts the login workflow. Call once after [[Client.new]]. Requires hostinfo to be set.
+pub fn Client.start(mut c: Client, now_ms: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    if c.started { return }
+    c.started = true
+    if effective_hostinfo(c) is .None {
+        fail_permanent(mut c, Error.MissingHostinfo)
+        return
+    }
+    c.registering = true
+    set_state(mut c, State.Registering)
+    pump(mut c, now_ms, wall)
+}
+
+/// A descriptor registered under `token` is ready. `readable`/`writable` come from the poller
+/// event. Unknown tokens are ignored.
+pub fn Client.on_ready(
+    mut c: Client,
+    token: u64,
+    ready: Ready,
+    now_ms: u64,
+    wall: std.time.Timestamp,
+) needs { std.sys.Net, std.sys.Random } {
+    if token == c.main_token {
+        on_main_ready(mut c, ready.readable, ready.writable, now_ms, wall)
+    } else if token == c.aux_token {
+        on_aux_ready(mut c, ready.readable, ready.writable, now_ms, wall)
+    }
+    pump(mut c, now_ms, wall)
+}
+
+/// A timer for [[Client.next_deadline]] expired (or the owner woke for a timer early; late is
+/// fine).
+pub fn Client.on_timer(mut c: Client, now_ms: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    handle_timers(mut c, now_ms, wall)
+    pump(mut c, now_ms, wall)
+}
+
+/// DNS answer for an earlier [[Event.ResolveNeeded]]. `addrs` are IP address strings.
+pub fn Client.on_resolved(
+    mut c: Client,
+    host: str,
+    addrs: Vec<str>,
+    now_ms: u64,
+    wall: std.time.Timestamp,
+) needs { std.sys.Net, std.sys.Random } {
+    if c.main_stage is .Resolve && c.main_host == host {
+        let list: Vec<std.sys.SocketAddr> = []
+        for a in addrs {
+            let ip_opt: Option<std.sys.IpAddr> = try {
+                Option.Some(std.sys.IpAddr.parse(a)?)
+            } catch {
+                std.Malformed { .. } => Option.None,
+            }
+            if ip_opt is .Some(ip) {
+                list.push(std.sys.SocketAddr.from_ip(ip, c.ctl.port))
+            }
+        }
+        c.main_addrs = list
+        c.main_addr_idx = 0
+        if c.main_addrs.len() == 0u64 {
+            fail_main(mut c, now_ms, Error.ConnectFailed { stage: .Resolve })
+        } else {
+            main_try_next_addr(mut c, now_ms, wall)
+        }
+    }
+    if c.aux_stage is .Resolve && c.aux_host == host {
+        let u_opt: Option<ParsedUrl> = c.aux_url.clone()
+        if move u_opt is .Some(u) {
+            let list: Vec<std.sys.SocketAddr> = []
+            for a in addrs {
+                let ip_opt: Option<std.sys.IpAddr> = try {
+                    Option.Some(std.sys.IpAddr.parse(a)?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                if ip_opt is .Some(ip) {
+                    list.push(std.sys.SocketAddr.from_ip(ip, u.port))
+                }
+            }
+            c.aux_addrs = list
+            c.aux_addr_idx = 0
+            if c.aux_addrs.len() == 0u64 {
+                aux_link_failed(mut c, now_ms, Error.ConnectFailed { stage: .Resolve })
+            } else {
+                aux_try_next_addr(mut c, now_ms, wall)
+            }
+        }
+    }
+    pump(mut c, now_ms, wall)
+}
+
+/// Updates the Hostinfo used by register and future lite updates. Returns whether it changed.
+pub fn Client.set_hostinfo(
+    mut c: Client,
+    move hi: tailcfg.Hostinfo,
+    now_ms: u64,
+    wall: std.time.Timestamp,
+) -> bool needs { std.sys.Net, std.sys.Random } {
+    let changed: bool = if c.hostinfo is .Some(old) {
+        !(old == hi)
+    } else {
+        true
+    }
+    if !changed { return false }
+    c.hostinfo = .Some(hi)
+    mark_update_needed(mut c)
+    if c.started { pump(mut c, now_ms, wall) }
+    true
+}
+
+/// Updates the NetInfo reported to control. Returns whether it changed.
+pub fn Client.set_netinfo(
+    mut c: Client,
+    move ni: tailcfg.NetInfo,
+    now_ms: u64,
+    wall: std.time.Timestamp,
+) -> bool needs { std.sys.Net, std.sys.Random } {
+    let changed: bool = if c.netinfo is .Some(old) {
+        !(old == ni)
+    } else {
+        true
+    }
+    if !changed { return false }
+    c.netinfo = .Some(ni)
+    mark_update_needed(mut c)
+    if c.started { pump(mut c, now_ms, wall) }
+    true
+}
+
+/// Updates the locally advertised endpoints. Returns whether they changed.
+pub fn Client.set_endpoints(
+    mut c: Client,
+    move endpoints: Vec<Endpoint>,
+    now_ms: u64,
+    wall: std.time.Timestamp,
+) -> bool needs { std.sys.Net, std.sys.Random } {
+    let changed: bool = !(c.endpoints == endpoints)
+    if !changed { return false }
+    c.endpoints = endpoints
+    mark_update_needed(mut c)
+    if c.started { pump(mut c, now_ms, wall) }
+    true
+}
+
+/// Updates the disco public key advertised in map requests. Returns whether it changed.
+pub fn Client.set_disco_key(
+    mut c: Client,
+    k: tskey.DiscoPublic,
+    now_ms: u64,
+    wall: std.time.Timestamp,
+) -> bool needs { std.sys.Net, std.sys.Random } {
+    let changed: bool = if c.disco_key is .Some(old) { old != k } else { true }
+    if !changed { return false }
+    c.disco_key = .Some(k)
+    mark_update_needed(mut c)
+    if c.started { pump(mut c, now_ms, wall) }
+    true
+}
+
+/// Logs out: sends a register request with an expiry in the far past and, on success, closes
+/// the control connection and enters [[State.LoggedOut]].
+pub fn Client.logout(mut c: Client, now_ms: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    if !c.started {
+        set_state(mut c, State.LoggedOut)
+        return
+    }
+    c.pending_logout = true
+    c.followup_send = false
+    c.followup_pending = false
+    if c.register_stream != 0u32 {
+        let sid: u32 = c.register_stream
+        c.register_stream = 0
+        c.register_deadline = .None
+        cancel_proto_stream(mut c, sid)
+    }
+    pump(mut c, now_ms, wall)
+}
+
+// ---------------------------------------------------------------------------
+// State and retry helpers
+// ---------------------------------------------------------------------------
+
+priv fn set_state(mut c: Client, s: State) {
+    if c.state == s { return }
+    let shown: State = s.clone()
+    c.state = s.clone()
+    c.events.push(Event.StateChanged { state: shown })
+}
+
+priv fn emit_error(mut c: Client, err: Error, retry_at: Option<u64>) {
+    c.events.push(Event.Error { error: err.clone(), retry_at_ms: retry_at })
+}
+
+priv fn fail_permanent(mut c: Client, err: Error) needs { std.sys.Net } {
+    let ev_err: Error = err.clone()
+    emit_error(mut c, ev_err, .None)
+    set_state(mut c, State.Failed { error: err.clone() })
+    c.registering = false
+    c.logged_in = false
+    release_main(mut c, true)
+}
+
+priv fn next_random_u64() -> u64 needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(8) catch {
+        std.os.Errno { .. } => return 0u64,
+    }
+    std.bytes.load_u64_le(b.view_of(), 0)
+}
+
+priv fn rate_limit_delay(retry_after: str) -> u64 needs { std.sys.Random } {
+    let parsed: Option<u64> = parse_retry_after_seconds(retry_after)
+    match parsed {
+        .Some(secs) => {
+            let ms: u64 = secs * 1000u64
+            if ms > 0u64 && ms <= 3_600_000u64 {
+                return std.num.min<u64>(ms, RATE_LIMIT_MAX_MS)
+            }
+        },
+        .None => (),
+    }
+    RATE_LIMIT_FALLBACK_BASE_MS + (next_random_u64() % (RATE_LIMIT_FALLBACK_JITTER_MS + 1u64))
+}
+
+priv fn is_rate_limited(status: u16, retry_after: str) -> bool {
+    if status == 429u16 { return true }
+    if status == 503u16 && retry_after.len > 0u64 { return true }
+    false
+}
+
+priv fn schedule_auth_retry(mut c: Client, now: u64, err: Error, rate_ms: Option<u64>) needs { std.sys.Random } {
+    let delay: u64 = match rate_ms {
+        .Some(d) => d,
+        .None => {
+            c.auth_backoff_n += 1u64
+            let bits: u64 = next_random_u64()
+            backoff_delay_ms(c.auth_backoff_n, bits)
+        },
+    }
+    let at: u64 = add_ms(now, delay)
+    c.retry_at = .Some(at)
+    emit_error(mut c, err, .Some(at))
+    set_state(mut c, State.RetryLater { retry_at_ms: at })
+}
+
+priv fn schedule_map_retry(mut c: Client, now: u64, err: Error, rate_ms: Option<u64>) needs { std.sys.Random } {
+    let delay: u64 = match rate_ms {
+        .Some(d) => d,
+        .None => {
+            c.map_backoff_n += 1u64
+            let bits: u64 = next_random_u64()
+            backoff_delay_ms(c.map_backoff_n, bits)
+        },
+    }
+    let at: u64 = add_ms(now, delay)
+    c.retry_at = .Some(at)
+    c.map_stream = 0
+    c.watchdog_at = .None
+    emit_error(mut c, err, .Some(at))
+    set_state(mut c, State.RetryLater { retry_at_ms: at })
+}
+
+priv fn schedule_update_retry(mut c: Client, now: u64, err: Error, rate_ms: Option<u64>) needs { std.sys.Random } {
+    let delay: u64 = match rate_ms {
+        .Some(d) => d,
+        .None => {
+            c.update_backoff_n += 1u64
+            let bits: u64 = next_random_u64()
+            backoff_delay_ms(c.update_backoff_n, bits)
+        },
+    }
+    let at: u64 = add_ms(now, delay)
+    c.update_retry_at = .Some(at)
+    c.update_stream = 0
+    c.update_deadline = .None
+    c.update_needed = true
+    emit_error(mut c, err, .Some(at))
+}
+
+priv fn cancel_proto_stream(mut c: Client, sid: u32) {
+    if sid == 0u32 { return }
+    let proto_o = std.mem.take(mut c.proto)
+    if move proto_o is .Some(proto) {
+        proto.cancel_stream(sid)
+        proto.drain_out(mut c.main_tx)
+        c.proto = .Some(proto)
+    }
+}
+
+priv fn fail_main(mut c: Client, now: u64, err: Error) needs { std.sys.Net, std.sys.Random } {
+    let was_logged: bool = c.logged_in
+    let was_pending_logout: bool = c.pending_logout
+    let was_registering: bool = c.registering
+    release_main(mut c, true)
+    if was_pending_logout {
+        c.pending_logout = false
+        let st: State = if was_logged { .Running } else { .Registering }
+        emit_error(mut c, err, .None)
+        set_state(mut c, st)
+        return
+    }
+    if was_logged {
+        schedule_map_retry(mut c, now, err, .None)
+        return
+    }
+    if was_registering {
+        c.followup_pending = false
+        schedule_auth_retry(mut c, now, err, .None)
+        return
+    }
+    emit_error(mut c, err, .None)
+}
+
+/// Fails the map stream itself (frame/decode/watchdog/reset) without dropping the connection
+/// unless the caller also releases it.
+priv fn map_failure(mut c: Client, now: u64, err: Error, rate_ms: Option<u64>) needs { std.sys.Random } {
+    let sid: u32 = c.map_stream
+    c.map_stream = 0
+    c.watchdog_at = .None
+    cancel_proto_stream(mut c, sid)
+    schedule_map_retry(mut c, now, err, rate_ms)
+}
+
+priv fn mark_update_needed(mut c: Client) {
+    if !c.logged_in { return }
+    c.update_needed = true
+    if c.update_stream != 0u32 { c.update_dirty = true }
+}
+
+// ---------------------------------------------------------------------------
+// Request bodies
+// ---------------------------------------------------------------------------
+
+priv fn effective_hostinfo(c: Client) -> Option<tailcfg.Hostinfo> {
+    let hi_opt: Option<tailcfg.Hostinfo> = c.hostinfo.clone()
+    let .Some(hi0) = hi_opt else { return .None }
+    let hi = hi0
+    if c.netinfo is .Some(ni) {
+        hi.net_info = .Some(ni.clone())
+    }
+    if c.cfg.tags.len() > 0u64 {
+        hi.request_tags = c.cfg.tags.clone()
+    }
+    .Some(hi)
+}
+
+priv fn regen_node_key(mut c: Client) -> bool needs { std.sys.Random } {
+    let new_opt: Option<tskey.NodePrivate> = try {
+        Option.Some(tskey.NodePrivate.new()?)
+    } catch {
+        std.os.Errno { .. } => Option.None,
+    }
+    let .Some(nk) = new_opt else { return false }
+    c.old_node_key = .Some(c.node_key)
+    c.node_key = nk
+    c.trying_node_key = .Some(nk)
+    true
+}
+
+priv fn build_register_body(mut c: Client, followup: str, logout: bool) -> str fails { Error } {
+    let hi_opt: Option<tailcfg.Hostinfo> = effective_hostinfo(c)
+    let .Some(hi) = hi_opt else { fail Error.MissingHostinfo }
+    let send_key_priv: tskey.NodePrivate = if logout {
+        c.node_key
+    } else {
+        match c.trying_node_key {
+            .Some(k) => k,
+            .None => c.node_key,
+        }
+    }
+    let pub_opt: Option<tskey.NodePublic> = try {
+        Option.Some(send_key_priv.public()?)
+    } catch {
+        tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+            | tskey.Error.LowOrderPoint => Option.None,
+    }
+    let .Some(node_pub) = pub_opt else { fail Error.MissingNodeKey }
+    let old_pub: tskey.NodePublic = match c.old_node_key {
+        .Some(old_priv) => {
+            let old_opt: Option<tskey.NodePublic> = try {
+                Option.Some(old_priv.public()?)
+            } catch {
+                tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+                    | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+                    | tskey.Error.LowOrderPoint => Option.None,
+            }
+            match old_opt {
+                .Some(k) => k,
+                .None => tskey.NodePublic.from_raw32([0u8; 32]),
+            }
+        },
+        .None => tskey.NodePublic.from_raw32([0u8; 32]),
+    }
+    let auth_opt: Option<tailcfg.RegisterResponseAuth> = if c.cfg.auth_key.len > 0u64 {
+        .Some(tailcfg.RegisterResponseAuth { oauth2_token: .None, auth_key: c.cfg.auth_key.clone() })
+    } else {
+        .None
+    }
+    let expiry: tailcfg.Time = if logout {
+        tailcfg.Time.from_unix_ms(123_000i64)
+    } else {
+        tailcfg.Time.zero()
+    }
+    let req = tailcfg.RegisterRequest {
+        version: CAPABILITY_VERSION,
+        node_key: node_pub,
+        old_node_key: old_pub,
+        nl_key: tailcfg.TLPublic.zero(),
+        auth: auth_opt,
+        expiry,
+        followup: followup.clone(),
+        hostinfo: .Some(hi),
+        ephemeral: c.cfg.ephemeral,
+        node_key_signature: .None,
+        signature_type: "",
+        timestamp: .None,
+        device_cert: [],
+        signature: [],
+        tailnet: "",
+        machine_key_set: Map.new<str, str>(),
+    }
+    std.json.encode<tailcfg.RegisterRequest>(req)
+}
+
+priv fn build_map_body(mut c: Client, stream: bool, omit_peers: bool) -> str fails { Error } {
+    let hi_opt: Option<tailcfg.Hostinfo> = effective_hostinfo(c)
+    let .Some(hi) = hi_opt else { fail Error.MissingHostinfo }
+    let np_opt: Option<tskey.NodePublic> = try {
+        Option.Some(c.node_key.public()?)
+    } catch {
+        tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+            | tskey.Error.LowOrderPoint => Option.None,
+    }
+    let .Some(node_pub) = np_opt else { fail Error.MissingNodeKey }
+    let disco_key: tskey.DiscoPublic = match c.disco_key {
+        .Some(k) => k,
+        .None => tskey.DiscoPublic.from_raw32([0u8; 32]),
+    }
+    let eps: Vec<tailcfg.AddrPort> = []
+    let ep_types: Vec<i64> = []
+    for ep in c.endpoints {
+        eps.push(ep.addr)
+        ep_types.push(ep.kind)
+    }
+    let req = tailcfg.MapRequest {
+        version: CAPABILITY_VERSION,
+        compress: "zstd",
+        keep_alive: true,
+        node_key: node_pub,
+        disco_key,
+        hardware_attestation_key: "",
+        hardware_attestation_key_signature: [],
+        hardware_attestation_key_signature_timestamp: tailcfg.Time.zero(),
+        stream,
+        hostinfo: .Some(hi),
+        map_session_handle: "",
+        map_session_seq: 0i64,
+        endpoints: eps,
+        endpoint_types: ep_types,
+        tka_head: "",
+        read_only: false,
+        omit_peers,
+        debug_flags: [],
+        connection_handle_for_test: "",
+    }
+    std.json.encode<tailcfg.MapRequest>(req)
+}
+
+// ---------------------------------------------------------------------------
+// Sending streams
+// ---------------------------------------------------------------------------
+
+priv fn send_register_request(
+    mut c: Client,
+    now: u64,
+    wall: std.time.Timestamp,
+    followup: str,
+    logout: bool,
+    is_followup: bool,
+) needs { std.sys.Net, std.sys.Random } {
+    let was_logout: bool = logout
+    let _ = wall
+    if !logout && c.trying_node_key is .None {
+        c.trying_node_key = .Some(c.node_key)
+    }
+    let body: str = build_register_body(mut c, followup, logout) catch {
+        e => {
+            fail_permanent(mut c, e)
+            return
+        },
+    }
+    let body_v: Vec<u8> = std.bytes.of_str(body)
+    let path: str = join_path(c.base_path, REGISTER_PATH)
+    let proto_o = std.mem.take(mut c.proto)
+    let .Some(proto) = proto_o else { return }
+    let res: std.Result<u32, Error> = try {
+        std.Result.Ok(proto.open_request(.Register, "POST", path, body_v.view_of(), true)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match res {
+        .Ok(id) => {
+            proto.drain_out(mut c.main_tx)
+            c.proto = .Some(proto)
+            c.register_stream = id
+            c.register_is_followup = is_followup
+            c.followup_send = false
+            if is_followup {
+                c.followup_pending = true
+                c.register_deadline = .None
+            } else if was_logout {
+                c.register_deadline = .Some(add_ms(now, REGISTER_TIMEOUT_MS))
+            } else {
+                c.followup_pending = false
+                c.register_deadline = .Some(add_ms(now, REGISTER_TIMEOUT_MS))
+            }
+        },
+        .Err(e) => {
+            c.proto = .Some(proto)
+            fail_main(mut c, now, e)
+        },
+    }
+}
+
+priv fn open_map_stream(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    let _ = wall
+    let body: str = build_map_body(mut c, true, false) catch {
+        e => {
+            fail_permanent(mut c, e)
+            return
+        },
+    }
+    let body_v: Vec<u8> = std.bytes.of_str(body)
+    let path: str = join_path(c.base_path, MAP_PATH)
+    let proto_o = std.mem.take(mut c.proto)
+    let .Some(proto) = proto_o else { return }
+    let res: std.Result<u32, Error> = try {
+        std.Result.Ok(proto.open_request(.Map, "POST", path, body_v.view_of(), true)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match res {
+        .Ok(id) => {
+            proto.drain_out(mut c.main_tx)
+            c.proto = .Some(proto)
+            c.map_stream = id
+            c.framer = tailcfg.MapStreamFramer.new()
+            c.got_non_keepalive = false
+            c.watchdog_at = .Some(add_ms(now, c.cfg.watchdog_ms))
+        },
+        .Err(e) => {
+            c.proto = .Some(proto)
+            fail_main(mut c, now, e)
+        },
+    }
+}
+
+priv fn send_update_request(mut c: Client, now: u64, wall: std.time.Timestamp) {
+    let _ = wall
+    let body: str = build_map_body(mut c, false, true) catch {
+        e => {
+            emit_error(mut c, e, .None)
+            return
+        },
+    }
+    let body_v: Vec<u8> = std.bytes.of_str(body)
+    let path: str = join_path(c.base_path, MAP_PATH)
+    let proto_o = std.mem.take(mut c.proto)
+    let .Some(proto) = proto_o else { return }
+    let res: std.Result<u32, Error> = try {
+        std.Result.Ok(proto.open_request(.Update, "POST", path, body_v.view_of(), true)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match res {
+        .Ok(id) => {
+            proto.drain_out(mut c.main_tx)
+            c.proto = .Some(proto)
+            c.update_stream = id
+            c.update_deadline = .Some(add_ms(now, UPDATE_TIMEOUT_MS))
+            c.update_needed = false
+            c.update_dirty = false
+        },
+        .Err(e) => {
+            c.proto = .Some(proto)
+            emit_error(mut c, e, .None)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Readiness and timers
+// ---------------------------------------------------------------------------
+
+priv fn on_main_ready(
+    mut c: Client,
+    readable: bool,
+    writable: bool,
+    now: u64,
+    wall: std.time.Timestamp,
+) needs { std.sys.Net, std.sys.Random } {
+    match c.main_stage {
+        .Closed | .Resolve => (),
+        .TcpConnecting => {
+            if !(writable || readable) { return }
+            if !c.main_fd_owned { return }
+            let fd = std.os.from_raw(c.main_raw_fd)
+            c.main_fd_owned = false
+            let ok_opt: Option<bool> = try {
+                std.sys.Net.connect_finish(fd)?
+                Option.Some(true)
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => Option.Some(false),
+            }
+            match ok_opt {
+                .Some(true) => {
+                    c.main_raw_fd = std.os.into_raw(fd)
+                    c.main_fd_owned = true
+                    c.main_dial_deadline = .None
+                    main_on_connected(mut c, now, wall)
+                },
+                .Some(false) => {
+                    update_main_watch(mut c, false, false)
+                    std.sys.Net.close_quiet(move fd)
+                    c.main_raw_fd = -1
+                    c.main_dial_deadline = .None
+                    main_try_next_addr(mut c, now, wall)
+                },
+                .None => {
+                    std.sys.Net.close_quiet(move fd)
+                },
+            }
+        },
+        .TlsHandshake => {
+            if readable || writable { drive_main_tls(mut c, now, wall) }
+        },
+        .Open => {
+            if writable { write_main_attempt(mut c, now) }
+            if c.main_stage is .Open && readable {
+                let res = read_main(mut c)
+                finish_main_eof(mut c, now, res)
+            }
+            if c.main_stage is .Open && c.main_rx.len() > 0u64 {
+                feed_main(mut c, now, wall)
+            }
+        },
+    }
+}
+
+priv fn on_aux_ready(
+    mut c: Client,
+    readable: bool,
+    writable: bool,
+    now: u64,
+    wall: std.time.Timestamp,
+) needs { std.sys.Net, std.sys.Random } {
+    match c.aux_stage {
+        .Closed | .Resolve => (),
+        .TcpConnecting => {
+            if !(writable || readable) { return }
+            if !c.aux_fd_owned { return }
+            let fd = std.os.from_raw(c.aux_raw_fd)
+            c.aux_fd_owned = false
+            let ok_opt: Option<bool> = try {
+                std.sys.Net.connect_finish(fd)?
+                Option.Some(true)
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => Option.Some(false),
+            }
+            match ok_opt {
+                .Some(true) => {
+                    c.aux_raw_fd = std.os.into_raw(fd)
+                    c.aux_fd_owned = true
+                    c.aux_dial_deadline = .None
+                    aux_on_connected(mut c, now, wall)
+                },
+                .Some(false) => {
+                    update_aux_watch(mut c, false, false)
+                    std.sys.Net.close_quiet(move fd)
+                    c.aux_raw_fd = -1
+                    c.aux_dial_deadline = .None
+                    aux_try_next_addr(mut c, now, wall)
+                },
+                .None => {
+                    std.sys.Net.close_quiet(move fd)
+                },
+            }
+        },
+        .TlsHandshake => {
+            if readable || writable { drive_aux_tls(mut c, now, wall) }
+        },
+        .Open => {
+            if writable { write_aux_attempt(mut c, now) }
+            if c.aux_stage is .Open && readable {
+                let res = read_aux(mut c)
+                match res {
+                    .Ok => (),
+                    .Eof => { c.aux_eof = true },
+                    .Failed => {
+                        if c.aux_tls is .None {
+                            aux_link_failed(mut c, now, Error.TlsFailure)
+                        } else {
+                            aux_link_failed(mut c, now, Error.Io { stage: .Http, kind: std.sys.IoKind.Other { code: 0 } })
+                        }
+                        return
+                    },
+                    .TooLarge => {
+                        aux_link_failed(mut c, now, Error.ResponseTooLarge)
+                        return
+                    },
+                }
+            }
+            if c.aux_stage is .Open && (c.aux_rx.len() > 0u64 || c.aux_eof) {
+                handle_aux_data(mut c, now, wall)
+            }
+            if c.aux_stage is .Open && c.aux_eof {
+                handle_aux_eof(mut c, now, wall)
+            }
+        },
+    }
+}
+
+priv fn handle_timers(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    // Main link deadlines.
+    if c.main_stage is .TcpConnecting {
+        if c.main_dial_deadline is .Some(d) && now >= d {
+            if c.main_deadline is .Some(t) && now >= t {
+                fail_main(mut c, now, Error.Timeout { stage: .Dial })
+            } else {
+                update_main_watch(mut c, false, false)
+                if c.main_fd_owned {
+                    std.sys.Net.close_quiet(std.os.from_raw(c.main_raw_fd))
+                    c.main_fd_owned = false
+                }
+                c.main_raw_fd = -1
+                c.main_dial_deadline = .None
+                main_try_next_addr(mut c, now, wall)
+            }
+        }
+    }
+    if !(c.main_stage is .Closed) && !(c.main_stage is .Open) {
+        if c.main_deadline is .Some(t) && now >= t {
+            let stage: Stage = match c.main_stage {
+                .Resolve => .Resolve,
+                .TcpConnecting => .Dial,
+                .TlsHandshake => .Tls,
+                _ => .Upgrade,
+            }
+            fail_main(mut c, now, Error.Timeout { stage })
+        }
+    } else if c.main_stage is .Open {
+        let established: bool = c.proto is .Some(p) && p.established()
+        if !established && c.main_deadline is .Some(t) && now >= t {
+            fail_main(mut c, now, Error.Timeout { stage: .Noise })
+        } else if established {
+            c.main_deadline = .None
+        }
+    }
+    // Aux link deadlines.
+    if c.aux_stage is .TcpConnecting {
+        if c.aux_dial_deadline is .Some(d) && now >= d {
+            if c.aux_deadline is .Some(t) && now >= t {
+                let stg: Stage = if c.aux_role is .HeadPing { .Ping } else { .Dial }
+                aux_link_failed(mut c, now, Error.Timeout { stage: stg })
+            } else {
+                update_aux_watch(mut c, false, false)
+                if c.aux_fd_owned {
+                    std.sys.Net.close_quiet(std.os.from_raw(c.aux_raw_fd))
+                    c.aux_fd_owned = false
+                }
+                c.aux_raw_fd = -1
+                c.aux_dial_deadline = .None
+                aux_try_next_addr(mut c, now, wall)
+            }
+        }
+    }
+    if !(c.aux_stage is .Closed) {
+        if c.aux_deadline is .Some(t) && now >= t {
+            let stg: Stage = match c.aux_stage {
+                .Resolve => .Resolve,
+                .TcpConnecting => .Dial,
+                .TlsHandshake => .Tls,
+                _ => if c.aux_role is .HeadPing { .Ping } else { .Http },
+            }
+            aux_link_failed(mut c, now, Error.Timeout { stage: stg })
+        }
+    }
+    // Stream request deadlines.
+    if c.register_stream != 0u32 && c.register_deadline is .Some(t) && now >= t {
+        let sid: u32 = c.register_stream
+        c.register_stream = 0
+        c.register_deadline = .None
+        cancel_proto_stream(mut c, sid)
+        if c.pending_logout {
+            c.pending_logout = false
+            let st: State = if c.logged_in { .Running } else { .Registering }
+            emit_error(mut c, Error.Timeout { stage: .Logout }, .None)
+            set_state(mut c, st)
+        } else {
+            c.followup_pending = false
+            schedule_auth_retry(mut c, now, Error.Timeout { stage: .Register }, .None)
+        }
+    }
+    if c.update_stream != 0u32 && c.update_deadline is .Some(t) && now >= t {
+        let sid: u32 = c.update_stream
+        c.update_stream = 0
+        c.update_deadline = .None
+        cancel_proto_stream(mut c, sid)
+        schedule_update_retry(mut c, now, Error.Timeout { stage: .Update }, .None)
+    }
+    if c.head_stream != 0u32 && c.head_deadline is .Some(t) && now >= t {
+        let sid: u32 = c.head_stream
+        c.head_stream = 0
+        c.head_deadline = .None
+        cancel_proto_stream(mut c, sid)
+        c.events.push(Event.PingHeadDone { ok: false, status: 0 })
+    }
+    // Map watchdog.
+    if c.map_stream != 0u32 && c.watchdog_at is .Some(t) && now >= t {
+        map_failure(mut c, now, Error.MapWatchdog, .None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main pump
+// ---------------------------------------------------------------------------
+
+priv fn pump(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    // 1. Retry timers that are due.
+    if c.retry_at is .Some(t) && now >= t {
+        c.retry_at = .None
+        if !c.pending_logout {
+            if c.logged_in {
+                let st: State = if c.machine_authorized { .Running } else { .NeedsMachineAuth }
+                set_state(mut c, st)
+            } else if c.registering {
+                set_state(mut c, State.Registering)
+            }
+        }
+    }
+    if c.update_retry_at is .Some(t) && now >= t {
+        c.update_retry_at = .None
+    }
+    // 2. Ensure the transport the current goal needs exists.
+    if c.retry_at is .None && !(c.state is .Failed { error: _ }) {
+        let need_auth: bool = (c.registering && !c.logged_in) || c.pending_logout
+        if need_auth {
+            if c.server_key is .None {
+                if c.aux_stage is .Closed {
+                    begin_aux_key_fetch(mut c, now, wall)
+                }
+            } else if c.main_stage is .Closed {
+                begin_main_connect(mut c, now, wall)
+            }
+        } else if c.logged_in && !c.pending_logout && c.main_stage is .Closed {
+            if c.server_key is .None {
+                c.logged_in = false
+                c.registering = true
+                set_state(mut c, State.Registering)
+                if c.aux_stage is .Closed {
+                    begin_aux_key_fetch(mut c, now, wall)
+                }
+            } else {
+                begin_main_connect(mut c, now, wall)
+            }
+        }
+    }
+    // 3. Flush and feed the main connection.
+    if c.main_stage is .Open {
+        write_main_attempt(mut c, now)
+    }
+    if c.main_stage is .Open && c.main_rx.len() > 0u64 {
+        feed_main(mut c, now, wall)
+    }
+    if c.main_stage is .Open && c.proto is .Some(p) && p.established() {
+        c.main_deadline = .None
+    }
+    // 4. Open the requests the current state needs.
+    let established: bool = c.main_stage is .Open && c.proto is .Some(p) && p.established()
+    if established && c.retry_at is .None {
+        if c.pending_logout {
+            if c.register_stream == 0u32 && c.register_deadline is .None {
+                send_register_request(mut c, now, wall, "", true, false)
+            }
+        } else if c.followup_send && c.register_stream == 0u32 {
+            let fu: str = c.followup_url.clone()
+            send_register_request(mut c, now, wall, fu, false, true)
+        } else if c.registering && !c.logged_in && c.register_stream == 0u32 {
+            send_register_request(mut c, now, wall, "", false, false)
+        } else if c.logged_in && !c.pending_logout {
+            if c.map_stream == 0u32 {
+                open_map_stream(mut c, now, wall)
+            } else if (c.update_needed || c.update_dirty) && c.update_stream == 0u32 && c.update_retry_at is .None {
+                send_update_request(mut c, now, wall)
+            }
+        }
+    }
+    // 5. Flush the auxiliary connection and final main bytes.
+    if c.aux_stage is .Open {
+        write_aux_attempt(mut c, now)
+    }
+    if c.main_stage is .Open {
+        let ww: bool = c.main_tls is .Some(s) && s.wants_write()
+        let pending: bool = c.main_tx_at < c.main_tx.len()
+        if pending || ww {
+            write_main_attempt(mut c, now)
+        }
+        if c.main_stage is .Open && c.main_rx.len() > 0u64 {
+            feed_main(mut c, now, wall)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protocol events
+// ---------------------------------------------------------------------------
+
+priv fn handle_proto_event(
+    mut c: Client,
+    move ev: ProtoEvent,
+    now: u64,
+    wall: std.time.Timestamp,
+) needs { std.sys.Net, std.sys.Random } {
+    match move ev {
+        .EarlyNoise { challenge } => {
+            c.events.push(Event.EarlyNoise { node_key_challenge: challenge })
+        },
+        .SmallResponse { stream, kind, status, retry_after, body } => {
+            match kind {
+                .Register => {
+                    if stream != c.register_stream && c.register_stream != 0u32 {
+                        return
+                    }
+                    c.register_stream = 0
+                    c.register_deadline = .None
+                    c.followup_pending = false
+                    if c.pending_logout {
+                        handle_logout_response(mut c, status, retry_after, body, now, wall)
+                    } else {
+                        let is_followup: bool = c.register_is_followup
+                        handle_register_response(mut c, status, retry_after, body, is_followup, now, wall)
+                    }
+                },
+                .Update => {
+                    if stream != c.update_stream && c.update_stream != 0u32 {
+                        return
+                    }
+                    c.update_stream = 0
+                    c.update_deadline = .None
+                    handle_update_response(mut c, status, retry_after, now)
+                },
+                .Head => {
+                    if stream == c.head_stream || c.head_stream == 0u32 {
+                        c.head_stream = 0
+                        c.head_deadline = .None
+                        let ok: bool = status >= 200u16 && status < 300u16
+                        c.events.push(Event.PingHeadDone { ok, status })
+                    }
+                },
+                .Map => {
+                    if stream != c.map_stream && c.map_stream != 0u32 {
+                        return
+                    }
+                    c.map_stream = 0
+                    c.watchdog_at = .None
+                    handle_map_rejected(mut c, status, retry_after, body, now)
+                },
+            }
+        },
+        .SmallReset { stream, kind, code: _ } => {
+            match kind {
+                .Register => {
+                    if stream != c.register_stream && c.register_stream != 0u32 {
+                        return
+                    }
+                    c.register_stream = 0
+                    c.register_deadline = .None
+                    c.followup_pending = false
+                    if c.pending_logout {
+                        c.pending_logout = false
+                        let st: State = if c.logged_in { .Running } else { .Registering }
+                        emit_error(mut c, Error.Protocol, .None)
+                        set_state(mut c, st)
+                    } else {
+                        schedule_auth_retry(mut c, now, Error.Protocol, .None)
+                    }
+                },
+                .Update => {
+                    if stream != c.update_stream && c.update_stream != 0u32 {
+                        return
+                    }
+                    c.update_stream = 0
+                    c.update_deadline = .None
+                    schedule_update_retry(mut c, now, Error.Protocol, .None)
+                },
+                .Head => {
+                    if stream == c.head_stream || c.head_stream == 0u32 {
+                        c.head_stream = 0
+                        c.head_deadline = .None
+                        c.events.push(Event.PingHeadDone { ok: false, status: 0 })
+                    }
+                },
+                .Map => {
+                    if stream == c.map_stream || c.map_stream == 0u32 {
+                        map_failure(mut c, now, Error.Protocol, .None)
+                    }
+                },
+            }
+        },
+        .MapHeaders { stream, status: _, retry_after: _ } => {
+            if stream == c.map_stream {
+                c.watchdog_at = .Some(add_ms(now, c.cfg.watchdog_ms))
+            }
+        },
+        .MapData { stream, data, end_stream } => {
+            if stream != c.map_stream {
+                return
+            }
+            handle_map_data(mut c, data, end_stream, now, wall)
+        },
+        .MapReset { stream, code: _ } => {
+            if stream == c.map_stream {
+                map_failure(mut c, now, Error.Protocol, .None)
+            }
+        },
+        .GoAway { last: _, code: _ } => {
+            // The server will stop new streams; an active map stream ends via reset/EOF and
+            // reconnects through retry.
+        },
+    }
+}
+
+priv fn handle_update_response(mut c: Client, status: u16, retry_after: str, now: u64) needs { std.sys.Random } {
+    if status == 200u16 && !is_rate_limited(status, retry_after) {
+        c.update_backoff_n = 0
+        if c.update_dirty {
+            c.update_needed = true
+            c.update_dirty = false
+        }
+        return
+    }
+    if is_rate_limited(status, retry_after) {
+        let delay: u64 = rate_limit_delay(retry_after)
+        schedule_update_retry(mut c, now, Error.RateLimited { retry_after_ms: delay }, .Some(delay))
+        return
+    }
+    schedule_update_retry(mut c, now, Error.RegisterStatus { status }, .None)
+}
+
+priv fn handle_register_response(
+    mut c: Client,
+    status: u16,
+    retry_after: str,
+    body: Vec<u8>,
+    is_followup: bool,
+    now: u64,
+    wall: std.time.Timestamp,
+) needs { std.sys.Net, std.sys.Random } {
+    let _ = wall
+    if is_rate_limited(status, retry_after) {
+        let delay: u64 = rate_limit_delay(retry_after)
+        schedule_auth_retry(mut c, now, Error.RateLimited { retry_after_ms: delay }, .Some(delay))
+        return
+    }
+    if status != 200u16 {
+        schedule_auth_retry(mut c, now, Error.RegisterStatus { status }, .None)
+        return
+    }
+    let parsed: Option<tailcfg.RegisterResponse> = try {
+        Option.Some(std.json.decode_bytes<tailcfg.RegisterResponse>(body.view_of())?)
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => Option.None,
+    }
+    let .Some(resp) = parsed else {
+        schedule_auth_retry(mut c, now, Error.BadJson, .None)
+        return
+    }
+    if resp.error.len > 0u64 {
+        let msg: str = redact_server_text(resp.error)
+        fail_permanent(mut c, Error.RegisterRejected { message: msg })
+        return
+    }
+    if resp.node_key_expired {
+        if c.regen_used || is_followup {
+            schedule_auth_retry(mut c, now, Error.Protocol, .None)
+            return
+        }
+        c.regen_used = true
+        if regen_node_key(mut c) {
+            c.followup_send = false
+            return
+        }
+        schedule_auth_retry(mut c, now, Error.RandomFailed, .None)
+        return
+    }
+    if resp.auth_url.len > 0u64 {
+        let new_url: str = resp.auth_url.clone()
+        if is_followup && new_url == c.followup_url {
+            c.followup_send = true
+            schedule_auth_retry(mut c, now, Error.AuthUrlUnchanged, .None)
+            return
+        }
+        c.followup_url = new_url.clone()
+        c.followup_send = true
+        c.auth_backoff_n = 0
+        c.events.push(Event.AuthURL { url: new_url.clone() })
+        set_state(mut c, State.NeedsLogin { url: new_url })
+        return
+    }
+    // Success: commit the key and enter the map poll.
+    c.machine_authorized = resp.machine_authorized
+    match c.trying_node_key {
+        .Some(k) => c.node_key = k,
+        .None => (),
+    }
+    c.trying_node_key = .None
+    c.logged_in = true
+    c.registering = false
+    c.regen_used = false
+    c.followup_url = ""
+    c.followup_send = false
+    c.followup_pending = false
+    c.auth_backoff_n = 0
+    c.map_backoff_n = 0
+    c.update_needed = true
+    c.got_non_keepalive = false
+    c.last_ping_url = ""
+    let st: State = if resp.machine_authorized {
+        .Running
+    } else {
+        .NeedsMachineAuth
+    }
+    set_state(mut c, st)
+}
+
+priv fn handle_logout_response(
+    mut c: Client,
+    status: u16,
+    retry_after: str,
+    body: Vec<u8>,
+    now: u64,
+    wall: std.time.Timestamp,
+) needs { std.sys.Net, std.sys.Random } {
+    let _ = wall
+    let _ = now
+    c.pending_logout = false
+    if status == 200u16 {
+        let parsed: Option<tailcfg.RegisterResponse> = try {
+            Option.Some(std.json.decode_bytes<tailcfg.RegisterResponse>(body.view_of())?)
+        } catch {
+            std.json.Bad { at: _, field: _, expected: _, found: _ } => Option.None,
+        }
+        let .Some(resp) = parsed else {
+            emit_error(mut c, Error.BadJson, .None)
+            let st: State = if c.logged_in { .Running } else { .Registering }
+            set_state(mut c, st)
+            return
+        }
+        if resp.error.len > 0u64 {
+            let msg: str = redact_server_text(resp.error)
+            emit_error(mut c, Error.RegisterRejected { message: msg }, .None)
+            let st: State = if c.logged_in { .Running } else { .Registering }
+            set_state(mut c, st)
+            return
+        }
+        c.logged_in = false
+        c.registering = false
+        c.followup_url = ""
+        c.followup_send = false
+        c.followup_pending = false
+        c.trying_node_key = .None
+        release_main(mut c, true)
+        set_state(mut c, State.LoggedOut)
+        return
+    }
+    if is_rate_limited(status, retry_after) {
+        let delay: u64 = rate_limit_delay(retry_after)
+        emit_error(mut c, Error.RateLimited { retry_after_ms: delay }, .None)
+    } else {
+        emit_error(mut c, Error.RegisterStatus { status }, .None)
+    }
+    let st: State = if c.logged_in { .Running } else { .Registering }
+    set_state(mut c, st)
+}
+
+priv fn handle_map_rejected(mut c: Client, status: u16, retry_after: str, body: Vec<u8>, now: u64) needs { std.sys.Random } {
+    if status == 404u16 {
+        // Go wraps 404 as ErrNodeRemoved. Re-register so the owner can log the node in again.
+        c.logged_in = false
+        c.registering = true
+        c.got_non_keepalive = false
+        c.retry_at = .None
+        emit_error(mut c, Error.NodeRemoved, .None)
+        set_state(mut c, State.Registering)
+        return
+    }
+    if is_rate_limited(status, retry_after) {
+        let delay: u64 = rate_limit_delay(retry_after)
+        schedule_map_retry(mut c, now, Error.RateLimited { retry_after_ms: delay }, .Some(delay))
+        return
+    }
+    let raw: str = std.text.from_utf8_lossy(body.view_of())
+    let msg: str = redact_server_text(raw)
+    schedule_map_retry(mut c, now, Error.MapRejected { status, message: msg }, .None)
+}
+
+priv fn handle_map_data(
+    mut c: Client,
+    data: Vec<u8>,
+    end_stream: bool,
+    now: u64,
+    wall: std.time.Timestamp,
+) needs { std.sys.Net, std.sys.Random } {
+    if data.len() > 0u64 {
+        let pushed: Option<tailcfg.FrameError> = try {
+            c.framer.push_bytes(data.view_of())?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        if pushed is .Some(fe) {
+            let err: Error = match fe {
+                tailcfg.FrameError.FrameTooLarge => Error.ResponseTooLarge,
+                tailcfg.FrameError.BadCompression => Error.BadJson,
+                tailcfg.FrameError.UnknownPayload => Error.BadJson,
+            }
+            map_failure(mut c, now, err, .None)
+            return
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    loop {
+        let nf: Option<tailcfg.NextFrame> = try {
+            Option.Some(c.framer.next_frame(mut out)?)
+        } catch {
+            e => {
+                let err: Error = match e {
+                    tailcfg.FrameError.FrameTooLarge => Error.ResponseTooLarge,
+                    tailcfg.FrameError.BadCompression => Error.BadJson,
+                    tailcfg.FrameError.UnknownPayload => Error.BadJson,
+                }
+                map_failure(mut c, now, err, .None)
+                return
+            }
+        }
+        let .Some(frame) = nf else {
+            map_failure(mut c, now, Error.BadJson, .None)
+            return
+        }
+        match frame {
+            .NeedMore => break,
+            .Frame { compressed: _ } => {
+                let decoded: Option<tailcfg.MapResponse> = try {
+                    Option.Some(std.json.decode_bytes<tailcfg.MapResponse>(out.view_of())?)
+                } catch {
+                    std.json.Bad { at: _, field: _, expected: _, found: _ } => Option.None,
+                }
+                out.clear()
+                let .Some(resp) = decoded else {
+                    map_failure(mut c, now, Error.BadJson, .None)
+                    return
+                }
+                handle_map_response(mut c, resp, now, wall)
+                if c.map_stream == 0u32 || !(c.main_stage is .Open) {
+                    return
+                }
+            },
+        }
+    }
+    if end_stream && c.map_stream != 0u32 {
+        map_failure(mut c, now, Error.Protocol, .None)
+    }
+}
+
+priv fn handle_map_response(
+    mut c: Client,
+    move resp: tailcfg.MapResponse,
+    now: u64,
+    wall: std.time.Timestamp,
+) needs { std.sys.Net, std.sys.Random } {
+    c.watchdog_at = .Some(add_ms(now, c.cfg.watchdog_ms))
+    if resp.keep_alive {
+        let ping_opt: Option<tailcfg.PingRequest> = resp.ping_request.clone()
+        let changes: Vec<tailcfg.Change> = c.netmap.apply(resp, now)
+        c.events.push(Event.Netmap { changes })
+        match ping_opt {
+            .Some(pr) => handle_ping_request(mut c, move pr, now, wall),
+            .None => (),
+        }
+        return
+    }
+    if !c.got_non_keepalive && resp.node is .None {
+        map_failure(mut c, now, Error.Protocol, .None)
+        return
+    }
+    c.got_non_keepalive = true
+    c.map_backoff_n = 0
+    let ping_opt: Option<tailcfg.PingRequest> = resp.ping_request.clone()
+    let changes: Vec<tailcfg.Change> = c.netmap.apply(resp, now)
+    c.events.push(Event.Netmap { changes })
+    match ping_opt {
+        .Some(pr) => handle_ping_request(mut c, move pr, now, wall),
+        .None => (),
+    }
+    // Machine authorization can flip to true in a later netmap.
+    if !c.machine_authorized {
+        if c.netmap.self_node is .Some(n) {
+            if n.machine_authorized {
+                c.machine_authorized = true
+                if c.logged_in {
+                    set_state(mut c, State.Running)
+                }
+            }
+        }
+    }
+    // Expiry: if the self node key expired, rotate and register again.
+    if c.logged_in {
+        let expired: bool = if c.netmap.self_node is .Some(n) {
+            match n.key_expiry.unix_nanos() {
+                .Some(ns) => ns > 0i64 && ns < wall.ns,
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if expired {
+            set_state(mut c, State.Expired)
+            c.logged_in = false
+            c.registering = true
+            c.followup_send = false
+            c.regen_used = true
+            if !regen_node_key(mut c) {
+                schedule_auth_retry(mut c, now, Error.RandomFailed, .None)
+                return
+            }
+            release_main(mut c, true)
+            set_state(mut c, State.Registering)
+        }
+    }
+}
+
+priv fn ping_kind_of(s: str) -> PingKind {
+    if s == "TSMP" { return .Tsmp }
+    if s == "disco" { return .Disco }
+    if s == "ICMP" { return .Icmp }
+    if s == "peerapi" { return .PeerApi }
+    .Other
+}
+
+priv fn handle_ping_request(
+    mut c: Client,
+    move pr: tailcfg.PingRequest,
+    now: u64,
+    wall: std.time.Timestamp,
+) needs { std.sys.Net, std.sys.Random } {
+    if pr.url.len == 0u64 { return }
+    if pr.url == c.last_ping_url { return }
+    c.last_ping_url = pr.url.clone()
+    if pr.types.len == 0u64 {
+        let parsed_opt: Option<ParsedUrl> = try {
+            Option.Some(parse_url(pr.url, true)?)
+        } catch {
+            UrlError.Bad => Option.None,
+        }
+        let .Some(u) = parsed_opt else {
+            c.events.push(Event.PingHeadDone { ok: false, status: 0 })
+            return
+        }
+        if pr.url_is_noise {
+            if !(u.scheme is .Https) {
+                c.events.push(Event.PingHeadDone { ok: false, status: 0 })
+                return
+            }
+            if c.head_stream != 0u32 || !(c.main_stage is .Open) {
+                c.events.push(Event.PingHeadDone { ok: false, status: 0 })
+                return
+            }
+            let proto_o = std.mem.take(mut c.proto)
+            let .Some(proto) = proto_o else {
+                c.events.push(Event.PingHeadDone { ok: false, status: 0 })
+                return
+            }
+            let res: std.Result<u32, Error> = try {
+                std.Result.Ok(proto.open_head_noise(u.target)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            match res {
+                .Ok(id) => {
+                    proto.drain_out(mut c.main_tx)
+                    c.proto = .Some(proto)
+                    c.head_stream = id
+                    c.head_deadline = .Some(add_ms(now, PING_TIMEOUT_MS))
+                },
+                .Err(e) => {
+                    c.proto = .Some(proto)
+                    c.events.push(Event.PingHeadDone { ok: false, status: 0 })
+                    let is_h2: bool = e is .H2Failure { stream: _, code: _ }
+                    if is_h2 {
+                        fail_main(mut c, now, e)
+                    }
+                },
+            }
+            return
+        }
+        if c.aux_stage is .Closed {
+            begin_aux_ping(mut c, u, now, wall)
+        } else {
+            c.events.push(Event.PingHeadDone { ok: false, status: 0 })
+        }
+        return
+    }
+    if pr.types == "c2n" {
+        c.events.push(Event.PingRequest {
+            kind: .C2n,
+            url: pr.url.clone(),
+            ip: pr.ip,
+            payload: pr.payload.clone(),
+            log: pr.log,
+        })
+        return
+    }
+    let parts: Vec<str> = pr.types.split(",")
+    for part in parts {
+        let pv: str = part.trim_view().to_owned()
+        c.events.push(Event.PingRequest {
+            kind: ping_kind_of(pv),
+            url: pr.url.clone(),
+            ip: pr.ip,
+            payload: pr.payload.clone(),
+            log: pr.log,
+        })
+    }
+}

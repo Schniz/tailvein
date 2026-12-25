@@ -1,0 +1,1204 @@
+// Deterministic end-to-end tests for the control client over a real loopback socket and a
+// fake control server built from the tsnoise responder side and http.H2Conn's server side.
+// The owner loop is the test itself; time is fake (a monotonic counter advanced per step).
+namespace control
+
+priv const TOK_LISTENER: u64 = 1u64
+priv const TEST_CLIENT_TOKEN_BASE: u64 = 0x5000u64
+priv const TEST_CHALLENGE_SEED: u8 = 7u8
+priv const TEST_PEER_KEY_SEED: u8 = 9u8
+
+priv struct Scenario {
+    pub auth_key_expected: str = ""
+    pub auth_url_then_ok: bool = false
+    pub expired_once: bool = false
+    pub register_error: str = ""
+    pub register_rate_limit_once: bool = false
+    pub machine_unauthorized: bool = false
+    pub silence_map: bool = false
+    pub bad_map_frame: bool = false
+    pub bad_key_response_first: bool = false
+    pub early_noise: bool = true
+    pub send_endpoints: bool = false
+    pub logout_after_update: bool = false
+    pub delta_after_update: bool = false
+    pub keepalive_after_update: bool = true
+    pub watchdog_ms: u64 = 120_000u64
+    pub steps: u64 = 400u64
+    pub step_ms: u64 = 10u64
+}
+
+priv struct FakeCtrl {
+    pub control_priv: tskey.MachinePrivate,
+    pub control_pub: tskey.MachinePublic,
+    pub auth_key_expected: str,
+    pub auth_url_text: str = "https://control.test/a/auth/secretpath?token=abc",
+    pub key_requests: u64 = 0,
+    pub upgrade_requests: u64 = 0,
+    pub register_count: u64 = 0,
+    pub register_versions: Vec<i64> = [],
+    pub auth_key_seen: bool = false,
+    pub old_node_key_seen: bool = false,
+    pub last_followup: str = "",
+    pub auth_url_issued: bool = false,
+    pub logout_seen: bool = false,
+    pub ephemeral_seen: bool = false,
+    pub map_requests: u64 = 0,
+    pub map_streams: u64 = 0,
+    pub lite_updates: u64 = 0,
+    pub endpoints_seen: Vec<tailcfg.AddrPort> = [],
+    pub saw_map_zstd: bool = false,
+    pub saw_keep_alive: bool = false,
+    pub map_handles_empty: bool = true,
+    pub saw_omit_peers: bool = false,
+    pub map_stream_id: u32 = 0,
+    pub last_node_key: Option<tskey.NodePublic> = .None,
+}
+
+priv struct ServerStream {
+    pub path: str = "",
+    pub body: std.bytes.Bytes,
+}
+
+impl std.Default for ServerStream {
+    fn default() -> ServerStream {
+        ServerStream { path: "", body: std.bytes.Bytes.new() }
+    }
+}
+
+priv struct ServerConn {
+    pub fd_raw: i32 = -1,
+    pub rx: std.bytes.Bytes,
+    pub tx: std.bytes.Bytes,
+    pub tx_at: u64 = 0,
+    pub conn: Option<tsnoise.Conn> = .None,
+    pub h2: Option<http.H2Conn> = .None,
+    pub plain: std.bytes.Bytes,
+    pub h2_out: std.bytes.Bytes,
+    pub is_key: bool = false,
+    pub head_done: bool = false,
+    pub close_after_flush: bool = false,
+    pub dead: bool = false,
+    pub streams: Map<u32, ServerStream>,
+}
+
+priv struct Observed {
+    pub states: Vec<State> = [],
+    pub auth_urls: Vec<str> = [],
+    pub errors: Vec<Error> = [],
+    pub error_retry: Vec<Option<u64>> = [],
+    pub netmap_events: u64 = 0,
+    pub keepalives: u64 = 0,
+    pub last_changes: Vec<tailcfg.Change> = [],
+    pub ping_kinds: Vec<PingKind> = [],
+    pub ping_heads: Vec<bool> = [],
+    pub early_noise: u64 = 0,
+    pub fd_ops: u64 = 0,
+    pub saw_running: bool = false,
+    pub sent_endpoints: bool = false,
+    pub sent_logout: bool = false,
+    pub peers_seen: Vec<i64> = [],
+}
+
+priv struct RunResult {
+    pub obs: Observed,
+    pub ctrl: FakeCtrl,
+    pub final_state: State,
+    pub final_peers: Vec<i64>,
+    pub final_self_authorized: bool,
+    pub final_self_key_expired: bool,
+    pub bound_port: u16,
+}
+
+priv fn make_test_key(seed: u8) -> tskey.MachinePrivate {
+    let raw: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { raw[i] = ((seed.to_u64() + i * 3u64) % 251u64).to_u8() + 1u8 }
+    tskey.MachinePrivate.from_raw32(raw)
+}
+
+priv fn make_test_node_key(seed: u8) -> tskey.NodePrivate {
+    let raw: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { raw[i] = ((seed.to_u64() + i * 5u64) % 251u64).to_u8() + 1u8 }
+    tskey.NodePrivate.from_raw32(raw)
+}
+
+priv fn test_prefix(s: str) -> tailcfg.Prefix fails { Error } {
+    tailcfg.Prefix.parse(s) catch {
+        tailcfg.Error.BadPrefix | tailcfg.Error.BadAddr | tailcfg.Error.BadAddrPort
+            | tailcfg.Error.BadTime | tailcfg.Error.BadKey | tailcfg.Error.BadBase64
+            | tailcfg.Error.BadFrameSize | tailcfg.Error.BadCompression => fail Error.Protocol,
+    }
+}
+
+priv fn test_peer_node() -> tailcfg.Node fails { Error } {
+    let n = tailcfg.Node.zero()
+    n.id = 42i64
+    n.stable_id = "PEER42"
+    n.name = "go-peer.tail-scale.ts.net."
+    n.hostinfo = .None
+    n.key = tskey.NodePublic.from_raw32([TEST_PEER_KEY_SEED; 32])
+    n.machine = tskey.MachinePublic.from_raw32([8u8; 32])
+    n.addresses = [test_prefix("100.64.0.2/32")?]
+    n.allowed_ips = .None
+    let ep = tailcfg.AddrPort { addr: std.sys.IpAddr.parse("127.0.0.1") ?? (.V4(std.sys.Ipv4Addr.LOCALHOST)), port: 41641u16 }
+    n.endpoints = [ep]
+    n.machine_authorized = true
+    n
+}
+
+priv fn frame_json(json: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(json.len + 4u64)
+    let n = json.len().to_u32()
+    b.push_byte((n & 0xFFu32).to_u8())
+    b.push_byte(((n >> 8u32) & 0xFFu32).to_u8())
+    b.push_byte(((n >> 16u32) & 0xFFu32).to_u8())
+    b.push_byte(((n >> 24u32) & 0xFFu32).to_u8())
+    b.push_str(json)
+    b.into_vec()
+}
+
+priv fn register_response_json(
+    error_text: str,
+    machine_authorized: bool,
+    auth_url: str,
+    node_key_expired: bool,
+) -> str {
+    let resp = tailcfg.RegisterResponse {
+        user: tailcfg.User { id: 1i64, display_name: "test", profile_pic_url: "", created: tailcfg.Time.zero() },
+        login: tailcfg.Login { id: 1i64, provider: "test", login_name: "test@example.invalid", display_name: "test", profile_pic_url: "" },
+        node_key_expired,
+        machine_authorized,
+        auth_url: auth_url.clone(),
+        node_key_signature: .None,
+        error: error_text.clone(),
+    }
+    std.json.encode<tailcfg.RegisterResponse>(resp)
+}
+
+priv fn map_response_self(node_key: tskey.NodePublic, machine_authorized: bool, version: i64) -> tailcfg.MapResponse fails { Error } {
+    let self_node = tailcfg.Node.zero()
+    self_node.id = 1i64
+    self_node.stable_id = "SELF1"
+    self_node.name = "self.tail-scale.ts.net."
+    self_node.key = node_key
+    self_node.machine = tskey.MachinePublic.from_raw32([8u8; 32])
+    self_node.addresses = [
+        test_prefix("100.64.0.1/32")?,
+        test_prefix("fd7a:115c:a1e0::1/128")?,
+    ]
+    self_node.allowed_ips = .None
+    self_node.key_expiry = tailcfg.Time.zero()
+    self_node.machine_authorized = machine_authorized
+    self_node.cap = version
+    let resp: tailcfg.MapResponse = std.Default.default()
+    resp.node = .Some(self_node)
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// Fake server transport and protocol
+// ---------------------------------------------------------------------------
+
+priv fn server_conn_new(move fd: std.os.Fd) -> ServerConn {
+    ServerConn {
+        fd_raw: std.os.into_raw(fd),
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        tx_at: 0,
+        conn: .None,
+        h2: .None,
+        plain: std.bytes.Bytes.new(),
+        h2_out: std.bytes.Bytes.new(),
+        is_key: false,
+        head_done: false,
+        close_after_flush: false,
+        dead: false,
+        streams: Map.new<u32, ServerStream>(),
+    }
+}
+
+priv fn server_close(mut s: ServerConn) needs { std.sys.Net } {
+    if !s.dead {
+        s.dead = true
+        if s.fd_raw >= 0 {
+            std.sys.Net.close_quiet(std.os.from_raw(s.fd_raw))
+            s.fd_raw = -1
+        }
+    }
+}
+
+priv fn server_flush(mut s: ServerConn) needs { std.sys.Net } {
+    if s.dead || s.fd_raw < 0 { return }
+    let fd = std.os.from_raw(s.fd_raw)
+    let failed: bool = false
+    let closed: bool = false
+    loop {
+        if s.tx_at >= s.tx.len() { break }
+        let sent_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.send_from(fd, s.tx, s.tx_at)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => if kind is .WouldBlock { Option.None } else { Option.Some(std.u64.MAX) },
+        }
+        match sent_opt {
+            .None => break,
+            .Some(n) => {
+                if n == std.u64.MAX { failed = true; break }
+                if n == 0u64 { break }
+                s.tx_at += n
+            },
+        }
+    }
+    if failed {
+        std.sys.Net.close_quiet(fd)
+        s.fd_raw = -1
+        s.dead = true
+        return
+    }
+    if s.tx_at >= s.tx.len() && s.tx.len() > 0 {
+        s.tx.clear()
+        s.tx_at = 0
+    }
+    if s.close_after_flush && s.tx.len() == 0 {
+        closed = true
+    }
+    s.fd_raw = std.os.into_raw(fd)
+    if closed {
+        server_close(mut s)
+    }
+}
+
+priv fn server_read(mut s: ServerConn) needs { std.sys.Net } {
+    if s.dead || s.fd_raw < 0 { return }
+    let fd = std.os.from_raw(s.fd_raw)
+    let closed: bool = false
+    loop {
+        let got_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut s.rx, 65536)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => if kind is .WouldBlock { Option.None } else { Option.Some(std.u64.MAX) },
+        }
+        match got_opt {
+            .None => break,
+            .Some(n) => {
+                if n == std.u64.MAX { closed = true; break }
+                if n == 0u64 { closed = true; break }
+                if s.rx.len() > MAX_RX_BUFFER * 4u64 { closed = true; break }
+            },
+        }
+    }
+    if closed {
+        std.sys.Net.close_quiet(fd)
+        s.fd_raw = -1
+        s.dead = true
+        return
+    }
+    s.fd_raw = std.os.into_raw(fd)
+}
+
+/// Builds the server side of the ts2021 Upgrade: returns the Noise connection, the H2 server
+/// and the wire bytes to send (101 head, Noise response, optional early payload, SETTINGS).
+priv fn server_build_upgrade(
+    control_priv: tskey.MachinePrivate,
+    control_eph: tskey.MachinePrivate,
+    init: [u8; 101],
+    early_json: str,
+) -> (tsnoise.Conn, http.H2Conn, std.bytes.Bytes) fails { Error } {
+    let sh = tsnoise.ServerHandshake.start_with_ephemeral(control_priv, control_eph) catch {
+        e => fail map_noise_error(e),
+    }
+    let handshake_out = std.bytes.Bytes.new()
+    let step = sh.on_init(init, mut handshake_out) catch {
+        e => fail map_noise_error(e),
+    }
+    let .Done { conn, consumed: _ } = step else { fail Error.NoiseFailure }
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: tailscale-control-protocol\r\nConnection: Upgrade\r\n\r\n")
+    wire.push_bytes(handshake_out.view_of())
+    if early_json.len > 0u64 {
+        let early = std.bytes.Bytes.new()
+        let json_v: Vec<u8> = std.bytes.of_str(early_json)
+        tsnoise.encode_early_payload(json_v.view_of(), mut early) catch {
+            e => fail map_noise_error(e),
+        }
+        conn.seal(early.view_of(), mut wire) catch {
+            e => fail map_noise_error(e),
+        }
+    }
+    let h2_out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Server, http.H2Config.streaming(), mut h2_out)
+    if h2_out.len() > 0u64 {
+        conn.seal(h2_out.view_of(), mut wire) catch {
+            e => fail map_noise_error(e),
+        }
+    }
+    (conn, h2, wire)
+}
+
+priv fn server_respond(
+    mut s: ServerConn,
+    id: u32,
+    status: u16,
+    extra_name: str,
+    extra_value: str,
+    body: [u8],
+    end: bool,
+) fails { Error } {
+    let h2_o = std.mem.take(mut s.h2)
+    let .Some(h2) = h2_o else { fail Error.Protocol }
+    let st_text: str = ""
+    std.text.push_u64(mut st_text, status.to_u64())
+    let st_v: Vec<u8> = std.bytes.of_str(st_text)
+    let headers: Vec<http.H2Field> = [http.H2Field.new(b":status", st_v.view_of())]
+    if extra_name.len > 0u64 {
+        let n_v: Vec<u8> = std.bytes.of_str(extra_name)
+        let v_v: Vec<u8> = std.bytes.of_str(extra_value)
+        headers.push(http.H2Field.new(n_v.view_of(), v_v.view_of()))
+    }
+    try {
+        h2.send_headers(id, headers, false, mut s.h2_out)?
+        h2.send_data(id, body, end, mut s.h2_out)?
+    } catch {
+        http.H2Error { stream, code } => {
+            s.h2 = .Some(h2)
+            fail Error.H2Failure { stream, code: http.H2Code.to_u32(code) }
+        },
+    }
+    s.h2 = .Some(h2)
+}
+
+priv fn server_handle_register(
+    mut s: ServerConn,
+    mut ctrl: FakeCtrl,
+    scenario: Scenario,
+    id: u32,
+    body: [u8],
+) fails { Error } {
+    let decoded: Option<tailcfg.RegisterRequest> = try {
+        Option.Some(std.json.decode_bytes<tailcfg.RegisterRequest>(body)?)
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => Option.None,
+    }
+    let .Some(req) = decoded else {
+        server_respond(mut s, id, 400u16, "", "", b"bad register", true)?
+        return
+    }
+    ctrl.register_count += 1
+    ctrl.register_versions.push(req.version)
+    ctrl.last_node_key = .Some(req.node_key)
+    ctrl.ephemeral_seen = req.ephemeral
+    if req.auth is .Some(a) {
+        if a.auth_key.len > 0u64 { ctrl.auth_key_seen = a.auth_key == ctrl.auth_key_expected && ctrl.auth_key_expected.len > 0u64 }
+    }
+    if !req.old_node_key.is_zero() { ctrl.old_node_key_seen = true }
+    if req.followup.len > 0u64 { ctrl.last_followup = req.followup.clone() }
+
+    // Logout: expiry set far in the past.
+    let is_logout: bool = match req.expiry.unix() {
+        .Some(pair) => pair.0 == 123i64,
+        .None => false,
+    }
+    if is_logout {
+        ctrl.logout_seen = true
+        let resp = register_response_json("", true, "", false)
+        let rv: Vec<u8> = std.bytes.of_str(resp)
+        server_respond(mut s, id, 200u16, "", "", rv.view_of(), true)?
+        return
+    }
+    if scenario.register_rate_limit_once && ctrl.register_count == 1u64 {
+        server_respond(mut s, id, 429u16, "retry-after", "2", b"slow down", true)?
+        return
+    }
+    if scenario.register_error.len > 0u64 {
+        let resp = register_response_json(scenario.register_error, true, "", false)
+        let rv: Vec<u8> = std.bytes.of_str(resp)
+        server_respond(mut s, id, 200u16, "", "", rv.view_of(), true)?
+        return
+    }
+    if scenario.expired_once && ctrl.register_count == 1u64 {
+        let resp = register_response_json("", true, "", true)
+        let rv: Vec<u8> = std.bytes.of_str(resp)
+        server_respond(mut s, id, 200u16, "", "", rv.view_of(), true)?
+        return
+    }
+    if scenario.auth_url_then_ok && req.followup.len == 0u64 && !ctrl.auth_url_issued {
+        ctrl.auth_url_issued = true
+        let resp = register_response_json("", true, ctrl.auth_url_text, false)
+        let rv: Vec<u8> = std.bytes.of_str(resp)
+        server_respond(mut s, id, 200u16, "", "", rv.view_of(), true)?
+        return
+    }
+    let authorized: bool = !scenario.machine_unauthorized
+    let resp = register_response_json("", authorized, "", false)
+    let rv: Vec<u8> = std.bytes.of_str(resp)
+    server_respond(mut s, id, 200u16, "", "", rv.view_of(), true)?
+}
+
+priv fn server_handle_map(
+    mut s: ServerConn,
+    mut ctrl: FakeCtrl,
+    scenario: Scenario,
+    id: u32,
+    body: [u8],
+) fails { Error } {
+    let decoded: Option<tailcfg.MapRequest> = try {
+        Option.Some(std.json.decode_bytes<tailcfg.MapRequest>(body)?)
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => Option.None,
+    }
+    let .Some(req) = decoded else {
+        server_respond(mut s, id, 400u16, "", "", b"bad map", true)?
+        return
+    }
+    ctrl.map_requests += 1
+    if req.compress == "zstd" { ctrl.saw_map_zstd = true }
+    if req.keep_alive { ctrl.saw_keep_alive = true }
+    if req.stream {
+        ctrl.map_streams += 1
+        ctrl.map_stream_id = id
+    } else {
+        ctrl.lite_updates += 1
+        ctrl.endpoints_seen = req.endpoints.clone()
+        ctrl.saw_omit_peers = req.omit_peers
+    }
+    if req.map_session_handle.len > 0u64 || req.map_session_seq != 0i64 {
+        ctrl.map_handles_empty = false
+    }
+    if !req.stream {
+        server_respond(mut s, id, 200u16, "", "", b"", true)?
+        if s.conn is .Some(_c) {
+            server_push_after_update(mut s, mut ctrl, scenario)?
+        }
+        return
+    }
+    // Streaming map poll: send headers, then the first response unless silence_map.
+    let h2_o = std.mem.take(mut s.h2)
+    let .Some(h2) = h2_o else { return }
+    let headers: Vec<http.H2Field> = [http.H2Field.new(b":status", b"200")]
+    try {
+        h2.send_headers(id, headers, false, mut s.h2_out)?
+    } catch {
+        http.H2Error { stream, code } => {
+            s.h2 = .Some(h2)
+            fail Error.H2Failure { stream, code: http.H2Code.to_u32(code) }
+        },
+    }
+    s.h2 = .Some(h2)
+    ctrl.map_stream_id = id
+    if scenario.bad_map_frame {
+        // 4-byte little-endian length far over the compressed cap, as H2 DATA.
+        let h2_b = std.mem.take(mut s.h2)
+        let .Some(h2_3) = h2_b else { return }
+        try {
+            h2_3.send_data(id, b"\xff\xff\xff\xff", false, mut s.h2_out)?
+        } catch {
+            http.H2Error { stream, code } => {
+                s.h2 = .Some(h2_3)
+                fail Error.H2Failure { stream, code: http.H2Code.to_u32(code) }
+            },
+        }
+        s.h2 = .Some(h2_3)
+        return
+    }
+    if scenario.silence_map { return }
+    let node_key: tskey.NodePublic = match ctrl.last_node_key {
+        .Some(k) => k,
+        .None => tskey.NodePublic.from_raw32([0u8; 32]),
+    }
+    let full = map_response_self(node_key, !scenario.machine_unauthorized, CAPABILITY_VERSION)?
+    let json = std.json.encode<tailcfg.MapResponse>(full)
+    let framed = frame_json(json)
+    let h2_o2 = std.mem.take(mut s.h2)
+    let .Some(h2_2) = h2_o2 else { return }
+    try {
+        h2_2.send_data(id, framed.view_of(), false, mut s.h2_out)?
+    } catch {
+        http.H2Error { stream, code } => {
+            s.h2 = .Some(h2_2)
+            fail Error.H2Failure { stream, code: http.H2Code.to_u32(code) }
+        },
+    }
+    s.h2 = .Some(h2_2)
+}
+
+priv fn server_push_after_update(
+    mut s: ServerConn,
+    mut ctrl: FakeCtrl,
+    scenario: Scenario,
+) fails { Error } {
+    let map_id: u32 = ctrl.map_stream_id
+    if map_id == 0u32 { return }
+    if scenario.silence_map { return }
+    let h2_o = std.mem.take(mut s.h2)
+    let .Some(h2) = h2_o else { return }
+    if scenario.keepalive_after_update {
+        let ka = frame_json("{\"KeepAlive\":true}")
+        try {
+            h2.send_data(map_id, ka.view_of(), false, mut s.h2_out)?
+        } catch {
+            http.H2Error { stream, code } => {
+                s.h2 = .Some(h2)
+                fail Error.H2Failure { stream, code: http.H2Code.to_u32(code) }
+            },
+        }
+    }
+    if scenario.delta_after_update {
+        let peer = test_peer_node()?
+        let resp: tailcfg.MapResponse = std.Default.default()
+        resp.peers_changed = [peer]
+        resp.keep_alive = false
+        resp.ping_request = .Some(tailcfg.PingRequest {
+            url: "https://ping.example/1",
+            url_is_noise: false,
+            log: false,
+            types: "disco",
+            ip: .None,
+            payload: [],
+        })
+        let json = std.json.encode<tailcfg.MapResponse>(resp)
+        let fr = frame_json(json)
+        try {
+            h2.send_data(map_id, fr.view_of(), false, mut s.h2_out)?
+        } catch {
+            http.H2Error { stream, code } => {
+                s.h2 = .Some(h2)
+                fail Error.H2Failure { stream, code: http.H2Code.to_u32(code) }
+            },
+        }
+    }
+    s.h2 = .Some(h2)
+}
+
+priv fn server_handle_h2_event(
+    mut s: ServerConn,
+    mut ctrl: FakeCtrl,
+    scenario: Scenario,
+    move ev: http.H2StreamEvent,
+) fails { Error } {
+    match move ev {
+        .Headers { stream, headers, end_stream } => {
+            let path: str = match find_h2_header(headers, ":path") {
+                .Some(p) => p,
+                .None => "",
+            }
+            let mut_entry = ServerStream { path, body: std.bytes.Bytes.new() }
+            s.streams.insert(stream, mut_entry)
+            if end_stream {
+                server_complete_stream(mut s, mut ctrl, scenario, stream)?
+            }
+        },
+        .Data { stream, bytes: data, end_stream } => {
+            if s.streams.contains(stream) {
+                let entry = s.streams.take_or_default(stream)
+                entry.body.push_bytes(data.view_of())
+                s.streams.insert(stream, entry)
+                if end_stream {
+                    server_complete_stream(mut s, mut ctrl, scenario, stream)?
+                }
+            }
+        },
+        .Trailers { stream, trailers: _ } => {
+            server_complete_stream(mut s, mut ctrl, scenario, stream)?
+        },
+        .Reset { stream, code: _ } => {
+            let _ = s.streams.remove(stream)
+            if stream == ctrl.map_stream_id { ctrl.map_stream_id = 0 }
+        },
+        .Informational { .. } => (),
+        .GoAway { .. } => (),
+    }
+}
+
+priv fn server_complete_stream(
+    mut s: ServerConn,
+    mut ctrl: FakeCtrl,
+    scenario: Scenario,
+    stream: u32,
+) fails { Error } {
+    if !s.streams.contains(stream) { return }
+    let entry = s.streams.take_or_default(stream)
+    let _ = s.streams.remove(stream)
+    let path = entry.path.clone()
+    let body = std.bytes.Bytes.new()
+    std.mem.swap(mut body, mut entry.body)
+    if path.ends_with("/machine/register") {
+        server_handle_register(mut s, mut ctrl, scenario, stream, body.view_of())?
+    } else if path.ends_with("/machine/map") {
+        server_handle_map(mut s, mut ctrl, scenario, stream, body.view_of())?
+    }
+}
+
+priv fn server_tick(mut s: ServerConn, mut ctrl: FakeCtrl, scenario: Scenario, now: u64) needs { std.sys.Net } fails { Error } {
+    let _ = now
+    if s.dead { return }
+    server_read(mut s)
+    if s.dead { return }
+    if !s.head_done {
+        let he_opt = head_end(s.rx.view_of())
+        let .Some(he) = he_opt else {
+            server_flush(mut s)
+            return
+        }
+        let hb = std.bytes.Bytes.new()
+        hb.push_bytes(s.rx.view_range(0, he))
+        let head: [u8] = hb.view_of()
+        let text = std.text.from_utf8_slice(head) ?? ""
+        s.rx.consume(he)
+        s.head_done = true
+        if text.starts_with("GET /key") || text.starts_with("GET /") {
+            s.is_key = true
+            ctrl.key_requests += 1
+            let bad: bool = scenario.bad_key_response_first && ctrl.key_requests == 1u64
+            let body_text: str = if bad {
+                "not-json"
+            } else {
+                let resp = tailcfg.OverTLSPublicKeyResponse {
+                    legacy_public_key: ctrl.control_pub,
+                    public_key: ctrl.control_pub,
+                }
+                std.json.encode<tailcfg.OverTLSPublicKeyResponse>(resp)
+            }
+            let resp_text: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+            std.text.push_u64(mut resp_text, body_text.len)
+            resp_text.push("\r\nConnection: close\r\n\r\n")
+            resp_text.push(body_text)
+            s.tx.push_str(resp_text)
+            s.close_after_flush = true
+        } else if text.starts_with("POST /ts2021") {
+            ctrl.upgrade_requests += 1
+            // Extract the initiation header.
+            let b64_opt = header_value(head, "x-tailscale-handshake")
+            let .Some(b64) = b64_opt else {
+                s.tx.push_str("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                s.close_after_flush = true
+                server_flush(mut s)
+                return
+            }
+            let b64v: Vec<u8> = std.bytes.of_str(b64)
+            let init_vec = std.enc.base64_decode_vec(b64v.view_of(), .Standard) catch {
+                std.Malformed { .. } => Vec.new<u8>(),
+            }
+            if init_vec.len() != 101u64 {
+                s.tx.push_str("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                s.close_after_flush = true
+                server_flush(mut s)
+                return
+            }
+            let init: [u8; 101] = [0u8; 101]
+            for i in 0..101u64 { init[i] = init_vec[i] }
+            let early_json: str = if scenario.early_noise {
+                let ch = tskey.ChallengePublic.from_raw32([TEST_CHALLENGE_SEED; 32])
+                std.json.encode<tailcfg.EarlyNoise>(tailcfg.EarlyNoise { node_key_challenge: ch })
+            } else {
+                ""
+            }
+            let ctrl_eph = make_test_key(170u8)
+            let tuple = server_build_upgrade(ctrl.control_priv, ctrl_eph, init, early_json)?
+            s.conn = .Some(tuple.0)
+            s.h2 = .Some(tuple.1)
+            s.tx.push_bytes(tuple.2.view_of())
+        } else {
+            s.tx.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            s.close_after_flush = true
+        }
+    }
+    if s.head_done && !s.is_key && s.fd_raw >= 0 {
+        // Feed client Noise records into the server connection and then HTTP/2.
+        if s.rx.len() > 0u64 {
+            let incoming = std.bytes.Bytes.new()
+            std.mem.swap(mut s.rx, mut incoming)
+            let conn_o = std.mem.take(mut s.conn)
+            if move conn_o is .Some(cn) {
+                cn.open(incoming.view_of(), mut s.plain) catch {
+                    e => { cn.close(); fail map_noise_error(e) },
+                }
+                s.conn = .Some(cn)
+            }
+        }
+        // Drain HTTP/2 events while plaintext remains.
+        let h2_rounds: u64 = 0
+        while s.plain.len() > 0u64 && h2_rounds < 64u64 {
+            h2_rounds += 1u64
+            let h2_o = std.mem.take(mut s.h2)
+            let .Some(h2) = h2_o else { return }
+            let at: u64 = 0
+            let ev_opt: Option<http.H2StreamEvent> = try {
+                h2.receive_stream(s.plain.view_of(), mut at, mut s.h2_out)?
+            } catch {
+                http.H2Error { stream, code } => {
+                    s.h2 = .Some(h2)
+                    fail Error.H2Failure { stream, code: http.H2Code.to_u32(code) }
+                },
+            }
+            if at > 0u64 { s.plain.consume(at) }
+            s.h2 = .Some(h2)
+            match move ev_opt {
+                .None => if at == 0u64 { break },
+                .Some(ev) => {
+                    server_handle_h2_event(mut s, mut ctrl, scenario, move ev)?
+                },
+            }
+        }
+        if s.h2_out.len() > 0u64 {
+            let conn_o = std.mem.take(mut s.conn)
+            if move conn_o is .Some(cn) {
+                cn.seal(s.h2_out.view_of(), mut s.tx) catch {
+                    e => { cn.close(); fail map_noise_error(e) },
+                }
+                s.conn = .Some(cn)
+                s.h2_out.clear()
+            }
+        }
+    }
+    server_flush(mut s)
+}
+
+// ---------------------------------------------------------------------------
+// Owner loop
+// ---------------------------------------------------------------------------
+
+priv fn apply_fd_op(mut poll: std.sys.Poller, token: u64, fd: i32, op: FdOp, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: token }
+    match op {
+        .Register => try {
+            std.sys.Poll.register(mut poll, fd, tok, interest)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        },
+        .Modify => try {
+            std.sys.Poll.modify(mut poll, fd, tok, interest)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        },
+        .Deregister => try {
+            std.sys.Poll.deregister(mut poll, fd)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        },
+    }
+}
+
+priv fn drain_client(
+    mut client: Client,
+    mut poll: std.sys.Poller,
+    mut obs: Observed,
+    scenario: Scenario,
+    now: u64,
+    wall: std.time.Timestamp,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Random } {
+    let rounds: u64 = 0
+    while rounds < 8u64 {
+        rounds += 1u64
+        let evs: Vec<Event> = []
+        client.drain_events(mut evs)
+        if evs.len() == 0u64 { break }
+        for ev in move evs {
+            match move ev {
+                .Fd { op, token, fd, interest } => {
+                    obs.fd_ops += 1u64
+                    let _ = apply_fd_op(mut poll, token, fd, op, interest)
+                },
+                .ResolveNeeded { host } => {
+                    let addrs: Vec<str> = ["127.0.0.1"]
+                    client.on_resolved(host, addrs, now, wall)
+                },
+                .StateChanged { state } => {
+                    obs.states.push(state.clone())
+                    if state is .Running {
+                        if !obs.saw_running {
+                            obs.saw_running = true
+                            if scenario.send_endpoints {
+                                let ep = tailcfg.AddrPort {
+                                    addr: std.sys.IpAddr.parse("127.0.0.1") ?? (.V4(std.sys.Ipv4Addr.LOCALHOST)),
+                                    port: 41641u16,
+                                }
+                                let eps: Vec<Endpoint> = [Endpoint { addr: ep, kind: ENDPOINT_LOCAL }]
+                                let _ = client.set_endpoints(move eps, now, wall)
+                                obs.sent_endpoints = true
+                            }
+                        }
+                    }
+                },
+                .AuthURL { url } => {
+                    obs.auth_urls.push(url)
+                },
+                .EarlyNoise { node_key_challenge: _ } => {
+                    obs.early_noise += 1u64
+                },
+                .Netmap { changes } => {
+                    obs.netmap_events += 1u64
+                    for ch in changes {
+                        if ch is .KeepAlive { obs.keepalives += 1u64 }
+                        if ch is .PeerAdded(id) {
+                            if !obs.peers_seen.contains(id) { obs.peers_seen.push(id) }
+                        }
+                    }
+                    obs.last_changes = changes
+                },
+                .PingRequest { kind, url: _, ip: _, payload: _, log: _ } => {
+                    obs.ping_kinds.push(kind)
+                },
+                .PingHeadDone { ok, status: _ } => {
+                    obs.ping_heads.push(ok)
+                },
+                .Error { error, retry_at_ms } => {
+                    obs.errors.push(error)
+                    obs.error_retry.push(retry_at_ms)
+                },
+            }
+        }
+        // Logout trigger after endpoints were sent and the keepalive/delta was seen.
+        if scenario.logout_after_update && obs.sent_endpoints && !obs.sent_logout && obs.netmap_events >= 2u64 {
+            obs.sent_logout = true
+            client.logout(now, wall)
+        }
+    }
+}
+
+priv fn run_fake(scenario: Scenario) -> RunResult needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } fails { std.sys.IoError, Error } {
+    let control_priv = make_test_key(100u8)
+    let control_pub: tskey.MachinePublic = control_priv.public() catch {
+        tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+            | tskey.Error.LowOrderPoint => fail Error.MissingMachineKey,
+    }
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let poll = std.sys.Poll.open()?
+
+    let mut_ctrl = FakeCtrl {
+        control_priv,
+        control_pub,
+        auth_key_expected: scenario.auth_key_expected.clone(),
+    }
+    let conns: Vec<ServerConn> = []
+    let mut_obs = Observed {}
+    let auth_key: str = if scenario.auth_key_expected.len > 0u64 {
+        scenario.auth_key_expected.clone()
+    } else {
+        ""
+    }
+    let hi: tailcfg.Hostinfo = std.Default.default()
+    hi.hostname = "blood-test"
+    hi.backend_log_id = "test-backend-log-id"
+    hi.os = "linux"
+    let machine_key = make_test_key(130u8)
+    let node_key = make_test_node_key(140u8)
+    let cfg = Config {
+        control_url: "http://127.0.0.1:${port}",
+        machine_key,
+        node_key,
+        auth_key,
+        ephemeral: true,
+        hostinfo: .Some(hi),
+        token_base: TEST_CLIENT_TOKEN_BASE,
+        watchdog_ms: scenario.watchdog_ms,
+        dial_timeout_ms: 2_000u64,
+        connect_timeout_ms: 5_000u64,
+    }
+    let client = Client.new(cfg)?
+    client.start(0u64, std.time.Timestamp { ns: 0i64 })
+
+    let now: u64 = 0u64
+    let step: u64 = 0u64
+    let toks = Vec.with_capacity<std.sys.PollEvent>(8)
+    let server_err: Option<Error> = .None
+    let stop: bool = false
+    while step < scenario.steps && !stop {
+        step += 1u64
+        // 1. Poll client descriptors (non-blocking).
+        let _ = std.sys.Poll.wait(mut poll, mut toks, Option.Some(1_000_000u64)) catch {
+            std.sys.IoError { kind: _, path: _ } => 0u64,
+        }
+        for ev in toks {
+            if ev.token.raw == TOK_LISTENER { continue }
+            client.on_ready(ev.token.raw, Ready { readable: ev.readable, writable: ev.writable }, now, std.time.Timestamp { ns: (now * 1_000_000u64).to_i64() })
+            drain_client(mut client, mut poll, mut mut_obs, scenario, now, std.time.Timestamp { ns: (now * 1_000_000u64).to_i64() })
+        }
+        // 2. Accept new server-side connections.
+        let accepted: u64 = 0u64
+        while accepted < 8u64 {
+            let acc_opt: Option<std.os.Fd> = try {
+                Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+            } catch {
+                std.sys.IoError { kind, path: _ } => if kind is .WouldBlock { Option.None } else { Option.None },
+            }
+            let .Some(fd) = acc_opt else { break }
+            let nb = try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if !nb {
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+            conns.push(server_conn_new(move fd))
+            accepted += 1u64
+        }
+        // 3. Drive every server connection.
+        for i in 0..conns.len() {
+            let tick_res: Option<Error> = try {
+                server_tick(mut conns[i], mut mut_ctrl, scenario, now)?
+                Option.None
+            } catch {
+                e => Option.Some(e),
+            }
+            if tick_res is .Some(err) {
+                server_err = .Some(err)
+                stop = true
+            }
+        }
+        if stop {
+            // Close the client before raising the server error.
+            let _ = server_err
+            break
+        }
+        // 4. Drain events produced by server responses.
+        drain_client(mut client, mut poll, mut mut_obs, scenario, now, std.time.Timestamp { ns: (now * 1_000_000u64).to_i64() })
+        // 5. Advance fake time and deliver timers.
+        now += scenario.step_ms
+        let wall = std.time.Timestamp { ns: (now * 1_000_000u64).to_i64() }
+        client.on_timer(now, wall)
+        drain_client(mut client, mut poll, mut mut_obs, scenario, now, wall)
+    }
+    let final_state = client.state()
+    let final_peers: Vec<i64> = client.netmap().sorted_peer_ids()
+    let netmap_ref = client.netmap()
+    let self_auth: bool = match netmap_ref.self_node {
+        .Some(n) => n.machine_authorized,
+        .None => false,
+    }
+    let self_expired: bool = match netmap_ref.self_node {
+        .Some(n) => match n.key_expiry.unix() { .Some(_) => true, .None => false },
+        .None => false,
+    }
+    client.close()
+    for i in 0..conns.len() {
+        server_close(mut conns[i])
+    }
+    let _ = try {
+        std.sys.Poll.close(mut poll)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    match server_err {
+        .Some(e) => fail e,
+        .None => (),
+    }
+    RunResult {
+        obs: mut_obs,
+        ctrl: mut_ctrl,
+        final_state,
+        final_peers,
+        final_self_authorized: self_auth,
+        final_self_key_expired: self_expired,
+        bound_port: port,
+    }
+}
+
+test "control client registers, polls map, updates endpoints, gets kEEPALIVE and delta, logs out" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            auth_key_expected: "tskey-auth-test-key-123",
+            early_noise: true,
+            send_endpoints: true,
+            logout_after_update: true,
+            delta_after_update: true,
+            keepalive_after_update: true,
+            steps: 500u64,
+        }
+        let res = run_fake(sc)?
+        assert res.ctrl.register_count == 2u64
+        assert res.ctrl.register_versions.len() == 2u64 && res.ctrl.register_versions[0] == 119i64 && res.ctrl.register_versions[1] == 119i64
+        assert res.ctrl.auth_key_seen
+        assert res.ctrl.ephemeral_seen
+        assert res.ctrl.upgrade_requests == 1u64
+        assert res.ctrl.key_requests == 1u64
+        assert res.ctrl.saw_map_zstd && res.ctrl.saw_keep_alive && res.ctrl.map_handles_empty
+        assert res.ctrl.lite_updates >= 1u64
+        assert res.ctrl.saw_omit_peers
+        assert res.ctrl.endpoints_seen.len() == 1u64
+        assert res.ctrl.endpoints_seen[0].port == 41641u16
+        assert res.ctrl.map_streams >= 1u64
+        assert res.ctrl.logout_seen
+        assert res.obs.early_noise == 1u64
+        assert res.obs.saw_running
+        assert res.obs.keepalives >= 1u64
+        assert res.obs.peers_seen.contains(42i64)
+        assert res.obs.ping_kinds.contains(PingKind.Disco)
+        assert res.obs.auth_urls.len() == 0u64
+        assert res.obs.errors.len() == 0u64
+        assert res.final_state is .LoggedOut
+        assert res.final_peers.contains(42i64)
+    }
+}
+
+
+test "control client follows AuthURL then the Followup register to Running" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            auth_url_then_ok: true,
+            early_noise: false,
+            steps: 400u64,
+        }
+        let res = run_fake(sc)?
+        assert res.obs.auth_urls.len() == 1u64
+        assert res.obs.auth_urls[0] == "https://control.test/a/auth/secretpath?token=abc"
+        assert res.ctrl.last_followup == res.obs.auth_urls[0]
+        assert res.ctrl.register_count == 2u64
+        assert res.obs.errors.len() == 0u64
+        let saw_login = false
+        for st in res.obs.states {
+            if st is .NeedsLogin { url: _ } { saw_login = true }
+        }
+        assert saw_login
+        assert res.final_state is .Running
+    }
+}
+
+
+test "control client rotates an expired node key with OldNodeKey" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            expired_once: true,
+            steps: 400u64,
+        }
+        let res = run_fake(sc)?
+        assert res.ctrl.register_count >= 2u64
+        assert res.ctrl.old_node_key_seen
+        assert res.obs.errors.len() == 0u64
+        assert res.final_state is .Running
+        for v in res.ctrl.register_versions {
+            assert v == 119i64
+        }
+    }
+}
+
+
+test "control client turns RegisterResponse.Error into a permanent typed failure with redaction" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            register_error: "invalid authkey tskey-auth-secret-999",
+            auth_key_expected: "tskey-auth-secret-999",
+            steps: 200u64,
+        }
+        let res = run_fake(sc)?
+        assert res.ctrl.register_count == 1u64
+        assert res.final_state is .Failed { error: _ }
+        assert res.obs.errors.len() >= 1u64
+        let saw = false
+        for err in res.obs.errors {
+            if err is .RegisterRejected { message } {
+                assert !message.contains("secret-999")
+                assert message.contains("tskey-…")
+                saw = true
+            }
+        }
+        assert saw
+    }
+}
+
+
+test "control client backs off and retries a 429 register with Retry-After" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            register_rate_limit_once: true,
+            steps: 450u64,
+            step_ms: 10u64,
+        }
+        let res = run_fake(sc)?
+        assert res.ctrl.register_count >= 2u64
+        let saw_rate = false
+        let saw_retry_later = false
+        for err in res.obs.errors {
+            if err is .RateLimited { retry_after_ms } {
+                if retry_after_ms == 2_000u64 { saw_rate = true }
+            }
+        }
+        for st in res.obs.states {
+            if st is .RetryLater { retry_at_ms: _ } { saw_retry_later = true }
+        }
+        assert saw_rate && saw_retry_later
+        assert res.final_state is .Running
+    }
+}
+
+
+test "control client watchdog ends a silent map stream and retries with a fresh poll" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            silence_map: true,
+            watchdog_ms: 200u64,
+            steps: 300u64,
+            step_ms: 10u64,
+        }
+        let res = run_fake(sc)?
+        let saw_watchdog = false
+        for err in res.obs.errors {
+            if err is .MapWatchdog { saw_watchdog = true }
+        }
+        assert saw_watchdog
+        assert res.ctrl.map_streams >= 2u64
+        assert res.obs.states.len() > 0u64
+        assert res.obs.netmap_events == 0u64
+    }
+}
+
+
+test "control client retries a bad /key body and then runs" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            bad_key_response_first: true,
+            steps: 400u64,
+        }
+        let res = run_fake(sc)?
+        assert res.ctrl.key_requests >= 2u64
+        let saw_bad_key = false
+        for err in res.obs.errors {
+            if err is .BadKeyResponse { saw_bad_key = true }
+        }
+        assert saw_bad_key
+        assert res.final_state is .Running
+    }
+}
+
+
+test "control client reports NeedsMachineAuth until the server authorizes the machine" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            machine_unauthorized: true,
+            steps: 300u64,
+        }
+        let res = run_fake(sc)?
+        assert res.final_state is .NeedsMachineAuth
+        assert !res.final_self_authorized
+    }
+}
+
+
+test "control client bounds a hostile map frame length and retries the map" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            bad_map_frame: true,
+            steps: 300u64,
+        }
+        let res = run_fake(sc)?
+        let saw_big = false
+        for err in res.obs.errors {
+            if err is .ResponseTooLarge { saw_big = true }
+        }
+        assert saw_big
+        assert res.ctrl.map_streams >= 1u64
+    }
+}
+

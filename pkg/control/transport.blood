@@ -1,0 +1,1196 @@
+// Ported from tailscale.com/control/controlhttp/client.go and net dial/TLS plumbing (BSD-3-Clause)
+/// Non-blocking transport adapter for the control client: TCP connect, optional verified TLS,
+/// readiness through the owner's poller tokens, and the auxiliary HTTP/1.1 connection for
+/// `/key` and simple ping HEAD requests.
+namespace control
+
+@derive(Copy, Eq)
+priv enum ReadResult {
+    Ok
+    Eof
+    Failed
+    TooLarge
+}
+
+@derive(Copy, Eq)
+priv enum WriteResult {
+    Ok
+    Blocked
+    Failed
+}
+
+priv fn interest_of(readable: bool, writable: bool) -> std.sys.Interest {
+    if readable && writable { return std.sys.Interest.of(.Readable).with(.Writable) }
+    if readable { return std.sys.Interest.of(.Readable) }
+    if writable { return std.sys.Interest.of(.Writable) }
+    std.sys.Interest.of(.Readable)
+}
+
+priv fn update_main_watch(mut c: Client, want_read: bool, want_write: bool) {
+    if c.main_raw_fd < 0 {
+        c.main_want_read = want_read
+        c.main_want_write = want_write
+        return
+    }
+    if c.main_registered {
+        if !want_read && !want_write {
+            c.events.push(Event.Fd {
+                op: .Deregister,
+                token: c.main_token,
+                fd: c.main_raw_fd,
+                interest: interest_of(c.main_want_read, c.main_want_write),
+            })
+            c.main_registered = false
+            c.main_want_read = false
+            c.main_want_write = false
+            return
+        }
+        if want_read != c.main_want_read || want_write != c.main_want_write {
+            c.events.push(Event.Fd {
+                op: .Modify,
+                token: c.main_token,
+                fd: c.main_raw_fd,
+                interest: interest_of(want_read, want_write),
+            })
+            c.main_want_read = want_read
+            c.main_want_write = want_write
+        }
+    } else if want_read || want_write {
+        c.events.push(Event.Fd {
+            op: .Register,
+            token: c.main_token,
+            fd: c.main_raw_fd,
+            interest: interest_of(want_read, want_write),
+        })
+        c.main_registered = true
+        c.main_want_read = want_read
+        c.main_want_write = want_write
+    }
+}
+
+priv fn update_aux_watch(mut c: Client, want_read: bool, want_write: bool) {
+    if c.aux_raw_fd < 0 {
+        c.aux_want_read = want_read
+        c.aux_want_write = want_write
+        return
+    }
+    if c.aux_registered {
+        if !want_read && !want_write {
+            c.events.push(Event.Fd {
+                op: .Deregister,
+                token: c.aux_token,
+                fd: c.aux_raw_fd,
+                interest: interest_of(c.aux_want_read, c.aux_want_write),
+            })
+            c.aux_registered = false
+            c.aux_want_read = false
+            c.aux_want_write = false
+            return
+        }
+        if want_read != c.aux_want_read || want_write != c.aux_want_write {
+            c.events.push(Event.Fd {
+                op: .Modify,
+                token: c.aux_token,
+                fd: c.aux_raw_fd,
+                interest: interest_of(want_read, want_write),
+            })
+            c.aux_want_read = want_read
+            c.aux_want_write = want_write
+        }
+    } else if want_read || want_write {
+        c.events.push(Event.Fd {
+            op: .Register,
+            token: c.aux_token,
+            fd: c.aux_raw_fd,
+            interest: interest_of(want_read, want_write),
+        })
+        c.aux_registered = true
+        c.aux_want_read = want_read
+        c.aux_want_write = want_write
+    }
+}
+
+priv fn release_main(mut c: Client, emit: bool) needs { std.sys.Net } {
+    if c.main_registered {
+        if emit {
+            c.events.push(Event.Fd {
+                op: .Deregister,
+                token: c.main_token,
+                fd: c.main_raw_fd,
+                interest: interest_of(c.main_want_read, c.main_want_write),
+            })
+        }
+        c.main_registered = false
+    }
+    c.main_want_read = false
+    c.main_want_write = false
+    let hs = std.mem.take(mut c.main_hs)
+    if move hs is .Some(h) { h.close() }
+    let tls = std.mem.take(mut c.main_tls)
+    if move tls is .Some(s) { s.close() }
+    if c.main_fd_owned && c.main_raw_fd >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(c.main_raw_fd))
+    }
+    c.main_fd_owned = false
+    let proto = std.mem.take(mut c.proto)
+    if move proto is .Some(p) {
+        let pr = p
+        pr.close()
+    }
+    c.main_raw_fd = -1
+    c.main_stage = .Closed
+    c.main_deadline = .None
+    c.main_dial_deadline = .None
+    c.main_rx.clear()
+    c.main_tx.clear()
+    c.main_tx_at = 0
+    c.main_addrs.clear()
+    c.main_addr_idx = 0
+    c.register_stream = 0
+    c.register_deadline = .None
+    c.update_stream = 0
+    c.update_deadline = .None
+    c.head_stream = 0
+    c.head_deadline = .None
+    c.map_stream = 0
+    c.watchdog_at = .None
+}
+
+priv fn release_aux(mut c: Client, emit: bool) needs { std.sys.Net } {
+    if c.aux_registered {
+        if emit {
+            c.events.push(Event.Fd {
+                op: .Deregister,
+                token: c.aux_token,
+                fd: c.aux_raw_fd,
+                interest: interest_of(c.aux_want_read, c.aux_want_write),
+            })
+        }
+        c.aux_registered = false
+    }
+    c.aux_want_read = false
+    c.aux_want_write = false
+    let hs = std.mem.take(mut c.aux_hs)
+    if move hs is .Some(h) { h.close() }
+    let tls = std.mem.take(mut c.aux_tls)
+    if move tls is .Some(s) { s.close() }
+    if c.aux_fd_owned && c.aux_raw_fd >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(c.aux_raw_fd))
+    }
+    c.aux_fd_owned = false
+    c.aux_raw_fd = -1
+    c.aux_stage = .Closed
+    c.aux_deadline = .None
+    c.aux_dial_deadline = .None
+    c.aux_rx.clear()
+    c.aux_tx.clear()
+    c.aux_tx_at = 0
+    c.aux_addrs.clear()
+    c.aux_addr_idx = 0
+    c.aux_head_len = 0
+    c.aux_head_done = false
+    c.aux_status = 0
+    c.aux_content_length = .None
+    c.aux_eof = false
+}
+
+priv fn store_main_hs(mut c: Client, move next: tls.io.Handshake) needs { std.sys.Net } {
+    let old = std.mem.replace(mut c.main_hs, .Some(next))
+    match move old {
+        .Some(o) => o.close(),
+        .None => (),
+    }
+}
+
+priv fn store_aux_hs(mut c: Client, move next: tls.io.Handshake) needs { std.sys.Net } {
+    let old = std.mem.replace(mut c.aux_hs, .Some(next))
+    match move old {
+        .Some(o) => o.close(),
+        .None => (),
+    }
+}
+
+priv fn store_main_tls(mut c: Client, move next: tls.io.Stream) needs { std.sys.Net } {
+    let old = std.mem.replace(mut c.main_tls, .Some(next))
+    match move old {
+        .Some(o) => o.close(),
+        .None => (),
+    }
+}
+
+priv fn store_aux_tls(mut c: Client, move next: tls.io.Stream) needs { std.sys.Net } {
+    let old = std.mem.replace(mut c.aux_tls, .Some(next))
+    match move old {
+        .Some(o) => o.close(),
+        .None => (),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main control connection (Noise over HTTP Upgrade over TCP/TLS)
+// ---------------------------------------------------------------------------
+
+priv fn begin_main_connect(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    let sk_opt: Option<tskey.MachinePublic> = c.server_key
+    let .Some(control_key) = sk_opt else {
+        fail_main(mut c, now, Error.ServerKeyMissing)
+        return
+    }
+    release_main(mut c, true)
+    c.main_deadline = .Some(add_ms(now, c.cfg.connect_timeout_ms))
+    let proto = Proto.new(
+        c.cfg.machine_key,
+        control_key,
+        CAPABILITY_VERSION.to_u16(),
+        c.base_path,
+        c.ctl.host_header,
+    ) catch {
+        e => {
+            fail_main(mut c, now, e)
+            return
+        }
+    }
+    c.proto = .Some(proto)
+    c.main_host = c.ctl.host.clone()
+    if c.ctl.is_ip {
+        let ip_opt: Option<std.sys.IpAddr> = try {
+            Option.Some(std.sys.IpAddr.parse(c.ctl.host)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        let .Some(ip) = ip_opt else {
+            fail_main(mut c, now, Error.BadUrl)
+            return
+        }
+        c.main_addrs = [std.sys.SocketAddr.from_ip(ip, c.ctl.port)]
+        c.main_addr_idx = 0
+        main_try_next_addr(mut c, now, wall)
+    } else {
+        c.main_stage = .Resolve
+        c.main_addrs.clear()
+        c.main_addr_idx = 0
+        c.events.push(Event.ResolveNeeded { host: c.ctl.host.clone() })
+    }
+}
+
+priv fn main_try_next_addr(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    loop {
+        if c.main_addr_idx >= c.main_addrs.len() {
+            fail_main(mut c, now, Error.ConnectFailed { stage: .Dial })
+            return
+        }
+        if c.main_deadline is .Some(t) && now >= t {
+            fail_main(mut c, now, Error.Timeout { stage: .Dial })
+            return
+        }
+        let idx = c.main_addr_idx
+        let addr = c.main_addrs[idx]
+        c.main_addr_idx += 1
+        c.main_dial_deadline = .Some(add_ms(now, c.cfg.dial_timeout_ms))
+        let started_opt: Option<std.os.TcpConnectStart> = try {
+            Option.Some(std.sys.Net.connect_start(addr)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => Option.None,
+        }
+        let .Some(started) = started_opt else { continue }
+        match started {
+            .Connected { fd } => {
+                c.main_raw_fd = std.os.into_raw(fd)
+                c.main_fd_owned = true
+                c.main_dial_deadline = .None
+                main_on_connected(mut c, now, wall)
+                return
+            },
+            .InProgress { fd } => {
+                c.main_raw_fd = std.os.into_raw(fd)
+                c.main_fd_owned = true
+                c.main_stage = .TcpConnecting
+                update_main_watch(mut c, false, true)
+                return
+            },
+        }
+    }
+}
+
+priv fn main_on_connected(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    if c.ctl.scheme is .Https {
+        main_start_tls(mut c, now, wall)
+        return
+    }
+    c.main_stage = .Open
+    main_after_open(mut c)
+}
+
+priv fn main_start_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    let sn_opt: Option<tls.ServerName> = try {
+        Option.Some(tls.ServerName.parse(c.ctl.host)?)
+    } catch {
+        tls.BadServerName { .. } => Option.None,
+    }
+    let .Some(sn) = sn_opt else {
+        fail_main(mut c, now, Error.BadServerName)
+        return
+    }
+    let seed_opt: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Random.bytes(32)?)
+    } catch {
+        std.os.Errno { .. } => Option.None,
+    }
+    let .Some(seed_v) = seed_opt else {
+        fail_main(mut c, now, Error.RandomFailed)
+        return
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = seed_v[i] }
+    if !c.main_fd_owned || c.main_raw_fd < 0 {
+        fail_main(mut c, now, Error.Protocol)
+        return
+    }
+    let fd = std.os.from_raw(c.main_raw_fd)
+    c.main_fd_owned = false
+    let tls_cfg = tls.ClientConfig { server_name: sn, roots: c.roots.clone(), alpn: [], sig_schemes: [] }
+    let hs = tls.io.Handshake.client_manual(move tls_cfg, move fd, seed, wall)
+    store_main_hs(mut c, move hs)
+    c.main_stage = .TlsHandshake
+    // The first advance builds and queues the ClientHello; watch both until then.
+    update_main_watch(mut c, true, true)
+}
+
+priv fn drive_main_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    let hs_o = std.mem.take(mut c.main_hs)
+    let .Some(hs) = hs_o else { return }
+    let drive_opt: Option<tls.io.Drive> = try {
+        Option.Some(hs.advance()?)
+    } catch {
+        tls.Error.Cert { fault: _, depth: _ } | tls.Error.Alert { code: _, at: _ }
+            | tls.Error.Protocol { rule: _, at: _ } | tls.Error.Truncated { at: _ }
+            | tls.Error.Io { fault: _ } => Option.None,
+    }
+    let .Some(drive) = drive_opt else {
+        fail_main(mut c, now, Error.TlsFailure)
+        return
+    }
+    match drive {
+        .Open { stream } => {
+            store_main_tls(mut c, move stream)
+            c.main_stage = .Open
+            main_after_open(mut c)
+        },
+        .Waiting { hs: next } => {
+            let ww: bool = next.wants_write()
+            store_main_hs(mut c, move next)
+            update_main_watch(mut c, !ww, ww)
+        },
+    }
+}
+
+/// Drains the protocol core's pending wire bytes into `main_tx` and refreshes the read/write
+/// interest after the transport opened.
+priv fn main_after_open(mut c: Client) {
+    let proto_o = std.mem.take(mut c.proto)
+    if move proto_o is .Some(proto) {
+        proto.drain_out(mut c.main_tx)
+        c.proto = .Some(proto)
+    }
+    let ww: bool = c.main_tls is .Some(s) && s.wants_write()
+    let pending: bool = c.main_tx_at < c.main_tx.len()
+    update_main_watch(mut c, true, pending || ww)
+}
+
+priv fn read_main(mut c: Client) -> ReadResult needs { std.sys.Net } {
+    let tls_o = std.mem.take(mut c.main_tls)
+    if move tls_o is .Some(s) {
+        return read_main_tls(mut c, move s)
+    }
+    if c.main_fd_owned && c.main_raw_fd >= 0 {
+        let fd = std.os.from_raw(c.main_raw_fd)
+        let res = read_main_fd(mut c, fd)
+        c.main_raw_fd = std.os.into_raw(fd)
+        return res
+    }
+    .Ok
+}
+
+priv fn read_main_tls(mut c: Client, move s0: tls.io.Stream) -> ReadResult needs { std.sys.Net } {
+    loop (s: tls.io.Stream = s0) {
+        let (next, flow) = s.read(mut c.main_rx)
+        match flow {
+            .Moved { n: _ } => {
+                if c.main_rx.len() > MAX_RX_BUFFER {
+                    next.close()
+                    return .TooLarge
+                }
+                continue(next)
+            },
+            .Blocked => {
+                store_main_tls(mut c, move next)
+                return .Ok
+            },
+            .Ended => {
+                store_main_tls(mut c, move next)
+                return .Eof
+            },
+            .Failed { error: _ } => {
+                next.close()
+                return .Failed
+            },
+        }
+    }
+}
+
+priv fn read_main_fd(mut c: Client, fd: std.os.Fd) -> ReadResult needs { std.sys.Net } {
+    let res: ReadResult = .Ok
+    loop {
+        let got_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut c.main_rx, 65536)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => if kind is .WouldBlock { Option.None } else { Option.Some(std.u64.MAX) },
+        }
+        match got_opt {
+            .None => break,
+            .Some(n) => {
+                if n == std.u64.MAX {
+                    res = .Failed
+                    break
+                }
+                if n == 0u64 {
+                    res = .Eof
+                    break
+                }
+                if c.main_rx.len() > MAX_RX_BUFFER {
+                    res = .TooLarge
+                    break
+                }
+            },
+        }
+    }
+    res
+}
+
+priv fn write_main(mut c: Client) -> WriteResult needs { std.sys.Net } {
+    let tls_o = std.mem.take(mut c.main_tls)
+    if move tls_o is .Some(s) {
+        return write_main_tls(mut c, move s)
+    }
+    if c.main_fd_owned && c.main_raw_fd >= 0 {
+        let fd = std.os.from_raw(c.main_raw_fd)
+        let res = write_main_fd(mut c, fd)
+        c.main_raw_fd = std.os.into_raw(fd)
+        return res
+    }
+    .Ok
+}
+
+priv fn write_main_tls(mut c: Client, move s0: tls.io.Stream) -> WriteResult needs { std.sys.Net } {
+    loop (s: tls.io.Stream = s0) {
+        if c.main_tx_at < c.main_tx.len() {
+            let chunk = c.main_tx.view_range(c.main_tx_at, c.main_tx.len())
+            let (next, flow) = s.write(chunk)
+            match flow {
+                .Moved { n } => {
+                    c.main_tx_at += n
+                    if c.main_tx_at >= c.main_tx.len() {
+                        c.main_tx.clear()
+                        c.main_tx_at = 0
+                    }
+                    continue(next)
+                },
+                .Blocked => {
+                    store_main_tls(mut c, move next)
+                    return .Blocked
+                },
+                .Ended => {
+                    store_main_tls(mut c, move next)
+                    return .Failed
+                },
+                .Failed { error: _ } => {
+                    next.close()
+                    return .Failed
+                },
+            }
+        }
+        if s.wants_write() {
+            match s.flush() {
+                .Done => (),
+                .Pending => {
+                    store_main_tls(mut c, move s)
+                    return .Blocked
+                },
+                .Failed { error: _ } => {
+                    s.close()
+                    return .Failed
+                },
+            }
+        }
+        store_main_tls(mut c, move s)
+        return .Ok
+    }
+}
+
+priv fn write_main_fd(mut c: Client, fd: std.os.Fd) -> WriteResult needs { std.sys.Net } {
+    loop {
+        if c.main_tx_at >= c.main_tx.len() {
+            if c.main_tx.len() > 0 {
+                c.main_tx.clear()
+                c.main_tx_at = 0
+            }
+            return .Ok
+        }
+        let sent_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.send_from(fd, c.main_tx, c.main_tx_at)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => if kind is .WouldBlock { Option.None } else { Option.Some(std.u64.MAX) },
+        }
+        match sent_opt {
+            .None => return .Blocked,
+            .Some(n) => {
+                if n == std.u64.MAX { return .Failed }
+                if n == 0u64 { return .Blocked }
+                c.main_tx_at += n
+                if c.main_tx_at >= c.main_tx.len() {
+                    c.main_tx.clear()
+                    c.main_tx_at = 0
+                }
+            },
+        }
+    }
+}
+
+/// Attempts to flush `main_tx` and refreshes readiness. Calls [[fail_main]] on failure.
+priv fn write_main_attempt(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Random } {
+    if !(c.main_stage is .Open) { return }
+    let has_tls: bool = c.main_tls is .Some(_)
+    let wr = write_main(mut c)
+    match wr {
+        .Ok => {
+            let ww: bool = c.main_tls is .Some(s) && s.wants_write()
+            let pending: bool = c.main_tx_at < c.main_tx.len()
+            update_main_watch(mut c, true, pending || ww)
+        },
+        .Blocked => {
+            update_main_watch(mut c, true, true)
+        },
+        .Failed => {
+            if has_tls {
+                fail_main(mut c, now, Error.TlsFailure)
+            } else {
+                fail_main(mut c, now, Error.Io { stage: .Http, kind: std.sys.IoKind.Other { code: 0 } })
+            }
+        },
+    }
+}
+
+/// Feeds `main_rx` into the protocol core, drains outbound bytes into `main_tx`, and handles
+/// resulting protocol events.
+priv fn feed_main(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    if c.proto is .None {
+        c.main_rx.clear()
+        return
+    }
+    if c.main_rx.len() > 0 {
+        let inbound = std.bytes.Bytes.new()
+        std.mem.swap(mut c.main_rx, mut inbound)
+        let proto_o = std.mem.take(mut c.proto)
+        if move proto_o is .Some(proto) {
+            let err_opt: Option<Error> = try {
+                proto.push_wire(inbound.view_of())?
+                Option.None
+            } catch {
+                e => Option.Some(e),
+            }
+            if err_opt is .None {
+                proto.drain_out(mut c.main_tx)
+            }
+            c.proto = .Some(proto)
+            if err_opt is .Some(err) {
+                fail_main(mut c, now, err)
+                return
+            }
+        }
+    }
+    // Drain protocol events.
+    let evs: Vec<ProtoEvent> = []
+    let proto_o = std.mem.take(mut c.proto)
+    if move proto_o is .Some(proto) {
+        proto.drain_events(mut evs)
+        c.proto = .Some(proto)
+    }
+    for ev in move evs {
+        handle_proto_event(mut c, move ev, now, wall)
+    }
+    if c.main_stage is .Open {
+        let proto_o2 = std.mem.take(mut c.proto)
+        if move proto_o2 is .Some(proto) {
+            proto.drain_out(mut c.main_tx)
+            c.proto = .Some(proto)
+        }
+    }
+}
+
+priv fn finish_main_eof(mut c: Client, now: u64, res: ReadResult) needs { std.sys.Net, std.sys.Random } {
+    match res {
+        .Ok => (),
+        .Eof => fail_main(mut c, now, Error.Io { stage: .Http, kind: .UnexpectedEof }),
+        .Failed => {
+            if c.main_tls is .None {
+                fail_main(mut c, now, Error.TlsFailure)
+            } else {
+                fail_main(mut c, now, Error.Io { stage: .Http, kind: std.sys.IoKind.Other { code: 0 } })
+            }
+        },
+        .TooLarge => fail_main(mut c, now, Error.ResponseTooLarge),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auxiliary HTTP/1.1 connection (GET /key, HEAD ping)
+// ---------------------------------------------------------------------------
+
+priv fn begin_aux_key_fetch(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    release_aux(mut c, true)
+    let target: str = join_path(c.base_path, KEY_PATH)
+    target.push("?v=")
+    std.text.push_u64(mut target, CAPABILITY_VERSION.to_u64())
+    let u = ParsedUrl {
+        scheme: c.ctl.scheme,
+        host: c.ctl.host.clone(),
+        port: c.ctl.port,
+        host_header: c.ctl.host_header.clone(),
+        target,
+        is_ip: c.ctl.is_ip,
+    }
+    c.aux_role = .KeyFetch
+    c.aux_url = .Some(u)
+    c.aux_deadline = .Some(add_ms(now, c.cfg.connect_timeout_ms))
+    begin_aux_connect(mut c, now, wall)
+}
+
+priv fn begin_aux_ping(mut c: Client, url: ParsedUrl, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    release_aux(mut c, true)
+    c.aux_role = .HeadPing
+    c.aux_url = .Some(url.clone())
+    c.aux_deadline = .Some(add_ms(now, PING_TIMEOUT_MS))
+    begin_aux_connect(mut c, now, wall)
+}
+
+priv fn begin_aux_connect(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    c.aux_rx.clear()
+    c.aux_tx.clear()
+    c.aux_tx_at = 0
+    c.aux_head_len = 0
+    c.aux_head_done = false
+    c.aux_status = 0
+    c.aux_content_length = .None
+    c.aux_eof = false
+    let u_opt: Option<ParsedUrl> = c.aux_url.clone()
+    let .Some(u) = u_opt else {
+        aux_link_failed(mut c, now, Error.Protocol)
+        return
+    }
+    c.aux_host = u.host.clone()
+    if u.is_ip {
+        let ip_opt: Option<std.sys.IpAddr> = try {
+            Option.Some(std.sys.IpAddr.parse(u.host)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        let .Some(ip) = ip_opt else {
+            aux_link_failed(mut c, now, Error.BadUrl)
+            return
+        }
+        c.aux_addrs = [std.sys.SocketAddr.from_ip(ip, u.port)]
+        c.aux_addr_idx = 0
+        aux_try_next_addr(mut c, now, wall)
+    } else {
+        c.aux_stage = .Resolve
+        c.aux_addrs.clear()
+        c.aux_addr_idx = 0
+        c.events.push(Event.ResolveNeeded { host: u.host.clone() })
+    }
+}
+
+priv fn aux_try_next_addr(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    loop {
+        if c.aux_addr_idx >= c.aux_addrs.len() {
+            aux_link_failed(mut c, now, Error.ConnectFailed { stage: .Dial })
+            return
+        }
+        if c.aux_deadline is .Some(t) && now >= t {
+            aux_link_failed(mut c, now, Error.Timeout { stage: .Dial })
+            return
+        }
+        let idx = c.aux_addr_idx
+        let addr = c.aux_addrs[idx]
+        c.aux_addr_idx += 1
+        c.aux_dial_deadline = .Some(add_ms(now, c.cfg.dial_timeout_ms))
+        let started_opt: Option<std.os.TcpConnectStart> = try {
+            Option.Some(std.sys.Net.connect_start(addr)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => Option.None,
+        }
+        let .Some(started) = started_opt else { continue }
+        match started {
+            .Connected { fd } => {
+                c.aux_raw_fd = std.os.into_raw(fd)
+                c.aux_fd_owned = true
+                c.aux_dial_deadline = .None
+                aux_on_connected(mut c, now, wall)
+                return
+            },
+            .InProgress { fd } => {
+                c.aux_raw_fd = std.os.into_raw(fd)
+                c.aux_fd_owned = true
+                c.aux_stage = .TcpConnecting
+                update_aux_watch(mut c, false, true)
+                return
+            },
+        }
+    }
+}
+
+priv fn aux_on_connected(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    let u_opt: Option<ParsedUrl> = c.aux_url.clone()
+    let .Some(u) = u_opt else {
+        aux_link_failed(mut c, now, Error.Protocol)
+        return
+    }
+    if u.scheme is .Https {
+        aux_start_tls(mut c, now, wall)
+        return
+    }
+    aux_on_open(mut c, now)
+}
+
+priv fn aux_start_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    let u_opt: Option<ParsedUrl> = c.aux_url.clone()
+    let .Some(u) = u_opt else {
+        aux_link_failed(mut c, now, Error.Protocol)
+        return
+    }
+    let sn_opt: Option<tls.ServerName> = try {
+        Option.Some(tls.ServerName.parse(u.host)?)
+    } catch {
+        tls.BadServerName { .. } => Option.None,
+    }
+    let .Some(sn) = sn_opt else {
+        aux_link_failed(mut c, now, Error.BadServerName)
+        return
+    }
+    let seed_opt: Option<Vec<u8>> = try {
+        Option.Some(std.sys.Random.bytes(32)?)
+    } catch {
+        std.os.Errno { .. } => Option.None,
+    }
+    let .Some(seed_v) = seed_opt else {
+        aux_link_failed(mut c, now, Error.RandomFailed)
+        return
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = seed_v[i] }
+    if !c.aux_fd_owned || c.aux_raw_fd < 0 {
+        aux_link_failed(mut c, now, Error.Protocol)
+        return
+    }
+    let fd = std.os.from_raw(c.aux_raw_fd)
+    c.aux_fd_owned = false
+    let tls_cfg = tls.ClientConfig { server_name: sn, roots: c.roots.clone(), alpn: [], sig_schemes: [] }
+    let hs = tls.io.Handshake.client_manual(move tls_cfg, move fd, seed, wall)
+    store_aux_hs(mut c, move hs)
+    c.aux_stage = .TlsHandshake
+    // The first advance builds and queues the ClientHello; watch both until then.
+    update_aux_watch(mut c, true, true)
+}
+
+priv fn drive_aux_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    let hs_o = std.mem.take(mut c.aux_hs)
+    let .Some(hs) = hs_o else { return }
+    let drive_opt: Option<tls.io.Drive> = try {
+        Option.Some(hs.advance()?)
+    } catch {
+        tls.Error.Cert { fault: _, depth: _ } | tls.Error.Alert { code: _, at: _ }
+            | tls.Error.Protocol { rule: _, at: _ } | tls.Error.Truncated { at: _ }
+            | tls.Error.Io { fault: _ } => Option.None,
+    }
+    let .Some(drive) = drive_opt else {
+        aux_link_failed(mut c, now, Error.TlsFailure)
+        return
+    }
+    match drive {
+        .Open { stream } => {
+            store_aux_tls(mut c, move stream)
+            aux_on_open(mut c, now)
+        },
+        .Waiting { hs: next } => {
+            let ww: bool = next.wants_write()
+            store_aux_hs(mut c, move next)
+            update_aux_watch(mut c, !ww, ww)
+        },
+    }
+}
+
+priv fn aux_on_open(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Random } {
+    let u_opt: Option<ParsedUrl> = c.aux_url.clone()
+    let .Some(u) = u_opt else {
+        aux_link_failed(mut c, now, Error.Protocol)
+        return
+    }
+    let req: str = match c.aux_role {
+        .KeyFetch => build_request("GET", u, "", .None),
+        .HeadPing => build_request("HEAD", u, "", .None),
+        .None => {
+            aux_link_failed(mut c, now, Error.Protocol)
+            return
+        },
+    }
+    c.aux_tx.push_str(req)
+    c.aux_stage = .Open
+    update_aux_watch(mut c, true, true)
+}
+
+priv fn read_aux(mut c: Client) -> ReadResult needs { std.sys.Net } {
+    let tls_o = std.mem.take(mut c.aux_tls)
+    if move tls_o is .Some(s) {
+        return read_aux_tls(mut c, move s)
+    }
+    if c.aux_fd_owned && c.aux_raw_fd >= 0 {
+        let fd = std.os.from_raw(c.aux_raw_fd)
+        let res = read_aux_fd(mut c, fd)
+        c.aux_raw_fd = std.os.into_raw(fd)
+        return res
+    }
+    .Ok
+}
+
+priv fn read_aux_tls(mut c: Client, move s0: tls.io.Stream) -> ReadResult needs { std.sys.Net } {
+    loop (s: tls.io.Stream = s0) {
+        let (next, flow) = s.read(mut c.aux_rx)
+        match flow {
+            .Moved { n: _ } => {
+                if c.aux_rx.len() > MAX_HEAD_BYTES + MAX_KEY_RESPONSE {
+                    next.close()
+                    return .TooLarge
+                }
+                continue(next)
+            },
+            .Blocked => {
+                store_aux_tls(mut c, move next)
+                return .Ok
+            },
+            .Ended => {
+                store_aux_tls(mut c, move next)
+                return .Eof
+            },
+            .Failed { error: _ } => {
+                next.close()
+                return .Failed
+            },
+        }
+    }
+}
+
+priv fn read_aux_fd(mut c: Client, fd: std.os.Fd) -> ReadResult needs { std.sys.Net } {
+    let res: ReadResult = .Ok
+    loop {
+        let got_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut c.aux_rx, 65536)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => if kind is .WouldBlock { Option.None } else { Option.Some(std.u64.MAX) },
+        }
+        match got_opt {
+            .None => break,
+            .Some(n) => {
+                if n == std.u64.MAX {
+                    res = .Failed
+                    break
+                }
+                if n == 0u64 {
+                    res = .Eof
+                    break
+                }
+                if c.aux_rx.len() > MAX_HEAD_BYTES + MAX_KEY_RESPONSE {
+                    res = .TooLarge
+                    break
+                }
+            },
+        }
+    }
+    res
+}
+
+priv fn write_aux(mut c: Client) -> WriteResult needs { std.sys.Net } {
+    let tls_o = std.mem.take(mut c.aux_tls)
+    if move tls_o is .Some(s) {
+        return write_aux_tls(mut c, move s)
+    }
+    if c.aux_fd_owned && c.aux_raw_fd >= 0 {
+        let fd = std.os.from_raw(c.aux_raw_fd)
+        let res = write_aux_fd(mut c, fd)
+        c.aux_raw_fd = std.os.into_raw(fd)
+        return res
+    }
+    .Ok
+}
+
+priv fn write_aux_tls(mut c: Client, move s0: tls.io.Stream) -> WriteResult needs { std.sys.Net } {
+    loop (s: tls.io.Stream = s0) {
+        if c.aux_tx_at < c.aux_tx.len() {
+            let chunk = c.aux_tx.view_range(c.aux_tx_at, c.aux_tx.len())
+            let (next, flow) = s.write(chunk)
+            match flow {
+                .Moved { n } => {
+                    c.aux_tx_at += n
+                    if c.aux_tx_at >= c.aux_tx.len() {
+                        c.aux_tx.clear()
+                        c.aux_tx_at = 0
+                    }
+                    continue(next)
+                },
+                .Blocked => {
+                    store_aux_tls(mut c, move next)
+                    return .Blocked
+                },
+                .Ended => {
+                    store_aux_tls(mut c, move next)
+                    return .Failed
+                },
+                .Failed { error: _ } => {
+                    next.close()
+                    return .Failed
+                },
+            }
+        }
+        if s.wants_write() {
+            match s.flush() {
+                .Done => (),
+                .Pending => {
+                    store_aux_tls(mut c, move s)
+                    return .Blocked
+                },
+                .Failed { error: _ } => {
+                    s.close()
+                    return .Failed
+                },
+            }
+        }
+        store_aux_tls(mut c, move s)
+        return .Ok
+    }
+}
+
+priv fn write_aux_fd(mut c: Client, fd: std.os.Fd) -> WriteResult needs { std.sys.Net } {
+    loop {
+        if c.aux_tx_at >= c.aux_tx.len() {
+            if c.aux_tx.len() > 0 {
+                c.aux_tx.clear()
+                c.aux_tx_at = 0
+            }
+            return .Ok
+        }
+        let sent_opt: Option<u64> = try {
+            Option.Some(std.sys.Net.send_from(fd, c.aux_tx, c.aux_tx_at)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => if kind is .WouldBlock { Option.None } else { Option.Some(std.u64.MAX) },
+        }
+        match sent_opt {
+            .None => return .Blocked,
+            .Some(n) => {
+                if n == std.u64.MAX { return .Failed }
+                if n == 0u64 { return .Blocked }
+                c.aux_tx_at += n
+                if c.aux_tx_at >= c.aux_tx.len() {
+                    c.aux_tx.clear()
+                    c.aux_tx_at = 0
+                }
+            },
+        }
+    }
+}
+
+priv fn write_aux_attempt(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Random } {
+    if !(c.aux_stage is .Open) { return }
+    let has_tls: bool = c.aux_tls is .Some(_)
+    let wr = write_aux(mut c)
+    match wr {
+        .Ok => {
+            let ww: bool = c.aux_tls is .Some(s) && s.wants_write()
+            let pending: bool = c.aux_tx_at < c.aux_tx.len()
+            update_aux_watch(mut c, true, pending || ww)
+        },
+        .Blocked => {
+            update_aux_watch(mut c, true, true)
+        },
+        .Failed => {
+            if has_tls {
+                aux_link_failed(mut c, now, Error.TlsFailure)
+            } else {
+                aux_link_failed(mut c, now, Error.Io { stage: .Http, kind: std.sys.IoKind.Other { code: 0 } })
+            }
+        },
+    }
+}
+
+priv fn aux_link_failed(mut c: Client, now: u64, err: Error) needs { std.sys.Net, std.sys.Random } {
+    let role: AuxRole = c.aux_role
+    release_aux(mut c, true)
+    c.aux_role = .None
+    match role {
+        .KeyFetch => {
+            if c.registering && !c.logged_in {
+                schedule_auth_retry(mut c, now, err, .None)
+            } else {
+                c.events.push(Event.Error { error: err.clone(), retry_at_ms: .None })
+            }
+        },
+        .HeadPing => {
+            c.events.push(Event.PingHeadDone { ok: false, status: 0 })
+        },
+        .None => {
+            c.events.push(Event.Error { error: err.clone(), retry_at_ms: .None })
+        },
+    }
+}
+
+/// Parses the auxiliary response head as it arrives and completes the key fetch or ping HEAD.
+priv fn handle_aux_data(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    if c.aux_role is .None { return }
+    if !c.aux_head_done {
+        let total_len: u64 = c.aux_rx.len()
+        if total_len > MAX_HEAD_BYTES {
+            aux_link_failed(mut c, now, Error.BadHttpResponse)
+            return
+        }
+        let end_opt: Option<u64> = head_end(c.aux_rx.view_of())
+        let .Some(head_len) = end_opt else { return }
+        let hb = std.bytes.Bytes.new()
+        hb.push_bytes(c.aux_rx.view_range(0, head_len))
+        let head: [u8] = hb.view_of()
+        let st_opt = response_status(head)
+        let .Some(status) = st_opt else {
+            aux_link_failed(mut c, now, Error.BadHttpResponse)
+            return
+        }
+        let te_opt = header_value(head, "transfer-encoding")
+        if te_opt is .Some(te) {
+            if !std.bytes.eq_ignore_ascii_case(te, 0, te.len, "identity") {
+                aux_link_failed(mut c, now, Error.BadHttpResponse)
+                return
+            }
+        }
+        let cl_hdr = header_value(head, "content-length")
+        let cl: Option<u64> = if cl_hdr is .Some(clv) { parse_u64_opt(clv) } else { .None }
+        if cl_hdr is .Some(_) && cl is .None {
+            aux_link_failed(mut c, now, Error.BadHttpResponse)
+            return
+        }
+        c.aux_head_len = head_len
+        c.aux_head_done = true
+        c.aux_status = status
+        c.aux_content_length = cl
+    }
+    if c.aux_role is .HeadPing {
+        let status: u16 = c.aux_status
+        let ok: bool = status >= 200u16 && status < 300u16
+        c.events.push(Event.PingHeadDone { ok, status })
+        release_aux(mut c, true)
+        c.aux_role = .None
+        return
+    }
+    // KeyFetch
+    let status: u16 = c.aux_status
+    if status != 200u16 {
+        aux_link_failed(mut c, now, Error.KeyFetchStatus { status })
+        return
+    }
+    match c.aux_content_length {
+        .Some(cl) => {
+            if cl > MAX_KEY_RESPONSE {
+                aux_link_failed(mut c, now, Error.ResponseTooLarge)
+                return
+            }
+            let total: u64 = c.aux_head_len + cl
+            if c.aux_rx.len() >= total {
+                let body = std.bytes.Bytes.new()
+                body.push_bytes(c.aux_rx.view_range(c.aux_head_len, total))
+                finish_key_fetch(mut c, body.view_of(), now, wall)
+                return
+            }
+            if c.aux_eof {
+                aux_link_failed(mut c, now, Error.BadKeyResponse)
+            }
+        },
+        .None => {
+            let avail: u64 = c.aux_rx.len() - c.aux_head_len
+            if avail > MAX_KEY_RESPONSE {
+                aux_link_failed(mut c, now, Error.ResponseTooLarge)
+                return
+            }
+            if c.aux_eof {
+                if avail == 0u64 {
+                    aux_link_failed(mut c, now, Error.BadKeyResponse)
+                    return
+                }
+                let body = std.bytes.Bytes.new()
+                body.push_bytes(c.aux_rx.view_range(c.aux_head_len, c.aux_rx.len()))
+                finish_key_fetch(mut c, body.view_of(), now, wall)
+            }
+        },
+    }
+}
+
+priv fn handle_aux_eof(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    if c.aux_role is .None { return }
+    match c.aux_role {
+        .HeadPing => {
+            if !c.aux_head_done {
+                c.events.push(Event.PingHeadDone { ok: false, status: 0 })
+            }
+            release_aux(mut c, true)
+            c.aux_role = .None
+        },
+        .KeyFetch => {
+            if !c.aux_head_done {
+                aux_link_failed(mut c, now, Error.BadKeyResponse)
+                return
+            }
+            handle_aux_data(mut c, now, wall)
+        },
+        .None => (),
+    }
+}
+
+priv fn finish_key_fetch(mut c: Client, body: [u8], now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    let parsed: Option<tailcfg.OverTLSPublicKeyResponse> = try {
+        Option.Some(std.json.decode_bytes<tailcfg.OverTLSPublicKeyResponse>(body)?)
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => Option.None,
+    }
+    match parsed {
+        .Some(resp) => {
+            if resp.public_key.is_zero() {
+                aux_link_failed(mut c, now, Error.ServerKeyMissing)
+                return
+            }
+            c.server_key = .Some(resp.public_key)
+            c.legacy_key = .Some(resp.legacy_public_key)
+            c.aux_role = .None
+            release_aux(mut c, true)
+        },
+        .None => {
+            let txt: str = std.text.from_utf8_slice(body) ?? ""
+            let trimmed: str = txt.trim_view().to_owned()
+            let k_opt: Option<tskey.MachinePublic> = try {
+                Option.Some(tskey.MachinePublic.parse_untyped(trimmed)?)
+            } catch {
+                tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+                    | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+                    | tskey.Error.LowOrderPoint => Option.None,
+            }
+            if k_opt is .Some(k) {
+                c.legacy_key = .Some(k)
+                aux_link_failed(mut c, now, Error.ServerKeyMissing)
+            } else {
+                aux_link_failed(mut c, now, Error.BadKeyResponse)
+            }
+        },
+    }
+}
