@@ -12,7 +12,7 @@ Rules for everyone who changes this repository.
 - `export PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"` is safe for your shell.
 - `BLOOD_TOOLCHAIN=local` ignores the pin. Do not use it for the finish gate.
 - Check the version with `blood --version` in the repository root: `blood 0.0.23`.
-- Do not commit `interop/`. Other agents own that folder.
+- `interop/` is the Go harness; when you change it, run `go vet ./... && go test ./...` there and regenerate the vectors with the documented command.
 - Put temporary files under `.tmp.dontcommit/<your-topic>/`. Never write temporary files in the
   repository root or in package folders.
 
