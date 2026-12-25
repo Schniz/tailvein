@@ -104,12 +104,22 @@ priv fn find_line_end(v: [u8], start: u64) -> Option<(u64, u64)> {
     .None
 }
 
-priv fn scan_head_end(v: [u8], start: u64) -> Option<u64> {
-    let at = start
-    while at < v.len() {
-        let .Some((line_end, next_start)) = find_line_end(v, at) else { return .None }
-        if line_end == at { return .Some(next_start) }
-        at = next_start
+/// Finds the end of a response head already present in `v`, starting at `start`: the byte after
+/// the first empty line. A line ends at `\n` or `\r\n`, so a head ends at the first `\n\n`
+/// or `\n\r\n`. Callers resume at `previous_len - 3` so the three-byte pattern that straddles
+/// a feed boundary is never missed and each byte is scanned once.
+priv fn find_head_end(v: [u8], start: u64) -> Option<u64> {
+    let i = start
+    while i < v.len() {
+        if v[i] == '\n' {
+            if i + 1 < v.len() {
+                if v[i + 1] == '\n' { return .Some(i + 2) }
+                if v[i + 1] == '\r' && i + 2 < v.len() && v[i + 2] == '\n' {
+                    return .Some(i + 3)
+                }
+            }
+        }
+        i += 1
     }
     .None
 }
@@ -171,9 +181,11 @@ pub fn UpgradeResponseParser.feed(
     mut leftover: std.bytes.Bytes,
 ) -> UpgradeParseResult {
     if p.done { return .BadResponse }
+    let old_len = p.buf.len()
     p.buf.push_bytes(data)
     let v: [u8] = p.buf.view_of()
-    let head_end_opt = scan_head_end(v, 0)
+    let resume = if old_len > 3 { old_len - 3 } else { 0 }
+    let head_end_opt = find_head_end(v, resume)
     if head_end_opt is .None {
         if p.buf.len() > MAX_UPGRADE_HEAD_LEN {
             p.done = true

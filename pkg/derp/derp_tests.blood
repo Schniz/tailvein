@@ -436,13 +436,82 @@ test "response parser accepts bare LF and rejects bad or non-101 responses" {
     }
 }
 
-test "response parser enforces the header size bound" {
+test "response parser resumes the head scan and handles 1-byte feeds" {
+    // Status line plus many headers fed one byte at a time: the resume point must still find
+    // every CRLF line and the final empty line.
+    let many = std.bytes.Bytes.new()
+    many.push_str("HTTP/1.1 101 Switching Protocols\r\n")
+    for i in 0..300 {
+        many.push_str("X-Header-")
+        many.push_u64(i)
+        many.push_str(": value-")
+        many.push_u64(i)
+        many.push_str("\r\n")
+    }
+    many.push_str("\r\n")
+    let bytes = many.view_of()
+    let p = UpgradeResponseParser.new()
+    let leftover = std.bytes.Bytes.new()
+    for i in 0..bytes.len() - 1 {
+        assert p.feed(bytes[i..i + 1], mut leftover) == .NeedMore
+        assert leftover.is_empty()
+    }
+    let last = bytes.len() - 1
+    assert p.feed(bytes[last..last + 1], mut leftover) == .SwitchingProtocols
+    assert leftover.is_empty()
+
+    // A head just under the 64 KiB bound fed one byte at a time still completes, and leftover
+    // bytes from the same final chunk are kept.
+    let near = std.bytes.Bytes.new()
+    near.push_str("HTTP/1.1 101 Switching Protocols\r\nX-Pad: ")
+    let pad_len = MAX_UPGRADE_HEAD_LEN - near.len() - 4
+    let pad = Vec.filled<u8>(pad_len, 'a')
+    near.push_bytes(pad.view_of())
+    near.push_str("\r\n\r\n")
+    assert near.len() == MAX_UPGRADE_HEAD_LEN
+    let tail = vector_frame("keep_alive")
+    let near_bytes = near.view_of()
+    let p2 = UpgradeResponseParser.new()
+    let l2 = std.bytes.Bytes.new()
+    for i in 0..near_bytes.len() - 1 {
+        let r = p2.feed(near_bytes[i..i + 1], mut l2)
+        assert r == .NeedMore
+        assert l2.is_empty()
+    }
+    let last_byte = near_bytes.len() - 1
+    let final_chunk = concat(near_bytes[last_byte..last_byte + 1], tail.view_of())
+    assert p2.feed(final_chunk.view_of(), mut l2) == .SwitchingProtocols
+    assert std.bytes.eq(l2.view_of(), tail.view_of())
+}
+
+test "response parser enforces the 64 KiB header size bound" {
+    assert MAX_UPGRADE_HEAD_LEN == 64 << 10
     let p = UpgradeResponseParser.new()
     let leftover = std.bytes.Bytes.new()
     let chunk = std.bytes.of_str("HTTP/1.1 101 OK\r\nX-Pad: ")
     assert p.feed(chunk.view_of(), mut leftover) == .NeedMore
     let pad = Vec.filled<u8>(MAX_UPGRADE_HEAD_LEN + 1, 'a')
     assert p.feed(pad.view_of(), mut leftover) == .TooLarge
+    assert p.feed(pad.view_of(), mut leftover) == .BadResponse
+
+    // Dripping bytes past the bound stops at TooLarge instead of growing forever.
+    let p3 = UpgradeResponseParser.new()
+    let l3 = std.bytes.Bytes.new()
+    let prefix = std.bytes.of_str("HTTP/1.1 101 OK\r\nX-Pad: ")
+    assert p3.feed(prefix.view_of(), mut l3) == .NeedMore
+    let fill = Vec.filled<u8>(MAX_UPGRADE_HEAD_LEN, 'a')
+    let pos: u64 = 0
+    let too_large = false
+    while pos < fill.len() {
+        let r = p3.feed(fill.view_of()[pos..pos + 1], mut l3)
+        if r == .TooLarge {
+            too_large = true
+            break
+        }
+        assert r == .NeedMore
+        pos += 1
+    }
+    assert too_large
 
     // A head that ends before the limit is accepted even if the same chunk has a long tail.
     let head = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n")

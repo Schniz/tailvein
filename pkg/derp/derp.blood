@@ -48,7 +48,7 @@ pub const RECV_TIMEOUT_MS: u64 = 120_000
 pub const MAX_SERVER_KEY_FRAME_LEN: u64 = 1 << 10
 
 /// Maximum size of the HTTP response head accepted by [[UpgradeResponseParser]].
-pub const MAX_UPGRADE_HEAD_LEN: u64 = 1 << 20
+pub const MAX_UPGRADE_HEAD_LEN: u64 = 64 << 10
 
 // Frame types, Go `FrameType`.
 pub const FRAME_SERVER_KEY: u8 = 0x01
