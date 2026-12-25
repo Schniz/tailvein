@@ -1,0 +1,390 @@
+// Ported from wireguard-go device/noise-protocol.go (MIT, WireGuard LLC).
+/// Noise_IKpsk2 handshake message creation and consumption, session derivation and keypair
+/// rotation. Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s only; Tailscale hybrid MLKEM handshakes are
+/// out of scope.
+namespace wg
+
+/// Recomputes the static-static shared secret for `peer` after the device private key changed.
+priv fn refresh_static_static(mut peer: Peer, private_key: [u8; 32], has_private_key: bool) {
+    std.mem.volatile_zero(mut peer.handshake.precomputed_static_static)
+    peer.handshake.has_static_static = false
+    if !has_private_key { return }
+    let pk = peer.public_key.raw32()
+    if x25519_shared_local(private_key, pk) is .Some(ss) {
+        peer.handshake.precomputed_static_static = ss
+        peer.handshake.has_static_static = true
+    }
+}
+
+/// Creates a 148-byte handshake initiation (without MAC1/MAC2) for `pid`.
+priv fn create_message_initiation(
+    mut dev: Device,
+    pid: u64,
+    wall_ms: u64,
+) -> Option<[u8; 148]> needs { std.sys.Random } fails { std.os.Errno } {
+    let eph_sk = new_private_key()?
+    create_message_initiation_with(mut dev, pid, wall_ms, eph_sk, .None)?
+}
+
+/// Creates a handshake initiation with a supplied ephemeral private key and optional fixed sender
+/// index. Used by production (random) and golden-vector tests.
+priv fn create_message_initiation_with(
+    mut dev: Device,
+    pid: u64,
+    wall_ms: u64,
+    eph_sk: [u8; 32],
+    fixed_index: Option<u32>,
+) -> Option<[u8; 148]> needs { std.sys.Random } fails { std.os.Errno } {
+    if !dev.has_private_key { return .None }
+    if !dev.peers[pid].handshake.has_static_static { return .None }
+
+    let remote_static = dev.peers[pid].public_key.raw32()
+    let local_public = dev.public_key.raw32()
+
+    dev.peers[pid].handshake.hash = initial_hash()
+    dev.peers[pid].handshake.chain_key = initial_chain_key()
+    dev.peers[pid].handshake.local_ephemeral = eph_sk
+    let eph_pk = public_key_of(eph_sk)
+
+    let hash = mix_hash(dev.peers[pid].handshake.hash, remote_static)
+    let chain = mix_key(dev.peers[pid].handshake.chain_key, eph_pk)
+    hash = mix_hash(hash, eph_pk)
+
+    let .Some(ss) = x25519_shared_local(eph_sk, remote_static) else { return .None }
+    let (chain_a, key_a) = kdf2(chain, ss)
+    chain = chain_a
+    std.mem.volatile_zero(mut ss)
+
+    let msg: [u8; 148] = [0; 148]
+    std.bytes.store_u32_le_slice(mut msg, 0, 1)
+    for i in 0..32 { msg[8 + i] = eph_pk[i] }
+
+    let static_ct: [u8; 48] = [0; 48]
+    let zero_nonce: [u8; 12] = [0; 12]
+    if !aead_seal_fixed(key_a, zero_nonce, hash, local_public, mut static_ct) { return .None }
+    for i in 0..48 { msg[40 + i] = static_ct[i] }
+    hash = mix_hash(hash, static_ct)
+    std.mem.volatile_zero(mut key_a)
+
+    let ss_static = dev.peers[pid].handshake.precomputed_static_static
+    let (chain_b, key_b) = kdf2(chain, ss_static)
+    chain = chain_b
+    let timestamp = tai64n_stamp(wall_ms)
+    let ts_ct: [u8; 28] = [0; 28]
+    if !aead_seal_fixed(key_b, zero_nonce, hash, timestamp, mut ts_ct) { return .None }
+    for i in 0..28 { msg[88 + i] = ts_ct[i] }
+    hash = mix_hash(hash, ts_ct)
+    std.mem.volatile_zero(mut key_b)
+
+    if dev.peers[pid].handshake.has_local_index {
+        let old_index = dev.peers[pid].handshake.local_index
+        index_delete(mut dev.index, old_index)
+        dev.peers[pid].handshake.has_local_index = false
+    }
+    let new_index: u32 = if fixed_index is .Some(fi) {
+        index_insert_handshake(mut dev.index, fi, dev.peers[pid].public_key)
+        fi
+    } else {
+        index_new_for_handshake(mut dev.index, dev.peers[pid].public_key)?
+    }
+    dev.peers[pid].handshake.local_index = new_index
+    dev.peers[pid].handshake.has_local_index = true
+    std.bytes.store_u32_le_slice(mut msg, 4, new_index)
+
+    dev.peers[pid].handshake.hash = hash
+    dev.peers[pid].handshake.chain_key = chain
+    dev.peers[pid].handshake.state = HS_INITIATION_CREATED
+    std.mem.volatile_zero(mut hash)
+    std.mem.volatile_zero(mut chain)
+    .Some(msg)
+}
+
+/// Parses and authenticates a handshake initiation. Returns the configured peer id, reports an
+/// unknown peer key as an event and returns `.None`, or rejects invalid/replayed/flooded input.
+priv fn consume_message_initiation(
+    mut dev: Device,
+    datagram: [u8],
+    now_ms: u64,
+    mut events: Vec<Event>,
+) -> Option<u64> {
+    if !dev.has_private_key || datagram.len != 148 { return .None }
+
+    let sender = std.bytes.load_u32_le(datagram, 4)
+    let eph_pk = slice32(datagram[8..40])
+    let static_ct = datagram[40..88]
+    let ts_ct = datagram[88..116]
+    let local_public = dev.public_key.raw32()
+
+    let hash = mix_hash(initial_hash(), local_public)
+    let chain = mix_key(initial_chain_key(), eph_pk)
+    hash = mix_hash(hash, eph_pk)
+
+    let .Some(ss) = x25519_shared_local(dev.private_key, eph_pk) else { return .None }
+    let (chain_a, key_a) = kdf2(chain, ss)
+    chain = chain_a
+    std.mem.volatile_zero(mut ss)
+
+    let peer_pk_bytes: [u8; 32] = [0; 32]
+    let zero_nonce: [u8; 12] = [0; 12]
+    if !aead_open_fixed(key_a, zero_nonce, hash, static_ct, mut peer_pk_bytes) { return .None }
+    std.mem.volatile_zero(mut key_a)
+    hash = mix_hash(hash, static_ct)
+
+    let peer_key = tskey.NodePublic.from_raw32(peer_pk_bytes)
+    let pk_wrapper = PeerKey { k: peer_key }
+    let dev_peer_id = dev.peer_ids.get_cloned(pk_wrapper)
+    if dev_peer_id is .None {
+        events.push(Event.UnknownPeerInitiation(peer_key))
+        return .None
+    }
+    let pid = dev_peer_id ?? 0
+    if !dev.peers[pid].handshake.has_static_static { return .None }
+
+    let ss_static = dev.peers[pid].handshake.precomputed_static_static
+    let (chain_b, key_b) = kdf2(chain, ss_static)
+    chain = chain_b
+
+    let timestamp: [u8; 12] = [0; 12]
+    if !aead_open_fixed(key_b, zero_nonce, hash, ts_ct, mut timestamp) { return .None }
+    std.mem.volatile_zero(mut key_b)
+    hash = mix_hash(hash, ts_ct)
+
+    let replay = !timestamp_after(timestamp, dev.peers[pid].handshake.last_timestamp)
+    let flood = dev.peers[pid].handshake.has_initiation_consumption
+        && now_ms >= dev.peers[pid].handshake.last_initiation_consumption_ms
+        && now_ms - dev.peers[pid].handshake.last_initiation_consumption_ms <= HANDSHAKE_INITIATION_RATE_MS
+    if replay || flood { return .None }
+
+    dev.peers[pid].handshake.hash = hash
+    dev.peers[pid].handshake.chain_key = chain
+    dev.peers[pid].handshake.remote_index = sender
+    dev.peers[pid].handshake.remote_ephemeral = eph_pk
+    if timestamp_after(timestamp, dev.peers[pid].handshake.last_timestamp) {
+        dev.peers[pid].handshake.last_timestamp = timestamp
+    }
+    if !dev.peers[pid].handshake.has_initiation_consumption || now_ms >= dev.peers[pid].handshake.last_initiation_consumption_ms {
+        dev.peers[pid].handshake.last_initiation_consumption_ms = now_ms
+        dev.peers[pid].handshake.has_initiation_consumption = true
+    }
+    dev.peers[pid].handshake.state = HS_INITIATION_CONSUMED
+    std.mem.volatile_zero(mut hash)
+    std.mem.volatile_zero(mut chain)
+    .Some(pid)
+}
+
+/// Creates a 92-byte handshake response (without MAC1/MAC2) for a consumed initiation.
+priv fn create_message_response(
+    mut dev: Device,
+    pid: u64,
+    wall_ms: u64,
+) -> Option<[u8; 92]> needs { std.sys.Random } fails { std.os.Errno } {
+    let _ = wall_ms
+    let eph_sk = new_private_key()?
+    create_message_response_with(mut dev, pid, eph_sk, .None)?
+}
+
+/// Creates a handshake response with a supplied ephemeral key and optional fixed sender index.
+priv fn create_message_response_with(
+    mut dev: Device,
+    pid: u64,
+    eph_sk: [u8; 32],
+    fixed_index: Option<u32>,
+) -> Option<[u8; 92]> needs { std.sys.Random } fails { std.os.Errno } {
+    if !dev.has_private_key { return .None }
+    if dev.peers[pid].handshake.state != HS_INITIATION_CONSUMED { return .None }
+
+    if dev.peers[pid].handshake.has_local_index {
+        let old_index = dev.peers[pid].handshake.local_index
+        index_delete(mut dev.index, old_index)
+        dev.peers[pid].handshake.has_local_index = false
+    }
+    let new_index: u32 = if fixed_index is .Some(fi) {
+        index_insert_handshake(mut dev.index, fi, dev.peers[pid].public_key)
+        fi
+    } else {
+        index_new_for_handshake(mut dev.index, dev.peers[pid].public_key)?
+    }
+    dev.peers[pid].handshake.local_index = new_index
+    dev.peers[pid].handshake.has_local_index = true
+
+    let msg: [u8; 92] = [0; 92]
+    std.bytes.store_u32_le_slice(mut msg, 0, 2)
+    std.bytes.store_u32_le_slice(mut msg, 4, new_index)
+    std.bytes.store_u32_le_slice(mut msg, 8, dev.peers[pid].handshake.remote_index)
+
+    dev.peers[pid].handshake.local_ephemeral = eph_sk
+    let eph_pk = public_key_of(eph_sk)
+    for i in 0..32 { msg[12 + i] = eph_pk[i] }
+
+    let hash = mix_hash(dev.peers[pid].handshake.hash, eph_pk)
+    let chain = mix_key(dev.peers[pid].handshake.chain_key, eph_pk)
+
+    let .Some(ss1) = x25519_shared_local(eph_sk, dev.peers[pid].handshake.remote_ephemeral) else { return .None }
+    chain = mix_key(chain, ss1)
+    std.mem.volatile_zero(mut ss1)
+
+    let .Some(ss2) = x25519_shared_local(eph_sk, dev.peers[pid].public_key.raw32()) else { return .None }
+    chain = mix_key(chain, ss2)
+    std.mem.volatile_zero(mut ss2)
+
+    let psk = dev.peers[pid].handshake.preshared_key
+    let (chain_new, tau, key) = kdf3(chain, psk)
+    chain = chain_new
+    hash = mix_hash(hash, tau)
+
+    let empty_ct: [u8; 16] = [0; 16]
+    let zero_nonce: [u8; 12] = [0; 12]
+    if !aead_seal_fixed(key, zero_nonce, hash, b"", mut empty_ct) { return .None }
+    for i in 0..16 { msg[44 + i] = empty_ct[i] }
+    hash = mix_hash(hash, empty_ct)
+    std.mem.volatile_zero(mut key)
+    std.mem.volatile_zero(mut tau)
+
+    dev.peers[pid].handshake.hash = hash
+    dev.peers[pid].handshake.chain_key = chain
+    dev.peers[pid].handshake.state = HS_RESPONSE_CREATED
+    std.mem.volatile_zero(mut hash)
+    std.mem.volatile_zero(mut chain)
+    .Some(msg)
+}
+
+/// Parses and authenticates a handshake response, returning the initiator peer id on success.
+priv fn consume_message_response(
+    mut dev: Device,
+    datagram: [u8],
+    now_ms: u64,
+    wall_ms: u64,
+) -> Option<u64> {
+    if datagram.len != 92 { return .None }
+    let sender = std.bytes.load_u32_le(datagram, 4)
+    let receiver = std.bytes.load_u32_le(datagram, 8)
+    let eph_pk = slice32(datagram[12..44])
+    let empty_ct = datagram[44..60]
+    let entry_opt = index_lookup(dev.index, receiver)
+    let .Some(entry) = entry_opt else { return .None }
+    if entry.kind != INDEX_HANDSHAKE { return .None }
+
+    let pk_wrapper = PeerKey { k: entry.peer }
+    let pid_opt = dev.peer_ids.get_cloned(pk_wrapper)
+    let .Some(pid) = pid_opt else { return .None }
+    if dev.peers[pid].handshake.state != HS_INITIATION_CREATED { return .None }
+    if !dev.peers[pid].handshake.has_local_index { return .None }
+    if dev.peers[pid].handshake.local_index != receiver { return .None }
+
+    let hash = mix_hash(dev.peers[pid].handshake.hash, eph_pk)
+    let chain = mix_key(dev.peers[pid].handshake.chain_key, eph_pk)
+
+    let local_eph = dev.peers[pid].handshake.local_ephemeral
+    let .Some(ss1) = x25519_shared_local(local_eph, eph_pk) else { return .None }
+    chain = mix_key(chain, ss1)
+    std.mem.volatile_zero(mut ss1)
+
+    if !dev.has_private_key { return .None }
+    let .Some(ss2) = x25519_shared_local(dev.private_key, eph_pk) else { return .None }
+    chain = mix_key(chain, ss2)
+    std.mem.volatile_zero(mut ss2)
+
+    let psk = dev.peers[pid].handshake.preshared_key
+    let (chain_new, tau, key) = kdf3(chain, psk)
+    chain = chain_new
+    hash = mix_hash(hash, tau)
+
+    let empty_out: [u8; 0] = b""
+    let zero_nonce: [u8; 12] = [0; 12]
+    if !aead_open_fixed(key, zero_nonce, hash, empty_ct, mut empty_out) { return .None }
+    hash = mix_hash(hash, empty_ct)
+    std.mem.volatile_zero(mut key)
+    std.mem.volatile_zero(mut tau)
+
+    dev.peers[pid].handshake.hash = hash
+    dev.peers[pid].handshake.chain_key = chain
+    dev.peers[pid].handshake.remote_index = sender
+    dev.peers[pid].handshake.state = HS_RESPONSE_CONSUMED
+    std.mem.volatile_zero(mut hash)
+    std.mem.volatile_zero(mut chain)
+    .Some(pid)
+}
+
+/// Derives a symmetric session from the completed handshake and rotates the three keypairs.
+priv fn begin_symmetric_session(mut dev: Device, pid: u64, now_ms: u64, wall_ms: u64) -> bool {
+    let state = dev.peers[pid].handshake.state
+    let is_initiator = state == HS_RESPONSE_CONSUMED
+    if !(is_initiator || state == HS_RESPONSE_CREATED) { return false }
+
+    let send_key: [u8; 32] = [0; 32]
+    let recv_key: [u8; 32] = [0; 32]
+    let ck = dev.peers[pid].handshake.chain_key
+    if is_initiator {
+        let (s, r) = kdf2(ck, b"")
+        send_key = s
+        recv_key = r
+    } else {
+        let (r, s) = kdf2(ck, b"")
+        recv_key = r
+        send_key = s
+    }
+
+    let local_index = dev.peers[pid].handshake.local_index
+    let remote_index = dev.peers[pid].handshake.remote_index
+    let kp_id = alloc_keypair(mut dev)
+    dev.keypairs[kp_id].valid = true
+    dev.keypairs[kp_id].send_key = send_key
+    dev.keypairs[kp_id].recv_key = recv_key
+    dev.keypairs[kp_id].send_nonce = 0
+    dev.keypairs[kp_id].created_ms = now_ms
+    dev.keypairs[kp_id].created_wall_ms = wall_ms
+    dev.keypairs[kp_id].local_index = local_index
+    dev.keypairs[kp_id].remote_index = remote_index
+    dev.keypairs[kp_id].is_initiator = is_initiator
+    dev.keypairs[kp_id].replay.reset()
+
+    // Wipe handshake state; lastTimestamp / lastInitiationConsumption are kept.
+    dev.peers[pid].handshake.state = HS_ZEROED
+    std.mem.volatile_zero(mut dev.peers[pid].handshake.chain_key)
+    std.mem.volatile_zero(mut dev.peers[pid].handshake.hash)
+    std.mem.volatile_zero(mut dev.peers[pid].handshake.local_ephemeral)
+    std.mem.volatile_zero(mut dev.peers[pid].handshake.remote_ephemeral)
+    dev.peers[pid].handshake.local_index = 0
+    dev.peers[pid].handshake.has_local_index = false
+
+    index_swap_to_keypair(mut dev.index, local_index, kp_id)
+
+    let next_old = dev.peers[pid].next_kp
+    let prev_old = dev.peers[pid].previous_kp
+    let cur_old = dev.peers[pid].current_kp
+    if is_initiator {
+        if next_old is .Some(_) {
+            dev.peers[pid].next_kp = .None
+            dev.peers[pid].previous_kp = next_old
+            delete_keypair_id_opt(mut dev, cur_old)
+        } else {
+            dev.peers[pid].previous_kp = cur_old
+        }
+        delete_keypair_id_opt(mut dev, prev_old)
+        dev.peers[pid].current_kp = .Some(kp_id)
+    } else {
+        dev.peers[pid].next_kp = .Some(kp_id)
+        delete_keypair_id_opt(mut dev, next_old)
+        dev.peers[pid].previous_kp = .None
+        delete_keypair_id_opt(mut dev, prev_old)
+    }
+    true
+}
+
+/// Moves `next` to `current` when a packet authenticated by the responder's next keypair
+/// arrives. Returns true when rotation happened.
+priv fn received_with_keypair(mut dev: Device, pid: u64, keypair_id: u64) -> bool {
+    let next_old = dev.peers[pid].next_kp
+    if next_old is .Some(nid) {
+        if nid != keypair_id { return false }
+    } else {
+        return false
+    }
+    let old_prev = dev.peers[pid].previous_kp
+    let old_cur = dev.peers[pid].current_kp
+    dev.peers[pid].previous_kp = old_cur
+    delete_keypair_id_opt(mut dev, old_prev)
+    dev.peers[pid].current_kp = .Some(keypair_id)
+    dev.peers[pid].next_kp = .None
+    true
+}

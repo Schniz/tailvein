@@ -1,0 +1,182 @@
+// Ported from wireguard-go device/cookie.go (MIT, WireGuard LLC).
+/// MAC1/MAC2 cookie state: a checker for incoming handshakes and a generator for outgoing ones.
+/// Cookies are tied to the source socket address through a caller-independent canonical encoding.
+namespace wg
+
+/// Canonical bytes of a source socket address, used only inside this device for cookie derivation.
+priv fn source_bytes(src: std.sys.SocketAddr) -> ([u8; 18], u64) {
+    let out: [u8; 18] = [0; 18]
+    match src {
+        .V4 { ip, port } => {
+            let o = ip.octets()
+            for i in 0..4 { out[i] = o[i] }
+            std.bytes.store_u16_be_slice(mut out, 4, port)
+            (out, 6)
+        }
+        .V6 { ip, port, .. } => {
+            let o = ip.octets()
+            for i in 0..16 { out[i] = o[i] }
+            std.bytes.store_u16_be_slice(mut out, 16, port)
+            (out, 18)
+        }
+    }
+}
+
+/// Per-device cookie checker for incoming handshake messages.
+pub struct CookieChecker {
+    priv mac1_key: [u8; 32]
+    priv mac2_enc_key: [u8; 32]
+    priv secret: [u8; 32]
+    priv secret_set_ms: u64
+    priv has_secret: bool
+    priv has_key: bool
+}
+
+/// An uninitialized cookie checker.
+pub fn CookieChecker.new() -> CookieChecker {
+    CookieChecker {
+        mac1_key: [0; 32],
+        mac2_enc_key: [0; 32],
+        secret: [0; 32],
+        secret_set_ms: 0,
+        has_secret: false,
+        has_key: false,
+    }
+}
+
+/// Derives the MAC1 and cookie encryption keys from the local static public key.
+pub fn CookieChecker.init(mut c: CookieChecker, public_key: tskey.NodePublic) {
+    let pk = public_key.raw32()
+    c.mac1_key = hash256(WG_LABEL_MAC1, pk)
+    c.mac2_enc_key = hash256(WG_LABEL_COOKIE, pk)
+    c.has_key = true
+    std.mem.volatile_zero(mut c.secret)
+    c.secret_set_ms = 0
+    c.has_secret = false
+}
+
+/// Checks the MAC1 field at the end of a handshake message (last 32 bytes: mac1, mac2).
+pub fn CookieChecker.check_mac1(c: CookieChecker, msg: [u8]) -> bool {
+    if !c.has_key || msg.len < 32 { return false }
+    let smac2 = msg.len - 16
+    let smac1 = smac2 - 16
+    let want = mac128(c.mac1_key, msg[0..smac1], "")
+    std.crypto.ct_eq_fixed(want, msg[smac1..smac2])
+}
+
+/// Checks the MAC2 field using the cookie derived from `src` and `now_ms`.
+pub fn CookieChecker.check_mac2(c: CookieChecker, msg: [u8], src: std.sys.SocketAddr, now_ms: u64) -> bool {
+    if !c.has_secret || !c.has_key || msg.len < 32 { return false }
+    if now_ms > c.secret_set_ms && now_ms - c.secret_set_ms > COOKIE_REFRESH_TIME_MS {
+        return false
+    }
+    let (sb, slen) = source_bytes(src)
+    let cookie = mac128(c.secret, sb[0..slen], "")
+    let smac2 = msg.len - 16
+    let want = mac128(cookie, msg[0..smac2], "")
+    std.crypto.ct_eq_fixed(want, msg[smac2..msg.len])
+}
+
+/// Builds a 64-byte cookie reply for the handshake message `msg` from `src`, addressed to
+/// handshake sender index `recv`. Refreshes the cookie secret when it is older than 120 s.
+pub fn CookieChecker.create_reply(
+    mut c: CookieChecker,
+    msg: [u8],
+    recv: u32,
+    src: std.sys.SocketAddr,
+    now_ms: u64,
+) -> [u8; 64] needs { std.sys.Random } fails { std.os.Errno } {
+    if !c.has_key || !c.has_secret || (now_ms > c.secret_set_ms && now_ms - c.secret_set_ms > COOKIE_REFRESH_TIME_MS) {
+        let s = random_32()?
+        std.mem.volatile_zero(mut c.secret)
+        c.secret = s
+        c.secret_set_ms = now_ms
+        c.has_secret = true
+    }
+    let (sb, slen) = source_bytes(src)
+    let cookie = mac128(c.secret, sb[0..slen], "")
+    let smac2 = msg.len - 16
+    let smac1 = smac2 - 16
+    let nonce = random_24()?
+    let sealed = std.bytes.Bytes.new()
+    xchacha_seal(c.mac2_enc_key, nonce, msg[smac1..smac2], cookie, mut sealed) catch {
+        std.crypto.AeadSealError.InputTooLong => fail std.os.Errno { code: std.os.EIO },
+    }
+    let reply: [u8; 64] = [0; 64]
+    std.bytes.store_u32_le_slice(mut reply, 0, 3)
+    std.bytes.store_u32_le_slice(mut reply, 4, recv)
+    for i in 0..24 { reply[8 + i] = nonce[i] }
+    let sv = sealed.view_of()
+    for i in 0..32 { reply[32 + i] = sv[i] }
+    reply
+}
+
+/// Per-peer cookie generator for outgoing handshake messages.
+pub struct CookieGenerator {
+    priv mac1_key: [u8; 32]
+    priv mac2_enc_key: [u8; 32]
+    priv cookie: [u8; 16]
+    priv cookie_set_ms: u64
+    priv has_cookie: bool
+    priv last_mac1: [u8; 16]
+    priv has_last_mac1: bool
+    priv has_key: bool
+}
+
+/// An uninitialized cookie generator.
+pub fn CookieGenerator.new() -> CookieGenerator {
+    CookieGenerator {
+        mac1_key: [0; 32],
+        mac2_enc_key: [0; 32],
+        cookie: [0; 16],
+        cookie_set_ms: 0,
+        has_cookie: false,
+        last_mac1: [0; 16],
+        has_last_mac1: false,
+        has_key: false,
+    }
+}
+
+/// Derives the MAC1 and cookie encryption keys from the peer static public key.
+pub fn CookieGenerator.init(mut g: CookieGenerator, peer_key: tskey.NodePublic) {
+    let pk = peer_key.raw32()
+    g.mac1_key = hash256(WG_LABEL_MAC1, pk)
+    g.mac2_enc_key = hash256(WG_LABEL_COOKIE, pk)
+    g.has_key = true
+    g.cookie_set_ms = 0
+    g.has_cookie = false
+    g.has_last_mac1 = false
+}
+
+/// Writes MAC1 (and MAC2 when a fresh cookie exists) into the last 32 bytes of `msg`.
+pub fn CookieGenerator.add_macs(mut g: CookieGenerator, mut msg: [u8], now_ms: u64) {
+    if !g.has_key || msg.len < 32 { return }
+    let smac2 = msg.len - 16
+    let smac1 = smac2 - 16
+    let mac1 = mac128(g.mac1_key, msg[0..smac1], "")
+    for i in 0..16 { msg[smac1 + i] = mac1[i] }
+    g.last_mac1 = mac1
+    g.has_last_mac1 = true
+    if !g.has_cookie { return }
+    if now_ms > g.cookie_set_ms && now_ms - g.cookie_set_ms > COOKIE_REFRESH_TIME_MS { return }
+    let mac2 = mac128(g.cookie, msg[0..smac2], "")
+    for i in 0..16 { msg[smac2 + i] = mac2[i] }
+}
+
+/// Consumes a 64-byte cookie reply; on success stores the cookie and returns true.
+pub fn CookieGenerator.consume_reply(mut g: CookieGenerator, reply: [u8], now_ms: u64) -> bool {
+    if !g.has_key || !g.has_last_mac1 || reply.len != MESSAGE_COOKIE_REPLY_SIZE { return false }
+    let nonce: [u8; 24] = [0; 24]
+    for i in 0..24 { nonce[i] = reply[8 + i] }
+    let out = std.bytes.Bytes.new()
+    xchacha_open(g.mac2_enc_key, nonce, g.last_mac1, reply[32..64], mut out) catch {
+        std.crypto.AeadOpenError.BadTag => return false,
+        std.crypto.AeadOpenError.InputTooLong => return false,
+    }
+    if out.len() != 16 { return false }
+    let ov = out.view_of()
+    for i in 0..16 { g.cookie[i] = ov[i] }
+    g.cookie_set_ms = now_ms
+    g.has_cookie = true
+    true
+}

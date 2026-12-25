@@ -1,0 +1,52 @@
+// Ported from wireguard-go replay/replay.go (MIT, WireGuard LLC).
+/// RFC 6479 anti-replay sliding window. A zero filter accepts any counter below the limit.
+namespace wg
+
+priv const REPLAY_BLOCK_BIT_LOG: u64 = 6
+priv const REPLAY_BLOCK_BITS: u64 = 64
+priv const REPLAY_RING_BLOCKS: u64 = 128
+priv const REPLAY_WINDOW_SIZE: u64 = (REPLAY_RING_BLOCKS - 1) * REPLAY_BLOCK_BITS
+priv const REPLAY_BLOCK_MASK: u64 = REPLAY_RING_BLOCKS - 1
+priv const REPLAY_BIT_MASK: u64 = REPLAY_BLOCK_BITS - 1
+
+/// Sliding-window replay filter over 64-bit message counters.
+pub struct ReplayFilter {
+    priv last: u64
+    priv ring: [u64; 128]
+}
+
+/// An empty filter ready to accept counters.
+pub fn ReplayFilter.new() -> ReplayFilter {
+    ReplayFilter { last: 0, ring: [0; 128] }
+}
+
+/// Clears the filter back to empty.
+pub fn ReplayFilter.reset(mut f: ReplayFilter) {
+    f.last = 0
+    f.ring[0] = 0
+}
+
+/// Checks if `counter` is fresh and records it. Counters `>= limit` are always rejected.
+pub fn ReplayFilter.validate_counter(mut f: ReplayFilter, counter: u64, limit: u64) -> bool {
+    if counter >= limit { return false }
+    let index_block: u64 = counter >> REPLAY_BLOCK_BIT_LOG
+    if counter > f.last {
+        let current: u64 = f.last >> REPLAY_BLOCK_BIT_LOG
+        let diff: u64 = index_block - current
+        if diff > REPLAY_RING_BLOCKS { diff = REPLAY_RING_BLOCKS }
+        let i: u64 = current + 1
+        while i <= current + diff {
+            f.ring[i & REPLAY_BLOCK_MASK] = 0
+            i += 1
+        }
+        f.last = counter
+    } else if f.last - counter > REPLAY_WINDOW_SIZE {
+        return false
+    }
+    index_block = index_block & REPLAY_BLOCK_MASK
+    let index_bit: u64 = counter & REPLAY_BIT_MASK
+    let old: u64 = f.ring[index_block]
+    let new: u64 = old | (1u64 << index_bit)
+    f.ring[index_block] = new
+    old != new
+}

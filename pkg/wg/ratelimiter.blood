@@ -1,0 +1,85 @@
+// Ported from wireguard-go ratelimiter/ratelimiter.go (MIT, WireGuard LLC).
+/// Per-source-IP token bucket for handshake messages under load: 20 packets/s, burst 5.
+/// Sans-I/O: time is `now_ms`. The table is bounded and stale entries are collected.
+namespace wg
+
+priv const RATE_PACKETS_PER_SECOND: u64 = 20
+priv const RATE_PACKETS_BURSTABLE: u64 = 5
+priv const RATE_GC_MS: u64 = 1000
+priv const RATE_PACKET_COST_MS: u64 = 1000 / RATE_PACKETS_PER_SECOND
+priv const RATE_MAX_TOKENS_MS: u64 = RATE_PACKET_COST_MS * RATE_PACKETS_BURSTABLE
+/// Cap on tracked source addresses. New sources are denied when the table is full.
+pub const MAX_RATE_LIMIT_ENTRIES: u64 = 4096
+
+/// An IP address key with a keyed SipHash for [[std.SecureMap]].
+@derive(Copy, Eq)
+priv struct RateKey {
+    priv ip: std.sys.IpAddr
+}
+
+impl std.SipHash for RateKey {
+    fn sip_hash(x: RateKey, key: std.crypto.SipKey) -> u64 {
+        let b: [u8; 16] = [0; 16]
+        match x.ip {
+            .V4(a) => {
+                let o = a.octets()
+                for i in 0..4 { b[i] = o[i] }
+                key.hash13(b[0..4])
+            }
+            .V6(a) => {
+                let o = a.octets()
+                key.hash13(o)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RateEntry {
+    priv last_ms: u64
+    priv tokens: u64
+}
+
+/// Per-IP token bucket.
+pub struct RateLimiter {
+    priv table: std.SecureMap<RateKey, RateEntry>
+    priv next_gc_ms: u64
+}
+
+/// An empty limiter keyed with `key` (SipHash for untrusted IP keys).
+pub fn RateLimiter.new(key: std.crypto.SipKey) -> RateLimiter {
+    RateLimiter { table: std.SecureMap.with_key<RateKey, RateEntry>(key), next_gc_ms: 0 }
+}
+
+priv fn rate_cleanup(mut r: RateLimiter, now_ms: u64) {
+    r.table.retain { _ip, e => now_ms <= e.last_ms || now_ms - e.last_ms <= RATE_GC_MS }
+    r.next_gc_ms = now_ms + RATE_GC_MS
+}
+
+/// Whether a handshake packet from `ip` is allowed now; consumes one packet's tokens on allow.
+pub fn RateLimiter.allow(mut r: RateLimiter, ip: std.sys.IpAddr, now_ms: u64) -> bool {
+    if now_ms >= r.next_gc_ms {
+        rate_cleanup(mut r, now_ms)
+    }
+    let rk = RateKey { ip }
+    if r.table.get_view(rk) is .Some(e) {
+        let last = e.last_ms
+        let tokens = e.tokens
+        if now_ms > last { tokens = tokens + (now_ms - last) }
+        if tokens > RATE_MAX_TOKENS_MS { tokens = RATE_MAX_TOKENS_MS }
+        let ent = RateEntry { last_ms: now_ms, tokens }
+        if tokens > RATE_PACKET_COST_MS {
+            ent.tokens = tokens - RATE_PACKET_COST_MS
+            r.table.insert(rk, ent)
+            return true
+        }
+        r.table.insert(rk, ent)
+        return false
+    }
+    if r.table.len() >= MAX_RATE_LIMIT_ENTRIES {
+        return false
+    }
+    let e = RateEntry { last_ms: now_ms, tokens: RATE_MAX_TOKENS_MS - RATE_PACKET_COST_MS }
+    r.table.insert(rk, e)
+    true
+}

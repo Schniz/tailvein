@@ -1,0 +1,213 @@
+// Ported from wireguard-go device/receive.go (MIT, WireGuard LLC).
+/// Inbound path: datagram demultiplexing, cookie/MAC checks under load, handshake consumption,
+/// transport decryption with replay protection and inner source-IP validation.
+namespace wg
+
+/// Appends a cookie reply datagram. Cookie replies have no peer context, so the item carries the
+/// zero peer key.
+priv fn append_cookie_reply(mut out: DatagramArena, reply: [u8; 64]) {
+    let off = out.bytes.len()
+    out.bytes.push_bytes(reply)
+    out.items.push(OutDatagram {
+        peer: tskey.NodePublic.from_raw32([0; 32]),
+        off,
+        len: MESSAGE_COOKIE_REPLY_SIZE,
+    })
+}
+
+/// Under-load gate for handshake packets: sends a cookie reply when MAC2 is missing/invalid and
+/// applies the per-IP rate limiter. Returns true when processing may continue.
+priv fn handshake_under_load(
+    mut dev: Device,
+    datagram: [u8],
+    src: std.sys.SocketAddr,
+    now_ms: u64,
+    mut out: DatagramArena,
+) -> bool needs { std.sys.Random } fails { std.os.Errno } {
+    if !dev.is_under_load(now_ms) { return true }
+    if !dev.cookie_checker.check_mac2(datagram, src, now_ms) {
+        let sender = std.bytes.load_u32_le(datagram, 4)
+        let reply = dev.cookie_checker.create_reply(datagram, sender, src, now_ms)?
+        append_cookie_reply(mut out, reply)
+        return false
+    }
+    dev.rate_limiter.allow(src.ip(), now_ms)
+}
+
+/// Decrypts and validates one transport datagram, appending a packet to `packets` when valid.
+priv fn decrypt_transport(
+    mut dev: Device,
+    entry: IndexEntry,
+    datagram: [u8],
+    now_ms: u64,
+    wall_ms: u64,
+    mut packets: PacketArena,
+    mut out: DatagramArena,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    let kid = entry.keypair_id
+    if kid >= dev.keypairs.len() || !dev.keypairs[kid].valid { return }
+    if keypair_age(dev.keypairs[kid], now_ms, wall_ms) > REJECT_AFTER_TIME_MS { return }
+    let peer_opt = find_peer(dev, entry.peer)
+    let .Some(pid) = peer_opt else { return }
+
+    let counter = std.bytes.load_u64_le(datagram, MESSAGE_TRANSPORT_OFFSET_COUNTER)
+    let content = datagram[MESSAGE_TRANSPORT_OFFSET_CONTENT..]
+    if content.len < 16 { return }
+    let plain_len = content.len - 16
+    let key = dev.keypairs[kid].recv_key
+    let n12 = counter_nonce(counter)
+
+    let off = packets.bytes.len()
+    packets.bytes.reserve(plain_len)
+    std.crypto.chacha20_poly1305_open(key, n12, b"", content, mut packets.bytes) catch {
+        std.crypto.AeadOpenError.BadTag => return,
+        std.crypto.AeadOpenError.InputTooLong => return,
+    }
+
+    if !dev.keypairs[kid].replay.validate_counter(counter, REJECT_AFTER_MESSAGES) {
+        packets.bytes.truncate_zeroize(off)
+        return
+    }
+
+    let data_received = plain_len != 0
+    if data_received {
+        let _ = validate_decrypted_packet(mut dev, pid, mut packets, off, plain_len, entry.peer)
+    }
+
+    let rotated = received_with_keypair(mut dev, pid, kid)
+    if rotated {
+        timers_handshake_complete(mut dev, pid, now_ms)
+        flush_staged(mut dev, pid, now_ms, wall_ms, mut out)?
+    }
+    keep_key_fresh_receiving(mut dev, pid, now_ms, wall_ms, mut out)?
+    timers_any_authenticated_packet_traversal(mut dev, pid, now_ms)
+    timers_any_authenticated_packet_received(mut dev, pid)
+    if data_received {
+        timers_data_received(mut dev, pid, now_ms)
+    }
+}
+
+/// Checks the decrypted IP packet's version, length and source address. Returns the IP total
+/// length in bytes on success.
+priv fn check_decrypted_packet(dev: Device, pid: u64, plain: [u8]) -> Option<u64> {
+    if plain.len == 0 { return .None }
+    let version = plain[0] >> 4
+    if version == 4 {
+        if plain.len < 20 { return .None }
+        let header_total = std.bytes.load_u16_be(plain, 2).to_u64()
+        if header_total < 20 || header_total > plain.len { return .None }
+        let src: [u8; 4] = [plain[12], plain[13], plain[14], plain[15]]
+        let matched = dev.allowed.lookup_v4(src)
+        if matched is .Some(found) {
+            if found != pid { return .None }
+        } else {
+            return .None
+        }
+        return .Some(header_total)
+    }
+    if version == 6 {
+        if plain.len < 40 { return .None }
+        let payload = std.bytes.load_u16_be(plain, 4).to_u64()
+        let header_total = 40 + payload
+        if header_total > plain.len { return .None }
+        let src = slice16(plain[8..24])
+        let matched = dev.allowed.lookup_v6(src)
+        if matched is .Some(found) {
+            if found != pid { return .None }
+        } else {
+            return .None
+        }
+        return .Some(header_total)
+    }
+    .None
+}
+
+/// Validates the decrypted IP packet. On success trims the arena bytes to the IP total length and
+/// records an [[InPacket]]; otherwise wipes the plaintext from the arena.
+priv fn validate_decrypted_packet(
+    mut dev: Device,
+    pid: u64,
+    mut packets: PacketArena,
+    off: u64,
+    plain_len: u64,
+    peer_key: tskey.NodePublic,
+) -> bool {
+    let total_opt: Option<u64> = {
+        let plain = packets.bytes.view_range(off, off + plain_len)
+        check_decrypted_packet(dev, pid, plain)
+    }
+    if total_opt is .Some(total) {
+        packets.bytes.truncate(off + total)
+        packets.items.push(InPacket { peer: peer_key, off, len: total })
+        return true
+    }
+    packets.bytes.truncate_zeroize(off)
+    false
+}
+
+/// Processes one received datagram. Handshake messages may append datagrams to `out` (responses,
+/// cookie replies, keepalives), and transport messages may append decrypted IP packets to
+/// `packets`. Unknown-peer initiations are reported in `events` with no state growth.
+pub fn Device.decrypt(
+    mut dev: Device,
+    datagram: [u8],
+    src: std.sys.SocketAddr,
+    now_ms: u64,
+    wall_ms: u64,
+    mut packets: PacketArena,
+    mut out: DatagramArena,
+    mut events: Vec<Event>,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    if datagram.len < 4 { return }
+    let raw_type = std.bytes.load_u32_le(datagram, 0)
+    let msg_type = raw_type & 0x7fffffff
+
+    if msg_type == 4 {
+        if datagram.len < MESSAGE_TRANSPORT_SIZE { return }
+        let receiver = std.bytes.load_u32_le(datagram, MESSAGE_TRANSPORT_OFFSET_RECEIVER)
+        let entry_opt = index_lookup(dev.index, receiver)
+        let .Some(entry) = entry_opt else { return }
+        if entry.kind != INDEX_KEYPAIR { return }
+        decrypt_transport(mut dev, entry, datagram, now_ms, wall_ms, mut packets, mut out)?
+        return
+    }
+
+    if msg_type == 1 {
+        if datagram.len != MESSAGE_INITIATION_SIZE { return }
+        if !dev.cookie_checker.check_mac1(datagram) { return }
+        if !handshake_under_load(mut dev, datagram, src, now_ms, mut out)? { return }
+        let pid_opt = consume_message_initiation(mut dev, datagram, now_ms, mut events)
+        let .Some(pid) = pid_opt else { return }
+        timers_any_authenticated_packet_traversal(mut dev, pid, now_ms)
+        timers_any_authenticated_packet_received(mut dev, pid)
+        send_handshake_response(mut dev, pid, false, now_ms, wall_ms, mut out)?
+        return
+    }
+
+    if msg_type == 2 {
+        if datagram.len != MESSAGE_RESPONSE_SIZE { return }
+        if !dev.cookie_checker.check_mac1(datagram) { return }
+        if !handshake_under_load(mut dev, datagram, src, now_ms, mut out)? { return }
+        let pid_opt = consume_message_response(mut dev, datagram, now_ms, wall_ms)
+        let .Some(pid) = pid_opt else { return }
+        timers_any_authenticated_packet_traversal(mut dev, pid, now_ms)
+        timers_any_authenticated_packet_received(mut dev, pid)
+        if !begin_symmetric_session(mut dev, pid, now_ms, wall_ms) { return }
+        timers_session_derived(mut dev, pid, now_ms)
+        timers_handshake_complete(mut dev, pid, now_ms)
+        send_keepalive(mut dev, pid, now_ms, wall_ms, mut out)?
+        return
+    }
+
+    if msg_type == 3 {
+        if datagram.len != MESSAGE_COOKIE_REPLY_SIZE { return }
+        let receiver = std.bytes.load_u32_le(datagram, 4)
+        let entry_opt = index_lookup(dev.index, receiver)
+        let .Some(entry) = entry_opt else { return }
+        let pid_opt = find_peer(dev, entry.peer)
+        let .Some(pid) = pid_opt else { return }
+        let ok = dev.peers[pid].cookie_generator.consume_reply(datagram, now_ms)
+        let _ = ok
+        return
+    }
+}

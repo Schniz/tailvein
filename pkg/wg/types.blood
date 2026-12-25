@@ -1,0 +1,398 @@
+// Ported from wireguard-go device/constants.go, device/noise-protocol.go, device/keypair.go,
+// device/timers.go, device/indextable.go and device/peer.go (MIT, WireGuard LLC).
+/// WireGuard protocol constants, message sizes and internal state types.
+namespace wg
+
+/// Size of a Curve25519 key and pre-shared key.
+pub const KEY_LEN: u64 = 32
+/// Size of the pre-shared key (symmetric key length, same as KEY_LEN).
+pub const PRESHARED_KEY_LEN: u64 = 32
+
+/// Rekey after this many messages on a keypair.
+pub const REKEY_AFTER_MESSAGES: u64 = 1 << 60
+/// Reject a keypair after this many messages (2^64 - 2^13 - 1).
+pub const REJECT_AFTER_MESSAGES: u64 = 0xffffffffffffdfff
+/// Start a new handshake after this long (ms).
+pub const REKEY_AFTER_TIME_MS: u64 = 120_000
+/// Give up retrying a handshake after this long (ms).
+pub const REKEY_ATTEMPT_TIME_MS: u64 = 90_000
+/// Handshake retransmit timeout (ms).
+pub const REKEY_TIMEOUT_MS: u64 = 5_000
+/// Maximum retransmit attempts before giving up (REKEY_ATTEMPT_TIME / REKEY_TIMEOUT).
+pub const MAX_TIMER_HANDSHAKES: u64 = 18
+/// Maximum retransmit jitter in ms.
+pub const REKEY_TIMEOUT_JITTER_MAX_MS: u32 = 334
+/// Reject a keypair after this long (ms).
+pub const REJECT_AFTER_TIME_MS: u64 = 180_000
+/// Keepalive timeout (ms).
+pub const KEEPALIVE_TIMEOUT_MS: u64 = 10_000
+/// Cookie secret and cookie refresh interval (ms).
+pub const COOKIE_REFRESH_TIME_MS: u64 = 120_000
+/// Minimum spacing between accepted initiations from one peer (ms).
+pub const HANDSHAKE_INITIATION_RATE_MS: u64 = 20
+/// Transport padding multiple.
+pub const PADDING_MULTIPLE: u64 = 16
+/// How long the device stays under load after the trigger (ms).
+pub const UNDER_LOAD_AFTER_MS: u64 = 1_000
+/// Maximum configured peers.
+pub const MAX_PEERS: u64 = 1 << 16
+/// Maximum WireGuard datagram size.
+pub const MAX_MESSAGE_SIZE: u64 = 65_535
+/// Maximum content bytes in one transport message.
+pub const MAX_CONTENT_SIZE: u64 = MAX_MESSAGE_SIZE - 32 - 8
+/// Default tunnel MTU for padding.
+pub const DEFAULT_MTU: u64 = 1420
+/// Per-peer staged packet bound while no session exists.
+pub const MAX_STAGED_PACKETS: u64 = 128
+
+/// Handshake initiation message size.
+pub const MESSAGE_INITIATION_SIZE: u64 = 148
+/// Handshake response message size.
+pub const MESSAGE_RESPONSE_SIZE: u64 = 92
+/// Cookie reply message size.
+pub const MESSAGE_COOKIE_REPLY_SIZE: u64 = 64
+/// Transport header size (type, receiver, counter).
+pub const MESSAGE_TRANSPORT_HEADER_SIZE: u64 = 16
+/// Empty transport message size (header + tag).
+pub const MESSAGE_TRANSPORT_SIZE: u64 = 32
+/// Keepalive message size.
+pub const MESSAGE_KEEPALIVE_SIZE: u64 = 32
+/// Offset of the receiver index in a transport message.
+pub const MESSAGE_TRANSPORT_OFFSET_RECEIVER: u64 = 4
+/// Offset of the 64-bit counter in a transport message.
+pub const MESSAGE_TRANSPORT_OFFSET_COUNTER: u64 = 8
+/// Offset of the encrypted content in a transport message.
+pub const MESSAGE_TRANSPORT_OFFSET_CONTENT: u64 = 16
+
+/// Handshake state machine states, as in noise-protocol.go.
+priv const HS_ZEROED: u8 = 0
+priv const HS_INITIATION_CREATED: u8 = 1
+priv const HS_INITIATION_CONSUMED: u8 = 2
+priv const HS_RESPONSE_CREATED: u8 = 3
+priv const HS_RESPONSE_CONSUMED: u8 = 4
+
+/// Configuration for [[Device.upsert_peer]].
+pub struct PeerConfig {
+    /// Peer long-term static public key.
+    pub public_key: tskey.NodePublic
+    /// Allowed source/destination prefixes for routing and ingress filtering.
+    pub allowed_ips: Vec<Prefix>
+    /// Optional 32-byte pre-shared key (Noise psk layer).
+    pub preshared_key: Option<[u8; 32]>
+    /// Persistent keepalive interval in seconds; 0 disables it.
+    pub persistent_keepalive: u16
+}
+
+/// Errors from configuration calls.
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    /// No private key was set.
+    NoPrivateKey
+    /// A zero or low-order key.
+    BadKey
+    /// The peer table is at [[MAX_PEERS]].
+    TooManyPeers
+    /// The peer is not configured.
+    UnknownPeer
+}
+
+/// One outbound datagram in a [[DatagramArena]].
+@derive(Copy)
+pub struct OutDatagram {
+    /// Destination peer key.
+    pub peer: tskey.NodePublic
+    /// Offset in the arena bytes.
+    pub off: u64
+    /// Length in bytes.
+    pub len: u64
+}
+
+/// Caller-owned arena for outbound datagrams (handshake and transport messages).
+pub struct DatagramArena {
+    /// Concatenated datagram bytes.
+    pub bytes: std.bytes.Bytes
+    /// Datagram descriptors.
+    pub items: Vec<OutDatagram>
+}
+
+/// Creates an empty datagram arena.
+pub fn DatagramArena.new() -> DatagramArena {
+    DatagramArena { bytes: std.bytes.Bytes.new(), items: [] }
+}
+
+/// Resets the arena to empty, keeping capacity.
+pub fn DatagramArena.clear(mut a: DatagramArena) {
+    a.bytes.clear()
+    a.items.clear()
+}
+
+/// Borrows the bytes of one arena item.
+pub fn DatagramArena.view(a: DatagramArena, item: OutDatagram) -> [u8] {
+    a.bytes.view_range(item.off, item.off + item.len)
+}
+
+/// One decrypted inbound IP packet in a [[PacketArena]].
+@derive(Copy)
+pub struct InPacket {
+    /// Authenticated sender peer key.
+    pub peer: tskey.NodePublic
+    /// Offset in the arena bytes.
+    pub off: u64
+    /// Length in bytes (IP header total length).
+    pub len: u64
+}
+
+/// Caller-owned arena for decrypted IP packets.
+pub struct PacketArena {
+    /// Concatenated packet bytes.
+    pub bytes: std.bytes.Bytes
+    /// Packet descriptors.
+    pub items: Vec<InPacket>
+}
+
+/// Creates an empty packet arena.
+pub fn PacketArena.new() -> PacketArena {
+    PacketArena { bytes: std.bytes.Bytes.new(), items: [] }
+}
+
+/// Resets the arena to empty, keeping capacity.
+pub fn PacketArena.clear(mut a: PacketArena) {
+    a.bytes.clear()
+    a.items.clear()
+}
+
+/// Borrows the bytes of one arena item.
+pub fn PacketArena.view(a: PacketArena, item: InPacket) -> [u8] {
+    a.bytes.view_range(item.off, item.off + item.len)
+}
+
+/// Input events reported by [[Device.decrypt]] and [[Device.on_timer]].
+@derive(Copy, Eq)
+pub enum Event {
+    /// A valid-looking initiation arrived from a peer key that is not configured. Tailscale adds
+    /// peers lazily from this hint; the device does not grow state for unknown peers.
+    UnknownPeerInitiation(tskey.NodePublic)
+}
+
+/// Wrapped handshake state for one peer.
+priv struct Handshake {
+    priv state: u8
+    priv hash: [u8; 32]
+    priv chain_key: [u8; 32]
+    priv preshared_key: [u8; 32]
+    priv local_ephemeral: [u8; 32]
+    priv local_index: u32
+    priv has_local_index: bool
+    priv remote_index: u32
+    priv remote_static: tskey.NodePublic
+    priv remote_ephemeral: [u8; 32]
+    priv precomputed_static_static: [u8; 32]
+    priv has_static_static: bool
+    priv last_timestamp: [u8; 12]
+    priv last_initiation_consumption_ms: u64
+    priv has_initiation_consumption: bool
+    priv last_sent_handshake_ms: u64
+    priv has_sent_handshake: bool
+}
+
+priv fn empty_handshake(remote_static: tskey.NodePublic) -> Handshake {
+    Handshake {
+        state: HS_ZEROED,
+        hash: [0; 32],
+        chain_key: [0; 32],
+        preshared_key: [0; 32],
+        local_ephemeral: [0; 32],
+        local_index: 0,
+        has_local_index: false,
+        remote_index: 0,
+        remote_static,
+        remote_ephemeral: [0; 32],
+        precomputed_static_static: [0; 32],
+        has_static_static: false,
+        last_timestamp: [0; 12],
+        last_initiation_consumption_ms: 0,
+        has_initiation_consumption: false,
+        last_sent_handshake_ms: 0,
+        has_sent_handshake: false,
+    }
+}
+
+/// Wipes ephemeral secrets and resets the state (Go `Handshake.Clear`).
+priv fn handshake_clear(mut h: Handshake) {
+    std.mem.volatile_zero(mut h.local_ephemeral)
+    std.mem.volatile_zero(mut h.remote_ephemeral)
+    std.mem.volatile_zero(mut h.chain_key)
+    std.mem.volatile_zero(mut h.hash)
+    h.local_index = 0
+    h.has_local_index = false
+    h.remote_index = 0
+    h.state = HS_ZEROED
+}
+
+/// Symmetric session state for one keypair. `id` is its slot in `Device.keypairs`.
+priv struct Keypair {
+    priv valid: bool
+    priv send_key: [u8; 32]
+    priv recv_key: [u8; 32]
+    priv send_nonce: u64
+    priv created_ms: u64
+    priv created_wall_ms: u64
+    priv local_index: u32
+    priv remote_index: u32
+    priv is_initiator: bool
+    priv replay: ReplayFilter
+}
+
+/// Seconds elapsed, or zero if the clock went backwards.
+priv fn elapsed_since(now: u64, then: u64) -> u64 {
+    if now >= then { now - then } else { 0 }
+}
+
+/// Keypair age in ms: the larger of monotonic and wall-clock age, as Go's `Keypair.age`.
+priv fn keypair_age(kp: Keypair, now_ms: u64, wall_ms: u64) -> u64 {
+    let mono = elapsed_since(now_ms, kp.created_ms)
+    let wall = elapsed_since(wall_ms, kp.created_wall_ms)
+    if wall > mono { wall } else { mono }
+}
+
+priv fn empty_keypair() -> Keypair {
+    Keypair {
+        valid: false,
+        send_key: [0; 32],
+        recv_key: [0; 32],
+        send_nonce: 0,
+        created_ms: 0,
+        created_wall_ms: 0,
+        local_index: 0,
+        remote_index: 0,
+        is_initiator: false,
+        replay: ReplayFilter.new(),
+    }
+}
+
+/// Timer deadlines and counters for one peer (Go `peer.timers`).
+priv struct Timers {
+    priv retransmit_handshake: Option<u64>
+    priv send_keepalive: Option<u64>
+    priv new_handshake: Option<u64>
+    priv session_expired: Option<u64>
+    priv zero_key_material: Option<u64>
+    priv persistent_keepalive: Option<u64>
+    priv handshake_attempts: u64
+    priv need_another_keepalive: bool
+    priv sent_last_minute_handshake: bool
+}
+
+priv fn empty_timers() -> Timers {
+    Timers {
+        retransmit_handshake: .None,
+        send_keepalive: .None,
+        new_handshake: .None,
+        session_expired: .None,
+        zero_key_material: .None,
+        persistent_keepalive: .None,
+        handshake_attempts: 0,
+        need_another_keepalive: false,
+        sent_last_minute_handshake: false,
+    }
+}
+
+/// A configured WireGuard peer.
+priv struct Peer {
+    priv public_key: tskey.NodePublic
+    priv active: bool
+    priv handshake: Handshake
+    priv current_kp: Option<u64>
+    priv previous_kp: Option<u64>
+    priv next_kp: Option<u64>
+    priv cookie_generator: CookieGenerator
+    priv timers: Timers
+    priv staged: Vec<Vec<u8>>
+    priv preshared_key: [u8; 32]
+    priv allowed_ips: Vec<Prefix>
+    priv persistent_keepalive_s: u64
+    priv last_handshake_ms: Option<u64>
+    priv session_expires_ms: Option<u64>
+}
+
+priv fn empty_peer(public_key: tskey.NodePublic) -> Peer {
+    Peer {
+        public_key,
+        active: false,
+        handshake: empty_handshake(public_key),
+        current_kp: .None,
+        previous_kp: .None,
+        next_kp: .None,
+        cookie_generator: CookieGenerator.new(),
+        timers: empty_timers(),
+        staged: [],
+        preshared_key: [0; 32],
+        allowed_ips: [],
+        persistent_keepalive_s: 0,
+        last_handshake_ms: .None,
+        session_expires_ms: .None,
+    }
+}
+
+priv const INDEX_HANDSHAKE: u8 = 0
+priv const INDEX_KEYPAIR: u8 = 1
+
+@derive(Copy, Eq)
+priv struct IndexEntry {
+    priv peer: tskey.NodePublic
+    priv kind: u8
+    priv keypair_id: u64
+}
+
+/// Map of 32-bit indices to the peer/handshake or peer/keypair that owns them.
+priv struct IndexTable {
+    priv map: std.SecureMap<u32, IndexEntry>
+}
+
+priv fn index_table_new(key: std.crypto.SipKey) -> IndexTable {
+    IndexTable { map: std.SecureMap.with_key<u32, IndexEntry>(key) }
+}
+
+priv fn index_delete(mut t: IndexTable, index: u32) {
+    let _ = t.map.remove(index)
+}
+
+priv fn index_insert_handshake(mut t: IndexTable, index: u32, peer: tskey.NodePublic) {
+    let entry = IndexEntry { peer, kind: INDEX_HANDSHAKE, keypair_id: 0 }
+    t.map.insert(index, entry)
+}
+
+priv fn index_lookup(t: IndexTable, index: u32) -> Option<IndexEntry> {
+    t.map.get_cloned(index)
+}
+
+priv fn index_swap_to_keypair(mut t: IndexTable, index: u32, keypair_id: u64) {
+    if t.map.get_view(index) is .Some(e) {
+        let peer = e.peer
+        let entry = IndexEntry { peer, kind: INDEX_KEYPAIR, keypair_id }
+        t.map.insert(index, entry)
+    }
+}
+
+/// Allocates a fresh random index for a handshake. Falls back to linear probing if the random
+/// draw collides, so a deterministic test random source cannot loop forever.
+@overflow(wrap)
+priv fn index_new_for_handshake(
+    mut t: IndexTable,
+    peer: tskey.NodePublic,
+) -> u32 needs { std.sys.Random } fails { std.os.Errno } {
+    let start = random_u32()?
+    let candidate = start
+    let tries: u64 = 0
+    while t.map.contains(candidate) {
+        candidate = candidate.wrapping_add(1)
+        tries += 1
+        if tries >= 16 { break }
+    }
+    while t.map.contains(candidate) {
+        candidate = candidate.wrapping_add(1)
+    }
+    let entry = IndexEntry { peer, kind: INDEX_HANDSHAKE, keypair_id: 0 }
+    t.map.insert(candidate, entry)
+    candidate
+}

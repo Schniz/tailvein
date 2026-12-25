@@ -1,0 +1,238 @@
+// Ported from wireguard-go device/timers.go (MIT, WireGuard LLC).
+/// WireGuard timer state machine: six per-peer deadlines and their expiry handlers.
+/// Sans-I/O: the caller drives deadlines with [[Device.next_deadline]] and [[Device.on_timer]].
+namespace wg
+
+/// Whether a peer is running and the device has a key, i.e. timers may be armed (`timersActive`).
+priv fn timers_active(dev: Device, pid: u64) -> bool {
+    if pid >= dev.peers.len() { return false }
+    dev.has_private_key && dev.peers[pid].active
+}
+
+/// Whether an optional deadline is due at `now_ms`.
+priv fn timer_due(t: Option<u64>, now_ms: u64) -> bool {
+    if t is .Some(d) { d <= now_ms } else { false }
+}
+
+/// Random timer jitter in `0..334` ms.
+priv fn timer_jitter() -> u64 needs { std.sys.Random } fails { std.os.Errno } {
+    random_below(REKEY_TIMEOUT_JITTER_MAX_MS)?.to_u64()
+}
+
+/// Called after an authenticated data packet is sent.
+priv fn timers_data_sent(
+    mut dev: Device,
+    pid: u64,
+    now_ms: u64,
+    mut out: DatagramArena,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    if !timers_active(dev, pid) { return }
+    if dev.peers[pid].timers.new_handshake is .None {
+        let jitter = timer_jitter()?
+        dev.peers[pid].timers.new_handshake = .Some(now_ms + KEEPALIVE_TIMEOUT_MS + REKEY_TIMEOUT_MS + jitter)
+    }
+}
+
+/// Called after an authenticated data packet is received.
+priv fn timers_data_received(mut dev: Device, pid: u64, now_ms: u64) {
+    if !timers_active(dev, pid) { return }
+    if dev.peers[pid].timers.send_keepalive is .None {
+        dev.peers[pid].timers.send_keepalive = .Some(now_ms + KEEPALIVE_TIMEOUT_MS)
+    } else {
+        dev.peers[pid].timers.need_another_keepalive = true
+    }
+}
+
+/// Called after any authenticated packet (keepalive, data or handshake) is sent.
+priv fn timers_any_authenticated_packet_sent(mut dev: Device, pid: u64) {
+    if !timers_active(dev, pid) { return }
+    dev.peers[pid].timers.send_keepalive = .None
+}
+
+/// Called after any authenticated packet is received.
+priv fn timers_any_authenticated_packet_received(mut dev: Device, pid: u64) {
+    if !timers_active(dev, pid) { return }
+    dev.peers[pid].timers.new_handshake = .None
+}
+
+/// Called after a handshake initiation is sent.
+priv fn timers_handshake_initiated(
+    mut dev: Device,
+    pid: u64,
+    now_ms: u64,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    if !timers_active(dev, pid) { return }
+    let jitter = timer_jitter()?
+    dev.peers[pid].timers.retransmit_handshake = .Some(now_ms + REKEY_TIMEOUT_MS + jitter)
+}
+
+/// Called after a handshake response is received or the first data confirms the keypair.
+priv fn timers_handshake_complete(mut dev: Device, pid: u64, now_ms: u64) {
+    if timers_active(dev, pid) {
+        dev.peers[pid].timers.retransmit_handshake = .None
+    }
+    dev.peers[pid].timers.handshake_attempts = 0
+    dev.peers[pid].timers.sent_last_minute_handshake = false
+    dev.peers[pid].last_handshake_ms = .Some(now_ms)
+}
+
+/// Called after a session keypair is derived.
+priv fn timers_session_derived(mut dev: Device, pid: u64, now_ms: u64) {
+    if timers_active(dev, pid) {
+        dev.peers[pid].session_expires_ms = .Some(now_ms + REJECT_AFTER_TIME_MS)
+        dev.peers[pid].timers.session_expired = .Some(now_ms + REJECT_AFTER_TIME_MS)
+        dev.peers[pid].timers.zero_key_material = .Some(now_ms + REJECT_AFTER_TIME_MS * 3)
+    }
+}
+
+/// Called before/after any authenticated packet traversal; arms persistent keepalive.
+priv fn timers_any_authenticated_packet_traversal(mut dev: Device, pid: u64, now_ms: u64) {
+    let keepalive = dev.peers[pid].persistent_keepalive_s
+    if keepalive > 0 && timers_active(dev, pid) {
+        dev.peers[pid].timers.persistent_keepalive = .Some(now_ms + keepalive * 1000)
+    }
+}
+
+/// Resets handshake attempt counters when a peer starts.
+priv fn timers_start(mut dev: Device, pid: u64) {
+    dev.peers[pid].timers.handshake_attempts = 0
+    dev.peers[pid].timers.sent_last_minute_handshake = false
+    dev.peers[pid].timers.need_another_keepalive = false
+}
+
+priv fn expired_retransmit_handshake(
+    mut dev: Device,
+    pid: u64,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    if dev.peers[pid].timers.handshake_attempts > MAX_TIMER_HANDSHAKES {
+        if timers_active(dev, pid) {
+            dev.peers[pid].timers.send_keepalive = .None
+        }
+        dev.peers[pid].staged.clear()
+        if timers_active(dev, pid) && dev.peers[pid].timers.zero_key_material is .None {
+            dev.peers[pid].timers.zero_key_material = .Some(now_ms + REJECT_AFTER_TIME_MS * 3)
+        }
+    } else {
+        dev.peers[pid].timers.handshake_attempts += 1
+        send_handshake_initiation(mut dev, pid, true, now_ms, wall_ms, mut out)?
+    }
+}
+
+priv fn expired_send_keepalive(
+    mut dev: Device,
+    pid: u64,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    send_keepalive(mut dev, pid, now_ms, wall_ms, mut out)?
+    if dev.peers[pid].timers.need_another_keepalive {
+        dev.peers[pid].timers.need_another_keepalive = false
+        if timers_active(dev, pid) {
+            dev.peers[pid].timers.send_keepalive = .Some(now_ms + KEEPALIVE_TIMEOUT_MS)
+        }
+    }
+}
+
+priv fn expired_new_handshake(
+    mut dev: Device,
+    pid: u64,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    send_handshake_initiation(mut dev, pid, false, now_ms, wall_ms, mut out)?
+}
+
+priv fn expired_zero_key_material(mut dev: Device, pid: u64) {
+    peer_zero_and_flush_all(mut dev, pid)
+}
+
+priv fn expired_session(mut dev: Device, pid: u64, now_ms: u64) {
+    if dev.peers[pid].session_expires_ms is .Some(exp) {
+        if now_ms >= exp {
+            dev.peers[pid].session_expires_ms = .None
+        }
+    }
+}
+
+priv fn expired_persistent_keepalive(
+    mut dev: Device,
+    pid: u64,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    if dev.peers[pid].persistent_keepalive_s > 0 {
+        send_keepalive(mut dev, pid, now_ms, wall_ms, mut out)?
+    }
+}
+
+priv fn min_deadline(best: Option<u64>, c: Option<u64>) -> Option<u64> {
+    if c is .Some(d) {
+        if best is .None {
+            return .Some(d)
+        }
+        if best is .Some(b) && d < b {
+            return .Some(d)
+        }
+    }
+    best
+}
+
+/// Earliest pending timer deadline over all active peers, or `.None`.
+pub fn Device.next_deadline(dev: Device) -> Option<u64> {
+    let best: Option<u64> = .None
+    for pid in 0..dev.peers.len() {
+        if !dev.peers[pid].active { continue }
+        best = min_deadline(best, dev.peers[pid].timers.retransmit_handshake)
+        best = min_deadline(best, dev.peers[pid].timers.send_keepalive)
+        best = min_deadline(best, dev.peers[pid].timers.new_handshake)
+        best = min_deadline(best, dev.peers[pid].timers.session_expired)
+        best = min_deadline(best, dev.peers[pid].timers.zero_key_material)
+        best = min_deadline(best, dev.peers[pid].timers.persistent_keepalive)
+    }
+    best
+}
+
+/// Runs every timer due at `now_ms`. Outputs (handshakes, keepalives) go to `out`.
+pub fn Device.on_timer(
+    mut dev: Device,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+    mut events: Vec<Event>,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    let _ = events
+    for pid in 0..dev.peers.len() {
+        if !timers_active(dev, pid) { continue }
+
+        if timer_due(dev.peers[pid].timers.retransmit_handshake, now_ms) {
+            dev.peers[pid].timers.retransmit_handshake = .None
+            expired_retransmit_handshake(mut dev, pid, now_ms, wall_ms, mut out)?
+        }
+        if timer_due(dev.peers[pid].timers.send_keepalive, now_ms) {
+            dev.peers[pid].timers.send_keepalive = .None
+            expired_send_keepalive(mut dev, pid, now_ms, wall_ms, mut out)?
+        }
+        if timer_due(dev.peers[pid].timers.new_handshake, now_ms) {
+            dev.peers[pid].timers.new_handshake = .None
+            expired_new_handshake(mut dev, pid, now_ms, wall_ms, mut out)?
+        }
+        if timer_due(dev.peers[pid].timers.session_expired, now_ms) {
+            dev.peers[pid].timers.session_expired = .None
+            expired_session(mut dev, pid, now_ms)
+        }
+        if timer_due(dev.peers[pid].timers.zero_key_material, now_ms) {
+            dev.peers[pid].timers.zero_key_material = .None
+            expired_zero_key_material(mut dev, pid)
+        }
+        if timer_due(dev.peers[pid].timers.persistent_keepalive, now_ms) {
+            dev.peers[pid].timers.persistent_keepalive = .None
+            expired_persistent_keepalive(mut dev, pid, now_ms, wall_ms, mut out)?
+        }
+    }
+}

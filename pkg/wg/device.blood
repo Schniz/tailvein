@@ -1,0 +1,286 @@
+// Ported from wireguard-go device/device.go and device/peer.go (MIT, WireGuard LLC).
+/// Device core state and configuration. Sans-I/O: no sockets, clocks or threads.
+namespace wg
+
+@derive(Copy, Eq)
+priv struct PeerKey {
+    priv k: tskey.NodePublic
+}
+
+impl std.SipHash for PeerKey {
+    fn sip_hash(x: PeerKey, key: std.crypto.SipKey) -> u64 {
+        key.hash13(x.k.raw32())
+    }
+}
+
+/// WireGuard device: one static identity, a bounded peer table, allowed-IP tries and the
+/// handshake/transport state machines. All outputs go to caller-owned arenas.
+pub struct Device {
+    priv private_key: [u8; 32]
+    priv has_private_key: bool
+    priv public_key: tskey.NodePublic
+    priv peers: Vec<Peer>
+    priv free_peers: Vec<u64>
+    priv peer_ids: std.SecureMap<PeerKey, u64>
+    priv allowed: AllowedIps
+    priv index: IndexTable
+    priv cookie_checker: CookieChecker
+    priv rate_limiter: RateLimiter
+    priv under_load_until_ms: u64
+    priv keypairs: Vec<Keypair>
+    priv free_keypairs: Vec<u64>
+    priv mtu: u64
+    priv sip_key: std.crypto.SipKey
+}
+
+/// Creates an empty device with no private key and no peers.
+pub fn Device.new() -> Device needs { std.sys.Random } fails { std.os.Errno } {
+    let sip_key = std.crypto.SipKey.random()?
+    Device {
+        private_key: [0; 32],
+        has_private_key: false,
+        public_key: tskey.NodePublic.from_raw32([0; 32]),
+        peers: [],
+        free_peers: [],
+        peer_ids: std.SecureMap.with_key<PeerKey, u64>(sip_key),
+        allowed: AllowedIps.new(),
+        index: index_table_new(sip_key),
+        cookie_checker: CookieChecker.new(),
+        rate_limiter: RateLimiter.new(sip_key),
+        under_load_until_ms: 0,
+        keypairs: [],
+        free_keypairs: [],
+        mtu: DEFAULT_MTU,
+        sip_key,
+    }
+}
+
+/// Sets the tunnel MTU used for transport padding (0 disables MTU clamping).
+pub fn Device.set_mtu(mut dev: Device, mtu: u64) {
+    dev.mtu = mtu
+}
+
+/// Whether a private key is configured.
+pub fn Device.has_private_key(dev: Device) -> bool {
+    dev.has_private_key
+}
+
+/// The device static public key, or the zero key when no private key is set.
+pub fn Device.public_key(dev: Device) -> tskey.NodePublic {
+    dev.public_key
+}
+
+/// Number of configured peers.
+pub fn Device.peer_count(dev: Device) -> u64 {
+    dev.peer_ids.len()
+}
+
+/// Whether `public_key` is a configured peer.
+pub fn Device.has_peer(dev: Device, public_key: tskey.NodePublic) -> bool {
+    dev.peer_ids.contains(PeerKey { k: public_key })
+}
+
+/// Marks the device as under load until `now_ms` + 1000 ms, so incoming handshakes require a
+/// cookie and are rate limited per source IP. Mirrors `Device.IsUnderLoad`'s sticky window.
+pub fn Device.set_under_load(mut dev: Device, now_ms: u64) {
+    dev.under_load_until_ms = now_ms + UNDER_LOAD_AFTER_MS
+}
+
+/// Whether the device is under load at `now_ms`.
+pub fn Device.is_under_load(dev: Device, now_ms: u64) -> bool {
+    now_ms < dev.under_load_until_ms
+}
+
+/// Allocates a free keypair slot, wiping any reused keys.
+priv fn alloc_keypair(mut dev: Device) -> u64 {
+    if dev.free_keypairs.len() > 0 {
+        let id = dev.free_keypairs.pop() ?? 0
+        std.mem.replace(mut dev.keypairs[id], move empty_keypair())
+        return id
+    }
+    let id: u64 = dev.keypairs.len()
+    dev.keypairs.push(empty_keypair())
+    id
+}
+
+/// Deletes a keypair by slot id: removes its index entry and wipes its keys.
+priv fn delete_keypair_id(mut dev: Device, id: u64) {
+    if id >= dev.keypairs.len() { return }
+    if !dev.keypairs[id].valid { return }
+    let local_index = dev.keypairs[id].local_index
+    let _ = dev.index.map.remove(local_index)
+    dev.keypairs[id].valid = false
+    dev.keypairs[id].send_nonce = 0
+    dev.keypairs[id].local_index = 0
+    dev.keypairs[id].remote_index = 0
+    std.mem.volatile_zero(mut dev.keypairs[id].send_key)
+    std.mem.volatile_zero(mut dev.keypairs[id].recv_key)
+    dev.keypairs[id].replay.reset()
+    dev.free_keypairs.push(id)
+}
+
+/// Deletes an optional keypair id.
+priv fn delete_keypair_id_opt(mut dev: Device, id: Option<u64>) {
+    if id is .Some(v) {
+        delete_keypair_id(mut dev, v)
+    }
+}
+
+/// Deletes every keypair and handshake index of a peer, flushes staged packets and wipes keys.
+priv fn peer_zero_and_flush_all(mut dev: Device, pid: u64) {
+    dev.peers[pid].timers.session_expired = .None
+    let cur = dev.peers[pid].current_kp
+    let prev = dev.peers[pid].previous_kp
+    let next = dev.peers[pid].next_kp
+    dev.peers[pid].current_kp = .None
+    dev.peers[pid].previous_kp = .None
+    dev.peers[pid].next_kp = .None
+    delete_keypair_id_opt(mut dev, prev)
+    delete_keypair_id_opt(mut dev, cur)
+    delete_keypair_id_opt(mut dev, next)
+
+    if dev.peers[pid].handshake.has_local_index {
+        let idx = dev.peers[pid].handshake.local_index
+        index_delete(mut dev.index, idx)
+    }
+    handshake_clear(mut dev.peers[pid].handshake)
+    dev.peers[pid].staged.clear()
+    dev.peers[pid].session_expires_ms = .None
+}
+
+/// Marks current and next keypairs as expired so they cannot encrypt; used after a private key
+/// change (`Peer.ExpireCurrentKeypairs`).
+priv fn expire_peer_keypairs(mut dev: Device, pid: u64) {
+    if dev.peers[pid].handshake.has_local_index {
+        let idx = dev.peers[pid].handshake.local_index
+        index_delete(mut dev.index, idx)
+    }
+    handshake_clear(mut dev.peers[pid].handshake)
+    dev.peers[pid].handshake.has_sent_handshake = false
+    dev.peers[pid].handshake.last_sent_handshake_ms = 0
+    if dev.peers[pid].current_kp is .Some(kid) {
+        dev.keypairs[kid].send_nonce = REJECT_AFTER_MESSAGES
+    }
+    if dev.peers[pid].next_kp is .Some(kid) {
+        dev.keypairs[kid].send_nonce = REJECT_AFTER_MESSAGES
+    }
+    dev.peers[pid].session_expires_ms = .None
+}
+
+/// Sets the device static private key, recomputes static-static shares and expires existing
+/// sessions. Peers whose public key equals the new public key are removed, as in Go.
+pub fn Device.set_private_key(mut dev: Device, key: tskey.NodePrivate) -> () fails { Error } {
+    if key.is_zero() { fail Error.BadKey }
+    let pubkey = key.public() catch {
+        tskey.Error.ZeroKey => fail Error.BadKey,
+        tskey.Error.LowOrderPoint => fail Error.BadKey,
+        tskey.Error.TooShort => fail Error.BadKey,
+        tskey.Error.BadTag => fail Error.BadKey,
+        tskey.Error.BadPrefix => fail Error.BadKey,
+        tskey.Error.BadLength => fail Error.BadKey,
+        tskey.Error.BadHex => fail Error.BadKey,
+    }
+    let raw = key.raw32()
+    if dev.has_private_key && std.crypto.ct_eq_fixed(raw, dev.private_key) { return }
+
+    // Remove peers that equal the new public key.
+    let remove_ids: Vec<u64> = []
+    for i in 0..dev.peers.len() {
+        if dev.peers[i].active && dev.peers[i].public_key == pubkey {
+            remove_ids.push(i)
+        }
+    }
+    for i in remove_ids { remove_peer_at(mut dev, i) }
+
+    dev.private_key = raw
+    dev.has_private_key = true
+    dev.public_key = pubkey
+    dev.cookie_checker.init(pubkey)
+
+    for i in 0..dev.peers.len() {
+        if dev.peers[i].active {
+            refresh_static_static(mut dev.peers[i], raw, true)
+            expire_peer_keypairs(mut dev, i)
+        }
+    }
+}
+
+/// Removes a peer from internal tables and frees its slot.
+priv fn remove_peer_at(mut dev: Device, pid: u64) {
+    if pid >= dev.peers.len() || !dev.peers[pid].active { return }
+    let key = dev.peers[pid].public_key
+    dev.allowed.remove_by_peer(pid)
+    peer_zero_and_flush_all(mut dev, pid)
+    std.mem.volatile_zero(mut dev.peers[pid].preshared_key)
+    std.mem.volatile_zero(mut dev.peers[pid].handshake.precomputed_static_static)
+    dev.peers[pid].handshake.has_static_static = false
+    dev.peers[pid].allowed_ips.clear()
+    dev.peers[pid].active = false
+    let _ = dev.peer_ids.remove(PeerKey { k: key })
+    dev.free_peers.push(pid)
+}
+
+/// Adds a peer or updates its allowed IPs, pre-shared key and persistent keepalive interval.
+/// Fails `BadKey` for a zero or low-order public key and `TooManyPeers` at [[MAX_PEERS]].
+pub fn Device.upsert_peer(mut dev: Device, conf: PeerConfig) -> () fails { Error } {
+    if conf.public_key.is_zero() || conf.public_key.is_low_order() { fail Error.BadKey }
+
+    let existing = dev.peer_ids.get_cloned(PeerKey { k: conf.public_key })
+    if existing is .Some(pid) {
+        dev.allowed.remove_by_peer(pid)
+        for pref in conf.allowed_ips {
+            dev.allowed.insert(pref, pid)
+        }
+        dev.peers[pid].allowed_ips = conf.allowed_ips.clone()
+        if conf.preshared_key is .Some(psk) {
+            dev.peers[pid].preshared_key = psk
+            dev.peers[pid].handshake.preshared_key = psk
+        } else {
+            dev.peers[pid].preshared_key = [0; 32]
+            dev.peers[pid].handshake.preshared_key = [0; 32]
+        }
+        dev.peers[pid].persistent_keepalive_s = conf.persistent_keepalive.to_u64()
+        return
+    }
+
+    if dev.peer_ids.len() >= MAX_PEERS { fail Error.TooManyPeers }
+
+    let pid: u64 = if dev.free_peers.len() > 0 {
+        dev.free_peers.pop() ?? 0
+    } else {
+        dev.peers.len()
+    }
+    let p = empty_peer(conf.public_key)
+    if pid < dev.peers.len() {
+        std.mem.replace(mut dev.peers[pid], move p)
+    } else {
+        dev.peers.push(p)
+    }
+    dev.peers[pid].active = true
+    dev.peers[pid].allowed_ips = conf.allowed_ips.clone()
+    dev.peers[pid].persistent_keepalive_s = conf.persistent_keepalive.to_u64()
+    if conf.preshared_key is .Some(psk) {
+        dev.peers[pid].preshared_key = psk
+        dev.peers[pid].handshake.preshared_key = psk
+    }
+    refresh_static_static(mut dev.peers[pid], dev.private_key, dev.has_private_key)
+    dev.peers[pid].cookie_generator.init(conf.public_key)
+
+    for pref in conf.allowed_ips {
+        dev.allowed.insert(pref, pid)
+    }
+    dev.peer_ids.insert(PeerKey { k: conf.public_key }, pid)
+}
+
+/// Removes a configured peer and all its state, wiping session keys.
+pub fn Device.remove_peer(mut dev: Device, public_key: tskey.NodePublic) {
+    let existing = dev.peer_ids.get_cloned(PeerKey { k: public_key })
+    if existing is .Some(pid) {
+        remove_peer_at(mut dev, pid)
+    }
+}
+
+/// Finds the internal peer slot for a key.
+priv fn find_peer(dev: Device, public_key: tskey.NodePublic) -> Option<u64> {
+    dev.peer_ids.get_cloned(PeerKey { k: public_key })
+}

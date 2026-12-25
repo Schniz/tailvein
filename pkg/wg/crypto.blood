@@ -1,0 +1,383 @@
+// Ported from wireguard-go device/noise-helpers.go, device/cookie.go and tai64n/tai64n.go
+// (MIT, WireGuard LLC) and golang.org/x/crypto/chacha20poly1305 (BSD-3-Clause).
+/// WireGuard cryptographic building blocks: BLAKE2s HMAC/KDF, hash mixing, HChaCha20, TAI64N and
+/// constant-time helpers. Pure functions; randomness is a service only for the random_* helpers.
+namespace wg
+
+/// Noise IKpsk2 construction name for classic Curve25519 handshakes.
+pub const NOISE_CONSTRUCTION: str = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
+/// WireGuard v1 identifier mixed into every handshake hash.
+pub const WG_IDENTIFIER: str = "WireGuard v1 zx2c4 Jason@zx2c4.com"
+/// Label for the sender MAC1 key.
+pub const WG_LABEL_MAC1: str = "mac1----"
+/// Label for the recipient cookie encryption key.
+pub const WG_LABEL_COOKIE: str = "cookie--"
+
+/// `hmac1(key, data)` with BLAKE2s-256 (RFC 2104), 32-byte key.
+priv fn blake2s_hmac1(key: [u8; 32], data: [u8]) -> [u8; 32] {
+    let ipad: [u8; 64] = [0x36; 64]
+    let opad: [u8; 64] = [0x5c; 64]
+    for i in 0..32 {
+        ipad[i] = ipad[i] ^ key[i]
+        opad[i] = opad[i] ^ key[i]
+    }
+    let inner_h = std.crypto.Blake2s.new()
+    inner_h.update(ipad)
+    inner_h.update(data)
+    let inner = inner_h.finish()
+    let outer_h = std.crypto.Blake2s.new()
+    outer_h.update(opad)
+    outer_h.update(inner)
+    let out = outer_h.finish()
+    std.mem.volatile_zero(mut ipad)
+    std.mem.volatile_zero(mut opad)
+    std.mem.volatile_zero(mut inner)
+    out
+}
+
+/// `hmac2(key, a || b)` with BLAKE2s-256, 32-byte key.
+priv fn blake2s_hmac2(key: [u8; 32], a: [u8], b: [u8]) -> [u8; 32] {
+    let ipad: [u8; 64] = [0x36; 64]
+    let opad: [u8; 64] = [0x5c; 64]
+    for i in 0..32 {
+        ipad[i] = ipad[i] ^ key[i]
+        opad[i] = opad[i] ^ key[i]
+    }
+    let inner_h = std.crypto.Blake2s.new()
+    inner_h.update(ipad)
+    inner_h.update(a)
+    inner_h.update(b)
+    let inner = inner_h.finish()
+    let outer_h = std.crypto.Blake2s.new()
+    outer_h.update(opad)
+    outer_h.update(inner)
+    let out = outer_h.finish()
+    std.mem.volatile_zero(mut ipad)
+    std.mem.volatile_zero(mut opad)
+    std.mem.volatile_zero(mut inner)
+    out
+}
+
+/// KDF1 from the WireGuard paper: HMAC-BLAKE2s chain derivation with one output.
+priv fn kdf1(key: [u8; 32], input: [u8]) -> [u8; 32] {
+    let prk = blake2s_hmac1(key, input)
+    let one: [u8; 1] = [1]
+    let t0 = blake2s_hmac1(prk, one)
+    std.mem.volatile_zero(mut prk)
+    t0
+}
+
+/// KDF2 from the WireGuard paper. Returns `(t0, t1)`.
+priv fn kdf2(key: [u8; 32], input: [u8]) -> ([u8; 32], [u8; 32]) {
+    let prk = blake2s_hmac1(key, input)
+    let one: [u8; 1] = [1]
+    let two: [u8; 1] = [2]
+    let t0 = blake2s_hmac1(prk, one)
+    let t1 = blake2s_hmac2(prk, t0, two)
+    std.mem.volatile_zero(mut prk)
+    (t0, t1)
+}
+
+/// KDF3 from the WireGuard paper. Returns `(t0, t1, t2)`.
+priv fn kdf3(key: [u8; 32], input: [u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+    let prk = blake2s_hmac1(key, input)
+    let one: [u8; 1] = [1]
+    let two: [u8; 1] = [2]
+    let three: [u8; 1] = [3]
+    let t0 = blake2s_hmac1(prk, one)
+    let t1 = blake2s_hmac2(prk, t0, two)
+    let t2 = blake2s_hmac2(prk, t1, three)
+    std.mem.volatile_zero(mut prk)
+    (t0, t1, t2)
+}
+
+/// BLAKE2s-256 over the concatenation `a || b`.
+priv fn hash256(a: [u8], b: [u8]) -> [u8; 32] {
+    let h = std.crypto.Blake2s.new()
+    h.update(a)
+    h.update(b)
+    h.finish()
+}
+
+/// Keyed BLAKE2s-128 over `a || b`.
+priv fn mac128(key: [u8], a: [u8], b: [u8]) -> [u8; 16] {
+    // key is always 32 bytes and out_len 16 is in range, so new_keyed cannot fail.
+    let h = std.crypto.Blake2s.new_keyed(key, 16) ?? std.crypto.Blake2s.new_with_len(16) ?? std.crypto.Blake2s.new()
+    h.update(a)
+    h.update(b)
+    let out: [u8; 16] = [0; 16]
+    h.finish_into(mut out)
+    out
+}
+
+/// The initial handshake hash: BLAKE2s(initial chain key || WG identifier).
+priv fn initial_hash() -> [u8; 32] {
+    let ck = std.crypto.blake2s_256(NOISE_CONSTRUCTION)
+    hash256(ck, WG_IDENTIFIER)
+}
+
+/// The initial chaining key: BLAKE2s(Noise construction name).
+priv fn initial_chain_key() -> [u8; 32] {
+    std.crypto.blake2s_256(NOISE_CONSTRUCTION)
+}
+
+/// Whether every byte of `x` is zero, in constant time.
+priv fn is_zero_bytes(x: [u8]) -> bool {
+    let acc: u8 = 0
+    for b in x {
+        acc = acc | b
+    }
+    acc == 0
+}
+
+/// Advance a handshake hash: BLAKE2s(hash || data).
+priv fn mix_hash(hash: [u8; 32], data: [u8]) -> [u8; 32] {
+    hash256(hash, data)
+}
+
+/// Advance a chaining key: KDF1(chain_key, data).
+priv fn mix_key(chain_key: [u8; 32], data: [u8]) -> [u8; 32] {
+    kdf1(chain_key, data)
+}
+
+/// Clamp a Curve25519 private key as Go's `NoisePrivateKey.clamp` does.
+priv fn clamp_private_key(mut k: [u8; 32]) {
+    k[0] = k[0] & 248
+    k[31] = (k[31] & 127) | 64
+}
+
+/// Shared secret with low-order peer rejection. Returns `.Some(ss)` or `.None`.
+priv fn x25519_shared_local(sk: [u8; 32], pk: [u8; 32]) -> Option<[u8; 32]> {
+    let ss = std.crypto.x25519_shared(sk, pk) catch {
+        std.crypto.X25519Error.LowOrderPoint => return .None,
+    }
+    if is_zero_bytes(ss) { return .None }
+    .Some(ss)
+}
+
+/// Random 32 bytes from `std.sys.Random`.
+priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    if raw.len() != 32 { fail std.os.Errno { code: std.os.EIO } }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    out
+}
+
+/// A fresh random clamped Curve25519 private key.
+priv fn new_private_key() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let sk = random_32()?
+    clamp_private_key(mut sk)
+    sk
+}
+
+/// Public key for a private key.
+priv fn public_key_of(sk: [u8; 32]) -> [u8; 32] {
+    std.crypto.x25519_public(sk)
+}
+
+/// Random 24-byte nonce.
+priv fn random_24() -> [u8; 24] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(24)?
+    if raw.len() != 24 { fail std.os.Errno { code: std.os.EIO } }
+    let out: [u8; 24] = [0; 24]
+    for i in 0..24 { out[i] = raw[i] }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    out
+}
+
+/// Random u32, for handshake indices and timer jitter.
+priv fn random_u32() -> u32 needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(4)?
+    if raw.len() != 4 { fail std.os.Errno { code: std.os.EIO } }
+    std.bytes.load_u32_le(raw.view_of(), 0)
+}
+
+/// Random value in `0..n` (n > 0), for handshake timer jitter.
+priv fn random_below(n: u32) -> u32 needs { std.sys.Random } fails { std.os.Errno } {
+    if n == 0 { return 0 }
+    let wide = random_u32()?.to_u64() * n.to_u64()
+    (wide >> 32).to_u32()
+}
+
+/// A TAI64N timestamp for the wall clock `wall_ms` (Unix epoch milliseconds).
+priv fn tai64n_stamp(wall_ms: u64) -> [u8; 12] {
+    let base: u64 = 0x400000000000000a
+    let secs: u64 = base + wall_ms / 1000
+    let nanos: u32 = ((wall_ms % 1000) * 1_000_000).to_u32() & 0xfe000000
+    let out: [u8; 12] = [0; 12]
+    std.bytes.store_u64_be_slice(mut out, 0, secs)
+    std.bytes.store_u32_be_slice(mut out, 8, nanos)
+    out
+}
+
+/// Whether timestamp `a` is strictly after `b` (lexicographic byte order).
+priv fn timestamp_after(a: [u8; 12], b: [u8; 12]) -> bool {
+    for i in 0..12 {
+        if a[i] != b[i] { return a[i] > b[i] }
+    }
+    false
+}
+
+/// HChaCha20: ChaCha20 core with the 16-byte nonce in the counter/nonce words and no feed-forward
+/// on the last four words. Used for XChaCha20-Poly1305 cookie encryption.
+priv fn hchacha20(key: [u8; 32], nonce: [u8; 16]) -> [u8; 32] {
+    let sigma: [u8; 16] = b"expand 32-byte k"
+    let x: [u32; 16] = [0; 16]
+    x[0] = std.bytes.load_u32_le(sigma, 0)
+    x[1] = std.bytes.load_u32_le(sigma, 4)
+    x[2] = std.bytes.load_u32_le(sigma, 8)
+    x[3] = std.bytes.load_u32_le(sigma, 12)
+    x[4] = std.bytes.load_u32_le(key, 0)
+    x[5] = std.bytes.load_u32_le(key, 4)
+    x[6] = std.bytes.load_u32_le(key, 8)
+    x[7] = std.bytes.load_u32_le(key, 12)
+    x[8] = std.bytes.load_u32_le(key, 16)
+    x[9] = std.bytes.load_u32_le(key, 20)
+    x[10] = std.bytes.load_u32_le(key, 24)
+    x[11] = std.bytes.load_u32_le(key, 28)
+    x[12] = std.bytes.load_u32_le(nonce, 0)
+    x[13] = std.bytes.load_u32_le(nonce, 4)
+    x[14] = std.bytes.load_u32_le(nonce, 8)
+    x[15] = std.bytes.load_u32_le(nonce, 12)
+    chacha_rounds(mut x)
+    let out: [u8; 32] = [0; 32]
+    std.bytes.store_u32_le_slice(mut out, 0, x[0])
+    std.bytes.store_u32_le_slice(mut out, 4, x[1])
+    std.bytes.store_u32_le_slice(mut out, 8, x[2])
+    std.bytes.store_u32_le_slice(mut out, 12, x[3])
+    std.bytes.store_u32_le_slice(mut out, 16, x[12])
+    std.bytes.store_u32_le_slice(mut out, 20, x[13])
+    std.bytes.store_u32_le_slice(mut out, 24, x[14])
+    std.bytes.store_u32_le_slice(mut out, 28, x[15])
+    std.mem.volatile_zero_slice(mut x)
+    out
+}
+
+/// One ChaCha20 quarter round over the 16 state words.
+@inline
+@overflow(wrap)
+priv fn chacha_qr(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[a] = x[a] + x[b]
+    x[d] = x[d] ^ x[a]
+    x[d] = x[d].rotate_left(16)
+    x[c] = x[c] + x[d]
+    x[b] = x[b] ^ x[c]
+    x[b] = x[b].rotate_left(12)
+    x[a] = x[a] + x[b]
+    x[d] = x[d] ^ x[a]
+    x[d] = x[d].rotate_left(8)
+    x[c] = x[c] + x[d]
+    x[b] = x[b] ^ x[c]
+    x[b] = x[b].rotate_left(7)
+}
+
+/// Ten ChaCha20 double rounds over the 16 state words.
+@overflow(wrap)
+priv fn chacha_rounds(mut x: [u32; 16]) {
+    for _ in 0..10 {
+        chacha_qr(mut x, 0, 4, 8, 12)
+        chacha_qr(mut x, 1, 5, 9, 13)
+        chacha_qr(mut x, 2, 6, 10, 14)
+        chacha_qr(mut x, 3, 7, 11, 15)
+        chacha_qr(mut x, 0, 5, 10, 15)
+        chacha_qr(mut x, 1, 6, 11, 12)
+        chacha_qr(mut x, 2, 7, 8, 13)
+        chacha_qr(mut x, 3, 4, 9, 14)
+    }
+}
+
+/// XChaCha20-Poly1305 seal: `nonce` is 24 bytes, output appends tag+? Standard XChaCha20-Poly1305
+/// layout is ciphertext || 16-byte tag (RFC 8439 AEAD). Appends to `out`.
+priv fn xchacha_seal(
+    key: [u8; 32],
+    nonce: [u8; 24],
+    aad: [u8],
+    plain: [u8],
+    mut out: std.bytes.Bytes,
+) fails { std.crypto.AeadSealError } {
+    let n16: [u8; 16] = [0; 16]
+    for i in 0..16 { n16[i] = nonce[i] }
+    let subkey = hchacha20(key, n16)
+    defer std.mem.volatile_zero(mut subkey)
+    let n12: [u8; 12] = [0; 12]
+    for i in 0..8 { n12[4 + i] = nonce[16 + i] }
+    std.crypto.chacha20_poly1305_seal(subkey, n12, aad, plain, mut out)?
+}
+
+/// XChaCha20-Poly1305 open. Appends plaintext to `out` on success, leaves `out` unchanged on
+/// failure. `sealed` is ciphertext || 16-byte tag.
+priv fn xchacha_open(
+    key: [u8; 32],
+    nonce: [u8; 24],
+    aad: [u8],
+    sealed: [u8],
+    mut out: std.bytes.Bytes,
+) fails { std.crypto.AeadOpenError } {
+    if sealed.len < 16 { fail std.crypto.AeadOpenError.BadTag }
+    let n16: [u8; 16] = [0; 16]
+    for i in 0..16 { n16[i] = nonce[i] }
+    let subkey = hchacha20(key, n16)
+    defer std.mem.volatile_zero(mut subkey)
+    let n12: [u8; 12] = [0; 12]
+    for i in 0..8 { n12[4 + i] = nonce[16 + i] }
+    std.crypto.chacha20_poly1305_open(subkey, n12, aad, sealed, mut out)?
+}
+
+/// ChaCha20-Poly1305 seal into a caller buffer; false only when the input is too long.
+priv fn aead_seal_fixed(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    plain: [u8],
+    mut out: [u8],
+) -> bool {
+    try {
+        std.crypto.chacha20_poly1305_seal_into(key, nonce, aad, plain, mut out)?
+        true
+    } catch {
+        std.crypto.AeadSealError.InputTooLong => false,
+    }
+}
+
+/// ChaCha20-Poly1305 open into a caller buffer; false on bad tag, short input or overflow.
+priv fn aead_open_fixed(
+    key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    sealed: [u8],
+    mut out: [u8],
+) -> bool {
+    if sealed.len < 16 || out.len != sealed.len - 16 { return false }
+    try {
+        std.crypto.chacha20_poly1305_open_into(key, nonce, aad, sealed, mut out)?
+        true
+    } catch {
+        std.crypto.AeadOpenError.BadTag => false,
+        std.crypto.AeadOpenError.InputTooLong => false,
+    }
+}
+
+/// Copy 32 bytes out of a slice that was length-checked by the caller.
+priv fn slice32(s: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let n = if s.len < 32 { s.len } else { 32 }
+    for i in 0..n { out[i] = s[i] }
+    out
+}
+
+/// Copy 16 bytes out of a slice that was length-checked by the caller.
+priv fn slice16(s: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let n = if s.len < 16 { s.len } else { 16 }
+    for i in 0..n { out[i] = s[i] }
+    out
+}
+
+/// A nonce of zero with the 64-bit little-endian `counter` in bytes 4..12.
+priv fn counter_nonce(counter: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    std.bytes.store_u64_le_slice(mut n, 4, counter)
+    n
+}

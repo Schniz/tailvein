@@ -1,0 +1,276 @@
+// Ported from wireguard-go device/send.go and device/timers.go (MIT, WireGuard LLC).
+/// Outbound path: allowed-IP routing, bounded staging, handshake initiation/response creation,
+/// padding, transport encryption into the caller arena, and keepalive scheduling helpers.
+namespace wg
+
+/// Transport padding size for `packet_size` given `mtu`, as Go's `calculatePaddingSize`.
+priv fn calculate_padding_size(packet_size: u64, mtu: u64) -> u64 {
+    let last_unit: u64 = packet_size
+    if mtu == 0 {
+        let rounded: u64 = ((last_unit + PADDING_MULTIPLE - 1) / PADDING_MULTIPLE) * PADDING_MULTIPLE
+        return rounded - last_unit
+    }
+    let unit: u64 = if last_unit > mtu { last_unit % mtu } else { last_unit }
+    let padded: u64 = ((unit + PADDING_MULTIPLE - 1) / PADDING_MULTIPLE) * PADDING_MULTIPLE
+    if padded > mtu { padded = mtu }
+    if padded < unit { return 0 }
+    padded - unit
+}
+
+/// Whether the peer's current keypair is usable for sending at `now_ms`.
+priv fn has_valid_send_keypair(dev: Device, pid: u64, now_ms: u64, wall_ms: u64) -> bool {
+    let kp_opt = dev.peers[pid].current_kp
+    let .Some(kid) = kp_opt else { return false }
+    if kid >= dev.keypairs.len() { return false }
+    if !dev.keypairs[kid].valid { return false }
+    if dev.keypairs[kid].send_nonce >= REJECT_AFTER_MESSAGES { return false }
+    if keypair_age(dev.keypairs[kid], now_ms, wall_ms) >= REJECT_AFTER_TIME_MS { return false }
+    true
+}
+
+/// Encrypts `plain` with the peer's current keypair and appends one transport datagram to `out`.
+/// Uses `chacha20_poly1305_seal_spans` to write ciphertext and tag directly into the arena, with
+/// no temporary heap buffer and no copy of the plaintext.
+priv fn encrypt_transport_packet(
+    mut dev: Device,
+    pid: u64,
+    plain: [u8],
+    is_data: bool,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+) -> bool needs { std.sys.Random } fails { std.os.Errno } {
+    if !has_valid_send_keypair(dev, pid, now_ms, wall_ms) { return false }
+    let kp_opt = dev.peers[pid].current_kp
+    let .Some(kid) = kp_opt else { return false }
+
+    let pad = calculate_padding_size(plain.len, dev.mtu)
+    if pad > 16 { return false }
+    let padded_len = plain.len + pad
+    let datagram_len = MESSAGE_TRANSPORT_HEADER_SIZE + padded_len + 16
+    if datagram_len > MAX_MESSAGE_SIZE { return false }
+
+    let nonce = dev.keypairs[kid].send_nonce
+    dev.keypairs[kid].send_nonce = nonce + 1
+    let key = dev.keypairs[kid].send_key
+    let remote_index = dev.keypairs[kid].remote_index
+
+    let off = out.bytes.len()
+    let header: [u8; 16] = [0; 16]
+    std.bytes.store_u32_le_slice(mut header, 0, 4)
+    std.bytes.store_u32_le_slice(mut header, 4, remote_index)
+    std.bytes.store_u64_le_slice(mut header, 8, nonce)
+    out.bytes.push_bytes(header)
+
+    let zeros: [u8; 16] = [0; 16]
+    let span_pad: [u8] = zeros[0..pad]
+    let n12 = counter_nonce(nonce)
+    std.crypto.chacha20_poly1305_seal_spans(key, n12, b"", plain, span_pad, b"", mut out.bytes) catch {
+        std.crypto.AeadSealError.InputTooLong => {
+            out.bytes.truncate(off)
+            return false
+        },
+    }
+    let len = MESSAGE_TRANSPORT_HEADER_SIZE + padded_len + 16
+    out.items.push(OutDatagram { peer: dev.peers[pid].public_key, off, len })
+
+    timers_any_authenticated_packet_traversal(mut dev, pid, now_ms)
+    timers_any_authenticated_packet_sent(mut dev, pid)
+    if is_data {
+        timers_data_sent(mut dev, pid, now_ms, mut out)?
+    }
+    true
+}
+
+/// Sends a handshake initiation for `pid`, honoring the 5 s minimum spacing and adding MACs.
+priv fn send_handshake_initiation(
+    mut dev: Device,
+    pid: u64,
+    is_retry: bool,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    let _ = is_retry
+    if dev.peers[pid].handshake.has_sent_handshake {
+        let since = elapsed_since(now_ms, dev.peers[pid].handshake.last_sent_handshake_ms)
+        if since < REKEY_TIMEOUT_MS { return }
+    }
+    dev.peers[pid].handshake.last_sent_handshake_ms = now_ms
+    dev.peers[pid].handshake.has_sent_handshake = true
+
+    let msg_opt = create_message_initiation(mut dev, pid, wall_ms)?
+    let .Some(msg_val) = msg_opt else { return }
+    let msg = msg_val
+    dev.peers[pid].cookie_generator.add_macs(mut msg, now_ms)
+
+    let off = out.bytes.len()
+    out.bytes.push_bytes(msg)
+    out.items.push(OutDatagram { peer: dev.peers[pid].public_key, off, len: 148 })
+
+    timers_any_authenticated_packet_traversal(mut dev, pid, now_ms)
+    timers_any_authenticated_packet_sent(mut dev, pid)
+    timers_handshake_initiated(mut dev, pid, now_ms)?
+}
+
+/// Sends a handshake response, derives the responder's keypair and updates session timers.
+priv fn send_handshake_response(
+    mut dev: Device,
+    pid: u64,
+    is_retry: bool,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    let _ = is_retry
+    dev.peers[pid].handshake.last_sent_handshake_ms = now_ms
+    dev.peers[pid].handshake.has_sent_handshake = true
+
+    let msg_opt = create_message_response(mut dev, pid, wall_ms)?
+    let .Some(msg_val) = msg_opt else { return }
+    let msg = msg_val
+    dev.peers[pid].cookie_generator.add_macs(mut msg, now_ms)
+
+    if !begin_symmetric_session(mut dev, pid, now_ms, wall_ms) { return }
+    timers_session_derived(mut dev, pid, now_ms)
+    timers_any_authenticated_packet_traversal(mut dev, pid, now_ms)
+    timers_any_authenticated_packet_sent(mut dev, pid)
+
+    let off = out.bytes.len()
+    out.bytes.push_bytes(msg)
+    out.items.push(OutDatagram { peer: dev.peers[pid].public_key, off, len: 92 })
+}
+
+/// Queues a keepalive when nothing is staged, then flushes staged packets (`Peer.SendKeepalive`).
+priv fn send_keepalive(
+    mut dev: Device,
+    pid: u64,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    if dev.peers[pid].staged.len() == 0 {
+        if has_valid_send_keypair(dev, pid, now_ms, wall_ms) {
+            if encrypt_transport_packet(mut dev, pid, b"", false, now_ms, wall_ms, mut out)? {
+                keep_key_fresh_sending(mut dev, pid, now_ms, wall_ms, mut out)?
+            }
+        } else {
+            send_handshake_initiation(mut dev, pid, false, now_ms, wall_ms, mut out)?
+            return
+        }
+    }
+    flush_staged(mut dev, pid, now_ms, wall_ms, mut out)?
+}
+
+/// Flushes staged outbound packets in order with the current keypair, or starts a handshake when
+/// no valid keypair exists.
+priv fn flush_staged(
+    mut dev: Device,
+    pid: u64,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    if dev.peers[pid].staged.len() == 0 { return }
+    if !has_valid_send_keypair(dev, pid, now_ms, wall_ms) {
+        send_handshake_initiation(mut dev, pid, false, now_ms, wall_ms, mut out)?
+        return
+    }
+    while dev.peers[pid].staged.len() > 0 {
+        if !has_valid_send_keypair(dev, pid, now_ms, wall_ms) {
+            send_handshake_initiation(mut dev, pid, false, now_ms, wall_ms, mut out)?
+            return
+        }
+        let pkt = dev.peers[pid].staged[0].clone()
+        dev.peers[pid].staged.drop_front(1)
+        if !encrypt_transport_packet(mut dev, pid, pkt.view_of(), true, now_ms, wall_ms, mut out)? {
+            // Nonce exhausted or size failure: drop this packet and try a handshake.
+            if !has_valid_send_keypair(dev, pid, now_ms, wall_ms) {
+                send_handshake_initiation(mut dev, pid, false, now_ms, wall_ms, mut out)?
+                return
+            }
+        }
+    }
+    keep_key_fresh_sending(mut dev, pid, now_ms, wall_ms, mut out)?
+}
+
+/// Starts a new handshake when the current keypair is near its limits (`keepKeyFreshSending`).
+priv fn keep_key_fresh_sending(
+    mut dev: Device,
+    pid: u64,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    let kp_opt = dev.peers[pid].current_kp
+    let .Some(kid) = kp_opt else { return }
+    if kid >= dev.keypairs.len() || !dev.keypairs[kid].valid { return }
+    let kp_is_initiator = dev.keypairs[kid].is_initiator
+    let nonce = dev.keypairs[kid].send_nonce
+    let age = keypair_age(dev.keypairs[kid], now_ms, wall_ms)
+    if nonce > REKEY_AFTER_MESSAGES || (kp_is_initiator && age > REKEY_AFTER_TIME_MS) {
+        send_handshake_initiation(mut dev, pid, false, now_ms, wall_ms, mut out)?
+    }
+}
+
+/// Starts a rekey one minute before expiry when receiving on a session we initiated
+/// (`keepKeyFreshReceiving`).
+priv fn keep_key_fresh_receiving(
+    mut dev: Device,
+    pid: u64,
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    if dev.peers[pid].timers.sent_last_minute_handshake { return }
+    let kp_opt = dev.peers[pid].current_kp
+    let .Some(kid) = kp_opt else { return }
+    if kid >= dev.keypairs.len() || !dev.keypairs[kid].valid { return }
+    let is_initiator = dev.keypairs[kid].is_initiator
+    let age = keypair_age(dev.keypairs[kid], now_ms, wall_ms)
+    if is_initiator && age > (REJECT_AFTER_TIME_MS - KEEPALIVE_TIMEOUT_MS - REKEY_TIMEOUT_MS) {
+        dev.peers[pid].timers.sent_last_minute_handshake = true
+        send_handshake_initiation(mut dev, pid, false, now_ms, wall_ms, mut out)?
+    }
+}
+
+/// Encrypts one outbound IP packet: routes by destination through the allowed-IP trie,
+/// encrypts immediately when a session exists, or stages it (bounded) and starts a handshake.
+pub fn Device.encrypt(
+    mut dev: Device,
+    ip_packet: [u8],
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+) -> () needs { std.sys.Random } fails { std.os.Errno } {
+    if ip_packet.len == 0 || ip_packet.len > MAX_CONTENT_SIZE { return }
+    let version = ip_packet[0] >> 4
+    let route: Option<u64> = if version == 4 {
+        if ip_packet.len < 20 { return }
+        let dst: [u8; 4] = [ip_packet[16], ip_packet[17], ip_packet[18], ip_packet[19]]
+        dev.allowed.lookup_v4(dst)
+    } else if version == 6 {
+        if ip_packet.len < 40 { return }
+        let dst = slice16(ip_packet[24..40])
+        dev.allowed.lookup_v6(dst)
+    } else {
+        .None
+    }
+    let .Some(pid) = route else { return }
+
+    if has_valid_send_keypair(dev, pid, now_ms, wall_ms) {
+        if encrypt_transport_packet(mut dev, pid, ip_packet, true, now_ms, wall_ms, mut out)? {
+            keep_key_fresh_sending(mut dev, pid, now_ms, wall_ms, mut out)?
+        }
+        return
+    }
+
+    // Stage while no session exists. The staged queue is bounded: drop the oldest packet.
+    if dev.peers[pid].staged.len() >= MAX_STAGED_PACKETS {
+        dev.peers[pid].staged.drop_front(1)
+    }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(ip_packet.len)
+    copy.push_bytes(ip_packet)
+    dev.peers[pid].staged.push(copy)
+    send_handshake_initiation(mut dev, pid, false, now_ms, wall_ms, mut out)?
+}
