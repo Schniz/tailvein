@@ -310,6 +310,43 @@ priv fn skip_ws(b: [u8], at: u64) -> u64 {
     i
 }
 
+priv fn hex_digit_val(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return Option.Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return Option.Some((c - 'a' + 10u8).to_u32()) }
+    if c >= 'A' && c <= 'F' { return Option.Some((c - 'A' + 10u8).to_u32()) }
+    Option.None
+}
+
+priv fn parse_hex4(b: [u8], at: u64) -> u32 fails { Error } {
+    if at + 4u64 > b.len() { fail Error.StoreCorrupt }
+    let v: u32 = 0u32
+    for i in 0..4u64 {
+        match hex_digit_val(b[at + i]) {
+            .Some(d) => v = (v << 4) | d
+            .None => fail Error.StoreCorrupt
+        }
+    }
+    v
+}
+
+priv fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7Fu32 {
+        std.Vec.push_byte(mut out, cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        std.Vec.push_byte(mut out, (0xC0u32 | (cp >> 6)).to_u8())
+        std.Vec.push_byte(mut out, (0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        std.Vec.push_byte(mut out, (0xE0u32 | (cp >> 12)).to_u8())
+        std.Vec.push_byte(mut out, (0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        std.Vec.push_byte(mut out, (0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        std.Vec.push_byte(mut out, (0xF0u32 | (cp >> 18)).to_u8())
+        std.Vec.push_byte(mut out, (0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        std.Vec.push_byte(mut out, (0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        std.Vec.push_byte(mut out, (0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
 priv fn parse_json_string(b: [u8], at: u64) -> (Vec<u8>, u64) fails { Error } {
     if at >= b.len() || b[at] != '"' { fail Error.StoreCorrupt }
     let out: Vec<u8> = []
@@ -320,6 +357,26 @@ priv fn parse_json_string(b: [u8], at: u64) -> (Vec<u8>, u64) fails { Error } {
         if c == '\\' {
             if i + 1u64 >= b.len() { fail Error.StoreCorrupt }
             let esc = b[i + 1u64]
+            if esc == 'u' {
+                if i + 6u64 > b.len() { fail Error.StoreCorrupt }
+                let hi = parse_hex4(b, i + 2u64)?
+                if hi >= 0xD800u32 && hi <= 0xDBFFu32 {
+                    // High surrogate: must be followed by \uXXXX low surrogate.
+                    if i + 12u64 > b.len() { fail Error.StoreCorrupt }
+                    if b[i + 6u64] != '\\' || b[i + 7u64] != 'u' { fail Error.StoreCorrupt }
+                    let lo = parse_hex4(b, i + 8u64)?
+                    if !(lo >= 0xDC00u32 && lo <= 0xDFFFu32) { fail Error.StoreCorrupt }
+                    let cp = 0x10000u32 + ((hi - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                    push_utf8_cp(mut out, cp)
+                    i += 12u64
+                } else if hi >= 0xDC00u32 && hi <= 0xDFFFu32 {
+                    fail Error.StoreCorrupt
+                } else {
+                    push_utf8_cp(mut out, hi)
+                    i += 6u64
+                }
+                continue
+            }
             let decoded: u8 = match esc {
                 34u8 => '"'
                 92u8 => '\\'

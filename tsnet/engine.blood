@@ -168,6 +168,7 @@ priv struct PacketSlot {
 
 priv struct PendingDialSlot {
     backend_dial: u64
+    kind: NetKind
     reply: std.sync.Sink<Reply>
     timer: u64
 }
@@ -181,14 +182,17 @@ priv struct EngineState {
     next_conn: u64
     free_conns: Vec<u64>
     conns: Vec<Option<ConnSlot>>
+    conn_gen: Vec<u32>
     backend_conns: Map<u64, u64>
     next_listener: u64
     free_listeners: Vec<u64>
     listeners: Vec<Option<ListenerSlot>>
+    listener_gen: Vec<u32>
     backend_listeners: Map<u64, u64>
     next_packet: u64
     free_packets: Vec<u64>
     packets: Vec<Option<PacketSlot>>
+    packet_gen: Vec<u32>
     backend_packets: Map<u64, u64>
     next_dial: u64
     free_dials: Vec<u64>
@@ -208,14 +212,17 @@ priv fn EngineState.new() -> EngineState {
         next_conn: 0u64,
         free_conns: [],
         conns: Vec.new_linear<Option<ConnSlot>>(),
+        conn_gen: [],
         backend_conns: Map.new<u64, u64>(),
         next_listener: 0u64,
         free_listeners: [],
         listeners: Vec.new_linear<Option<ListenerSlot>>(),
+        listener_gen: [],
         backend_listeners: Map.new<u64, u64>(),
         next_packet: 0u64,
         free_packets: [],
         packets: Vec.new_linear<Option<PacketSlot>>(),
+        packet_gen: [],
         backend_packets: Map.new<u64, u64>(),
         next_dial: 0u64,
         free_dials: [],
@@ -249,6 +256,15 @@ priv fn disarm_timer(mut st: EngineState, timer: u64) {
     let _ = st.timer_owner.remove(timer)
 }
 
+// --- public ids: generation << 32 | slot index ------------------------------
+
+priv fn make_public_id(slot: u64, gen: u32) -> u64 {
+    (gen.to_u64() << 32) | (slot & 0xFFFF_FFFFu64)
+}
+
+priv fn id_slot(id: u64) -> u64 { id & 0xFFFF_FFFFu64 }
+priv fn id_gen(id: u64) -> u32 { (id >> 32).to_u32() }
+
 // --- slot allocation -------------------------------------------------------
 
 priv fn pop_free(mut v: Vec<u64>) -> Option<u64> {
@@ -259,26 +275,48 @@ priv fn pop_free(mut v: Vec<u64>) -> Option<u64> {
     }
 }
 
-priv fn ensure_conn_len(mut st: EngineState, id: u64) {
-    if st.conns.len() <= id {
-        st.conns.reserve(id + 1u64 - st.conns.len())
-        while st.conns.len() <= id { st.conns.push_linear(Option.None) }
+priv fn ensure_conn_len(mut st: EngineState, slot: u64) {
+    if st.conns.len() <= slot {
+        st.conns.reserve(slot + 1u64 - st.conns.len())
+        st.conn_gen.reserve(slot + 1u64 - st.conn_gen.len())
+        while st.conns.len() <= slot {
+            st.conns.push_linear(Option.None)
+            st.conn_gen.push(0u32)
+        }
     }
 }
 
 priv fn put_conn(mut st: EngineState, id: u64, move slot: ConnSlot) {
-    let old = std.mem.replace<Option<ConnSlot>>(mut st.conns[id], Option.Some(slot))
+    let idx = id_slot(id)
+    let old = std.mem.replace<Option<ConnSlot>>(mut st.conns[idx], Option.Some(slot))
     free_conn_opt(move old)
 }
 
 priv fn take_conn(mut st: EngineState, id: u64) -> Option<ConnSlot> {
-    if id >= st.conns.len() { return Option.None }
-    std.mem.replace<Option<ConnSlot>>(mut st.conns[id], Option.None)
+    let idx = id_slot(id)
+    if idx >= st.conns.len() { return Option.None }
+    if idx >= st.conn_gen.len() { return Option.None }
+    if st.conn_gen[idx] != id_gen(id) { return Option.None }
+    let got = std.mem.replace<Option<ConnSlot>>(mut st.conns[idx], Option.None)
+    match move got {
+        .Some(c) => Option.Some(c)
+        .None => Option.None
+    }
+}
+
+priv fn conn_live(st: EngineState, id: u64) -> bool {
+    let idx = id_slot(id)
+    if idx >= st.conns.len() || idx >= st.conn_gen.len() { return false }
+    if st.conn_gen[idx] != id_gen(id) { return false }
+    match st.conns[idx] {
+        .Some(_) => true
+        .None => false
+    }
 }
 
 /// Allocates an engine id for a conn already built, registering the backend mapping.
 priv fn alloc_conn_with(mut st: EngineState, backend_conn: u64, move slot: ConnSlot) -> u64 {
-    let id: u64 = match pop_free(mut st.free_conns) {
+    let idx: u64 = match pop_free(mut st.free_conns) {
         .Some(v) => v
         .None => {
             let got = st.next_conn
@@ -286,76 +324,120 @@ priv fn alloc_conn_with(mut st: EngineState, backend_conn: u64, move slot: ConnS
             got
         }
     }
-    ensure_conn_len(mut st, id)
+    ensure_conn_len(mut st, idx)
+    if st.conn_gen[idx] == 0u32 { st.conn_gen[idx] = 1u32 }
+    let id = make_public_id(idx, st.conn_gen[idx])
     put_conn(mut st, id, move slot)
     st.backend_conns.insert(backend_conn, id)
     id
 }
 
 priv fn free_conn_id(mut st: EngineState, id: u64) {
-    st.free_conns.push(id)
+    let idx = id_slot(id)
+    if idx < st.conn_gen.len() {
+        st.conn_gen[idx] += 1u32
+        st.free_conns.push(idx)
+    }
 }
 
-priv fn ensure_listener_len(mut st: EngineState, id: u64) {
-    if st.listeners.len() <= id {
-        st.listeners.reserve(id + 1u64 - st.listeners.len())
-        while st.listeners.len() <= id { st.listeners.push_linear(Option.None) }
+priv fn ensure_listener_len(mut st: EngineState, slot: u64) {
+    if st.listeners.len() <= slot {
+        st.listeners.reserve(slot + 1u64 - st.listeners.len())
+        st.listener_gen.reserve(slot + 1u64 - st.listener_gen.len())
+        while st.listeners.len() <= slot {
+            st.listeners.push_linear(Option.None)
+            st.listener_gen.push(0u32)
+        }
     }
 }
 
 priv fn put_listener(mut st: EngineState, id: u64, move slot: ListenerSlot) {
-    let old = std.mem.replace<Option<ListenerSlot>>(mut st.listeners[id], Option.Some(slot))
+    let idx = id_slot(id)
+    let old = std.mem.replace<Option<ListenerSlot>>(mut st.listeners[idx], Option.Some(slot))
     free_listener_opt(move old)
 }
 
 priv fn take_listener(mut st: EngineState, id: u64) -> Option<ListenerSlot> {
-    if id >= st.listeners.len() { return Option.None }
-    std.mem.replace<Option<ListenerSlot>>(mut st.listeners[id], Option.None)
+    let idx = id_slot(id)
+    if idx >= st.listeners.len() || idx >= st.listener_gen.len() { return Option.None }
+    if st.listener_gen[idx] != id_gen(id) { return Option.None }
+    let got = std.mem.replace<Option<ListenerSlot>>(mut st.listeners[idx], Option.None)
+    match move got {
+        .Some(c) => Option.Some(c)
+        .None => Option.None
+    }
 }
 
 priv fn alloc_listener_id(mut st: EngineState) -> u64 {
-    match pop_free(mut st.free_listeners) {
-        .Some(v) => {
-            ensure_listener_len(mut st, v)
-            return v
+    let idx: u64 = match pop_free(mut st.free_listeners) {
+        .Some(v) => v
+        .None => {
+            let got = st.next_listener
+            st.next_listener += 1u64
+            got
         }
-        .None => {}
     }
-    let id = st.next_listener
-    st.next_listener += 1u64
-    ensure_listener_len(mut st, id)
-    id
+    ensure_listener_len(mut st, idx)
+    if st.listener_gen[idx] == 0u32 { st.listener_gen[idx] = 1u32 }
+    make_public_id(idx, st.listener_gen[idx])
 }
 
-priv fn ensure_packet_len(mut st: EngineState, id: u64) {
-    if st.packets.len() <= id {
-        st.packets.reserve(id + 1u64 - st.packets.len())
-        while st.packets.len() <= id { st.packets.push_linear(Option.None) }
+priv fn free_listener_id(mut st: EngineState, id: u64) {
+    let idx = id_slot(id)
+    if idx < st.listener_gen.len() {
+        st.listener_gen[idx] += 1u32
+        st.free_listeners.push(idx)
+    }
+}
+
+priv fn ensure_packet_len(mut st: EngineState, slot: u64) {
+    if st.packets.len() <= slot {
+        st.packets.reserve(slot + 1u64 - st.packets.len())
+        st.packet_gen.reserve(slot + 1u64 - st.packet_gen.len())
+        while st.packets.len() <= slot {
+            st.packets.push_linear(Option.None)
+            st.packet_gen.push(0u32)
+        }
     }
 }
 
 priv fn put_packet(mut st: EngineState, id: u64, move slot: PacketSlot) {
-    let old = std.mem.replace<Option<PacketSlot>>(mut st.packets[id], Option.Some(slot))
+    let idx = id_slot(id)
+    let old = std.mem.replace<Option<PacketSlot>>(mut st.packets[idx], Option.Some(slot))
     free_packet_opt(move old)
 }
 
 priv fn take_packet(mut st: EngineState, id: u64) -> Option<PacketSlot> {
-    if id >= st.packets.len() { return Option.None }
-    std.mem.replace<Option<PacketSlot>>(mut st.packets[id], Option.None)
+    let idx = id_slot(id)
+    if idx >= st.packets.len() || idx >= st.packet_gen.len() { return Option.None }
+    if st.packet_gen[idx] != id_gen(id) { return Option.None }
+    let got = std.mem.replace<Option<PacketSlot>>(mut st.packets[idx], Option.None)
+    match move got {
+        .Some(c) => Option.Some(c)
+        .None => Option.None
+    }
 }
 
 priv fn alloc_packet_id(mut st: EngineState) -> u64 {
-    match pop_free(mut st.free_packets) {
-        .Some(v) => {
-            ensure_packet_len(mut st, v)
-            return v
+    let idx: u64 = match pop_free(mut st.free_packets) {
+        .Some(v) => v
+        .None => {
+            let got = st.next_packet
+            st.next_packet += 1u64
+            got
         }
-        .None => {}
     }
-    let id = st.next_packet
-    st.next_packet += 1u64
-    ensure_packet_len(mut st, id)
-    id
+    ensure_packet_len(mut st, idx)
+    if st.packet_gen[idx] == 0u32 { st.packet_gen[idx] = 1u32 }
+    make_public_id(idx, st.packet_gen[idx])
+}
+
+priv fn free_packet_id(mut st: EngineState, id: u64) {
+    let idx = id_slot(id)
+    if idx < st.packet_gen.len() {
+        st.packet_gen[idx] += 1u32
+        st.free_packets.push(idx)
+    }
 }
 
 priv fn ensure_dial_len(mut st: EngineState, id: u64) {
@@ -443,7 +525,7 @@ priv fn packet_read_slot_err(move r: PendingPacketReadSlot, err: Error) {
 }
 
 priv fn dial_slot_err(move d: PendingDialSlot, err: Error) {
-    let PendingDialSlot { backend_dial: _, reply, timer: _ } = move d
+    let PendingDialSlot { backend_dial: _, kind: _, reply, timer: _ } = move d
     reply_err(move reply, err)
 }
 
@@ -521,7 +603,7 @@ priv fn reply_packet_closed(move p: PacketSlot) {
 }
 
 priv fn reply_dial_slot_closed(move d: PendingDialSlot) {
-    let PendingDialSlot { backend_dial: _, reply, timer: _ } = move d
+    let PendingDialSlot { backend_dial: _, kind: _, reply, timer: _ } = move d
     reply_err(move reply, Error.Closed)
 }
 
@@ -570,6 +652,10 @@ priv fn engine_thread_entry<B: Backend + ?Discard + std.Portable>(move a: Engine
     engine_main(move cmds, move startup, resolved, move backend)
 }
 
+/// Per-turn service bounds so command or event floods cannot starve timers and reads.
+priv const COMMAND_BUDGET: u64 = 64u64
+priv const EVENT_BUDGET: u64 = 64u64
+
 priv fn engine_main<B: Backend + ?Discard + std.Portable>(move cmds: std.sync.Channel<Cmd>, move startup: std.sync.Sink<Startup>, resolved: Resolved, move backend: B)
     needs { std.sys.Poll, std.sys.Clock } {
     let poll_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
@@ -592,13 +678,17 @@ priv fn engine_main<B: Backend + ?Discard + std.Portable>(move cmds: std.sync.Ch
     let st = EngineState.new()
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
     let events: Vec<BackendEvent> = []
+    let event_cursor: u64 = 0u64
     let shutdown: bool = false
     let done: Vec<std.sync.Sink<Reply>> = Vec.new_linear<std.sync.Sink<Reply>>()
     loop {
+        let commands_done: u64 = 0u64
         loop {
+            if commands_done >= COMMAND_BUDGET { break }
             let got: Result<Cmd, std.sync.TryRecvError> = try { cmds.try_recv()? }
             match got {
                 .Ok(cmd) => {
+                    commands_done += 1u64
                     let stop = handle_cmd(mut st, backend, resolved, move cmd)
                     match stop {
                         .Some(sink) => {
@@ -613,24 +703,44 @@ priv fn engine_main<B: Backend + ?Discard + std.Portable>(move cmds: std.sync.Ch
             }
         }
         if shutdown { break }
+        let commands_budget_hit = commands_done >= COMMAND_BUDGET
+        let handled_events: u64 = 0u64
         loop {
-            events.clear()
-            backend.drain_events(mut events)
-            if events.len() == 0u64 { break }
-            for i in 0..events.len() {
-                let ev = events[i]
-                handle_event(mut st, backend, resolved, ev)
+            if event_cursor >= events.len() {
+                events.clear()
+                event_cursor = 0u64
+                backend.drain_events(mut events)
+                if events.len() == 0u64 { break }
             }
+            while event_cursor < events.len() && handled_events < EVENT_BUDGET {
+                let ev = events[event_cursor]
+                event_cursor += 1u64
+                handle_event(mut st, backend, resolved, ev)
+                handled_events += 1u64
+            }
+            if handled_events >= EVENT_BUDGET { break }
         }
+        let more_events = event_cursor < events.len()
         let now = std.sys.Clock.now()
         expire_timers(mut st, backend, resolved, now)
+        // Do not sleep while a bounded turn left commands or events for the next one.
+        if commands_budget_hit || more_events { continue }
         let timeout: Option<u64> = match std.sys.TimerHeap.next(st.timers) {
             .Some(due) => if due > now { Option.Some(due - now) } else { Option.Some(0u64) }
             .None => Option.None
         }
         if timeout is .Some(0u64) { continue }
         let waited: Result<u64, std.sys.IoError> = try { std.sys.Poll.wait(mut poll0, mut ready, timeout)? }
-        if waited is .Err(_) { break }
+        match waited {
+            .Ok(_) => {}
+            .Err(err) => {
+                if err.is_interrupted() { continue }
+                // A real poll failure ends the engine; shutdown_engine replies Closed to every
+                // pending operation and the Shutdown waiter still receives Done, so close_join
+                // cannot hang.
+                break
+            }
+        }
     }
 
     std.sync.Channel.close<Cmd>(cmds)
@@ -749,17 +859,17 @@ priv fn handle_listen<B: Backend + ?Discard + std.Portable>(mut st: EngineState,
     let id = alloc_listener_id(mut st)
     let assigned = st.table.reserve(network, host, port, ListenOn.Tailnet, id) catch {
         Error.ListenerExists => {
-            st.free_listeners.push(id)
+            free_listener_id(mut st, id)
             reply_err(move reply, Error.ListenerExists)
             return
         }
         Error.NoFreePort => {
-            st.free_listeners.push(id)
+            free_listener_id(mut st, id)
             reply_err(move reply, Error.NoFreePort)
             return
         }
         e => {
-            st.free_listeners.push(id)
+            free_listener_id(mut st, id)
             reply_err(move reply, e)
             return
         }
@@ -770,7 +880,7 @@ priv fn handle_listen<B: Backend + ?Discard + std.Portable>(mut st: EngineState,
         .Ok(v) => v
         .Err(e) => {
             st.table.release(network, host, assigned.port, ListenOn.Tailnet, id)
-            st.free_listeners.push(id)
+            free_listener_id(mut st, id)
             reply_err(move reply, e)
             return
         }
@@ -795,17 +905,17 @@ priv fn handle_listen_packet<B: Backend + ?Discard + std.Portable>(mut st: Engin
     let id = alloc_packet_id(mut st)
     let assigned = st.table.reserve(network, Option.Some(ip), port, ListenOn.Tailnet, id) catch {
         Error.ListenerExists => {
-            st.free_packets.push(id)
+            free_packet_id(mut st, id)
             reply_err(move reply, Error.ListenerExists)
             return
         }
         Error.NoFreePort => {
-            st.free_packets.push(id)
+            free_packet_id(mut st, id)
             reply_err(move reply, Error.NoFreePort)
             return
         }
         e => {
-            st.free_packets.push(id)
+            free_packet_id(mut st, id)
             reply_err(move reply, e)
             return
         }
@@ -815,7 +925,7 @@ priv fn handle_listen_packet<B: Backend + ?Discard + std.Portable>(mut st: Engin
         .Ok(v) => v
         .Err(e) => {
             st.table.release(network, Option.Some(ip), assigned.port, ListenOn.Tailnet, id)
-            st.free_packets.push(id)
+            free_packet_id(mut st, id)
             reply_err(move reply, e)
             return
         }
@@ -839,13 +949,18 @@ priv fn handle_accept(mut st: EngineState, resolved: Resolved, timeout_ns: u64, 
                 return
             }
             if l.backlog.len() > 0u64 {
-                let first = l.backlog[0].clone()
-                let rest: Vec<ConnRef> = Vec.with_capacity<ConnRef>(l.backlog.len() - 1u64)
-                for i in 1..l.backlog.len() { rest.push(l.backlog[i].clone()) }
-                l.backlog = move rest
-                put_listener(mut st, listener, move l)
-                reply_msg(move reply, Reply.Conn { id: first.id, local: first.local, remote: first.remote, chunk: resolved.write_buffer_bytes })
-                return
+                loop {
+                    if l.backlog.len() == 0u64 { break }
+                    let first = l.backlog[0].clone()
+                    let rest: Vec<ConnRef> = Vec.with_capacity<ConnRef>(l.backlog.len() - 1u64)
+                    for i in 1..l.backlog.len() { rest.push(l.backlog[i].clone()) }
+                    l.backlog = move rest
+                    if conn_live(st, first.id) {
+                        put_listener(mut st, listener, move l)
+                        reply_msg(move reply, Reply.Conn { id: first.id, local: first.local, remote: first.remote, chunk: resolved.write_buffer_bytes })
+                        return
+                    }
+                }
             }
             let prev: Option<PendingAcceptSlot> = move l.pending_accept
             match move prev {
@@ -890,7 +1005,7 @@ priv fn handle_dial<B: Backend + ?Discard + std.Portable>(mut st: EngineState, b
             let now = std.sys.Clock.now()
             let timer = arm_timer(mut st, TimerKind.Dial, did, timeout_ns, now)
             st.pending_dials.insert(bdial, did)
-            put_dial(mut st, did, PendingDialSlot { backend_dial: bdial, reply, timer })
+            put_dial(mut st, did, PendingDialSlot { backend_dial: bdial, kind, reply, timer })
         }
     }
 }
@@ -1115,7 +1230,7 @@ priv fn handle_close_listener<B: Backend + ?Discard + std.Portable>(mut st: Engi
             backend.unlisten(backend_id)
             let _ = st.backend_listeners.remove(backend_id)
             st.table.release(l.network, l.host, l.port, l.ln_on, listener)
-            st.free_listeners.push(listener)
+            free_listener_id(mut st, listener)
             reply_listener_closed(move l)
             reply_done(move reply)
         }
@@ -1176,7 +1291,7 @@ priv fn handle_close_packet<B: Backend + ?Discard + std.Portable>(mut st: Engine
             }
             backend.unlisten(backend_id)
             let _ = st.backend_packets.remove(backend_id)
-            st.free_packets.push(conn)
+            free_packet_id(mut st, conn)
             reply_packet_closed(move p)
             reply_done(move reply)
         }
@@ -1257,13 +1372,14 @@ priv fn complete_up<B: Backend + ?Discard + std.Portable>(mut st: EngineState, b
         .Some(u) => {
             let slot = u
             disarm_timer(mut st, slot.timer)
+            st.free_ups.push(up_id)
             let status = backend.status()
             if resolved.tailnet.len() > 0 && status.tailnet != resolved.tailnet {
-                reply_err(move slot.reply, Error.TailnetMismatch)
-            } else if resolved.tailnet.len() > 0 && status.tailnet.len() == 0 {
-                reply_err(move slot.reply, Error.TailnetMismatch)
+                let reply = slot.reply
+                reply_err(move reply, Error.TailnetMismatch)
             } else {
-                reply_msg(move slot.reply, Reply.Status(status))
+                let reply = slot.reply
+                reply_msg(move reply, Reply.Status(status))
             }
         }
     }
@@ -1335,7 +1451,7 @@ priv fn handle_event<B: Backend + ?Discard + std.Portable>(mut st: EngineState, 
                     st.free_dials.push(slot_id)
                     let slot = ConnSlot {
                         backend_conn: conn,
-                        kind: NetKind.Tcp,
+                        kind: d.kind,
                         local,
                         remote,
                         pending_read: Option.None,
@@ -1389,17 +1505,8 @@ priv fn pump_accepts<B: Backend + ?Discard + std.Portable>(mut st: EngineState, 
     let got = take_listener(mut st, listener_id)
     match move got {
         .None => {
-            // Listener closed: drain and close any queued inbound connections.
-            let backend_id = match st.backend_listeners.get_cloned(listener_id) {
-                .Some(v) => v
-                .None => return
-            }
-            loop {
-                match backend.accept(backend_id) {
-                    .Some(acc) => backend.close(acc.conn)
-                    .None => break
-                }
-            }
+            // Stale event for a closed listener: the Backend contract says unlisten closes
+            // connections that were queued but not accepted, so there is nothing to drain here.
         }
         .Some(state) => {
             let l = state

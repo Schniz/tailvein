@@ -100,7 +100,9 @@ pub struct Status {
 pub trait Backend {
     /// Binds a TCP listener or UDP packet socket on `ip` (None = wildcard) and `port`.
     fn listen(b: Self, kind: NetKind, ip: Option<std.sys.IpAddr>, port: u16) -> u64 fails { Error };
-    /// Releases a listener or packet socket bound by `listen`.
+    /// Releases a listener or packet socket bound by `listen`. Contract: closes every
+    /// connection that was accepted by the backend but never handed out through `accept`, so
+    /// the engine never has to drain a closed listener.
     fn unlisten(b: Self, listener: u64);
     /// Pops one inbound TCP connection on `listener` when one is queued.
     fn accept(b: Self, listener: u64) -> Option<Accepted>;

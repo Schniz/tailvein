@@ -399,3 +399,48 @@ test "file store uses 0700 directory and 0600 file modes on the host" {
         }
     }
 }
+
+test "file store parser decodes \\uXXXX escapes and encoder round-trips them" {
+    provide { std.sys.MemFs, StateStore.File("/uni/tailscaled.state") } {
+        std.sys.Fs.create_dir_mode("/uni", 0o700)?
+        let fixture = "{\"\\u005fmachinekey\": \"aGVsbG8=\", \"caf\\u00e9\": \"eA==\", \"\\ud83d\\ude00\": \"eQ==\"}"
+        std.sys.Fs.write("/uni/tailscaled.state", std.bytes.of_str(fixture))?
+        StateStore.open()?
+        let mk: Vec<u8> = StateStore.read("_machinekey")? ?? []
+        assert std.bytes.eq(mk.view_of(), std.bytes.of_str("hello").view_of())
+        let cafe_key: str = std.text.from_utf8_slice(b"caf\xc3\xa9")?
+        let cafe: Vec<u8> = StateStore.read(cafe_key)? ?? []
+        assert cafe.len() == 1u64 && cafe[0] == 'x'
+        let emoji_key: str = std.text.from_utf8_slice(b"\xf0\x9f\x98\x80")?
+        let emoji: Vec<u8> = StateStore.read(emoji_key)? ?? []
+        assert emoji.len() == 1u64 && emoji[0] == 'y'
+        // Control characters in keys are written as \u00XX and read back.
+        let ctrl = std.text.from_utf8_slice(b"k\x01x")?
+        StateStore.write(ctrl, Option.Some(std.bytes.of_str("v")))?
+        let text = std.sys.Fs.read_text("/uni/tailscaled.state")?
+        assert text.contains("\\u0001")
+        let got: Vec<u8> = StateStore.read(ctrl)? ?? []
+        assert std.bytes.eq(got.view_of(), std.bytes.of_str("v").view_of())
+        // Malformed unicode escapes are StoreCorrupt.
+        std.sys.Fs.write("/uni/bad1.state", std.bytes.of_str("{\"\\u00G1\": \"\"}"))?
+        std.sys.Fs.write("/uni/bad2.state", std.bytes.of_str("{\"\\ud83d\": \"\"}"))?
+        std.sys.Fs.write("/uni/bad3.state", std.bytes.of_str("{\"\\udc00\": \"\"}"))?
+    }
+    let cases = ["{\"\\u00G1\": \"\"}", "{\"\\ud83d\": \"\"}", "{\"\\udc00\": \"\"}", "{\"\\u12\":"]
+    for i in 0..cases.len() {
+        let path: str = "/uni2/c$i.state"
+        let r = try {
+            provide { std.sys.MemFs, StateStore.File(path.clone()) } {
+                std.sys.Fs.create_dir_mode("/uni2", 0o700)?
+                std.sys.Fs.write(path, std.bytes.of_str(cases[i]))?
+                StateStore.open()?
+            }
+            0u64
+        } catch {
+            Error.StoreCorrupt => 1u64
+            Error.StoreIo => 2u64
+            _ => ?
+        }
+        assert r == 1u64
+    }
+}

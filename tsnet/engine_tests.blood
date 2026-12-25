@@ -904,6 +904,18 @@ test "engine bounded write chunks block the writer until reads free space" {
     }
 }
 
+priv fn dial_udp_after(server: Server, port: u16) -> Result<u16, Error> {
+    let r: Result<Conn, Error> = try { server.dial("udp", "100.64.0.1:$port", 2_000_000_000u64)? }
+    match move r {
+        .Ok(c) => {
+            let got = c.remote_addr().port()
+            Conn.close(move c)
+            Result.Ok(got)
+        }
+        .Err(e) => Result.Err(e)
+    }
+}
+
 priv fn dial_after(server: Server, port: u16) -> Result<u16, Error> {
     let r: Result<Conn, Error> = try { server.dial("tcp", "100.64.0.1:$port", 2_000_000_000u64)? }
     match move r {
@@ -1181,5 +1193,279 @@ test "Server.start surfaces a corrupt state file as StoreCorrupt" {
         }
         assert code == 1u64
         assert std.sys.Fs.read_text(path)? == bad
+    }
+}
+
+test "stale shared Conn handle stays Closed after id reuse" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let listener = server.listen("tcp", "100.64.0.1:8200")?
+        defer Listener.close(move listener)
+        let buf = std.bytes.Bytes.with_capacity(64)
+        let ok = {
+            let c1 = server.dial("tcp", "100.64.0.1:8200", 1_000_000_000u64)?
+            let stale = Conn.share(c1)
+            defer Conn.close(move stale)
+            Conn.close(move c1)
+            let s1 = listener.accept_timeout(1_000_000_000u64)?
+            Conn.close(move s1)
+            // Force the freed conn slot to be reused by a fresh pair.
+            let c2 = server.dial("tcp", "100.64.0.1:8200", 1_000_000_000u64)?
+            defer Conn.close(move c2)
+            let s2 = listener.accept_timeout(1_000_000_000u64)?
+            defer Conn.close(move s2)
+            let sr: Result<u64, Error> = try { stale.read_timeout(mut buf, 16u64, 100_000_000u64)? }
+            let r_ok = match sr { .Ok(_) => false, .Err(e) => e == Error.Closed }
+            let sw: Result<(), Error> = try { stale.write(b"bad")? }
+            let w_ok = match sw { .Ok(()) => false, .Err(e) => e == Error.Closed }
+            // The new pair is unaffected and still echoes before and after stale close.
+            c2.write(b"ok")?
+            let got = s2.read(mut buf, 16u64)?
+            let echo_ok = got == 2u64 && buf.to_str()? == "ok"
+            let stale_close = Conn.share(stale)
+            Conn.close(move stale_close) // stale close is a no-op
+            buf.clear()
+            s2.write(b"yo")?
+            let got2 = c2.read(mut buf, 16u64)?
+            echo_ok && got2 == 2u64 && buf.to_str()? == "yo" && r_ok && w_ok
+        }
+        assert ok
+    }
+}
+
+test "stale shared Listener handle stays Closed after id reuse" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let buf = std.bytes.Bytes.with_capacity(16)
+        let ok = {
+            let l1 = server.listen("tcp", "100.64.0.1:8201")?
+            let stale = Listener.share(l1)
+            defer Listener.close(move stale)
+            Listener.close(move l1)
+            let l2 = server.listen("tcp", "100.64.0.1:8202")?
+            defer Listener.close(move l2)
+            let la: Result<Conn, Error> = try { stale.accept_timeout(50_000_000u64)? }
+            let stale_ok = match move la {
+                .Ok(c) => {
+                    Conn.close(move c)
+                    false
+                }
+                .Err(e) => e == Error.Closed
+            }
+            let stale_close = Listener.share(stale)
+            Listener.close(move stale_close) // no-op
+            let c3 = server.dial("tcp", "100.64.0.1:8202", 1_000_000_000u64)?
+            defer Conn.close(move c3)
+            let s3 = l2.accept_timeout(1_000_000_000u64)?
+            defer Conn.close(move s3)
+            c3.write(b"x")?
+            let n = s3.read(mut buf, 16u64)?
+            stale_ok && n == 1u64 && buf.to_str()? == "x"
+        }
+        assert ok
+    }
+}
+
+test "stale shared PacketConn handle stays Closed after id reuse" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let buf = std.bytes.Bytes.with_capacity(16)
+        let ok = {
+            let p1 = server.listen_packet("udp", "100.64.0.1:8210")?
+            let stale = PacketConn.share(p1)
+            defer PacketConn.close(move stale)
+            PacketConn.close(move p1)
+            let p2 = server.listen_packet("udp", "100.64.0.1:8211")?
+            defer PacketConn.close(move p2)
+            let pr: Result<PacketInfo, Error> = try { stale.read_from_timeout(mut buf, 16u64, 50_000_000u64)? }
+            let r_ok = match pr { .Ok(_) => false, .Err(e) => e == Error.Closed }
+            let pw: Result<u64, Error> = try { stale.write_to(p2.local_addr(), b"bad")? }
+            let w_ok = match pw { .Ok(_) => false, .Err(e) => e == Error.Closed }
+            let stale_close = PacketConn.share(stale)
+            PacketConn.close(move stale_close) // no-op
+            let p3 = server.listen_packet("udp", "100.64.0.1:8212")?
+            defer PacketConn.close(move p3)
+            p3.write_to(p2.local_addr(), b"hi")?
+            buf.clear()
+            let info = p2.read_from_timeout(mut buf, 16u64, 1_000_000_000u64)?
+            r_ok && w_ok && info.len == 2u64 && buf.to_str()? == "hi"
+        }
+        assert ok
+    }
+}
+
+test "closing a listener with queued connections releases them without touching others" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
+        let ctl = FakeBackend.share(backend)
+        defer FakeBackend.release(move ctl)
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let ok = {
+            let listener = server.listen("tcp", "100.64.0.1:8220")?
+            defer Listener.close(move listener)
+            let other = server.listen("tcp", "100.64.0.1:8221")?
+            defer Listener.close(move other)
+            // Dial twice without accepting: both server sides sit in backlog.
+            let d1 = server.dial("tcp", "100.64.0.1:8220", 1_000_000_000u64)?
+            defer Conn.close(move d1)
+            let d2 = server.dial("tcp", "100.64.0.1:8220", 1_000_000_000u64)?
+            defer Conn.close(move d2)
+            nap(10)
+            let other_client = server.dial("tcp", "100.64.0.1:8221", 1_000_000_000u64)?
+            defer Conn.close(move other_client)
+            let accepted = other.accept_timeout(1_000_000_000u64)?
+            defer Conn.close(move accepted)
+            other_client.write(b"z")?
+            let buf = std.bytes.Bytes.with_capacity(8)
+            accepted.read(mut buf, 8u64)? == 1u64 && buf.to_str()? == "z"
+        }
+        assert ok
+    }
+}
+
+test "many pending up calls complete and reuse their slots" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, false, "t")
+        let ctl = FakeBackend.share(backend)
+        defer FakeBackend.release(move ctl)
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        for _round in 0..3u64 {
+            ctl.set_ready(false)
+            let ok = scope {
+                let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+                for _i in 0..32u64 {
+                    let t = fork { blocked_up_number(server) }
+                    tasks.push_linear(move t)
+                }
+                nap(20)
+                ctl.set_ready(true)
+                let _wake: Result<Status, Error> = try { server.status()? }
+                let good: u64 = 0u64
+                std.Vec.drain_with<std.tasks.Task<u64, std.tasks.NoError>>(move tasks) { move t =>
+                    good += std.tasks.Task.join_ok(move t)
+                }
+                good
+            }
+            assert ok == 32u64
+        }
+    }
+}
+
+priv fn blocked_up_number(server: Server) -> u64 {
+    let r: Result<Status, Error> = try { server.up(0u64)? }
+    match r {
+        .Ok(_) => 1u64
+        .Err(_) => 0u64
+    }
+}
+
+test "command budget does not starve timers: 200 queued commands with a read timeout" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let listener = server.listen("tcp", "100.64.0.1:8230")?
+        defer Listener.close(move listener)
+        let client = server.dial("tcp", "100.64.0.1:8230", 1_000_000_000u64)?
+        defer Conn.close(move client)
+        let sconn = listener.accept()?
+        defer Conn.close(move sconn)
+        let buf = std.bytes.Bytes.with_capacity(16)
+        // Start a read with a short deadline, then queue 200 commands WITHOUT waking the engine.
+        let rc = std.sync.Channel.unbounded<Reply>()
+        let rr = rc.sink()
+        let sent = std.sync.Sink.try_send<Cmd>(sconn.sink, Cmd.Read { conn: sconn.id, max: 16u64, timeout_ns: 50_000_000u64, reply: rr })
+        let sent_ok = match sent {
+            .Ok(()) => true
+            .Err(.Closed { item }) => {
+                reject_cmd(move item)
+                false
+            }
+            .Err(.Full { item }) => {
+                reject_cmd(move item)
+                false
+            }
+        }
+        assert sent_ok
+        sconn.waker.wake()
+        let replies = std.sync.Channel.unbounded<Reply>()
+        let queued: u64 = 0u64
+        for _i in 0..200u64 {
+            let rs = replies.sink()
+            let sr = std.sync.Sink.try_send<Cmd>(server.sink, Cmd.Status { reply: rs })
+            match sr {
+                .Ok(()) => queued += 1u64
+                .Err(.Closed { item }) => reject_cmd(move item)
+                .Err(.Full { item }) => reject_cmd(move item)
+            }
+        }
+        assert queued == 200u64
+        // The timer fires at ~50ms even though commands are queued; budget continues without sleep.
+        let timer = std.time.Timer.start()
+        let read_rep: Reply = match rc.recv_timeout(2_000_000_000u64) {
+            .Ok(r) => r
+            .Err(std.sync.RecvTimeoutError.Timeout) => Reply.Err(Error.Io)
+            .Err(std.sync.RecvTimeoutError.Closed) => Reply.Err(Error.Io)
+        }
+        let ms = std.time.Timer.elapsed_ms(timer)
+        assert (match read_rep { .Err(Error.Timeout) => true, _ => false })
+        assert ms >= 35u64 && ms <= 1500u64
+        std.sync.Channel.release<Reply>(move rc)
+        let got: u64 = 0u64
+        for _i in 0..200u64 {
+            match replies.recv_timeout(2_000_000_000u64) {
+                .Ok(_) => got += 1u64
+                .Err(std.sync.RecvTimeoutError.Timeout) => break
+                .Err(std.sync.RecvTimeoutError.Closed) => break
+            }
+        }
+        std.sync.Channel.release<Reply>(move replies)
+        assert got == 200u64
+        let _ = buf
+    }
+}
+
+test "pending UDP dial keeps its kind and completes when the packet socket appears" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
+        let started = Server.start(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let late = server.share()
+        defer Server.close(move late)
+        let out = scope {
+            let t = fork { dial_udp_after(late, 9300u16) }
+            nap(40)
+            let lr: Result<PacketConn, Error> = try { server.listen_packet("udp", "100.64.0.1:9300")? }
+            match move lr {
+                .Err(_) => {
+                    std.tasks.Task.cancel(move t)
+                    false
+                }
+                .Ok(pc) => {
+                    let r: Result<u16, Error> = std.tasks.Task.join_ok(move t)
+                    PacketConn.close(move pc)
+                    match r {
+                        .Ok(port) => port == 9300u16
+                        .Err(_) => false
+                    }
+                }
+            }
+        }
+        assert out
     }
 }
