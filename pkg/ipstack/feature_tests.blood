@@ -1092,3 +1092,21 @@ test "listener close releases pending children" {
     assert before >= 5
     assert after == 0
 }
+
+test "config defaults match the documented contract" {
+    let c = Config.default()
+    assert c.mtu == 1280
+    assert c.max_send_buf == 1048576
+    assert c.max_recv_buf == 1048576
+    assert c.initial_buf == 4096
+    assert c.max_sockets == 1024
+    assert c.max_ooo_segments == 32
+    assert c.max_ooo_bytes == 262144
+    assert c.max_timewait == 512
+    assert c.rto_min_ms == 1000
+    assert c.rto_max_ms == 60000
+    assert c.max_syn_backlog == 128
+    assert c.max_accept_backlog == 128
+    assert c.max_fallback_syns == 32
+    assert c.timewait_ms == 60000
+}

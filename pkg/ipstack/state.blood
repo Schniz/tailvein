@@ -171,6 +171,7 @@ pub struct TcpConn {
     // Send sequence space. `snd_buf` holds bytes from `snd_una` to `snd_una + snd_buf.len`.
     pub snd_una: u32 = 0
     pub snd_nxt: u32 = 0
+    pub snd_max: u32 = 0
     pub snd_wnd: u32 = 0
     pub snd_wl1: u32 = 0
     pub snd_wl2: u32 = 0

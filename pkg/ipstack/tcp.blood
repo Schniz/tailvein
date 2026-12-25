@@ -115,6 +115,7 @@ priv fn tcp_init_state(
     s.sockets[idx].tcp.irs = irs
     s.sockets[idx].tcp.snd_una = iss
     s.sockets[idx].tcp.snd_nxt = iss
+    s.sockets[idx].tcp.snd_max = iss
     s.sockets[idx].tcp.snd_buf = Ring.new(config.max_send_buf)
     s.sockets[idx].tcp.rcv_buf = Ring.new(config.max_recv_buf)
     s.sockets[idx].tcp.snd_wscale = 0
@@ -311,6 +312,7 @@ pub fn Stack.tcp_connect(
     tcp_init_state(mut s, idx, iss, 0, v6, now_ms)
     s.sockets[idx].tcp.state = .SynSent
     s.sockets[idx].tcp.snd_nxt = sadd(iss, 1)
+    s.sockets[idx].tcp.snd_max = sadd(iss, 1)
     s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
     s.sockets[idx].tcp.ws_ok = s.config.window_scaling
     s.sockets[idx].tcp.ts_ok = s.config.timestamps
@@ -418,6 +420,7 @@ pub fn Stack.answer_syn(mut s: Stack, now_ms: u64, key: u64, accept: bool) -> Op
     tcp_init_state(mut s, idx, fb.our_seq, fb.peer_seq, v6, now_ms)
     s.sockets[idx].tcp.state = .SynReceived
     s.sockets[idx].tcp.snd_nxt = sadd(fb.our_seq, 1)
+    s.sockets[idx].tcp.snd_max = sadd(fb.our_seq, 1)
     s.sockets[idx].tcp.rcv_nxt = sadd(fb.peer_seq, 1)
     s.sockets[idx].tcp.peer_mss = if fb.peer_mss == 0 { 536 } else { fb.peer_mss }
     s.sockets[idx].tcp.ts_ok = s.config.timestamps && fb.peer_ts
@@ -858,6 +861,7 @@ priv fn handle_syn_with_listener(
     tcp_init_state(mut s, idx, iss, hdr.seq, v6, now_ms)
     s.sockets[idx].tcp.state = .SynReceived
     s.sockets[idx].tcp.snd_nxt = sadd(iss, 1)
+    s.sockets[idx].tcp.snd_max = sadd(iss, 1)
     s.sockets[idx].tcp.rcv_nxt = sadd(hdr.seq, 1)
     s.sockets[idx].tcp.peer_mss = if hdr.options.mss == 0 { 536 } else { hdr.options.mss }
     if s.sockets[idx].tcp.peer_mss < 64 { s.sockets[idx].tcp.peer_mss = 64 }
@@ -1183,7 +1187,7 @@ priv fn process_ack(
     let handle = new_handle(idx, s.sockets[idx].gen)
     let snd_nxt = s.sockets[idx].tcp.snd_nxt
     let snd_una = s.sockets[idx].tcp.snd_una
-    if seq_gt(hdr.ack, snd_nxt) {
+    if seq_gt(hdr.ack, s.sockets[idx].tcp.snd_max) {
         // ACK for data never sent: challenge ACK and drop the segment.
         let _ = queue_ack_from_sock(mut s, idx, now_ms)
         return false
@@ -1222,6 +1226,9 @@ priv fn process_ack(
         }
         Ring.consume(mut s.sockets[idx].tcp.snd_buf, data_acked)
         s.sockets[idx].tcp.snd_una = ack
+        if seq_gt(ack, s.sockets[idx].tcp.snd_nxt) {
+            s.sockets[idx].tcp.snd_nxt = ack
+        }
         if s.sockets[idx].tcp.fin_queued && s.sockets[idx].tcp.fin_sent && seq_ge(ack, sadd(s.sockets[idx].tcp.fin_seq, 1)) {
             s.sockets[idx].tcp.fin_acked = true
         }
@@ -1421,6 +1428,7 @@ priv fn tcp_process(
                 // Normal SYN-ACK.
                 s.sockets[idx].tcp.snd_una = hdr.ack
                 s.sockets[idx].tcp.snd_nxt = hdr.ack
+                s.sockets[idx].tcp.snd_max = hdr.ack
                 s.sockets[idx].tcp.snd_wnd = hdr.window.to_u32()
                 tcp_became_established(mut s, idx, now_ms)
                 // Complete RTT sample from the handshake.
@@ -1480,6 +1488,7 @@ priv fn tcp_process(
             }
             s.sockets[idx].tcp.snd_una = hdr.ack
             s.sockets[idx].tcp.snd_nxt = hdr.ack
+            s.sockets[idx].tcp.snd_max = hdr.ack
             s.sockets[idx].tcp.snd_wnd = if s.sockets[idx].tcp.ws_ok { (hdr.window.to_u32()) << s.sockets[idx].tcp.snd_wscale.to_u32() } else { hdr.window.to_u32() }
             s.sockets[idx].tcp.snd_wl1 = hdr.seq
             s.sockets[idx].tcp.snd_wl2 = hdr.ack
@@ -1764,8 +1773,12 @@ priv fn tcp_poll_socket(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
             if rto > s.config.rto_max_ms { rto = s.config.rto_max_ms }
             s.sockets[idx].tcp.rto_ms = rto
             s.sockets[idx].tcp.rto_deadline = .Some(now_ms + rto)
-            let hole = first_hole(s.sockets[idx].tcp, s.sockets[idx].tcp.snd_una)
-            s.tcp_send_retransmit(idx, now_ms, hole, false)
+            // Go back to snd_una so the normal flush resends from the oldest
+            // unacknowledged byte under the 1-MSS window.
+            s.sockets[idx].tcp.snd_nxt = s.sockets[idx].tcp.snd_una
+            if s.sockets[idx].tcp.fin_sent {
+                s.sockets[idx].tcp.fin_sent = false
+            }
         } else {
             s.sockets[idx].tcp.rto_deadline = .None
         }
@@ -1806,11 +1819,8 @@ priv fn tcp_poll_socket(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
         }
     }
 
-    // Flush new data and FIN.
-    let st2 = s.sockets[idx].tcp.state
-    if st2 is .Established || st2 is .CloseWait || st2 is .FinWait1 {
-        s.tcp_flush(idx, now_ms, mut out)
-    }
+    // Flush new data and FIN (RTO retransmissions also go through here).
+    s.tcp_flush(idx, now_ms, mut out)
 }
 
 /// Sends up to one MSS starting at `seq` (used for RTO, fast retransmit and NewReno partial
@@ -1937,6 +1947,9 @@ priv fn Stack.tcp_flush(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
             seg = attach_sack(move seg, c)
             if !emit_tcp_arena(mut s, idx, mut out, seg, ring_off, n) { return }
             s.sockets[idx].tcp.snd_nxt = sadd(s.sockets[idx].tcp.snd_nxt, n)
+            if seq_gt(s.sockets[idx].tcp.snd_nxt, s.sockets[idx].tcp.snd_max) {
+                s.sockets[idx].tcp.snd_max = s.sockets[idx].tcp.snd_nxt
+            }
             if !s.sockets[idx].tcp.rtt_active {
                 s.sockets[idx].tcp.rtt_active = true
                 s.sockets[idx].tcp.rtt_seq = s.sockets[idx].tcp.snd_nxt
@@ -1959,6 +1972,9 @@ priv fn Stack.tcp_flush(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
                 s.sockets[idx].tcp.snd_nxt = sadd(s.sockets[idx].tcp.snd_nxt, 1)
             }
             s.sockets[idx].tcp.fin_sent = true
+            if seq_gt(s.sockets[idx].tcp.snd_nxt, s.sockets[idx].tcp.snd_max) {
+                s.sockets[idx].tcp.snd_max = s.sockets[idx].tcp.snd_nxt
+            }
             if s.sockets[idx].tcp.rto_deadline is .None { s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms) }
             s.sockets[idx].tcp.last_tx_ms = now_ms
             let st = s.sockets[idx].tcp.state

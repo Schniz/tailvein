@@ -1,2 +1,7 @@
-/// Placeholder for the userspace IP stack package.
+/// Userspace IPv4/IPv6 TCP/UDP/ICMP stack without I/O.
+///
+/// Input is `Stack.on_packet(now_ms, ip_packet)`. Output is `Stack.poll(now_ms, mut OutArena)`
+/// with one reusable byte buffer and packet spans. Timers use `Stack.next_deadline()`.
+/// Randomness for initial sequence numbers and ephemeral ports comes from the 16-byte seed
+/// passed to `Stack.new` or `Stack.with_config`, via a keyed SipHash (RFC 6528).
 namespace ipstack

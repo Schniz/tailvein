@@ -1,0 +1,98 @@
+namespace ipstack
+
+priv fn tp_addr4(ip: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+    std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse(ip)?), port)
+}
+
+test "throughput two stacks back to back 64 MiB" {
+    let sa: [u8; 16] = [0xc1; 16]
+    let sb: [u8; 16] = [0xc2; 16]
+    let ca = Config.default()
+    ca.mtu = 1500
+    ca.initial_buf = 65536
+    ca.max_send_buf = 4 * 1024 * 1024
+    ca.max_recv_buf = 4 * 1024 * 1024
+    ca.max_ooo_segments = 64
+    ca.max_ooo_bytes = 2 * 1024 * 1024
+    ca.rto_min_ms = 1000
+    ca.delayed_ack_ms = 40
+    let cb = Config.default()
+    cb.mtu = 1500
+    cb.initial_buf = 65536
+    cb.max_send_buf = 4 * 1024 * 1024
+    cb.max_recv_buf = 4 * 1024 * 1024
+    cb.max_ooo_segments = 64
+    cb.max_ooo_bytes = 2 * 1024 * 1024
+    cb.rto_min_ms = 1000
+    cb.delayed_ack_ms = 40
+    let a = Stack.with_config(sa, move ca)
+    let b = Stack.with_config(sb, move cb)
+    a.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?))
+    b.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?))
+    let ln = b.listen(tp_addr4("10.0.0.2", 8080)?)?
+    let c = a.tcp_connect(0, tp_addr4("10.0.0.1", 0)?, tp_addr4("10.0.0.2", 8080)?)?
+    let _ = a.tcp_set_nodelay(c, true)?
+    let arena = OutArena.new()
+    let now: u64 = 1
+    let srv: u64 = 0
+    let hs: u64 = 0
+    while hs < 20 && srv == 0 {
+        let _ = a.poll(now, mut arena)
+        for span in arena.packets {
+            let bytes = arena.buf.view_range(span.off, span.off + span.len)
+            b.on_packet(now, bytes)
+        }
+        arena.clear()
+        let _ = b.poll(now, mut arena)
+        for span in arena.packets {
+            let bytes = arena.buf.view_range(span.off, span.off + span.len)
+            a.on_packet(now, bytes)
+        }
+        arena.clear()
+        if b.tcp_accept(ln)? is .Some(h) { srv = h }
+        hs += 1
+        now += 1
+    }
+    if srv == 0 { assert false; return }
+    let block: Vec<u8> = Vec.with_capacity<u8>(65536)
+    let bi: u64 = 0
+    while bi < 65536 {
+        block.push(((bi * 13 + 5) & 0xff).to_u8())
+        bi += 1
+    }
+    let total: u64 = 64 * 1024 * 1024
+    let sent: u64 = 0
+    let recv: u64 = 0
+    let checksum_byte: u64 = 0
+    let out = std.bytes.Bytes.new()
+    let tick: u64 = 0
+    while recv < total {
+        if sent < total {
+            let n = a.tcp_send(now, c, block)?
+            sent += n
+        }
+        let _ = a.poll(now, mut arena)
+        for span in arena.packets {
+            let bytes = arena.buf.view_range(span.off, span.off + span.len)
+            b.on_packet(now, bytes)
+        }
+        arena.clear()
+        let _ = b.poll(now, mut arena)
+        for span in arena.packets {
+            let bytes = arena.buf.view_range(span.off, span.off + span.len)
+            a.on_packet(now, bytes)
+        }
+        arena.clear()
+        out.clear()
+        let r = b.tcp_recv(now, srv, mut out, 262144)?
+        if r > 0 {
+            recv += r
+            checksum_byte = checksum_byte ^ std.bytes.load_u64_le(out.view_of(), 0)
+        }
+        now += 1
+        tick += 1
+        if tick > 2_000_000 { assert false; return }
+    }
+    assert recv == total
+    let _ = checksum_byte
+}
