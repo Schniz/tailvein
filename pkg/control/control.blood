@@ -160,6 +160,8 @@ pub enum Error {
     MapWatchdog
     /// Randomness service failed.
     RandomFailed
+    /// The server reported NodeKeyExpired again for a freshly generated key.
+    NodeKeyExpiredAgain
     /// A malformed or unexpected protocol message.
     Protocol
     /// The client was closed or not started.
@@ -249,6 +251,9 @@ pub enum Event {
     /// Poller registration change. Apply in event order. `fd` is raw descriptor number
     /// (`std.os.BorrowedFd.raw_fd()`); use `std.sys.Poll.register/modify/deregister`.
     Fd { op: FdOp, token: u64, fd: i32, interest: std.sys.Interest }
+    /// The server accepted a new node private key. Persist the key and give it to wg,
+    /// magicsock and DERP before you apply the next netmap.
+    NodeKeyChanged { public: tskey.NodePublic }
     /// Lifecycle state changed.
     StateChanged { state: State }
     /// Interactive login URL. Also carried by [[State.NeedsLogin]].

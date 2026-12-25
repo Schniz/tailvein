@@ -12,6 +12,7 @@ priv struct Scenario {
     pub auth_key_expected: str = ""
     pub auth_url_then_ok: bool = false
     pub expired_once: bool = false
+    pub always_expired: bool = false
     pub register_error: str = ""
     pub register_rate_limit_once: bool = false
     pub machine_unauthorized: bool = false
@@ -37,6 +38,7 @@ priv struct FakeCtrl {
     pub upgrade_requests: u64 = 0,
     pub register_count: u64 = 0,
     pub register_versions: Vec<i64> = [],
+    pub register_node_keys: Vec<tskey.NodePublic> = [],
     pub auth_key_seen: bool = false,
     pub old_node_key_seen: bool = false,
     pub last_followup: str = "",
@@ -87,6 +89,8 @@ priv struct Observed {
     pub auth_urls: Vec<str> = [],
     pub errors: Vec<Error> = [],
     pub error_retry: Vec<Option<u64>> = [],
+    pub event_order: Vec<str> = [],
+    pub node_key_events: Vec<tskey.NodePublic> = [],
     pub netmap_events: u64 = 0,
     pub keepalives: u64 = 0,
     pub last_changes: Vec<tailcfg.Change> = [],
@@ -107,6 +111,8 @@ priv struct RunResult {
     pub final_peers: Vec<i64>,
     pub final_self_authorized: bool,
     pub final_self_key_expired: bool,
+    pub final_node_public: Option<tskey.NodePublic>,
+    pub final_node_private_public: Option<tskey.NodePublic>,
     pub bound_port: u16,
 }
 
@@ -384,6 +390,7 @@ priv fn server_handle_register(
     }
     ctrl.register_count += 1
     ctrl.register_versions.push(req.version)
+    ctrl.register_node_keys.push(req.node_key)
     ctrl.last_node_key = .Some(req.node_key)
     ctrl.ephemeral_seen = req.ephemeral
     if req.auth is .Some(a) {
@@ -410,6 +417,12 @@ priv fn server_handle_register(
     }
     if scenario.register_error.len > 0u64 {
         let resp = register_response_json(scenario.register_error, true, "", false)
+        let rv: Vec<u8> = std.bytes.of_str(resp)
+        server_respond(mut s, id, 200u16, "", "", rv.view_of(), true)?
+        return
+    }
+    if scenario.always_expired {
+        let resp = register_response_json("", true, "", true)
         let rv: Vec<u8> = std.bytes.of_str(resp)
         server_respond(mut s, id, 200u16, "", "", rv.view_of(), true)?
         return
@@ -804,7 +817,12 @@ priv fn drain_client(
                     let addrs: Vec<str> = ["127.0.0.1"]
                     client.on_resolved(host, addrs, now, wall)
                 },
+                .NodeKeyChanged { public } => {
+                    obs.event_order.push("nodekey")
+                    obs.node_key_events.push(public)
+                },
                 .StateChanged { state } => {
+                    obs.event_order.push("state")
                     obs.states.push(state.clone())
                     if state is .Running {
                         if !obs.saw_running {
@@ -822,12 +840,14 @@ priv fn drain_client(
                     }
                 },
                 .AuthURL { url } => {
+                    obs.event_order.push("authurl")
                     obs.auth_urls.push(url)
                 },
                 .EarlyNoise { node_key_challenge: _ } => {
                     obs.early_noise += 1u64
                 },
                 .Netmap { changes } => {
+                    obs.event_order.push("netmap")
                     obs.netmap_events += 1u64
                     for ch in changes {
                         if ch is .KeepAlive { obs.keepalives += 1u64 }
@@ -971,6 +991,15 @@ priv fn run_fake(scenario: Scenario) -> RunResult needs { std.sys.Net, std.sys.R
         drain_client(mut client, mut poll, mut mut_obs, scenario, now, wall)
     }
     let final_state = client.state()
+    let final_node_public: Option<tskey.NodePublic> = client.node_public()
+    let final_node_priv: tskey.NodePrivate = client.node_private()
+    let final_node_private_public: Option<tskey.NodePublic> = try {
+        Option.Some(final_node_priv.public()?)
+    } catch {
+        tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+            | tskey.Error.LowOrderPoint => Option.None,
+    }
     let final_peers: Vec<i64> = client.netmap().sorted_peer_ids()
     let netmap_ref = client.netmap()
     let self_auth: bool = match netmap_ref.self_node {
@@ -1002,6 +1031,8 @@ priv fn run_fake(scenario: Scenario) -> RunResult needs { std.sys.Net, std.sys.R
         final_peers,
         final_self_authorized: self_auth,
         final_self_key_expired: self_expired,
+        final_node_public,
+        final_node_private_public,
         bound_port: port,
     }
 }
@@ -1074,16 +1105,105 @@ test "control client rotates an expired node key with OldNodeKey" {
             steps: 400u64,
         }
         let res = run_fake(sc)?
-        assert res.ctrl.register_count >= 2u64
+        assert res.ctrl.register_count == 2u64
+        assert res.ctrl.register_node_keys.len() == 2u64
+        assert res.ctrl.register_node_keys[0] != res.ctrl.register_node_keys[1]
         assert res.ctrl.old_node_key_seen
         assert res.obs.errors.len() == 0u64
         assert res.final_state is .Running
         for v in res.ctrl.register_versions {
             assert v == 119i64
         }
+        // NodeKeyChanged advertises the new public key, before the first Netmap.
+        assert res.obs.node_key_events.len() == 1u64
+        assert res.obs.node_key_events[0] == res.ctrl.register_node_keys[1]
+        assert res.final_node_private_public is .Some(priv_pub) && priv_pub == res.ctrl.register_node_keys[1]
+        assert res.final_node_public is .Some(node_pub) && node_pub == res.ctrl.register_node_keys[1]
+        let nk_idx: i64 = -1i64
+        let nm_idx: i64 = -1i64
+        for i in 0..res.obs.event_order.len() {
+            let ev = res.obs.event_order[i]
+            if ev == "nodekey" && nk_idx < 0i64 { nk_idx = i.to_i64() }
+            if ev == "netmap" && nm_idx < 0i64 { nm_idx = i.to_i64() }
+        }
+        assert nk_idx >= 0i64 && nm_idx > nk_idx
     }
 }
 
+
+test "control client keeps the same trying key for an AuthURL Followup after a rotation" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            expired_once: true,
+            auth_url_then_ok: true,
+            steps: 500u64,
+        }
+        let res = run_fake(sc)?
+        assert res.ctrl.register_count == 3u64
+        assert res.ctrl.register_node_keys.len() == 3u64
+        assert res.ctrl.register_node_keys[0] != res.ctrl.register_node_keys[1]
+        assert res.ctrl.register_node_keys[2] == res.ctrl.register_node_keys[1]
+        assert res.ctrl.old_node_key_seen
+        assert res.obs.auth_urls.len() == 1u64
+        assert res.ctrl.last_followup == res.obs.auth_urls[0]
+        assert res.obs.errors.len() == 0u64
+        assert res.final_state is .Running
+        assert res.obs.node_key_events.len() == 1u64
+        assert res.obs.node_key_events[0] == res.ctrl.register_node_keys[1]
+        assert res.final_node_private_public is .Some(priv_pub) && priv_pub == res.ctrl.register_node_keys[1]
+        let nk_idx: i64 = -1i64
+        let nm_idx: i64 = -1i64
+        for i in 0..res.obs.event_order.len() {
+            let ev = res.obs.event_order[i]
+            if ev == "nodekey" && nk_idx < 0i64 { nk_idx = i.to_i64() }
+            if ev == "netmap" && nm_idx < 0i64 { nm_idx = i.to_i64() }
+        }
+        assert nk_idx >= 0i64 && nm_idx > nk_idx
+    }
+}
+
+test "control client rotates at most once when NodeKeyExpired again then backs off" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            always_expired: true,
+            steps: 250u64,
+            step_ms: 20u64,
+        }
+        let res = run_fake(sc)?
+        assert res.ctrl.register_node_keys.len() >= 2u64
+        assert res.ctrl.register_node_keys[0] != res.ctrl.register_node_keys[1]
+        // No fast rotation loop: never a second freshly generated key.
+        let unique: Vec<tskey.NodePublic> = []
+        for i in 0..res.ctrl.register_node_keys.len() {
+            let k = res.ctrl.register_node_keys[i]
+            if !unique.contains(k) { unique.push(k) }
+        }
+        assert unique.len() == 2u64
+        for i in 2u64..res.ctrl.register_node_keys.len() {
+            assert res.ctrl.register_node_keys[i] == res.ctrl.register_node_keys[1]
+        }
+        assert res.ctrl.old_node_key_seen
+        assert res.obs.node_key_events.len() == 0u64
+        assert res.obs.netmap_events == 0u64
+        let saw_expired_again = false
+        let saw_retry_later = false
+        for i in 0..res.obs.errors.len() {
+            let err = res.obs.errors[i]
+            if err is .NodeKeyExpiredAgain {
+                saw_expired_again = true
+                match res.obs.error_retry[i] {
+                    .Some(_) => (),
+                    .None => assert false,
+                }
+            }
+        }
+        for st in res.obs.states {
+            if st is .RetryLater { retry_at_ms: _ } { saw_retry_later = true }
+        }
+        assert saw_expired_again && saw_retry_later
+        assert res.ctrl.register_count <= 30u64
+    }
+}
 
 test "control client turns RegisterResponse.Error into a permanent typed failure with redaction" {
     provide { std.sys.Host } {

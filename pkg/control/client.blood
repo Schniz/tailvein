@@ -231,8 +231,19 @@ pub fn Client.new(config: Config) -> Client needs { std.sys.TlsRoots } fails { E
     }
 }
 
-/// Releases every descriptor, TLS stream and the Noise connection.
+/// Releases every descriptor, TLS stream and the Noise connection, and wipes the private
+/// key fields and the auth key field as far as Blood allows (`str` has no in-place wipe, so
+/// the auth key buffer is dropped after the field is replaced with empty text).
 pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let zero_machine = tskey.MachinePrivate.from_raw32([0u8; 32])
+    let zero_node = tskey.NodePrivate.from_raw32([0u8; 32])
+    c.cfg.machine_key = zero_machine
+    c.cfg.node_key = zero_node
+    c.cfg.old_node_key = .None
+    c.cfg.auth_key = ""
+    c.node_key = zero_node
+    c.old_node_key = .None
+    c.trying_node_key = .None
     let Client {
         main_raw_fd,
         main_fd_owned,
@@ -271,6 +282,14 @@ pub fn Client.node_public(c: Client) -> Option<tskey.NodePublic> {
             | tskey.Error.LowOrderPoint => Option.None,
     }
     key_opt
+}
+
+/// Current node private key (the committed key: the last key accepted by the server, or the
+/// configured key before the first successful register). The server may be trying a new key
+/// while this still returns the old one; switch to the new key when [[Event.NodeKeyChanged]]
+/// arrives.
+pub fn Client.node_private(c: Client) -> tskey.NodePrivate {
+    c.node_key
 }
 
 /// Machine public key.
@@ -689,6 +708,8 @@ priv fn effective_hostinfo(c: Client) -> Option<tailcfg.Hostinfo> {
     .Some(hi)
 }
 
+/// Generates one new candidate node key. The committed `node_key` stays unchanged until the
+/// server accepts the candidate on a successful register.
 priv fn regen_node_key(mut c: Client) -> bool needs { std.sys.Random } {
     let new_opt: Option<tskey.NodePrivate> = try {
         Option.Some(tskey.NodePrivate.new()?)
@@ -697,7 +718,6 @@ priv fn regen_node_key(mut c: Client) -> bool needs { std.sys.Random } {
     }
     let .Some(nk) = new_opt else { return false }
     c.old_node_key = .Some(c.node_key)
-    c.node_key = nk
     c.trying_node_key = .Some(nk)
     true
 }
@@ -1429,7 +1449,9 @@ priv fn handle_register_response(
     }
     if resp.node_key_expired {
         if c.regen_used || is_followup {
-            schedule_auth_retry(mut c, now, Error.Protocol, .None)
+            // Go direct.go:871: a freshly generated key was still rejected; back off instead
+            // of rotating again in a loop.
+            schedule_auth_retry(mut c, now, Error.NodeKeyExpiredAgain, .None)
             return
         }
         c.regen_used = true
@@ -1456,11 +1478,38 @@ priv fn handle_register_response(
     }
     // Success: commit the key and enter the map poll.
     c.machine_authorized = resp.machine_authorized
+    let prev_pub_opt: Option<tskey.NodePublic> = try {
+        Option.Some(c.node_key.public()?)
+    } catch {
+        tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+            | tskey.Error.LowOrderPoint => Option.None,
+    }
     match c.trying_node_key {
         .Some(k) => c.node_key = k,
         .None => (),
     }
     c.trying_node_key = .None
+    let new_pub_opt: Option<tskey.NodePublic> = try {
+        Option.Some(c.node_key.public()?)
+    } catch {
+        tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+            | tskey.Error.LowOrderPoint => Option.None,
+    }
+    let rotated: bool = match (prev_pub_opt, new_pub_opt) {
+        (.Some(prev), .Some(next)) => prev != next,
+        (.None, .Some(_)) => true,
+        _ => false,
+    }
+    if rotated {
+        let pub_key: tskey.NodePublic = match new_pub_opt {
+            .Some(k) => k,
+            .None => tskey.NodePublic.from_raw32([0u8; 32]),
+        }
+        // Emit before StateChanged(Running) and before the first Netmap for this key.
+        c.events.push(Event.NodeKeyChanged { public: pub_key })
+    }
     c.logged_in = true
     c.registering = false
     c.regen_used = false
