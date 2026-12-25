@@ -198,6 +198,7 @@ pub enum EngineBackend<F> {
 }
 
 /// Placeholder type parameter for production `Server.start`: the `Real` variant never calls it.
+@derive(Copy)
 pub struct NoBackend {}
 
 impl Backend for NoBackend {
@@ -311,13 +312,13 @@ impl Backend for NoBackend {
 
 pub fn EngineBackend.set_identity<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, machine: tskey.MachinePrivate, node: tskey.NodePrivate) -> () fails { Error } {
     match b {
-        .Real(n) => Node.set_identity(n, machine, node)?,
+        .Real(n) => Node.set_identity(n, machine, node),
         .Fake(f) => f.set_identity(machine, node)?,
     }
 }
 
 pub fn EngineBackend.start<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, mut poller: std.sys.Poller) -> Result<(), Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads } {
     match b {
         .Real(n) => Node.start(n, mut poller),
         .Fake(f) => {
@@ -328,7 +329,7 @@ pub fn EngineBackend.start<F: Backend + ?Discard + std.Portable>(b: EngineBacken
 }
 
 pub fn EngineBackend.on_ready<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, mut poller: std.sys.Poller, events: Vec<std.sys.PollEvent>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio } {
     match b {
         .Real(n) => Node.on_ready(n, mut poller, events),
         .Fake(f) => f.on_ready(events),
@@ -336,15 +337,14 @@ pub fn EngineBackend.on_ready<F: Backend + ?Discard + std.Portable>(b: EngineBac
 }
 
 pub fn EngineBackend.on_timer<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio } {
     match b {
         .Real(n) => Node.on_timer(n, mut poller, now_ms, wall_ms),
         .Fake(f) => f.on_timer(now_ms, wall_ms),
     }
 }
 
-pub fn EngineBackend.next_deadline<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, now_ms: u64) -> Option<u64>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+pub fn EngineBackend.next_deadline<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, now_ms: u64) -> Option<u64> {
     match b {
         .Real(n) => Node.next_deadline(n, now_ms),
         .Fake(f) => f.next_deadline(now_ms),
@@ -352,7 +352,7 @@ pub fn EngineBackend.next_deadline<F: Backend + ?Discard + std.Portable>(b: Engi
 }
 
 pub fn EngineBackend.listen<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, kind: NetKind, ip: Option<std.sys.IpAddr>, port: u16) -> u64
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } fails { Error } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
     match b {
         .Real(n) => Node.listen(n, kind, ip, port)?,
         .Fake(f) => f.listen(kind, ip, port)?,
@@ -360,7 +360,7 @@ pub fn EngineBackend.listen<F: Backend + ?Discard + std.Portable>(b: EngineBacke
 }
 
 pub fn EngineBackend.unlisten<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, listener: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match b {
         .Real(n) => Node.unlisten(n, listener),
         .Fake(f) => f.unlisten(listener),
@@ -368,7 +368,7 @@ pub fn EngineBackend.unlisten<F: Backend + ?Discard + std.Portable>(b: EngineBac
 }
 
 pub fn EngineBackend.accept<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, listener: u64) -> Option<Accepted>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match b {
         .Real(n) => Node.accept(n, listener),
         .Fake(f) => f.accept(listener),
@@ -376,7 +376,7 @@ pub fn EngineBackend.accept<F: Backend + ?Discard + std.Portable>(b: EngineBacke
 }
 
 pub fn EngineBackend.dial<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, kind: NetKind, ip: std.sys.IpAddr, port: u16) -> DialStart
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match b {
         .Real(n) => Node.dial(n, kind, ip, port),
         .Fake(f) => f.dial(kind, ip, port),
@@ -384,7 +384,7 @@ pub fn EngineBackend.dial<F: Backend + ?Discard + std.Portable>(b: EngineBackend
 }
 
 pub fn EngineBackend.cancel_dial<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, dial: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match b {
         .Real(n) => Node.cancel_dial(n, dial),
         .Fake(f) => f.cancel_dial(dial),
@@ -392,7 +392,7 @@ pub fn EngineBackend.cancel_dial<F: Backend + ?Discard + std.Portable>(b: Engine
 }
 
 pub fn EngineBackend.read<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, conn: u64, max: u64) -> IoRead
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match b {
         .Real(n) => Node.read(n, conn, max),
         .Fake(f) => f.read(conn, max),
@@ -400,7 +400,7 @@ pub fn EngineBackend.read<F: Backend + ?Discard + std.Portable>(b: EngineBackend
 }
 
 pub fn EngineBackend.write<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, conn: u64, data: [u8]) -> IoWrite
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match b {
         .Real(n) => Node.write(n, conn, data),
         .Fake(f) => f.write(conn, data),
@@ -408,7 +408,7 @@ pub fn EngineBackend.write<F: Backend + ?Discard + std.Portable>(b: EngineBacken
 }
 
 pub fn EngineBackend.close_write<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, conn: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match b {
         .Real(n) => Node.close_write(n, conn),
         .Fake(f) => f.close_write(conn),
@@ -416,7 +416,7 @@ pub fn EngineBackend.close_write<F: Backend + ?Discard + std.Portable>(b: Engine
 }
 
 pub fn EngineBackend.close<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, conn: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match b {
         .Real(n) => Node.close(n, conn),
         .Fake(f) => f.close(conn),
@@ -424,7 +424,7 @@ pub fn EngineBackend.close<F: Backend + ?Discard + std.Portable>(b: EngineBacken
 }
 
 pub fn EngineBackend.drain_events<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, mut out: Vec<BackendEvent>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match b {
         .Real(n) => Node.drain_events(n, mut out),
         .Fake(f) => f.drain_events(mut out),
@@ -432,7 +432,7 @@ pub fn EngineBackend.drain_events<F: Backend + ?Discard + std.Portable>(b: Engin
 }
 
 pub fn EngineBackend.udp_send<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, conn: u64, to: std.sys.SocketAddr, data: [u8]) -> SendOutcome
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match b {
         .Real(n) => Node.udp_send(n, conn, to, data),
         .Fake(f) => f.udp_send(conn, to, data),
@@ -440,39 +440,35 @@ pub fn EngineBackend.udp_send<F: Backend + ?Discard + std.Portable>(b: EngineBac
 }
 
 pub fn EngineBackend.udp_recv<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, conn: u64, max: u64) -> UdpRecv
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match b {
         .Real(n) => Node.udp_recv(n, conn, max),
         .Fake(f) => f.udp_recv(conn, max),
     }
 }
 
-pub fn EngineBackend.whois<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, ip: std.sys.IpAddr) -> Option<PeerIdentity>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+pub fn EngineBackend.whois<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, ip: std.sys.IpAddr) -> Option<PeerIdentity> {
     match b {
         .Real(n) => Node.whois(n, ip),
         .Fake(f) => f.whois(ip),
     }
 }
 
-pub fn EngineBackend.status<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> Status
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+pub fn EngineBackend.status<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> Status {
     match b {
         .Real(n) => Node.status(n),
         .Fake(f) => f.status(),
     }
 }
 
-pub fn EngineBackend.tailscale_ips<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+pub fn EngineBackend.tailscale_ips<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>) {
     match b {
         .Real(n) => Node.tailscale_ips(n),
         .Fake(f) => f.tailscale_ips(),
     }
 }
 
-pub fn EngineBackend.up_now<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> bool
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+pub fn EngineBackend.up_now<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> bool {
     match b {
         .Real(n) => Node.up_now(n),
         .Fake(f) => f.up_now(),
@@ -480,7 +476,7 @@ pub fn EngineBackend.up_now<F: Backend + ?Discard + std.Portable>(b: EngineBacke
 }
 
 pub fn EngineBackend.shutdown<F: Backend + ?Discard + std.Portable>(move b: EngineBackend<F>, mut poller: std.sys.Poller)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match move b {
         .Real(n) => Node.release(move n, mut poller),
         .Fake(f) => f.shutdown(),

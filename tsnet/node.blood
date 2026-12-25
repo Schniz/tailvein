@@ -102,7 +102,7 @@ priv fn to_mc_derp_map(tc: tailcfg.DERPMap) -> magicsock.DerpMap {
                     .Some(reg) => {
                         let r = magicsock.DerpRegion.new(reg.region_id.to_u32())
                         for nd in reg.nodes {
-                            let n = magicsock.DerpNode.new(nd.region_id.to_u32(), nd.name.clone(), nd.host_name.clone())
+                            let n = magicsock.DerpNode.new(nd.region_id.to_u32(), nd.name, nd.host_name)
                             n.cert_name = nd.cert_name.clone()
                             n.ipv4 = nd.ipv4.clone()
                             n.ipv6 = nd.ipv6.clone()
@@ -324,7 +324,7 @@ pub fn Node.share(n: Node) -> Node {
     Node { inner: Shared.share<Mutex<NodeState>>(n.inner) }
 }
 
-pub fn Node.set_identity(n: Node, machine: tskey.MachinePrivate, node: tskey.NodePrivate) -> () fails { Error } {
+pub fn Node.set_identity(n: Node, machine: tskey.MachinePrivate, node: tskey.NodePrivate) {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         st.machine_key = Option.Some(machine)
         st.node_key = Option.Some(node)
@@ -392,7 +392,7 @@ priv fn cleanup_dns(
 }
 
 priv fn release_live(move live: NodeLive, mut poller: std.sys.Poller, ephemeral: bool)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let now = now_ms_now()
     let wall = wall_ts_now()
     let NodeLive { waker, udp4, udp6, control, mc, dermgr, dp, stack, dns_requests, dns_results, dns_thread } = move live
@@ -431,7 +431,7 @@ priv fn take_node_live(mut rt: NodeRuntime) -> Option<NodeLive> {
 }
 
 priv fn put_node_live(mut rt: NodeRuntime, move live: NodeLive, mut poller: std.sys.Poller)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let old = std.mem.replace(mut rt.live, Option.Some(live))
     match move old {
         .Some(x) => release_live(move x, mut poller, false)
@@ -440,7 +440,7 @@ priv fn put_node_live(mut rt: NodeRuntime, move live: NodeLive, mut poller: std.
 }
 
 pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads } {
     let keys: Option<(tskey.MachinePrivate, tskey.NodePrivate)> = Shared.with_mutex<NodeState, Option<(tskey.MachinePrivate, tskey.NodePrivate)>>(n.inner, |mut st: NodeState| -> Option<(tskey.MachinePrivate, tskey.NodePrivate)> {
         match (st.machine_key, st.node_key) {
             (.Some(m), .Some(nd)) => Option.Some((m, nd))
@@ -473,7 +473,7 @@ priv fn build_runtime(
     machine_key: tskey.MachinePrivate,
     node_key: tskey.NodePrivate,
 ) -> Result<NodeRuntime, Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads } {
     let waker_res: Result<std.sys.Waker, std.sys.IoError> = try { poller.waker(std.sys.WAKE_TOKEN)? }
     let waker = match move waker_res {
         .Ok(w) => w
@@ -599,12 +599,21 @@ priv fn build_runtime(
             return Result.Err(map_mc_error(e))
         }
     }
-    let roots_str: str = std.text.from_utf8_slice(resolved.extra_trust_roots_pem.view_of()) catch {
-        std.Malformed { .. } => ""
+    let roots_str_res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(resolved.extra_trust_roots_pem.view_of())? }
+    let roots_str = match move roots_str_res {
+        .Ok(v) => v
+        .Err(_) => {
+            let dout = magicsock.DerpOutput.new()
+            dermgr.close(now_ms_now(), mut poller, mut dout)
+            dout.clear()
+            cleanup_dns(move req_sink, move res_ch, move dns_thread)
+            cleanup_fds_waker(move waker, Option.Some(fd4), move fd6, mut poller)
+            return Result.Err(Error.BadConfig)
+        }
     }
     let ctl_url: str = if resolved.control_url.len() > 0u64 { resolved.control_url.clone() } else { "https://controlplane.tailscale.com" }
     let hi = make_hostinfo(resolved)
-    let eps = control_endpoints(leps.clone())
+    let eps = control_endpoints(leps)
     let ctl_cfg = control.Config {
         control_url: ctl_url
         machine_key: machine_key
@@ -700,7 +709,7 @@ priv fn queue_dns(mut rt: NodeRuntime, mut live: NodeLive, kind: DnsKind, host: 
 }
 
 priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64) -> bool
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Stdio } {
     let evs: Vec<control.Event> = []
     live.control.drain_events(mut evs)
     let did = evs.len() > 0u64
@@ -765,7 +774,7 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
 }
 
 priv fn pump_dns(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64) -> bool
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
     let round = 0u64
     let did = false
     while round < 16u64 {
@@ -800,7 +809,7 @@ priv fn pump_dns(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Po
 }
 
 priv fn pump_derp_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64) -> bool
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Random } {
     let evs: Vec<magicsock.DerpOutputEvent> = std.mem.replace(mut rt.derp_out.events, [])
     let did = evs.len() > 0u64
     for ev in move evs {
@@ -828,7 +837,7 @@ priv fn pump_derp_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64) -
 }
 
 priv fn pump_mc_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) -> bool
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Random, std.sys.Net } {
     let evs: Vec<magicsock.Event> = std.mem.replace(mut rt.mc_out.events, [])
     let did = evs.len() > 0u64
     let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
@@ -857,7 +866,7 @@ priv fn rebuild_derp(
     dm_tc: tailcfg.DERPMap,
     now_ms: u64,
 ) -> (NodeLive, bool)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
     let mc_map = to_mc_derp_map(dm_tc)
     let mac_cfg = magicsock.Config {
         node_private: rt.node_key
@@ -909,7 +918,7 @@ priv fn sync_netmap(
     now_ms: u64,
     wall_ms: u64,
 ) -> NodeLive
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
     let nm_opt = std.mem.replace(mut rt.pending_nm, Option.None)
     let nm = match move nm_opt {
         .Some(v) => v
@@ -930,7 +939,7 @@ priv fn sync_netmap(
         }
         .None => {}
     }
-    let r: Result<Vec<DataEvent>, Error> = try { live.dp.apply_netmap(nm.clone(), wall_ms.to_i64())? }
+    let r: Result<Vec<DataEvent>, Error> = try { live.dp.apply_netmap(nm, wall_ms.to_i64())? }
     let applied = match move r {
         .Ok(_) => true
         .Err(_) => false
@@ -940,7 +949,7 @@ priv fn sync_netmap(
     let addrs = live.dp.self_addresses()
     match addrs.0 { .Some(ip) => live.stack.add_addr(ip), .None => {} }
     match addrs.1 { .Some(ip) => live.stack.add_addr(ip), .None => {} }
-    live.mc.set_peers(now_ms, peer_inputs(nm.clone()))
+    live.mc.set_peers(now_ms, peer_inputs(nm))
     let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
     let eps_sas = live.mc.endpoints()
     let eps2 = if eps_sas.len() > 0u64 { eps_sas } else { rt.local_endpoints.clone() }
@@ -1025,7 +1034,7 @@ priv fn flush_pending_udp(mut rt: NodeRuntime, mut live: NodeLive) -> bool
 }
 
 priv fn route_mc_out(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64) -> bool
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
     let did = false
     let nu = rt.mc_out.udp.len()
     for i in 0..nu {
@@ -1052,7 +1061,7 @@ priv fn route_mc_out(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
 }
 
 priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Random } {
     if rt.mc_out.recv.len() == 0u64 { return false }
     let items: Vec<magicsock.RecvPacket> = std.mem.replace(mut rt.mc_out.recv, [])
     let did = false
@@ -1111,7 +1120,7 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
 }
 
 priv fn pump_stack_out(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    needs { std.sys.Random } {
     rt.stack_out.clear()
     let _ = live.stack.poll(now_ms, mut rt.stack_out)
     let np = rt.stack_out.packets.len()
@@ -1281,7 +1290,7 @@ priv fn read_udp_fd(mut rt: NodeRuntime, mut live: NodeLive, is_v4: bool, now_ms
 }
 
 priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, events: Vec<std.sys.PollEvent>, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
     let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
     for i in 0..events.len() {
         let ev = events[i]
@@ -1305,7 +1314,7 @@ priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std
 }
 
 priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio } {
     let round = 0u64
     let more = true
     while more && round < 16u64 {
@@ -1330,7 +1339,7 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
 }
 
 priv fn put_node_live_quiet(mut rt: NodeRuntime, move live: NodeLive)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let old = std.mem.replace(mut rt.live, Option.Some(live))
     match move old {
         .Some(x) => {
@@ -1342,7 +1351,7 @@ priv fn put_node_live_quiet(mut rt: NodeRuntime, move live: NodeLive)
 }
 
 priv fn consume_rt(move rt: NodeRuntime, mut poller: std.sys.Poller, ephemeral: bool)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let NodeRuntime { live, .. } = move rt
     match move live {
         .Some(l) => release_live(move l, mut poller, ephemeral)
@@ -1351,7 +1360,7 @@ priv fn consume_rt(move rt: NodeRuntime, mut poller: std.sys.Poller, ephemeral: 
 }
 
 priv fn restore_rt(mut st: NodeState, move rt: NodeRuntime)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let old = std.mem.replace(mut st.rt, Option.Some(rt))
     match move old {
         .Some(r) => {
@@ -1388,7 +1397,7 @@ priv fn put_fd(mut live: NodeLive, v4: bool, move f: Option<std.os.Fd>)
 }
 
 pub fn Node.release(move n: Node, mut poller: std.sys.Poller)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.release_mutex_with<NodeState>(move n.inner) { move st =>
         let NodeState { resolved, store, machine_key: _, node_key: _, rt } = move st
         EngineStore.release(move store)
@@ -1400,7 +1409,7 @@ pub fn Node.release(move n: Node, mut poller: std.sys.Poller)
 }
 
 pub fn Node.on_ready(n: Node, mut poller: std.sys.Poller, events: Vec<std.sys.PollEvent>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -1425,7 +1434,7 @@ pub fn Node.on_ready(n: Node, mut poller: std.sys.Poller, events: Vec<std.sys.Po
 }
 
 pub fn Node.on_timer(n: Node, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -1495,7 +1504,7 @@ priv fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 pub fn Node.listen(n: Node, kind: NetKind, ip: Option<std.sys.IpAddr>, port: u16) -> u64
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } fails { Error } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
     let res: Result<u64, Error> = Shared.with_mutex<NodeState, Result<u64, Error>>(n.inner, |mut st: NodeState| -> Result<u64, Error> {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: Result<u64, Error> = Result.Err(Error.NotRunning)
@@ -1569,7 +1578,7 @@ priv fn rt_listen(mut rt: NodeRuntime, mut live: NodeLive, kind: NetKind, ip: Op
 }
 
 pub fn Node.unlisten(n: Node, listener: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -1604,7 +1613,7 @@ pub fn Node.unlisten(n: Node, listener: u64)
 }
 
 pub fn Node.accept(n: Node, listener: u64) -> Option<Accepted>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.with_mutex<NodeState, Option<Accepted>>(n.inner, |mut st: NodeState| -> Option<Accepted> {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: Option<Accepted> = Option.None
@@ -1650,7 +1659,7 @@ pub fn Node.accept(n: Node, listener: u64) -> Option<Accepted>
 }
 
 pub fn Node.dial(n: Node, kind: NetKind, ip: std.sys.IpAddr, port: u16) -> DialStart
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.with_mutex<NodeState, DialStart>(n.inner, |mut st: NodeState| -> DialStart {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: DialStart = DialStart { dial: 0u64, state: DialState.Refused }
@@ -1703,7 +1712,7 @@ pub fn Node.dial(n: Node, kind: NetKind, ip: std.sys.IpAddr, port: u16) -> DialS
 }
 
 pub fn Node.cancel_dial(n: Node, dial: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -1727,7 +1736,7 @@ pub fn Node.cancel_dial(n: Node, dial: u64)
 }
 
 pub fn Node.read(n: Node, conn: u64, max: u64) -> IoRead
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.with_mutex<NodeState, IoRead>(n.inner, |mut st: NodeState| -> IoRead {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: IoRead = IoRead.Closed
@@ -1744,10 +1753,10 @@ pub fn Node.read(n: Node, conn: u64, max: u64) -> IoRead
                                 } else {
                                     rt.stack_rx.clear()
                                     let rr: Result<u64, ipstack.Error> = try { live.stack.tcp_recv(now, conn, mut rt.stack_rx, max)? }
-                                    let n = match move rr { .Ok(n) => n, .Err(_) => 0u64 }
-                                    if n > 0u64 {
-                                        let data: Vec<u8> = Vec.with_capacity<u8>(n)
-                                        data.push_bytes(rt.stack_rx.view_range(0, n))
+                                    let got = match move rr { .Ok(v) => v, .Err(_) => 0u64 }
+                                    if got > 0u64 {
+                                        let data: Vec<u8> = Vec.with_capacity<u8>(got)
+                                        data.push_bytes(rt.stack_rx.view_range(0, got))
                                         rt.stack_rx.clear()
                                         out = IoRead.Data(data)
                                     } else if live.stack.tcp_eof(conn) {
@@ -1763,8 +1772,8 @@ pub fn Node.read(n: Node, conn: u64, max: u64) -> IoRead
                                 match move rr {
                                     .Ok(info_opt) => match info_opt {
                                         .Some(_) => {
-                                            let n = rt.stack_rx.len()
-                                            let data: Vec<u8> = Vec.with_capacity<u8>(n)
+                                            let dlen = rt.stack_rx.len()
+                                            let data: Vec<u8> = Vec.with_capacity<u8>(dlen)
                                             data.push_bytes(rt.stack_rx.view_of())
                                             rt.stack_rx.clear()
                                             out = IoRead.Data(data)
@@ -1788,7 +1797,7 @@ pub fn Node.read(n: Node, conn: u64, max: u64) -> IoRead
 }
 
 pub fn Node.write(n: Node, conn: u64, data: [u8]) -> IoWrite
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.with_mutex<NodeState, IoWrite>(n.inner, |mut st: NodeState| -> IoWrite {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: IoWrite = IoWrite.Closed
@@ -1801,7 +1810,7 @@ pub fn Node.write(n: Node, conn: u64, data: [u8]) -> IoWrite
                         if live.stack.tcp_state(conn) is .Some(_) {
                             let r: Result<u64, ipstack.Error> = try { live.stack.tcp_send(now, conn, data)? }
                             match move r {
-                                .Ok(n) => if n == 0u64 { out = IoWrite.Blocked } else { out = IoWrite.Accepted(n) }
+                                .Ok(sent) => if sent == 0u64 { out = IoWrite.Blocked } else { out = IoWrite.Accepted(sent) }
                                 .Err(_) => out = IoWrite.Closed
                             }
                         } else {
@@ -1829,7 +1838,7 @@ pub fn Node.write(n: Node, conn: u64, data: [u8]) -> IoWrite
 }
 
 pub fn Node.close_write(n: Node, conn: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -1854,7 +1863,7 @@ pub fn Node.close_write(n: Node, conn: u64)
 }
 
 pub fn Node.close(n: Node, conn: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -1882,7 +1891,7 @@ pub fn Node.close(n: Node, conn: u64)
 }
 
 pub fn Node.drain_events(n: Node, mut out: Vec<BackendEvent>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -1897,7 +1906,7 @@ pub fn Node.drain_events(n: Node, mut out: Vec<BackendEvent>)
 }
 
 pub fn Node.udp_send(n: Node, conn: u64, to: std.sys.SocketAddr, data: [u8]) -> SendOutcome
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.with_mutex<NodeState, SendOutcome>(n.inner, |mut st: NodeState| -> SendOutcome {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: SendOutcome = SendOutcome.Closed
@@ -1935,7 +1944,7 @@ pub fn Node.udp_send(n: Node, conn: u64, to: std.sys.SocketAddr, data: [u8]) -> 
 }
 
 pub fn Node.udp_recv(n: Node, conn: u64, max: u64) -> UdpRecv
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.with_mutex<NodeState, UdpRecv>(n.inner, |mut st: NodeState| -> UdpRecv {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: UdpRecv = UdpRecv.Closed
@@ -1953,8 +1962,8 @@ pub fn Node.udp_recv(n: Node, conn: u64, max: u64) -> UdpRecv
                                     match move r {
                                         .Ok(info_opt) => match info_opt {
                                             .Some(info) => {
-                                                let n = rt.stack_rx.len()
-                                                let cap = if n > max { max } else { n }
+                                                let dlen = rt.stack_rx.len()
+                                                let cap = if dlen > max { max } else { dlen }
                                                 let data: Vec<u8> = Vec.with_capacity<u8>(cap)
                                                 data.push_bytes(rt.stack_rx.view_range(0, cap))
                                                 rt.stack_rx.clear()

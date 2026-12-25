@@ -635,7 +635,7 @@ test "data plane: inbound source check uses longest-prefix match on AllowedIPs" 
         nb.allowed_ips = Option.Some(b_allowed)
         let nc = mk_node(3i64, [100, 64, 0, 50], pkc, "c")
         let rules_a: Vec<tailcfg.FilterRule> = [rule("100.64.0.0/16", "100.64.0.1/32", 1i64, 0u16, 65535u16)]
-        let sa = mk_state(na.clone(), [nb, nc], rules_a)
+        let sa = mk_state(na, [nb, nc], rules_a)
         let _ = a.apply_netmap(sa, now)?
         let sb = mk_state(mk_node(2i64, [100, 64, 0, 2], pkb, "b"), [na.clone()], [])
         let sc = mk_state(mk_node(3i64, [100, 64, 0, 50], pkc, "c"), [na.clone()], [])

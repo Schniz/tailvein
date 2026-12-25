@@ -825,7 +825,7 @@ priv fn engine_main<B: Backend + ?Discard + std.Portable>(move cmds: std.sync.Ch
 }
 
 /// Replies Closed to every pending operation and frees every slot, then shuts the backend down.
-priv fn shutdown_engine<B: Backend + ?Discard + std.Portable>(move st: EngineState, move backend: EngineBackend<B>, mut poll0: std.sys.Poller)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn shutdown_engine<B: Backend + ?Discard + std.Portable>(move st: EngineState, move backend: EngineBackend<B>, mut poll0: std.sys.Poller)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     std.Vec.drain_with<Option<ConnSlot>>(move st.conns) { move o =>
         free_conn_opt(move o)
     }
@@ -848,7 +848,7 @@ priv fn shutdown_engine<B: Backend + ?Discard + std.Portable>(move st: EngineSta
 // Command handling
 // ---------------------------------------------------------------------------
 
-priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, move cmd: Cmd) -> Option<std.sync.Sink<Reply>> needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, move cmd: Cmd) -> Option<std.sync.Sink<Reply>> needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match move cmd {
         .Listen { network, host, port, reply } => {
             handle_listen(mut st, backend, resolved, network, host, port, move reply)
@@ -919,7 +919,7 @@ priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
     }
 }
 
-priv fn handle_listen<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, network: str, host: Option<std.sys.IpAddr>, port: u16, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_listen<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, network: str, host: Option<std.sys.IpAddr>, port: u16, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let id = alloc_listener_id(mut st)
     let assigned = st.table.reserve(network, host, port, ListenOn.Tailnet, id) catch {
         Error.ListenerExists => {
@@ -965,7 +965,7 @@ priv fn handle_listen<B: Backend + ?Discard + std.Portable>(mut st: EngineState,
     reply_msg(move reply, Reply.Listener { id, addr: assigned, network: network.clone() })
 }
 
-priv fn handle_listen_packet<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, network: str, ip: std.sys.IpAddr, port: u16, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_listen_packet<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, network: str, ip: std.sys.IpAddr, port: u16, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let id = alloc_packet_id(mut st)
     let assigned = st.table.reserve(network, Option.Some(ip), port, ListenOn.Tailnet, id) catch {
         Error.ListenerExists => {
@@ -1001,7 +1001,7 @@ priv fn handle_listen_packet<B: Backend + ?Discard + std.Portable>(mut st: Engin
     reply_msg(move reply, Reply.Packet { id, local })
 }
 
-priv fn handle_accept(mut st: EngineState, resolved: Resolved, timeout_ns: u64, listener: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_accept(mut st: EngineState, resolved: Resolved, timeout_ns: u64, listener: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Clock } {
     let got = take_listener(mut st, listener)
     match move got {
         .None => reply_err(move reply, Error.Closed)
@@ -1044,7 +1044,7 @@ priv fn handle_accept(mut st: EngineState, resolved: Resolved, timeout_ns: u64, 
     }
 }
 
-priv fn handle_dial<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, kind: NetKind, ip: std.sys.IpAddr, port: u16, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_dial<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, kind: NetKind, ip: std.sys.IpAddr, port: u16, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let start = backend.dial(kind, ip, port)
     let DialStart { dial: bdial, state: dstate } = start
     match dstate {
@@ -1074,7 +1074,7 @@ priv fn handle_dial<B: Backend + ?Discard + std.Portable>(mut st: EngineState, b
     }
 }
 
-priv fn handle_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, max: u64, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, max: u64, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let got = take_conn(mut st, conn)
     match move got {
         .None => reply_err(move reply, Error.Closed)
@@ -1124,7 +1124,7 @@ priv fn handle_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, b
     }
 }
 
-priv fn handle_write<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, move data: Vec<u8>, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_write<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, move data: Vec<u8>, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let got = take_conn(mut st, conn)
     match move got {
         .None => reply_err(move reply, Error.Closed)
@@ -1155,7 +1155,7 @@ priv fn handle_write<B: Backend + ?Discard + std.Portable>(mut st: EngineState, 
 
 /// Drains one conn's pending write into the backend. Replies Done (and flushes a queued
 /// close_write) when every byte is accepted; clears the pending write on Closed.
-priv fn pump_write<B: Backend + ?Discard + std.Portable>(backend: EngineBackend<B>, move c: ConnSlot) -> ConnSlot  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn pump_write<B: Backend + ?Discard + std.Portable>(backend: EngineBackend<B>, move c: ConnSlot) -> ConnSlot  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let ConnSlot { backend_conn, kind, local, remote, pending_read, pending_write, pending_close_write, closed, write_closed } = move c
     let mut_wc = write_closed
     let mut_pre = pending_read
@@ -1201,7 +1201,7 @@ priv fn pump_write<B: Backend + ?Discard + std.Portable>(backend: EngineBackend<
     ConnSlot { backend_conn, kind, local, remote, pending_read: mut_pre, pending_write: Option.None, pending_close_write: mut_pcw, closed, write_closed: mut_wc }
 }
 
-priv fn handle_close_write<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_close_write<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let got = take_conn(mut st, conn)
     match move got {
         .None => reply_err(move reply, Error.Closed)
@@ -1234,7 +1234,7 @@ priv fn handle_close_write<B: Backend + ?Discard + std.Portable>(mut st: EngineS
     }
 }
 
-priv fn handle_close_conn<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_close_conn<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let got = take_conn(mut st, conn)
     match move got {
         .None => reply_done(move reply)
@@ -1271,7 +1271,7 @@ priv fn handle_close_conn<B: Backend + ?Discard + std.Portable>(mut st: EngineSt
     }
 }
 
-priv fn handle_close_listener<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, listener: u64, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_close_listener<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, listener: u64, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let got = take_listener(mut st, listener)
     match move got {
         .None => reply_done(move reply)
@@ -1301,7 +1301,7 @@ priv fn handle_close_listener<B: Backend + ?Discard + std.Portable>(mut st: Engi
     }
 }
 
-priv fn close_backend_conn_by_id<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn close_backend_conn_by_id<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let got = take_conn(mut st, conn)
     match move got {
         .None => {}
@@ -1337,7 +1337,7 @@ priv fn close_backend_conn_by_id<B: Backend + ?Discard + std.Portable>(mut st: E
     }
 }
 
-priv fn handle_close_packet<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_close_packet<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let got = take_packet(mut st, conn)
     match move got {
         .None => reply_done(move reply)
@@ -1362,7 +1362,7 @@ priv fn handle_close_packet<B: Backend + ?Discard + std.Portable>(mut st: Engine
     }
 }
 
-priv fn handle_packet_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, max: u64, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_packet_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, max: u64, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let got = take_packet(mut st, conn)
     match move got {
         .None => reply_err(move reply, Error.Closed)
@@ -1407,7 +1407,7 @@ priv fn handle_packet_read<B: Backend + ?Discard + std.Portable>(mut st: EngineS
     }
 }
 
-priv fn handle_packet_write<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, to: std.sys.SocketAddr, move data: Vec<u8>, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_packet_write<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, to: std.sys.SocketAddr, move data: Vec<u8>, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let got = take_packet(mut st, conn)
     match move got {
         .None => reply_err(move reply, Error.Closed)
@@ -1429,7 +1429,7 @@ priv fn handle_packet_write<B: Backend + ?Discard + std.Portable>(mut st: Engine
     }
 }
 
-priv fn complete_up<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, up_id: u64)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn complete_up<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, up_id: u64) {
     let got = take_up(mut st, up_id)
     match move got {
         .None => {}
@@ -1449,7 +1449,7 @@ priv fn complete_up<B: Backend + ?Discard + std.Portable>(mut st: EngineState, b
     }
 }
 
-priv fn handle_up<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_up<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Clock } {
     if backend.up_now() {
         let status = backend.status()
         if resolved.tailnet.len() > 0 && status.tailnet != resolved.tailnet {
@@ -1465,7 +1465,7 @@ priv fn handle_up<B: Backend + ?Discard + std.Portable>(mut st: EngineState, bac
     put_up(mut st, id, PendingUpSlot { reply, timer })
 }
 
-priv fn handle_event<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, ev: BackendEvent)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn handle_event<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, ev: BackendEvent)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match ev {
         .Accepted { listener } => {
             let engine_id = match st.backend_listeners.get_cloned(listener) {
@@ -1565,7 +1565,7 @@ priv fn handle_event<B: Backend + ?Discard + std.Portable>(mut st: EngineState, 
     }
 }
 
-priv fn pump_accepts<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, listener_id: u64)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn pump_accepts<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, listener_id: u64)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let got = take_listener(mut st, listener_id)
     match move got {
         .None => {
@@ -1626,7 +1626,7 @@ priv fn pump_accepts<B: Backend + ?Discard + std.Portable>(mut st: EngineState, 
     }
 }
 
-priv fn satisfy_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn satisfy_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let got = take_conn(mut st, conn)
     match move got {
         .None => {}
@@ -1670,7 +1670,7 @@ priv fn satisfy_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, 
     }
 }
 
-priv fn satisfy_packet_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn satisfy_packet_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let got = take_packet(mut st, conn)
     match move got {
         .None => {}
@@ -1708,7 +1708,7 @@ priv fn satisfy_packet_read<B: Backend + ?Discard + std.Portable>(mut st: Engine
     }
 }
 
-priv fn expire_timers<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, now: u64)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn expire_timers<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, now: u64)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     loop {
         let due = std.sys.TimerHeap.pop_due(mut st.timers, now)
         match due {
@@ -1724,7 +1724,7 @@ priv fn expire_timers<B: Backend + ?Discard + std.Portable>(mut st: EngineState,
     }
 }
 
-priv fn expire_one<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, o: TimerOwner)  needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn expire_one<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, o: TimerOwner)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match o.kind {
         .ConnRead => {
             let got = take_conn(mut st, o.id)
