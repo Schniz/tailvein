@@ -1,0 +1,128 @@
+{
+  "construction": "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s",
+  "identifier": "WireGuard v1 zx2c4 Jason@zx2c4.com",
+  "cases": [
+    {
+      "name": "no_psk",
+      "psk_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "initiator_static_private_hex": "9001d72799479c9fd1fbceab7753831d58d53e9900f3b735ee697ec26c495253",
+      "initiator_static_public_hex": "6c76470d4cddc1598b492f5bcdcc58e52b420a87ce29183aac7747d90c389342",
+      "responder_static_private_hex": "408e03b5ad2aec66505224fba866fca3c36945c72e8cddd0031aab78c4513a75",
+      "responder_static_public_hex": "38f74e3ac865171c05c97a1f9d2da86ecb1c9b93a43b4cc295366f32675b7a48",
+      "initiator_ephemeral_private_hex": "3826fd52412e71b49ff44436cbef8854e43aca95d7310ce7210a622c16e96d70",
+      "initiator_ephemeral_public_hex": "e083cc9fa43d4e6b32ca23a776ff54a345ec4b5abdd3eb2a8ec960903807bf4e",
+      "responder_ephemeral_private_hex": "3896cfae27a1e79308acff93c9716538e0b3e7ab54f60d433f876d5af1fe9441",
+      "responder_ephemeral_public_hex": "e2a462c333713cf4d8181b11922970021a1630b3574ccc608eee7aaf310f8f79",
+      "initiator_sender_index": 287454020,
+      "responder_sender_index": 1432778632,
+      "timestamp_unix_seconds": 1735689600,
+      "timestamp_nanoseconds": 301989888,
+      "timestamp_hex": "400000006774858a12000000",
+      "initiation_hex": "0100000044332211e083cc9fa43d4e6b32ca23a776ff54a345ec4b5abdd3eb2a8ec960903807bf4e986bead2ccf02258773ff84da2bc84ba712164975f497bf0aa10a109a5c0a8f0199526c35154e7191bdc0037150d1f2c49d632fdf7b7b23525adebcdf63ab7c07466d3c0a8b1b83ffe164280f6ad2fc1d6ff9eb628da02474f0ecf5200000000000000000000000000000000",
+      "response_hex": "020000008877665544332211e2a462c333713cf4d8181b11922970021a1630b3574ccc608eee7aaf310f8f7938a1321c2f2d8640d184bf5f8eb73c911d554964916d3a6f50d6cc4ef17f501f00000000000000000000000000000000",
+      "handshake_hash_hex": "cc543236c31a7768d16861d7f43b1cff1242146d4da6ad610e5e2f7654729ad6",
+      "initiator_send_key_hex": "25b5d0d9f0faeade60e1c4ee1562ebfe6228604e35f597c85bcb8b666ab58aa8",
+      "initiator_recv_key_hex": "3ebc9f4f01c71e58b8c5491e08e3a18a025d575cd3c192109ffd7ad6fb7352f8",
+      "responder_send_key_hex": "3ebc9f4f01c71e58b8c5491e08e3a18a025d575cd3c192109ffd7ad6fb7352f8",
+      "responder_recv_key_hex": "25b5d0d9f0faeade60e1c4ee1562ebfe6228604e35f597c85bcb8b666ab58aa8",
+      "cookie_reply": {
+        "src_bytes_hex": "3132372e302e302e313a3431363431",
+        "cookie_secret_hex": "1fc65c4db56f805c2a86349bd47423e6198f0f4ad3c768ddb51761475ae7301c",
+        "cookie_hex": "9770aa3a71c4fc0388fe4300baba3b0f",
+        "xnonce_hex": "1c688df70eb69b20a404352ca07d0c2257bb89f63e7e2d00",
+        "mac1_hex": "f6ad2fc1d6ff9eb628da02474f0ecf52",
+        "reply_receiver_index": 287454020,
+        "reply_hex": "03000000443322111c688df70eb69b20a404352ca07d0c2257bb89f63e7e2d00c6c74b9679796f464d4961d9af885efdcfa3f7e5273aed1a2a58b59507cb7cbc",
+        "mac2_hex": "f16178d9f2f474d90c21898e2cac799a",
+        "initiation_with_cookie_hex": "0100000044332211e083cc9fa43d4e6b32ca23a776ff54a345ec4b5abdd3eb2a8ec960903807bf4e986bead2ccf02258773ff84da2bc84ba712164975f497bf0aa10a109a5c0a8f0199526c35154e7191bdc0037150d1f2c49d632fdf7b7b23525adebcdf63ab7c07466d3c0a8b1b83ffe164280f6ad2fc1d6ff9eb628da02474f0ecf52f16178d9f2f474d90c21898e2cac799a"
+      },
+      "transports": [
+        {
+          "direction": "initiator_to_responder",
+          "counter": 0,
+          "receiver_index": 1432778632,
+          "ip_packet_hex": "4500002300000000401100000a0000010a00000277672d7472616e73706f72742d3021",
+          "padded_plaintext_hex": "4500002300000000401100000a0000010a00000277672d7472616e73706f72742d302100000000000000000000000000",
+          "message_hex": "040000008877665500000000000000006436d719735dd864959a1eac38a866a5d1a10f20b9ab66402e31f49eb3d8cf86a13b1038cc2aa9439b0f3642f6ef562d35ed7289651fecfdedd860269e73ece8"
+        },
+        {
+          "direction": "initiator_to_responder",
+          "counter": 1,
+          "receiver_index": 1432778632,
+          "ip_packet_hex": "4500002300000000401100000a0000010a00000277672d7472616e73706f72742d3121",
+          "padded_plaintext_hex": "4500002300000000401100000a0000010a00000277672d7472616e73706f72742d312100000000000000000000000000",
+          "message_hex": "04000000887766550100000000000000d2fc25d2132650edb1d761c479f6b6b9e65428ee726c9a0c9ef8b17d883abcc24e2d7a2012cd0eca74369e567bc91a03b4e2860937a6e02aa853cb1751f17425"
+        },
+        {
+          "direction": "responder_to_initiator",
+          "counter": 0,
+          "receiver_index": 287454020,
+          "ip_packet_hex": "4500002300000000401100000a0000020a00000177672d7472616e73706f72742d3221",
+          "padded_plaintext_hex": "4500002300000000401100000a0000020a00000177672d7472616e73706f72742d322100000000000000000000000000",
+          "message_hex": "040000004433221100000000000000004f3718ca7a7a48ab727ecbf20d3080713987d4377e43fc20b74172f9321d6c065b723504116b5a6ed0bceb5d3e6986c6d643754bac431dc72ff208b106ea169d"
+        }
+      ]
+    },
+    {
+      "name": "with_psk",
+      "psk_hex": "ecfe39708af5953cf41f86dfcd13d7cb91b7b32e28d23451c1cda0bc209298a7",
+      "initiator_static_private_hex": "3884977ffd377df185645f9d3253180ad4fc4f00fe54634607797a05fe3e527a",
+      "initiator_static_public_hex": "51b893c3c980696f263c92f0407bac71958d311e4299c820ce32337a8331f179",
+      "responder_static_private_hex": "d81612f497413353da95ac38b6cc059f22559f1425b1c1661fc8b37414c5e07d",
+      "responder_static_public_hex": "2b89bd8a808d71181096671b055bb483501b1c3ef39b91c707aa92e4b78e346f",
+      "initiator_ephemeral_private_hex": "c8ada58cc5eed1256b15f618d85826d2d74753b9d4a291fc95538d5dd87cc041",
+      "initiator_ephemeral_public_hex": "c88e6562df9ffcfe42cf03a741cdcb1ea86d85f2ef75960c0be5fe6a640c5566",
+      "responder_ephemeral_private_hex": "20a7261f122ecfbaaa144fdb711932ca60bcc6308d994b2aa5933725296b6d45",
+      "responder_ephemeral_public_hex": "2e50f3489efbc263735b567810accf6e5ac8f42217f51e5c6e04d031f19d1c07",
+      "initiator_sender_index": 287454020,
+      "responder_sender_index": 1432778632,
+      "timestamp_unix_seconds": 1735689600,
+      "timestamp_nanoseconds": 301989888,
+      "timestamp_hex": "400000006774858a12000000",
+      "initiation_hex": "0100000044332211c88e6562df9ffcfe42cf03a741cdcb1ea86d85f2ef75960c0be5fe6a640c55660627ce09bdbfeab885c7b75f424e8353d63dd0fc665beb8b603668655e1bf22100e9a5a89226a1769ebbb714545ae37b239a49b5c15596f30b0fa1b18d4d169000faa0cfb962181c7c2ae46a2a30efc6bf6d667176fe2215a83aeb9b00000000000000000000000000000000",
+      "response_hex": "0200000088776655443322112e50f3489efbc263735b567810accf6e5ac8f42217f51e5c6e04d031f19d1c079dd31fe7968e1af9ba3f0822b198bfa38ba1b42c8ae2ad07f1016746f1a6c25100000000000000000000000000000000",
+      "handshake_hash_hex": "7f7ffb2e3f3d0de3dc9636ce78929d542781f0a0734bb2ab1ada4408bd14c96a",
+      "initiator_send_key_hex": "59e1c50a98405e89c9850fe1e85e80855ff7bf4ee7d4ea2b03fa14aa58d2ef06",
+      "initiator_recv_key_hex": "224fb27e4e94af848249d47ee6f312100b18b80b71dda64eb6c732e2f8025dac",
+      "responder_send_key_hex": "224fb27e4e94af848249d47ee6f312100b18b80b71dda64eb6c732e2f8025dac",
+      "responder_recv_key_hex": "59e1c50a98405e89c9850fe1e85e80855ff7bf4ee7d4ea2b03fa14aa58d2ef06",
+      "cookie_reply": {
+        "src_bytes_hex": "3132372e302e302e313a3431363431",
+        "cookie_secret_hex": "ab9584e5043f2945c3880732e086658adacee11f7a92e10041ec79c2aac22800",
+        "cookie_hex": "1057dace87363b21c64e6c8140e29620",
+        "xnonce_hex": "b5e5949ad37c45a9ae97bb92efacdd454e1a7a331068d2b6",
+        "mac1_hex": "2a30efc6bf6d667176fe2215a83aeb9b",
+        "reply_receiver_index": 287454020,
+        "reply_hex": "0300000044332211b5e5949ad37c45a9ae97bb92efacdd454e1a7a331068d2b61b33818f53defa4ee8530afc45ee419fad45ff186028f325bc6c5b92494ef4dd",
+        "mac2_hex": "5805f4c2727e53eb22f9d77b06e7e1e2",
+        "initiation_with_cookie_hex": "0100000044332211c88e6562df9ffcfe42cf03a741cdcb1ea86d85f2ef75960c0be5fe6a640c55660627ce09bdbfeab885c7b75f424e8353d63dd0fc665beb8b603668655e1bf22100e9a5a89226a1769ebbb714545ae37b239a49b5c15596f30b0fa1b18d4d169000faa0cfb962181c7c2ae46a2a30efc6bf6d667176fe2215a83aeb9b5805f4c2727e53eb22f9d77b06e7e1e2"
+      },
+      "transports": [
+        {
+          "direction": "initiator_to_responder",
+          "counter": 0,
+          "receiver_index": 1432778632,
+          "ip_packet_hex": "4500002300000000401100000a0000010a00000277672d7472616e73706f72742d3021",
+          "padded_plaintext_hex": "4500002300000000401100000a0000010a00000277672d7472616e73706f72742d302100000000000000000000000000",
+          "message_hex": "040000008877665500000000000000001baaeae4762a6a0ba27cfd2f715906cdc576ec18726e459b3b0e48dbba4cc4a1847b242281aad2982c20802ac73e971b48288fb2e50e66cfc2a550cef830217c"
+        },
+        {
+          "direction": "initiator_to_responder",
+          "counter": 1,
+          "receiver_index": 1432778632,
+          "ip_packet_hex": "4500002300000000401100000a0000010a00000277672d7472616e73706f72742d3121",
+          "padded_plaintext_hex": "4500002300000000401100000a0000010a00000277672d7472616e73706f72742d312100000000000000000000000000",
+          "message_hex": "04000000887766550100000000000000869c9f9fa01cdcf4b67a1f58848dcaf2fe92bdc2ce423acc4f57e5b93da7db9222a36d9cfd32239eb3081d830ea5abc4c2e443b5b6bbf907b58792b34b9f3888"
+        },
+        {
+          "direction": "responder_to_initiator",
+          "counter": 0,
+          "receiver_index": 287454020,
+          "ip_packet_hex": "4500002300000000401100000a0000020a00000177672d7472616e73706f72742d3221",
+          "padded_plaintext_hex": "4500002300000000401100000a0000020a00000177672d7472616e73706f72742d322100000000000000000000000000",
+          "message_hex": "040000004433221100000000000000005680dd01dbb65b0fa3b27d440d462a239c3309740d329c7fbc46d3107baec47820b5b3ee39732ba277f54992c31b42d20e63e4399cdd0d124e574001f355a19f"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,166 @@
+{
+  "server_node_private_hex": "98411c831d7302c2a9666593c016c6d02250959f31cbbae81bd77d62f4ff0c56",
+  "server_node_public_hex": "7ae2b05d20106ccc3a5d9a9a255fc3badb467d7ffdde12c0900e3301c5781712",
+  "client_node_private_hex": "7877cbfc753339cbc07f89d72a4ca20bea875e6114045e40cec5ec7de024025a",
+  "client_node_public_hex": "2b30ed63ac63ee570f67b334b62960608fc0ec840f1f8ad0adb5258a4163f544",
+  "peer_node_private_hex": "90d48a4f07a74907c6dc4ebd88efaacd4f16a2771a4f71623ceb7b2970c20f4c",
+  "peer_node_public_hex": "43bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a",
+  "client_info_nonce_hex": "fe551b2ea321623284a55e8893508187bcaee33bc4a7af24",
+  "server_info_nonce_hex": "d819590d3e3635156ff20739e63158b0298151f10517dcc5",
+  "client_info_json": "{\"version\":2,\"CanAckPings\":true,\"AppName\":\"interop-vectors\"}",
+  "server_info_json": "{\"version\":2}",
+  "frames": [
+    {
+      "name": "server_key",
+      "direction": "server_to_client",
+      "frame_type": 1,
+      "frame_type_hex": "01",
+      "payload_hex": "44455250f09f94917ae2b05d20106ccc3a5d9a9a255fc3badb467d7ffdde12c0900e3301c5781712",
+      "frame_hex": "010000002844455250f09f94917ae2b05d20106ccc3a5d9a9a255fc3badb467d7ffdde12c0900e3301c5781712"
+    },
+    {
+      "name": "client_info",
+      "direction": "client_to_server",
+      "frame_type": 2,
+      "frame_type_hex": "02",
+      "payload_hex": "2b30ed63ac63ee570f67b334b62960608fc0ec840f1f8ad0adb5258a4163f544fe551b2ea321623284a55e8893508187bcaee33bc4a7af246a973ce9d4a22272ddaa3e6e9236a7e3e4551dca9c4c4bfe583c6f498cdd1b90701ddf36dc4614bc55adc57141c60fd53147e78f30fd3adc4d4c32dcbecf0fa85a49206f6f1367bd367b94db",
+      "frame_hex": "02000000842b30ed63ac63ee570f67b334b62960608fc0ec840f1f8ad0adb5258a4163f544fe551b2ea321623284a55e8893508187bcaee33bc4a7af246a973ce9d4a22272ddaa3e6e9236a7e3e4551dca9c4c4bfe583c6f498cdd1b90701ddf36dc4614bc55adc57141c60fd53147e78f30fd3adc4d4c32dcbecf0fa85a49206f6f1367bd367b94db"
+    },
+    {
+      "name": "server_info",
+      "direction": "server_to_client",
+      "frame_type": 3,
+      "frame_type_hex": "03",
+      "payload_hex": "d819590d3e3635156ff20739e63158b0298151f10517dcc5997142f5921b6dbb0676dc5af927f094f09bf2d18881e6c25c70e71884",
+      "frame_hex": "0300000035d819590d3e3635156ff20739e63158b0298151f10517dcc5997142f5921b6dbb0676dc5af927f094f09bf2d18881e6c25c70e71884"
+    },
+    {
+      "name": "send_packet",
+      "direction": "client_to_server",
+      "frame_type": 4,
+      "frame_type_hex": "04",
+      "payload_hex": "43bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a7769726567756172642d7061636b65742d646174612d303031",
+      "frame_hex": "040000003943bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a7769726567756172642d7061636b65742d646174612d303031"
+    },
+    {
+      "name": "recv_packet",
+      "direction": "server_to_client",
+      "frame_type": 5,
+      "frame_type_hex": "05",
+      "payload_hex": "43bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a7769726567756172642d7061636b65742d646174612d303031",
+      "frame_hex": "050000003943bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a7769726567756172642d7061636b65742d646174612d303031"
+    },
+    {
+      "name": "forward_packet",
+      "direction": "client_to_server",
+      "frame_type": 10,
+      "frame_type_hex": "0a",
+      "payload_hex": "2b30ed63ac63ee570f67b334b62960608fc0ec840f1f8ad0adb5258a4163f54443bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a7769726567756172642d7061636b65742d646174612d303031",
+      "frame_hex": "0a000000592b30ed63ac63ee570f67b334b62960608fc0ec840f1f8ad0adb5258a4163f54443bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a7769726567756172642d7061636b65742d646174612d303031"
+    },
+    {
+      "name": "keep_alive",
+      "direction": "server_to_client",
+      "frame_type": 6,
+      "frame_type_hex": "06",
+      "payload_hex": "",
+      "frame_hex": "0600000000"
+    },
+    {
+      "name": "note_preferred_true",
+      "direction": "client_to_server",
+      "frame_type": 7,
+      "frame_type_hex": "07",
+      "payload_hex": "01",
+      "frame_hex": "070000000101"
+    },
+    {
+      "name": "note_preferred_false",
+      "direction": "client_to_server",
+      "frame_type": 7,
+      "frame_type_hex": "07",
+      "payload_hex": "00",
+      "frame_hex": "070000000100"
+    },
+    {
+      "name": "ping",
+      "direction": "server_to_client",
+      "frame_type": 18,
+      "frame_type_hex": "12",
+      "payload_hex": "1122334455667788",
+      "frame_hex": "12000000081122334455667788"
+    },
+    {
+      "name": "pong",
+      "direction": "server_to_client",
+      "frame_type": 19,
+      "frame_type_hex": "13",
+      "payload_hex": "1122334455667788",
+      "frame_hex": "13000000081122334455667788"
+    },
+    {
+      "name": "peer_gone_disconnected",
+      "direction": "server_to_client",
+      "frame_type": 8,
+      "frame_type_hex": "08",
+      "payload_hex": "43bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a00",
+      "frame_hex": "080000002143bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a00"
+    },
+    {
+      "name": "peer_gone_not_here",
+      "direction": "server_to_client",
+      "frame_type": 8,
+      "frame_type_hex": "08",
+      "payload_hex": "43bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a01",
+      "frame_hex": "080000002143bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a01"
+    },
+    {
+      "name": "peer_present",
+      "direction": "server_to_client",
+      "frame_type": 9,
+      "frame_type_hex": "09",
+      "payload_hex": "43bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a00000000000000000000ffffc0000205a2a9010f696e7465726f702d766563746f7273",
+      "frame_hex": "090000004343bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a00000000000000000000ffffc0000205a2a9010f696e7465726f702d766563746f7273"
+    },
+    {
+      "name": "watch_conns",
+      "direction": "client_to_server",
+      "frame_type": 16,
+      "frame_type_hex": "10",
+      "payload_hex": "",
+      "frame_hex": "1000000000"
+    },
+    {
+      "name": "close_peer",
+      "direction": "client_to_server",
+      "frame_type": 17,
+      "frame_type_hex": "11",
+      "payload_hex": "43bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a",
+      "frame_hex": "110000002043bb257ca19841da629c34d51b78fba362b954568134194bf78dc5d2603edb2a"
+    },
+    {
+      "name": "health_problem",
+      "direction": "server_to_client",
+      "frame_type": 20,
+      "frame_type_hex": "14",
+      "payload_hex": "6475706c696361746520636f6e6e656374696f6e",
+      "frame_hex": "14000000146475706c696361746520636f6e6e656374696f6e"
+    },
+    {
+      "name": "health_ok",
+      "direction": "server_to_client",
+      "frame_type": 20,
+      "frame_type_hex": "14",
+      "payload_hex": "",
+      "frame_hex": "1400000000"
+    },
+    {
+      "name": "restarting",
+      "direction": "server_to_client",
+      "frame_type": 21,
+      "frame_type_hex": "15",
+      "payload_hex": "000005dc00001388",
+      "frame_hex": "1500000008000005dc00001388"
+    }
+  ]
+}

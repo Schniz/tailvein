@@ -1,0 +1,30 @@
+{
+  "txid_hex": "deadbeef0102030405060708",
+  "request_hex": "000100142112a442deadbeef0102030405060708802200087461696c6e6f64658028000499d147bd",
+  "responses": [
+    {
+      "name": "ipv4",
+      "addr": "192.0.2.1:41641",
+      "response_hex": "0101000c2112a442deadbeef010203040506070800200008000183bbe112a643",
+      "parsed_addr": "192.0.2.1:41641"
+    },
+    {
+      "name": "ipv4_port_443",
+      "addr": "203.0.113.99:443",
+      "response_hex": "0101000c2112a442deadbeef010203040506070800200008000120a9ea12d521",
+      "parsed_addr": "203.0.113.99:443"
+    },
+    {
+      "name": "ipv6",
+      "addr": "[2001:db8::1]:41641",
+      "response_hex": "010100182112a442deadbeef010203040506070800200014000283bb0113a9fadeadbeef0102030405060709",
+      "parsed_addr": "[2001:db8::1]:41641"
+    },
+    {
+      "name": "ipv6_linklocal",
+      "addr": "[fe80::1234:5678:9abc:def0]:54321",
+      "response_hex": "010100182112a442deadbeef0102030405060708002000140002f523df92a442deadbeef1336557c9fbad9f8",
+      "parsed_addr": "[fe80::1234:5678:9abc:def0]:54321"
+    }
+  ]
+}
