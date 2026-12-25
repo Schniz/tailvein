@@ -685,3 +685,317 @@ test "periodic STUN fires inside the jitter window while active" {
         assert saw_stun
     }
 }
+
+priv fn raw32_seed(seed: u64) -> [u8; 32] {
+    let v = std.rand.stream_bytes(seed, 32)
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = v[i] }
+    out[0] = out[0] | 1
+    out
+}
+
+/// A real node identity for the target peer and the local core.
+priv fn real_node() -> (tskey.NodePrivate, tskey.NodePublic) needs { std.sys.Random } fails { std.os.Errno, tskey.Error } {
+    let k = tskey.NodePrivate.new()?
+    let p = k.public()?
+    (k, p)
+}
+
+priv fn real_disco() -> (tskey.DiscoPrivate, tskey.DiscoPublic) needs { std.sys.Random } fails { std.os.Errno, tskey.Error } {
+    let k = tskey.DiscoPrivate.new()?
+    let p = k.public()?
+    (k, p)
+}
+
+/// Makes one real core and `n` peers. Peer number `n` (index n-1) is real and has one
+/// endpoint; the other peers use unique deterministic keys and endpoints.
+priv fn many_setup(n: u64, target_addr: std.sys.SocketAddr) -> ManySetup needs { std.sys.Random } fails { std.os.Errno, tskey.Error, Error } {
+    let (core_node, core_node_pub) = real_node()?
+    let (core_disco, core_disco_pub) = real_disco()?
+    let core = Magicsock.new(move Config {
+        node_private: core_node
+        disco_private: core_disco
+        derp_map: derp_map_one()
+        local_endpoints: []
+        os_has_ipv6: false
+    })?
+    let _ = core_node_pub
+    let inputs = Vec.with_capacity<PeerInput>(n)
+    let target_key = tskey.NodePublic.from_raw32([0; 32])
+    let target_disco_priv = tskey.DiscoPrivate.from_raw32([0; 32])
+    let target_disco_pub = tskey.DiscoPublic.from_raw32([0; 32])
+    for i in 0..n {
+        if i == n - 1 {
+            let (tn, tn_pub) = real_node()?
+            let (td, td_pub) = real_disco()?
+            let eps = Vec.new<std.sys.SocketAddr>()
+            eps.push(target_addr)
+            inputs.push(PeerInput { node_key: tn_pub, disco_key: td_pub, home_derp: 1, endpoints: eps })
+            target_key = tn_pub
+            target_disco_priv = td
+            target_disco_pub = td_pub
+        } else {
+            let nb = raw32_seed(0x10000 + i)
+            let db = raw32_seed(0x20000 + i)
+            let eps = Vec.new<std.sys.SocketAddr>()
+            eps.push(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, (i >> 16).to_u8(), (i >> 8).to_u8(), (i & 0xff).to_u8()]), ((i % 50000) + 1000).to_u16()))
+            inputs.push(PeerInput {
+                node_key: tskey.NodePublic.from_raw32(nb)
+                disco_key: tskey.DiscoPublic.from_raw32(db)
+                home_derp: 1
+                endpoints: eps
+            })
+        }
+    }
+    ManySetup {
+        core: core
+        inputs: inputs
+        target_key: target_key
+        target_disco_priv: target_disco_priv
+        target_disco_pub: target_disco_pub
+        core_disco_priv: core_disco
+        core_disco_pub: core_disco_pub
+    }
+}
+
+pub struct ManySetup {
+    pub core: Magicsock
+    pub inputs: Vec<PeerInput>
+    pub target_key: tskey.NodePublic
+    pub target_disco_priv: tskey.DiscoPrivate
+    pub target_disco_pub: tskey.DiscoPublic
+    pub core_disco_priv: tskey.DiscoPrivate
+    pub core_disco_pub: tskey.DiscoPublic
+}
+
+priv fn establish_direct(mut m: ManySetup, target_addr: std.sys.SocketAddr, mut out: Output) needs { std.sys.Random } fails { std.os.Errno } {
+    m.core.apply_report(1000, report_for(1000), mut out)
+    out.clear()
+    let sent = m.core.ping_peer(1000, m.target_key, mut out)
+    assert sent
+    assert out.udp.len() == 1
+    assert out.udp[0].to == target_addr
+    let tx = match must_open(m.target_disco_priv, out.udp_bytes(out.udp[0])) {
+        .Ping(p) => p.tx_id,
+        _ => { assert false; [0u8; 12] }
+    }
+    out.clear()
+    let pong = seal_msg(m.target_disco_priv, m.target_disco_pub, m.core_disco_pub, disco.Message.Pong(disco.Pong {
+        tx_id: tx, src: target_addr
+    }))?
+    m.core.on_udp(1010, target_addr, pong.view_of(), mut out)
+    assert must_status(Magicsock.peer_status(m.core, m.target_key, 1010)).trusted
+    out.clear()
+}
+
+/// 10,000 peers: set_peers is O(n) and a second identical set_peers keeps path state and is
+/// cheaper; peer number 10,000 can send and receive.
+test "10k peers: set_peers twice keeps state and peer 10000 sends and receives" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+        let target_addr = addr("198.51.100.99:9000")
+        let setup = many_setup(10000, target_addr)?
+        let out = Output.new()
+        let t0 = std.sys.Clock.now()
+        setup.core.set_peers(2000, setup.inputs)
+        let first_ns = std.sys.Clock.now() - t0
+        assert Magicsock.peer_count(setup.core) == 10000
+        // Establish a direct path to the last peer, then run the same set_peers again.
+        establish_direct(mut setup, target_addr, mut out)?
+        let before = must_status(Magicsock.peer_status(setup.core, setup.target_key, 3000))
+        assert before.trusted
+        assert before.addr == .Some(target_addr)
+        let t1 = std.sys.Clock.now()
+        setup.core.set_peers(3000, setup.inputs)
+        let second_ns = std.sys.Clock.now() - t1
+        let after = must_status(Magicsock.peer_status(setup.core, setup.target_key, 3000))
+        assert after.trusted
+        assert after.addr == .Some(target_addr)
+        // Endpoint pong history and best address stay.
+        let pv = setup.core.peers.get_view(setup.target_key) ?? must_never_peer()
+        assert pv.best.addr == .Some(target_addr)
+        let st_opt = pv.endpoint_states.get_view(target_addr)
+        match st_opt {
+            .Some(st) => {
+                assert st.pong_latency_ms == .Some(10)
+            }
+            .None => assert false,
+        }
+        // Idle peers are not in the timer set.
+        assert setup.core.timed_peers.len() <= 1
+        assert second_ns <= first_ns
+    }
+}
+
+priv fn must_never_peer() -> Peer {
+    Peer.new(
+        tskey.NodePublic.from_raw32([0; 32]),
+        tskey.DiscoPublic.from_raw32([0; 32]),
+        .None,
+        0,
+    )
+}
+
+priv fn bench_loop(mut core: Magicsock, target_key: tskey.NodePublic, target_addr: std.sys.SocketAddr, iters: u64, mut out: Output) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let payload: [u8; 16] = [4u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let t0 = std.sys.Clock.now()
+    for _ in 0..iters {
+        out.clear()
+        core.send(2000, target_key, payload, mut out)
+        core.on_udp(2000, target_addr, payload, mut out)
+        let _ = Magicsock.next_deadline(core, 2000)
+        core.on_timer(2000, mut out)
+    }
+    let elapsed = std.sys.Clock.now() - t0
+    assert out.recv.len() == 1
+    out.clear()
+    elapsed
+}
+
+/// With 10 and with 10,000 peers, send + incoming WireGuard (and deadline/timer work) cost
+/// about the same. Ratio is loose and uses the best of 3 runs to stay stable.
+test "10 vs 10,000 peers: send and receive cost is constant" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+        let target_addr = addr("198.51.100.77:8000")
+        let ten = many_setup(10, target_addr)?
+        let big = many_setup(10000, target_addr)?
+        let out_a = Output.new()
+        let out_b = Output.new()
+        ten.core.set_peers(0, ten.inputs)
+        big.core.set_peers(0, big.inputs)
+        establish_direct(mut ten, target_addr, mut out_a)?
+        establish_direct(mut big, target_addr, mut out_b)?
+        // Warmup.
+        let _ = bench_loop(mut ten.core, ten.target_key, target_addr, 200, mut out_a)
+        let _ = bench_loop(mut big.core, big.target_key, target_addr, 200, mut out_b)
+        let a1 = bench_loop(mut ten.core, ten.target_key, target_addr, 4000, mut out_a)
+        let b1 = bench_loop(mut big.core, big.target_key, target_addr, 4000, mut out_b)
+        let a2 = bench_loop(mut ten.core, ten.target_key, target_addr, 4000, mut out_a)
+        let b2 = bench_loop(mut big.core, big.target_key, target_addr, 4000, mut out_b)
+        let a3 = bench_loop(mut ten.core, ten.target_key, target_addr, 4000, mut out_a)
+        let b3 = bench_loop(mut big.core, big.target_key, target_addr, 4000, mut out_b)
+        let ns10 = std.num.min(std.num.min(a1, a2), a3)
+        let ns10k = std.num.min(std.num.min(b1, b2), b3)
+        // A loose ratio: constant-cost paths stay close; 10k must not be 5x of 10.
+        assert ns10k <= ns10 * 5 + 1_000_000
+    }
+}
+
+/// X25519 shared keys are computed lazily, only for known disco keys on first use, and reset
+/// only when the disco key changes.
+test "disco shared key is lazy and unknown packets do not compute it" {
+    provide { std.sys.Random.Live } {
+        let (core_node, _) = real_node()?
+        let (core_disco, core_disco_pub) = real_disco()?
+        let (a_node, a_node_pub) = real_node()?
+        let (a_disco, a_disco_pub) = real_disco()?
+        let a_addr = addr("198.51.100.44:7000")
+        let core = make_core(core_node, core_disco, [])?
+        let out = Output.new()
+        core.set_peers(0, [PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [a_addr] }])
+        core.apply_report(0, report_for(0), mut out)
+        out.clear()
+        // No X25519 work at upsert time.
+        let pv = core.peers.get_view(a_node_pub) ?? must_never_peer()
+        assert pv.shared is .None
+        assert !pv.shared_ready
+        // Repeated unrelated updates still do not compute it.
+        core.upsert_peer(10, PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [a_addr] })
+        core.upsert_peer(20, PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [a_addr] })
+        let pv2 = core.peers.get_view(a_node_pub) ?? must_never_peer()
+        assert !pv2.shared_ready
+
+        // An envelope from an unknown disco key does nothing, including no X25519 work.
+        let (unknown_disco, unknown_pub) = real_disco()?
+        let bad = seal_msg(unknown_disco, unknown_pub, core_disco_pub, disco.Message.Ping(disco.Ping {
+            tx_id: [1; 12], node_key: a_node_pub, padding: 0
+        }))?
+        core.on_udp(30, a_addr, bad.view_of(), mut out)
+        out.clear()
+        let pv3 = core.peers.get_view(a_node_pub) ?? must_never_peer()
+        assert !pv3.shared_ready
+
+        // A valid ping from the known peer computes it once.
+        let good = seal_msg(a_disco, a_disco_pub, core_disco_pub, disco.Message.Ping(disco.Ping {
+            tx_id: [2; 12], node_key: a_node_pub, padding: 0
+        }))?
+        core.on_udp(40, a_addr, good.view_of(), mut out)
+        assert out.udp.len() == 1
+        out.clear()
+        let pv4 = core.peers.get_view(a_node_pub) ?? must_never_peer()
+        assert pv4.shared_ready
+        assert pv4.shared is .Some(_)
+
+        // Changing the disco key resets the cache.
+        let (a2_disco, a2_disco_pub) = real_disco()?
+        let _ = a2_disco
+        core.upsert_peer(50, PeerInput { node_key: a_node_pub, disco_key: a2_disco_pub, home_derp: 1, endpoints: [a_addr] })
+        let pv5 = core.peers.get_view(a_node_pub) ?? must_never_peer()
+        assert !pv5.shared_ready
+        assert pv5.shared is .None
+    }
+}
+
+/// Go's changedActiveDiscoLocked keeps bestAddr and endpoint pong history, keeps sending to
+/// the untrusted old best in mirror mode, and drops it if the netmap removes that endpoint.
+test "disco key change keeps best and pong history; removal clears old best" {
+    provide { std.sys.Random.Live } {
+        let (core_node, _) = real_node()?
+        let (core_disco, core_disco_pub) = real_disco()?
+        let (a_node, a_node_pub) = real_node()?
+        let (a_disco, a_disco_pub) = real_disco()?
+        let a_addr = addr("198.51.100.55:7000")
+        let core = make_core(core_node, core_disco, [])?
+        let out = Output.new()
+        core.set_peers(1000, [PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [a_addr] }])
+        core.apply_report(1000, report_for(1000), mut out)
+        out.clear()
+        assert core.ping_peer(1000, a_node_pub, mut out)
+        let tx = match must_open(a_disco, out.udp_bytes(out.udp[0])) {
+            .Ping(p) => p.tx_id,
+            _ => { assert false; [0u8; 12] }
+        }
+        out.clear()
+        let pong = seal_msg(a_disco, a_disco_pub, core_disco_pub, disco.Message.Pong(disco.Pong {
+            tx_id: tx, src: a_addr
+        }))?
+        core.on_udp(1010, a_addr, pong.view_of(), mut out)
+        out.clear()
+        assert must_status(Magicsock.peer_status(core, a_node_pub, 1010)).trusted
+
+        // Change disco key, same netmap endpoints: best and pong history stay, trust clears.
+        let (a2_disco, a2_disco_pub) = real_disco()?
+        let _ = a2_disco
+        core.upsert_peer(2000, PeerInput { node_key: a_node_pub, disco_key: a2_disco_pub, home_derp: 1, endpoints: [a_addr] })
+        let pv = core.peers.get_view(a_node_pub) ?? must_never_peer()
+        assert pv.best.addr == .Some(a_addr)
+        let st_opt = pv.endpoint_states.get_view(a_addr)
+        match st_opt {
+            .Some(st) => {
+                assert st.pong_latency_ms == .Some(10)
+                assert st.pong_at_ms == .Some(1010)
+            }
+            .None => assert false,
+        }
+        let st = must_status(Magicsock.peer_status(core, a_node_pub, 2000))
+        assert !st.trusted
+        // Go still mirrors data to the untrusted best address while it has the endpoint.
+        core.send(2000, a_node_pub, [4u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], mut out)
+        let saw_old = false
+        for p in out.udp {
+            if p.to == a_addr { saw_old = true }
+        }
+        assert saw_old
+        out.clear()
+
+        // Changing disco key and dropping the endpoint from the netmap deletes the state and
+        // clears best: no datagram goes to the old best address.
+        let (a3_disco, a3_disco_pub) = real_disco()?
+        let _ = a3_disco
+        core.upsert_peer(3000, PeerInput { node_key: a_node_pub, disco_key: a3_disco_pub, home_derp: 1, endpoints: [] })
+        let pv2 = core.peers.get_view(a_node_pub) ?? must_never_peer()
+        assert pv2.best.addr is .None
+        core.send(3000, a_node_pub, [4u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], mut out)
+        assert out.udp.len() == 0
+        assert out.derp.len() >= 1
+    }
+}

@@ -57,8 +57,17 @@ all candidates (rate-limited to 5 s), `CallMeMaybe` over DERP when our endpoints
 candidate endpoints learned from pings and CallMeMaybe, pong matching by TxID, `betterAddr`
 preference rules, 6.5 s best-address trust, 3 s heartbeats, 1 minute full-ping interval and
 send on both paths while the best address is untrusted. Unrelated peer updates keep path state;
-a changed disco key clears trust and in-flight discovery but keeps the best address until a new
-path is confirmed.
+a changed disco key clears trust and in-flight discovery but keeps the best address and
+endpoint pong history until a new path is confirmed or the endpoint leaves the netmap.
+
+Per-packet work does not depend on the total peer count: an address index (`addr_owner`, a
+`std.SecureMap` with a node-key-derived SipHash key), a disco-key index (`disco_owner`), a set
+of peers with timers (`timed_peers`), and `pending_cmm`/`lost_pings` sets. An idle peer costs
+nothing for `next_deadline`/`on_timer`. Peers come from control and are not capped. X25519 shared
+keys are computed lazily on first use for a known disco key and cached until the disco key
+changes; an envelope from an unknown disco key never triggers X25519 work. `set_peers` uses a
+set for removals and skips unchanged peers, so a repeated identical call keeps path state and
+avoids rebuilding endpoint state.
 
 Out of scope (not implemented): path-MTU probing, UDP path lifetime probes, peer relay
 (Geneve/VNI) paths and `CallMeMaybeVia`, UDP relay allocation messages.
@@ -138,9 +147,11 @@ uses `derp.Client.next_deadline`.
 ## Tests
 
 - `magicsock_tests.blood`: betterAddr table (ported Go test), NodeKey verification, CallMeMaybe
-  routing rules, disco-key change vs unrelated update, trusted/untrusted/fallback sends,
-  truncation and seeded fuzz of `on_udp`/`on_derp`, endpoint map bounds, periodic STUN jitter,
-  raw `meow` DERP extension point.
+  routing rules, disco-key change vs unrelated update (best/pong history kept, old endpoint
+  removal clears best), trusted/untrusted/fallback sends, truncation and seeded fuzz of
+  `on_udp`/`on_derp`, endpoint map bounds, periodic STUN jitter, raw `meow` DERP extension
+  point, lazy shared-key caching, 10,000-peer set_peers/path-state tests and a 10 vs 10,000
+  peer send/receive cost check asserting a loose (<5x) ratio.
 - `sim_tests.blood`: deterministic two-core virtual network with stateful NAT pinholes, real
   STUN request/response handling, DERP routing: hole punching to direct, blocked UDP to DERP,
   path loss back to DERP, address change re-discovery.

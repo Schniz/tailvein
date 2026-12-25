@@ -37,9 +37,9 @@ pub const PERIODIC_STUN_MIN_MS: u64 = 20_000
 /// Maximum periodic re-STUN delay.
 pub const PERIODIC_STUN_MAX_MS: u64 = 26_000
 
-/// Upper bound on peers kept in one Magicsock. Control owns the set; this only bounds growth
-/// from a broken or hostile netmap input.
-pub const MAX_PEERS: u64 = 512
+/// Kept for API compatibility. Peers come from the authenticated control server and are not
+/// capped; only remote-growable state (candidate endpoints, sent pings) is bounded.
+pub const MAX_PEERS: u64 = std.u64.MAX
 
 /// Upper bound on candidate endpoints kept for one peer. Go prunes around 100 entries; we cap
 /// at the same number so a known remote peer cannot grow our map without bound.
@@ -237,13 +237,15 @@ pub struct PathStatus {
 pub struct Peer {
     pub node_key: tskey.NodePublic
     pub disco_key: tskey.DiscoPublic
-    /// Precomputed NaCl box shared key with this peer, if the disco key is usable.
+    /// Cached NaCl box shared key with this peer, filled on first use (Go's discoInfo cache).
     pub shared: Option<tskey.DiscoShared> = .None
+    priv shared_ready: bool = false
     pub home_derp: u32 = 0
     pub expired: bool = false
     pub heartbeat_disabled: bool = false
 
     pub endpoint_states: Map<std.sys.SocketAddr, EndpointState>
+    priv netmap_eps: Vec<std.sys.SocketAddr>
     pub sent_pings: Vec<SentPingEntry>
     /// Endpoints last advertised to us via CallMeMaybe, so a newer message can drop the rest.
     priv cmm_endpoints: Vec<std.sys.SocketAddr>
@@ -276,8 +278,10 @@ pub fn Peer.new(node_key: tskey.NodePublic, disco_key: tskey.DiscoPublic, shared
         node_key: node_key
         disco_key: disco_key
         shared: shared
+        shared_ready: shared is .Some(_)
         home_derp: home_derp
         endpoint_states: Map.new<std.sys.SocketAddr, EndpointState>()
+        netmap_eps: Vec.new<std.sys.SocketAddr>()
         sent_pings: Vec.new<SentPingEntry>()
         cmm_endpoints: Vec.new<std.sys.SocketAddr>()
     }
@@ -313,12 +317,18 @@ pub fn Peer.delete_endpoint(mut p: Peer, ep: std.sys.SocketAddr) {
         if e != ep { out.push(e) }
     }
     p.cmm_endpoints = out
+    let kept = Vec.new<std.sys.SocketAddr>()
+    for e in p.netmap_eps {
+        if e != ep { kept.push(e) }
+    }
+    p.netmap_eps = kept
 }
 
 /// Replaces the netmap endpoints. Existing candidate state is kept; endpoints removed from the
 /// netmap are deleted unless discovered recently or advertised by CallMeMaybe. Port of Go
 /// `setEndpointsLocked`.
 pub fn Peer.set_netmap_endpoints(mut p: Peer, now_ms: u64, eps: Vec<std.sys.SocketAddr>) {
+    p.netmap_eps = eps.clone()
     let n = p.endpoint_states.len()
     for i in 0..n {
         p.endpoint_states.with_value_mut(i, |mut st| { st.index = INDEX_SENTINEL_DELETED })
