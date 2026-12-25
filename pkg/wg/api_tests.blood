@@ -168,3 +168,73 @@ test "encrypt drops malformed and unrouted packets" {
         assert p.a.peers[0].staged.len() == 0
     }
 }
+
+test "wipe clears identity, peers, PSKs and session keys; later calls do nothing" {
+    provide { WgRandom(55) } {
+        let p = make_pair(.Some([5u8; 32]), 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let wall = 1700000000000u64
+        assert establish(mut p, 1000, wall, mut out_a, mut out_b, mut pkts_a, mut pkts_b, mut ev_a, mut ev_b)?
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+
+        // Capture one datagram of each inbound type for the wiped device.
+        out_a.clear()
+        p.a.encrypt(msg.view_of(), 2000, wall + 1000, mut out_a)?
+        assert out_a.items.len() == 1
+        assert !out_a.items[0].is_reply_to_source()
+        let old_transport = copy_vec(DatagramArena.view(out_a, out_a.items[0]))
+
+        out_a.clear()
+        send_handshake_initiation(mut p.a, 0, false, 6000, wall + 6000, mut out_a)?
+        assert out_a.items.len() == 1 && out_a.items[0].len == 148
+        assert !out_a.items[0].is_reply_to_source()
+        let old_init = copy_vec(DatagramArena.view(out_a, out_a.items[0]))
+        out_b.clear()
+        pkts_b.clear()
+        ev_b.clear()
+        deliver_all(mut p.b, out_a, 6001, wall + 6001, mut pkts_b, mut out_b, mut ev_b)?
+        assert out_b.items.len() == 1 && out_b.items[0].len == 92
+        let old_resp = copy_vec(DatagramArena.view(out_b, out_b.items[0]))
+
+        let cookie_reply: Vec<u8> = Vec.with_capacity<u8>(64)
+        for _ in 0..64 { cookie_reply.push(0u8) }
+        cookie_reply[0] = 3
+        std.bytes.store_u32_le_slice(mut cookie_reply, 4, 0x11223344)
+
+        p.a.wipe()
+        assert !p.a.has_private_key()
+        assert p.a.public_key().is_zero()
+        assert p.a.peer_count() == 0
+        assert p.a.peers.len() == 0
+        assert p.a.free_peers.len() == 0
+        assert p.a.keypairs.len() == 0
+        assert p.a.free_keypairs.len() == 0
+        assert p.a.index.map.len() == 0
+        assert p.a.allowed.is_empty()
+        assert !p.a.cookie_checker.has_key && !p.a.cookie_checker.has_secret
+        assert is_zero_bytes(p.a.private_key)
+        assert p.a.next_deadline() is .None
+
+        out_a.clear()
+        pkts_a.clear()
+        ev_a.clear()
+        p.a.encrypt(msg.view_of(), 7000, wall + 7000, mut out_a)?
+        assert out_a.items.len() == 0
+        let src = test_src()
+        p.a.decrypt(old_transport.view_of(), src, 7001, wall + 7001, mut pkts_a, mut out_a, mut ev_a)?
+        assert pkts_a.items.len() == 0 && out_a.items.len() == 0 && ev_a.len() == 0
+        p.a.decrypt(old_init.view_of(), src, 7002, wall + 7002, mut pkts_a, mut out_a, mut ev_a)?
+        assert pkts_a.items.len() == 0 && out_a.items.len() == 0 && ev_a.len() == 0
+        p.a.decrypt(old_resp.view_of(), src, 7003, wall + 7003, mut pkts_a, mut out_a, mut ev_a)?
+        assert pkts_a.items.len() == 0 && out_a.items.len() == 0 && ev_a.len() == 0
+        p.a.decrypt(cookie_reply.view_of(), src, 7004, wall + 7004, mut pkts_a, mut out_a, mut ev_a)?
+        assert pkts_a.items.len() == 0 && out_a.items.len() == 0 && ev_a.len() == 0
+        p.a.on_timer(8000, wall + 8000, mut out_a, mut ev_a)?
+        assert out_a.items.len() == 0 && ev_a.len() == 0
+    }
+}

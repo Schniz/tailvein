@@ -212,7 +212,10 @@ priv fn remove_peer_at(mut dev: Device, pid: u64) {
     dev.allowed.remove_by_peer(pid)
     peer_zero_and_flush_all(mut dev, pid)
     std.mem.volatile_zero(mut dev.peers[pid].preshared_key)
+    std.mem.volatile_zero(mut dev.peers[pid].handshake.preshared_key)
     std.mem.volatile_zero(mut dev.peers[pid].handshake.precomputed_static_static)
+    std.mem.volatile_zero(mut dev.peers[pid].cookie_generator.cookie)
+    std.mem.volatile_zero(mut dev.peers[pid].cookie_generator.last_mac1)
     dev.peers[pid].handshake.has_static_static = false
     dev.peers[pid].allowed_ips.clear()
     dev.peers[pid].active = false
@@ -278,6 +281,55 @@ pub fn Device.remove_peer(mut dev: Device, public_key: tskey.NodePublic) {
     if existing is .Some(pid) {
         remove_peer_at(mut dev, pid)
     }
+}
+
+/// Wipes the device for engine shutdown: clears the static private key, every peer (handshake
+/// state, pre-shared keys, cookie state and staged packets), all session keys and index entries,
+/// and the cookie checker secret. After `wipe`, `encrypt`, `decrypt` and `on_timer` do nothing
+/// until the device is configured again. The SipHash key used for internal maps is kept so the
+/// device can be reconfigured without a random source.
+pub fn Device.wipe(mut dev: Device) {
+    for i in 0..dev.peers.len() {
+        if dev.peers[i].active {
+            remove_peer_at(mut dev, i)
+        } else {
+            peer_zero_and_flush_all(mut dev, i)
+        }
+    }
+    for kp in mut dev.keypairs {
+        std.mem.volatile_zero(mut kp.send_key)
+        std.mem.volatile_zero(mut kp.recv_key)
+        kp.replay.reset()
+        kp.valid = false
+    }
+    dev.keypairs.clear()
+    dev.free_keypairs.clear()
+    for peer in mut dev.peers {
+        std.mem.volatile_zero(mut peer.preshared_key)
+        std.mem.volatile_zero(mut peer.handshake.preshared_key)
+        std.mem.volatile_zero(mut peer.handshake.precomputed_static_static)
+        std.mem.volatile_zero(mut peer.cookie_generator.cookie)
+        std.mem.volatile_zero(mut peer.cookie_generator.last_mac1)
+    }
+    dev.peers.clear()
+    dev.free_peers.clear()
+    std.SecureMap.clear(mut dev.peer_ids)
+    dev.allowed = AllowedIps.new()
+    dev.index = index_table_new(dev.sip_key)
+    dev.rate_limiter = RateLimiter.new(dev.sip_key)
+
+    std.mem.volatile_zero(mut dev.cookie_checker.mac1_key)
+    std.mem.volatile_zero(mut dev.cookie_checker.mac2_enc_key)
+    std.mem.volatile_zero(mut dev.cookie_checker.secret)
+    dev.cookie_checker.has_key = false
+    dev.cookie_checker.has_secret = false
+    dev.cookie_checker.secret_set_ms = 0
+
+    std.mem.volatile_zero(mut dev.private_key)
+    dev.has_private_key = false
+    dev.public_key = tskey.NodePublic.from_raw32([0; 32])
+    dev.under_load_until_ms = 0
+    dev.mtu = DEFAULT_MTU
 }
 
 /// Finds the internal peer slot for a key.

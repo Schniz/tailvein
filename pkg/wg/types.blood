@@ -46,6 +46,12 @@ pub const DEFAULT_MTU: u64 = 1420
 pub const MAX_STAGED_PACKETS: u64 = 128
 
 /// Handshake initiation message size.
+///
+/// This package implements classical Noise_IKpsk2 only; hybrid ML-KEM handshakes (larger
+/// messages, introduced by Tailscale) are not supported. A Go peer uses hybrid handshakes when
+/// our node advertises capability version >= 152 (see `ipnlocal/node_backend.go`
+/// `peerUsesHybridHandshakes`), so the control layer must advertise at most 151 when talking to
+/// this implementation.
 pub const MESSAGE_INITIATION_SIZE: u64 = 148
 /// Handshake response message size.
 pub const MESSAGE_RESPONSE_SIZE: u64 = 92
@@ -97,14 +103,26 @@ pub enum Error {
 }
 
 /// One outbound datagram in a [[DatagramArena]].
+///
+/// A zero `peer` key marks a cookie reply (type 3). A cookie reply has no peer context and must
+/// be sent back to the source `std.sys.SocketAddr` of the datagram that was just handed to
+/// [[Device.decrypt]]; use [[OutDatagram.is_reply_to_source]] to test for this case. Every other
+/// datagram is addressed to the named peer.
 @derive(Copy)
 pub struct OutDatagram {
-    /// Destination peer key.
+    /// Destination peer key, or the zero key for a cookie reply.
     pub peer: tskey.NodePublic
     /// Offset in the arena bytes.
     pub off: u64
     /// Length in bytes.
     pub len: u64
+}
+
+/// Whether `item` is a cookie reply with no peer context. Cookie replies must be sent to the
+/// source socket address of the datagram just passed to [[Device.decrypt]]; other datagrams are
+/// sent to an endpoint chosen for `item.peer`.
+pub fn OutDatagram.is_reply_to_source(item: OutDatagram) -> bool {
+    item.peer.is_zero()
 }
 
 /// Caller-owned arena for outbound datagrams (handshake and transport messages).
@@ -169,8 +187,14 @@ pub fn PacketArena.view(a: PacketArena, item: InPacket) -> [u8] {
 /// Input events reported by [[Device.decrypt]] and [[Device.on_timer]].
 @derive(Copy, Eq)
 pub enum Event {
-    /// A valid-looking initiation arrived from a peer key that is not configured. Tailscale adds
-    /// peers lazily from this hint; the device does not grow state for unknown peers.
+    /// A handshake initiation decrypted a static key that is not in the configured peer list.
+    ///
+    /// SECURITY: this key is UNAUTHENTICATED. Anyone who knows our static public key can put any
+    /// static key in an initiation's encrypted static field (the timestamp that would authenticate
+    /// the peer is only checked for configured peers). The owner must check this key against its
+    /// own peer list/policy and must not treat it as an identity or an authorization. Tailscale
+    /// uses it only as a hint to add a lazily known peer; the device does not grow state for
+    /// unknown peers.
     UnknownPeerInitiation(tskey.NodePublic)
 }
 

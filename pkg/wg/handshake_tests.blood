@@ -318,6 +318,7 @@ test "cookies and rate limiting under load complete a handshake" {
         assert out_b.items.len() == 1
         assert out_b.items[0].len == 64
         assert out_b.items[0].peer.is_zero()
+        assert out_b.items[0].is_reply_to_source()
         assert pkts_b.items.len() == 0
 
         // Cookie reply is consumed by the initiator.
