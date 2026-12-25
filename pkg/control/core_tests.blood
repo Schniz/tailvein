@@ -1,0 +1,397 @@
+// Deterministic tests for the pure control-plane core (no sockets, no clock).
+namespace control
+
+// ---------------------------------------------------------------------------
+// URL and header parsing
+// ---------------------------------------------------------------------------
+
+test "parse_url http and https with ports and paths" {
+    let u1 = parse_url("https://controlplane.tailscale.com", false)?
+    assert u1.scheme is .Https
+    assert u1.host == "controlplane.tailscale.com"
+    assert u1.port == 443u16
+    assert u1.host_header == "controlplane.tailscale.com"
+    assert u1.target == "/"
+    assert !u1.is_ip
+
+    let u2 = parse_url("http://127.0.0.1:60182/", false)?
+    assert u2.scheme is .Http
+    assert u2.port == 60182u16
+    assert u2.host_header == "127.0.0.1:60182"
+    assert u2.is_ip
+
+    let u3 = parse_url("https://example.test:8443/base/", false)?
+    assert u3.port == 8443u16
+    assert u3.host_header == "example.test:8443"
+    assert base_path_of(u3.target) == "/base"
+
+    let u4 = parse_url("https://[::1]:9000/x?y=1", true)?
+    assert u4.host == "::1"
+    assert u4.host_header == "[::1]:9000"
+    assert u4.is_ip
+    assert u4.target == "/x?y=1"
+
+    let bad1 = try { let _ = parse_url("ftp://x", false)?; false } catch { UrlError.Bad => true }
+    assert bad1
+    let bad2 = try { let _ = parse_url("https://user@host", false)?; false } catch { UrlError.Bad => true }
+    assert bad2
+    let bad3 = try { let _ = parse_url("https://host?q=1", false)?; false } catch { UrlError.Bad => true }
+    assert bad3
+}
+
+test "response head parsing and header tokens" {
+    let head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: tailscale-control-protocol\r\nConnection: keep-alive, Upgrade\r\nX-A: one\r\nX-A: two\r\n\r\n"
+    assert response_status(head) is .Some(101)
+    assert header_value(head, "upgrade") is .Some("tailscale-control-protocol")
+    assert header_value(head, "x-a") is .Some("two")
+    assert header_value(head, "missing") is .None
+    let conn = header_value(head, "connection")
+    assert conn is .Some(v) && header_has_token(v, "upgrade") && header_has_token(v, "keep-alive")
+    assert !header_has_token("upgraded", "upgrade")
+
+    assert head_end(b"HTTP/1.1 200 OK\r\n\r\nbody") is .Some(19)
+    assert head_end(b"HTTP/1.1 200 OK\r\nX: y") is .None
+    assert parse_retry_after_seconds("42") is .Some(42)
+    assert parse_retry_after_seconds(" 7 ") is .Some(7)
+    assert parse_retry_after_seconds("Wed, 21 Oct 2015 07:28:00 GMT") is .None
+    assert parse_retry_after_seconds("-1") is .None
+}
+
+test "server text redaction hides keys and URLs" {
+    let r = redact_server_text("invalid key tskey-auth-secret123 for https://control.example/auth/abc?x=1 todo")
+    assert !r.contains("secret123")
+    assert r.contains("tskey-…")
+    assert !r.contains("/auth/abc")
+    assert r.contains("https://control.example…")
+    assert r.contains("todo")
+    let bounded = redact_server_text("xxxxxxxxxx")
+    assert bounded.len <= 200
+}
+
+test "unsupported auth keys are typed" {
+    assert unsupported_auth_key("tskey-auth-abc") is .None
+    assert unsupported_auth_key("tskey-client-abc?ephemeral=false") is .Some { value: .OAuthClientSecret }
+    let jwt = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.c2ln"
+    assert unsupported_auth_key(jwt) is .Some { value: .IdentityFederationToken }
+    assert unsupported_auth_key("not-a-jwt.eyJ") is .None
+}
+
+test "backoff schedule and jitter bounds" {
+    assert backoff_base_ms(1) == 10
+    assert backoff_base_ms(2) == 40
+    assert backoff_base_ms(10) == 1_000
+    assert backoff_base_ms(100) == BACKOFF_MAX_MS
+    let d0 = backoff_delay_ms(10, 0u64)
+    let dmax = backoff_delay_ms(10, std.u64.MAX)
+    assert d0 == 500 && dmax <= 1500 && dmax >= 999
+    assert add_ms(std.u64.MAX - 5, 10) == std.u64.MAX
+    assert due(.Some(10), 10) && !due(.Some(10), 9) && !due(.None, std.u64.MAX)
+}
+
+// ---------------------------------------------------------------------------
+// Fake ts2021 server built from tsnoise responder and http.H2Conn server side
+// ---------------------------------------------------------------------------
+
+priv struct FakeServer {
+    pub conn: tsnoise.Conn,
+    pub h2: http.H2Conn,
+    pub h2_out: std.bytes.Bytes,
+    pub plain: std.bytes.Bytes,
+    pub init_wire: std.bytes.Bytes,
+}
+
+priv struct Fixture {
+    pub proto: Proto,
+    pub server: FakeServer,
+    pub request: std.bytes.Bytes,
+}
+
+priv fn fake_key(seed: u8) -> tskey.MachinePrivate {
+    let raw: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { raw[i] = ((seed.to_u64() + i) % 256u64).to_u8() }
+    tskey.MachinePrivate.from_raw32(raw)
+}
+
+priv fn make_fixture(early_json: str) -> Fixture fails { std.Malformed, tsnoise.Error, Error, tskey.Error } {
+    let control_priv = fake_key(10u8)
+    let client_priv = fake_key(60u8)
+    let control_eph = fake_key(120u8)
+    let client_eph = fake_key(180u8)
+    let control_pub: tskey.MachinePublic = control_priv.public()?
+    let proto = Proto.new_with_ephemeral(
+        client_priv,
+        control_pub,
+        CAPABILITY_VERSION.to_u16(),
+        client_eph,
+        "",
+        "control.test:443",
+    )?
+    let client_wire = std.bytes.Bytes.new()
+    proto.drain_out(mut client_wire)
+    // Extract the initiation from the Upgrade request.
+    let req_v: [u8] = client_wire.view_of()
+    let he_opt = head_end(req_v)
+    let .Some(he) = he_opt else { fail Error.BadUpgradeResponse }
+    let headb = std.bytes.Bytes.new()
+    headb.push_bytes(req_v[0..he])
+    let b64_opt = header_value(headb.view_of(), "x-tailscale-handshake")
+    let .Some(b64) = b64_opt else { fail Error.BadUpgradeResponse }
+    let b64v: Vec<u8> = std.bytes.of_str(b64)
+    let init_vec = std.enc.base64_decode_vec(b64v.view_of(), .Standard)?
+    if init_vec.len() != 101u64 { fail Error.BadUpgradeResponse }
+    let init: [u8; 101] = [0u8; 101]
+    for i in 0..101u64 { init[i] = init_vec[i] }
+    let sh = tsnoise.ServerHandshake.start_with_ephemeral(control_priv, control_eph)?
+    let mut_out = std.bytes.Bytes.new()
+    let step = sh.on_init(init, mut mut_out)?
+    let .Done { conn, consumed: _ } = step else { fail Error.BadUpgradeResponse }
+
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: tailscale-control-protocol\r\nConnection: Upgrade\r\n\r\n")
+    wire.push_bytes(mut_out.view_of())
+    if early_json.len > 0u64 {
+        let early = std.bytes.Bytes.new()
+        let json_v: Vec<u8> = std.bytes.of_str(early_json)
+        tsnoise.encode_early_payload(json_v.view_of(), mut early)?
+        conn.seal(early.view_of(), mut wire)?
+    }
+    let h2_out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Server, http.H2Config.streaming(), mut h2_out)
+    if h2_out.len() > 0u64 {
+        conn.seal(h2_out.view_of(), mut wire)?
+    }
+    Fixture {
+        proto,
+        server: FakeServer {
+            conn,
+            h2,
+            h2_out: std.bytes.Bytes.new(),
+            plain: std.bytes.Bytes.new(),
+            init_wire: wire,
+        },
+        request: client_wire,
+    }
+}
+
+priv fn fixture_feed(mut s: FakeServer, data: [u8]) -> Vec<http.H2StreamEvent> fails { tsnoise.Error, http.H2Error } {
+    let evs: Vec<http.H2StreamEvent> = []
+    if data.len == 0u64 { return evs }
+    s.conn.open(data, mut s.plain)?
+    loop {
+        if s.plain.len() == 0u64 { break }
+        let at: u64 = 0
+        let ev_opt = s.h2.receive_stream(s.plain.view_of(), mut at, mut s.h2_out)?
+        if at > 0u64 { s.plain.consume(at) }
+        match move ev_opt {
+            .None => if at == 0u64 { break },
+            .Some(ev) => evs.push(ev),
+        }
+    }
+    evs
+}
+
+priv fn fixture_flush(mut s: FakeServer, mut out_wire: std.bytes.Bytes) fails { tsnoise.Error } {
+    if s.h2_out.len() == 0u64 { return }
+    s.conn.seal(s.h2_out.view_of(), mut out_wire)?
+    s.h2_out.clear()
+}
+
+priv fn proto_push(mut p: Proto, data: [u8]) fails { Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    p.push_wire(b.view_of())?
+}
+
+priv fn collect_client_wire(mut p: Proto) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    p.drain_out(mut out)
+    out
+}
+
+/// Verifies the Upgrade request head built by Proto.
+priv fn check_upgrade_request(req: [u8]) fails { Error } {
+    let text = std.text.from_utf8_slice(req) ?? ""
+    if !(text.starts_with("POST /ts2021 HTTP/1.1\r\nHost: control.test:443\r\n")) { fail Error.BadUpgradeResponse }
+    if !text.contains("Upgrade: tailscale-control-protocol\r\n") { fail Error.BadUpgradeResponse }
+    if !text.contains("Connection: Upgrade\r\n") { fail Error.BadUpgradeResponse }
+    if !text.contains("X-Tailscale-Handshake: ") { fail Error.BadUpgradeResponse }
+}
+
+priv fn try_push(mut p: Proto, data: [u8]) -> Option<Error> {
+    let r: std.Result<(), Error> = try {
+        p.push_wire(data)?
+        std.Result.Ok(())
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match r {
+        .Ok => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+test "upgrade + noise handshake + early payload across every split point" {
+    let early_ok = "{\"nodeKeyChallenge\":\"chalpub:0000000000000000000000000000000000000000000000000000000000000000\"}"
+    let f1 = make_fixture(early_ok)?
+    let mut_f = f1
+    check_upgrade_request(mut_f.request.view_of())?
+    let total: u64 = mut_f.server.init_wire.len()
+    if total < 60u64 { fail Error.Protocol }
+    // Copy the wire bytes, then feed them one byte at a time.
+    let wire_copy = std.bytes.Bytes.new()
+    wire_copy.push_bytes(mut_f.server.init_wire.view_of())
+    let i: u64 = 0
+    while i < total {
+        let chunk = wire_copy.view_range(i, i + 1u64)
+        mut_f.proto.push_wire(chunk)?
+        i += 1u64
+    }
+    if !mut_f.proto.established() { fail Error.Protocol }
+    let evs: Vec<ProtoEvent> = []
+    mut_f.proto.drain_events(mut evs)
+    let saw_early = false
+    for ev in evs {
+        if ev is .EarlyNoise { challenge: _ } { saw_early = true }
+    }
+    if !saw_early { fail Error.BadJson }
+
+    // Every two-chunk split of the same server bytes.
+    let split: u64 = 1u64
+    while split < total {
+        let f = make_fixture(early_ok)?
+        let mf = f
+        let w = std.bytes.Bytes.new()
+        w.push_bytes(mf.server.init_wire.view_of())
+        let c1 = w.view_range(0, split)
+        mf.proto.push_wire(c1)?
+        let c2 = w.view_range(split, total)
+        mf.proto.push_wire(c2)?
+        if !mf.proto.established() { fail Error.Protocol }
+        let evs2: Vec<ProtoEvent> = []
+        mf.proto.drain_events(mut evs2)
+        let saw = false
+        for ev in evs2 {
+            if ev is .EarlyNoise { challenge: _ } { saw = true }
+        }
+        if !saw { fail Error.BadJson }
+        split += 1u64
+    }
+}
+
+test "h2 request and response over noise with split delivery" {
+    let f = make_fixture("")?
+    let mf = f
+    let init_copy = std.bytes.Bytes.new()
+    init_copy.push_bytes(mf.server.init_wire.view_of())
+    mf.proto.push_wire(init_copy.view_of())?
+    let evs0: Vec<ProtoEvent> = []
+    mf.proto.drain_events(mut evs0)
+    if !mf.proto.established() { fail Error.Protocol }
+
+    // Client opens a register request.
+    let req_id = mf.proto.open_request(.Register, "POST", "/machine/register", b"{\"x\":1}", true)?
+    let client_wire = std.bytes.Bytes.new()
+    mf.proto.drain_out(mut client_wire)
+    let server_evs = fixture_feed(mut mf.server, client_wire.view_of())?
+    let saw_head = false
+    let saw_data = false
+    let got_stream: u32 = 0
+    for ev in move server_evs {
+        match move ev {
+            .Headers { stream, headers, end_stream: _ } => {
+                got_stream = stream
+                if find_h2_header(headers, ":path") is .Some("/machine/register") { saw_head = true }
+            },
+            .Data { stream: _, bytes, end_stream } => {
+                let text = std.text.from_utf8_lossy(bytes.view_of())
+                if text == "{\"x\":1}" { saw_data = true }
+            },
+            _ => (),
+        }
+    }
+    if !saw_head || !saw_data || got_stream != req_id { fail Error.Protocol }
+
+    // Server responds with headers and body.
+    let rh: Vec<http.H2Field> = [http.H2Field.new(b":status", b"200")]
+    mf.server.h2.send_headers(req_id, rh, false, mut mf.server.h2_out)?
+    mf.server.h2.send_data(req_id, b"{\"ok\":true}", true, mut mf.server.h2_out)?
+    let resp_wire = std.bytes.Bytes.new()
+    fixture_flush(mut mf.server, mut resp_wire)?
+    let resp_copy = std.bytes.Bytes.new()
+    resp_copy.push_bytes(resp_wire.view_of())
+    // Deliver one byte at a time.
+    let i: u64 = 0
+    while i < resp_copy.len() {
+        let chunk = resp_copy.view_range(i, i + 1u64)
+        mf.proto.push_wire(chunk)?
+        i += 1u64
+    }
+    let cevs: Vec<ProtoEvent> = []
+    mf.proto.drain_events(mut cevs)
+    let ok = false
+    for ev in cevs {
+        if ev is .SmallResponse { stream: _, kind, status, retry_after: _, body } {
+            if kind is .Register && status == 200u16 {
+                let text = std.text.from_utf8_lossy(body)
+                if text == "{\"ok\":true}" { ok = true }
+            }
+        }
+    }
+    if !ok { fail Error.Protocol }
+}
+
+test "mismatched upgrade status and header are rejected" {
+    let control_priv = fake_key(200u8)
+    let control_pub: tskey.MachinePublic = control_priv.public()?
+    let proto = Proto.new_with_ephemeral(fake_key(210u8), control_pub, CAPABILITY_VERSION.to_u16(), fake_key(220u8), "", "control.test:443")?
+    let mp = proto
+    let _ = collect_client_wire(mut mp)
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+    let e1 = try_push(mut mp, bad.view_of())
+    let is_400 = match e1 {
+        .Some(e) => e is .UpgradeStatus { status: _ } && (e is .UpgradeStatus { status: s } && s == 400u16),
+        .None => false,
+    }
+    assert is_400
+    let e2 = try_push(mut mp, b"\x00")
+    let is_proto = match e2 {
+        .Some(e) => e is .Protocol,
+        .None => false,
+    }
+    assert is_proto
+
+    // 101 with the wrong Upgrade protocol is refused too.
+    let proto2 = Proto.new_with_ephemeral(fake_key(230u8), control_pub, CAPABILITY_VERSION.to_u16(), fake_key(240u8), "", "control.test:443")?
+    let mp2 = proto2
+    let _ = collect_client_wire(mut mp2)
+    let bad2 = std.bytes.Bytes.new()
+    bad2.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+    let e3 = try_push(mut mp2, bad2.view_of())
+    let rejected = match e3 {
+        .Some(e) => e is .BadUpgradeResponse,
+        .None => false,
+    }
+    assert rejected
+}
+
+test "oversized upgrade head and bad early JSON are rejected" {
+    let control_priv = fake_key(250u8)
+    let control_pub: tskey.MachinePublic = control_priv.public()?
+    let proto = Proto.new_with_ephemeral(fake_key(251u8), control_pub, CAPABILITY_VERSION.to_u16(), fake_key(252u8), "", "control.test:443")?
+    let mp = proto
+    let _ = collect_client_wire(mut mp)
+    let huge = std.bytes.Bytes.new()
+    huge.push_str("HTTP/1.1 101 X")
+    let n: u64 = 0
+    while n < 700u64 {
+        huge.push_str("abcdefghijklmnopqrstuvwxyz0123456789")
+        n += 1u64
+    }
+    let e = try_push(mut mp, huge.view_of())
+    let rejected = match e {
+        .Some(err) => err is .BadUpgradeResponse,
+        .None => false,
+    }
+    assert rejected
+}

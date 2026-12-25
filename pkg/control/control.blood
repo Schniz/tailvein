@@ -1,2 +1,380 @@
-/// Placeholder for the control plane client package.
+// Ported from tailscale.com/control/controlclient/{direct,auto,map}.go (BSD-3-Clause)
+/// Control-plane client for tsnet: server key fetch, ts2021 Noise/HTTP-2 transport, node
+/// registration, streaming map poll, lite updates and logout.
+///
+/// The client is a state machine driven by an owner loop. The owner owns the
+/// `std.sys.Poller`: it passes readiness through [[Client.on_ready]], timers through
+/// [[Client.on_timer]] / [[Client.next_deadline]], and DNS answers through
+/// [[Client.on_resolved]]. The client appends file-descriptor registration operations to its
+/// event vector ([[Event.Fd]]); the owner MUST apply them in order with
+/// `std.sys.Poll.register/modify/deregister` using the raw descriptor number in the event.
+///
+/// Secrets: auth keys, private keys and the complete interactive login URL never appear in
+/// [[Error]], in `Show` output, or in logs. A login URL only appears in [[Event.AuthURL]] and
+/// [[State.NeedsLogin]] for the owner to hand to the user.
+///
+/// `Client` owns linear socket and TLS stream values, so `Client` itself is linear: consume it
+/// with [[Client.close]] when the owner shuts down.
 namespace control
+
+/// The capability version this port advertises in `/key?v=`, `RegisterRequest.Version` and
+/// `MapRequest.Version`. It is [[tailcfg.CAPABILITY_VERSION]] (119), never the Go reference
+/// value (154).
+pub const CAPABILITY_VERSION: i64 = tailcfg.CAPABILITY_VERSION
+
+/// Upgrade protocol token for `/ts2021`, Go `controlhttpcommon.UpgradeHeaderValue`.
+pub const UPGRADE_PROTOCOL: str = "tailscale-control-protocol"
+
+/// Upgrade handshake header name, Go `controlhttpcommon.HandshakeHeaderName`.
+pub const HANDSHAKE_HEADER: str = "X-Tailscale-Handshake"
+
+/// Path for server key fetch and protocol upgrade.
+pub const KEY_PATH: str = "/key"
+pub const UPGRADE_PATH: str = "/ts2021"
+pub const REGISTER_PATH: str = "/machine/register"
+pub const MAP_PATH: str = "/machine/map"
+
+/// `tailcfg.LBHeader`: optional load-balancer hint header.
+pub const LB_HEADER: str = "Ts-Lb"
+
+/// JSON body cap for `/key` (Go `httpbody.LimitSizeTo(res, 64<<10)`).
+pub const MAX_KEY_RESPONSE: u64 = 64u64 * 1024u64
+
+/// JSON body cap for register/map-update/ping responses (Go register decode limit is 1 MiB).
+pub const MAX_SMALL_RESPONSE: u64 = 1024u64 * 1024u64
+
+/// Cap for a non-200 error body read into a typed error message.
+pub const MAX_ERROR_BODY: u64 = 64u64 * 1024u64
+
+/// Generic inbound transport buffer cap for one connection.
+pub const MAX_RX_BUFFER: u64 = 512u64 * 1024u64
+
+/// Timing constants in monotonic milliseconds.
+pub const DIAL_TIMEOUT_MS: u64 = 5_000
+pub const CONNECT_TIMEOUT_MS: u64 = 10_000
+pub const REGISTER_TIMEOUT_MS: u64 = 30_000
+pub const UPDATE_TIMEOUT_MS: u64 = 30_000
+pub const PING_TIMEOUT_MS: u64 = 15_000
+pub const WATCHDOG_MS: u64 = 120_000
+pub const BACKOFF_INITIAL_MS: u64 = 10
+pub const BACKOFF_MAX_MS: u64 = 30_000
+pub const RATE_LIMIT_MAX_MS: u64 = 300_000
+pub const RATE_LIMIT_FALLBACK_BASE_MS: u64 = 5_000
+pub const RATE_LIMIT_FALLBACK_JITTER_MS: u64 = 5_000
+
+/// Endpoint type values, Go `tailcfg.EndpointType`.
+pub const ENDPOINT_UNKNOWN: i64 = 0
+pub const ENDPOINT_LOCAL: i64 = 1
+pub const ENDPOINT_STUN: i64 = 2
+pub const ENDPOINT_PORTMAPPED: i64 = 3
+pub const ENDPOINT_STUN4_LOCAL_PORT: i64 = 4
+pub const ENDPOINT_EXPLICIT_CONF: i64 = 5
+
+/// One locally advertised endpoint (`MapRequest.Endpoints` / `EndpointTypes` pair).
+@derive(Copy, Eq)
+pub struct Endpoint {
+    pub addr: tailcfg.AddrPort
+    pub kind: i64 = ENDPOINT_LOCAL
+}
+
+/// Why an auth key cannot be used by this port.
+@derive(Copy, Eq, std.Show)
+pub enum AuthKeyKind {
+    /// A Tailscale OAuth client secret (`tskey-client-...`). Go exchanges it at the API for an
+    /// auth key; this port does not.
+    OAuthClientSecret
+    /// A workload identity federation OIDC ID token (JWT). Go exchanges it at the API for an
+    /// auth key; this port does not.
+    IdentityFederationToken
+}
+
+/// Stage at which an operation failed, for [[Error.Io]], [[Error.Timeout]] and [[Error.Connect]].
+@derive(Copy, Eq, std.Show)
+pub enum Stage {
+    Resolve
+    Dial
+    Tls
+    Upgrade
+    Noise
+    Http
+    Register
+    Map
+    Update
+    Ping
+    Logout
+}
+
+/// Typed failures. No variant carries an auth key, a private key or a complete auth URL.
+@derive(Eq, std.Show)
+pub enum Error {
+    BadUrl
+    BadConfig
+    BadServerName
+    MissingMachineKey
+    MissingNodeKey
+    MissingHostinfo
+    /// Auth key kinds Go resolves through the API; this port refuses them.
+    AuthKeyNotSupported { kind: AuthKeyKind }
+    /// `/key` returned a non-200 status.
+    KeyFetchStatus { status: u16 }
+    /// `/key` body could not be parsed as JSON or a legacy untyped key.
+    BadKeyResponse
+    /// The response did not include a Noise public key.
+    ServerKeyMissing
+    /// Root store or TLS configuration construction failed.
+    TlsConfig
+    /// TLS handshake or record layer failed.
+    TlsFailure
+    /// Noise handshake or record layer failed (auth failure, bad record, closed).
+    NoiseFailure
+    /// The server refused the Upgrade or answered with a bad head.
+    UpgradeStatus { status: u16 }
+    BadUpgradeResponse
+    /// An HTTP/1.1 bootstrap response head was malformed or too large.
+    BadHttpResponse
+    /// HTTP/2 framing or stream failure.
+    H2Failure { stream: u32, code: u32 }
+    /// A small response body exceeded its bound.
+    ResponseTooLarge
+    /// A JSON body failed to parse.
+    BadJson
+    /// Socket I/O failed.
+    Io { stage: Stage, kind: std.sys.IoKind }
+    /// A timer or watchdog expired.
+    Timeout { stage: Stage }
+    /// Socket constructor or connect failed for every address.
+    ConnectFailed { stage: Stage }
+    /// RegisterResponse.Error was set (server text, redacted and bounded).
+    RegisterRejected { message: str }
+    /// A login follow-up returned the same AuthURL it was waiting on.
+    AuthUrlUnchanged
+    /// `/machine/register` returned a non-200 status other than a rate limit.
+    RegisterStatus { status: u16 }
+    /// Server asked us to slow down (429, or 503 with Retry-After).
+    RateLimited { retry_after_ms: u64 }
+    /// `/machine/map` returned a non-200 status (message redacted and bounded).
+    MapRejected { status: u16, message: str }
+    /// `/machine/map` returned 404: the node was removed from the tailnet.
+    NodeRemoved
+    /// No map response arrived for [[WATCHDOG_MS]].
+    MapWatchdog
+    /// Randomness service failed.
+    RandomFailed
+    /// A malformed or unexpected protocol message.
+    Protocol
+    /// The client was closed or not started.
+    Closed
+}
+
+/// Owner-visible lifecycle state.
+@derive(Eq)
+pub enum State {
+    /// Created, not started.
+    Idle
+    /// Fetching the server key, connecting, or waiting for a retry while logging in.
+    Registering
+    /// Interactive login required. The URL is for the user and is not shown elsewhere.
+    NeedsLogin { url: str }
+    /// Registered, but the server has not authorized the machine yet.
+    NeedsMachineAuth
+    /// Logged in and polling the map stream (or reconnecting its transport).
+    Running
+    /// The node key expired; a new key is being registered.
+    Expired
+    /// A retryable failure happened; try again at `retry_at_ms`.
+    RetryLater { retry_at_ms: u64 }
+    /// Logged out by the owner.
+    LoggedOut
+    /// Permanent failure; the owner must fix configuration or recreate the client.
+    Failed { error: Error }
+}
+
+impl std.Show for State {
+    fn show(x: State, mut s: str) {
+        match x {
+            .Idle => s.push("Idle"),
+            .Registering => s.push("Registering"),
+            .NeedsLogin { url: _ } => s.push("NeedsLogin(<auth url hidden>)"),
+            .NeedsMachineAuth => s.push("NeedsMachineAuth"),
+            .Running => s.push("Running"),
+            .Expired => s.push("Expired"),
+            .RetryLater { retry_at_ms } => {
+                s.push("RetryLater(")
+                std.text.push_u64(mut s, retry_at_ms)
+                s.push("ms)")
+            },
+            .LoggedOut => s.push("LoggedOut"),
+            .Failed { error } => {
+                s.push("Failed(")
+                let t: str = std.text.show(error)
+                s.push(t)
+                s.push(")")
+            },
+        }
+    }
+}
+
+/// Readiness flags for one descriptor event, passed to [[Client.on_ready]].
+@derive(Copy, Eq, std.Show)
+pub struct Ready {
+    pub readable: bool
+    pub writable: bool
+}
+
+/// File-descriptor operation for the owner's poller.
+@derive(Copy, Eq, std.Show)
+pub enum FdOp {
+    Register
+    Modify
+    Deregister
+}
+
+/// Ping kinds reported to the owner (Go `tailcfg.PingType` values). The simple HTTP HEAD ping
+/// is answered by the client and never reported.
+@derive(Copy, Eq, std.Show)
+pub enum PingKind {
+    Tsmp
+    Disco
+    Icmp
+    PeerApi
+    C2n
+    Other
+}
+
+/// Events the client appends for the owner. Drain with [[Client.drain_events]].
+pub enum Event {
+    /// The owner must resolve `host` without blocking the engine loop and call
+    /// [[Client.on_resolved]] with the address strings. Never emitted for an IP literal.
+    ResolveNeeded { host: str }
+    /// Poller registration change. Apply in event order. `fd` is raw descriptor number
+    /// (`std.os.BorrowedFd.raw_fd()`); use `std.sys.Poll.register/modify/deregister`.
+    Fd { op: FdOp, token: u64, fd: i32, interest: std.sys.Interest }
+    /// Lifecycle state changed.
+    StateChanged { state: State }
+    /// Interactive login URL. Also carried by [[State.NeedsLogin]].
+    AuthURL { url: str }
+    /// Optional early Noise payload (NodeKeyChallenge) received before HTTP/2.
+    EarlyNoise { node_key_challenge: tskey.ChallengePublic }
+    /// One map response applied to the client's netmap. `changes` lists what changed.
+    Netmap { changes: Vec<tailcfg.Change> }
+    /// A PingRequest type this client does not answer itself. `url` is the control-provided
+    /// callback URL for the owner to POST a PingResponse to.
+    PingRequest { kind: PingKind, url: str, ip: Option<std.sys.IpAddr>, payload: Vec<u8>, log: bool }
+    /// The simple HTTP HEAD ping finished (status 0 when the request failed before a status).
+    PingHeadDone { ok: bool, status: u16 }
+    /// Typed error. `retry_at_ms` is set when the client scheduled a retry.
+    Error { error: Error, retry_at_ms: Option<u64> }
+}
+
+/// Configuration for [[Client.new]].
+///
+/// `machine_key` is this device's machine identity. `node_key` is the current node key.
+/// `old_node_key` is the previous node key from a prior key rotation (Go
+/// `persist.OldPrivateNodeKey`). Callers normally supply only `control_url`, `machine_key`,
+/// `node_key`, `auth_key` and `hostinfo`.
+pub struct Config {
+    pub control_url: str
+    pub machine_key: tskey.MachinePrivate
+    pub node_key: tskey.NodePrivate
+    pub old_node_key: Option<tskey.NodePrivate> = .None
+    pub auth_key: str = ""
+    pub ephemeral: bool = false
+    pub hostinfo: Option<tailcfg.Hostinfo> = .None
+    pub netinfo: Option<tailcfg.NetInfo> = .None
+    pub endpoints: Vec<Endpoint> = []
+    pub disco_key: Option<tskey.DiscoPublic> = .None
+    /// Extra trust roots, PEM. Empty selects the system trust store.
+    pub extra_roots_pem: str = ""
+    /// Tags requested at signup; written to `Hostinfo.RequestTags`.
+    pub tags: Vec<str> = []
+    /// First token reserved for this client's descriptors. The client uses `token_base + 1`
+    /// for the main control connection and `token_base + 2` for the auxiliary `/key` or ping
+    /// HEAD connection.
+    pub token_base: u64 = 0x00C0_0000u64
+    /// Optional cap overrides for tests.
+    pub dial_timeout_ms: u64 = DIAL_TIMEOUT_MS
+    pub connect_timeout_ms: u64 = CONNECT_TIMEOUT_MS
+    pub watchdog_ms: u64 = WATCHDOG_MS
+}
+
+/// Whether `auth_key` is a kind this port cannot resolve itself. The returned kind drives
+/// [[Error.AuthKeyNotSupported]].
+pub fn unsupported_auth_key(auth_key: str) -> Option<AuthKeyKind> {
+    if auth_key.starts_with("tskey-client-") {
+        return .Some(.OAuthClientSecret)
+    }
+    if auth_key.starts_with("eyJ") && is_jwt_shape(auth_key) {
+        return .Some(.IdentityFederationToken)
+    }
+    .None
+}
+
+/// Three dot-separated base64url segments, with the header beginning `eyJ` (a JSON object).
+priv fn is_jwt_shape(s: str) -> bool {
+    let dots: u64 = 0
+    for i in 0..s.len {
+        let c: u8 = s.byte(i)
+        if c == '.' {
+            dots += 1
+            continue
+        }
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '='
+        if !ok { return false }
+    }
+    dots == 2
+}
+
+/// Saturating millisecond addition.
+pub fn add_ms(now: u64, d: u64) -> u64 {
+    if d > std.u64.MAX - now { return std.u64.MAX }
+    now + d
+}
+
+/// Whether `now` reached `deadline`. `None` is never due.
+pub fn due(deadline: Option<u64>, now: u64) -> bool {
+    match deadline {
+        .Some(t) => now >= t,
+        .None => false,
+    }
+}
+
+/// Minimum of two optional deadlines.
+pub fn min_deadline(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.None, x) => x,
+        (x, .None) => x,
+        (.Some(x), .Some(y)) => .Some(std.num.min<u64>(x, y)),
+    }
+}
+
+/// Go `backoff.BackOff` schedule before jitter: `min(n*n*10ms, max)`. `n` is the consecutive
+/// failure count starting at 1.
+pub fn backoff_base_ms(n: u64) -> u64 {
+    if n == 0u64 { return 0u64 }
+    let sq: u64 = if n > 54u64 { std.u64.MAX } else { n * n }
+    let scaled: u64 = if sq > BACKOFF_MAX_MS / BACKOFF_INITIAL_MS { std.u64.MAX } else { sq * BACKOFF_INITIAL_MS }
+    std.num.min<u64>(scaled, BACKOFF_MAX_MS)
+}
+
+/// Applies Go's 0.5x..1.5x uniform jitter using 64 random bits.
+pub fn backoff_delay_ms(n: u64, random_bits: u64) -> u64 {
+    let base: u64 = backoff_base_ms(n)
+    // Delay in [base/2, 3*base/2]. Use 53 high random bits as a fraction for precision.
+    let frac: u64 = random_bits >> 11u64
+    let span: u64 = base
+    // (frac * span) >> 53 can overflow; split using 32-bit halves.
+    let hi: u64 = frac >> 21u64
+    let lo: u64 = frac & 0x1F_FFFFu64
+    let product: u64 = (hi * span) + (((lo * span) >> 21u64))
+    let jitter: u64 = product >> 32u64
+    (base / 2u64) + std.num.min<u64>(jitter, span)
+}
+
+/// Parses unsigned decimal text, returning None on malformed input or overflow.
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    let v: u64 = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(v)
+}

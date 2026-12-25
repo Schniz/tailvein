@@ -1,0 +1,658 @@
+// Ported from tailscale.com/control/ts2021/conn.go, control/controlhttp/client.go and
+// control/controlbase (BSD-3-Clause)
+/// Pure sans-I/O ts2021 protocol core: HTTP/1.1 Upgrade head, Noise IK handshake, optional
+/// EarlyNoise payload, then HTTP/2 over Noise records.
+///
+/// The caller feeds TCP/TLS wire bytes with [[Proto.push_wire]] in arbitrary chunks and sends
+/// the bytes drained from [[Proto.drain_out]]. Nothing here touches a socket, clock or poller.
+/// For deterministic tests, [[Proto.new_with_ephemeral]] fixes the client ephemeral key.
+namespace control
+
+/// Purpose of one HTTP/2 stream opened by [[Proto.open_request]].
+@derive(Copy, Eq, std.Show)
+pub enum ProtoStreamKind {
+    Register
+    Map
+    Update
+    Head
+}
+
+/// High-level protocol events. Small responses (`Register`, `Update`, and a rejected `Map`
+/// response) are buffered inside Protocol up to [[MAX_SMALL_RESPONSE]]; the map stream's data
+/// is surfaced chunk by chunk.
+pub enum ProtoEvent {
+    /// Optional early Noise payload decoded from JSON.
+    EarlyNoise { challenge: tskey.ChallengePublic }
+    /// A complete bounded response for a small stream (`status`, `retry_after`, body bytes).
+    SmallResponse { stream: u32, kind: ProtoStreamKind, status: u16, retry_after: str, body: Vec<u8> }
+    /// A small stream was reset before a complete response.
+    SmallReset { stream: u32, kind: ProtoStreamKind, code: u32 }
+    /// The map stream got a 200 response head.
+    MapHeaders { stream: u32, status: u16, retry_after: str }
+    /// Map stream DATA bytes.
+    MapData { stream: u32, data: Vec<u8>, end_stream: bool }
+    /// The map stream was reset.
+    MapReset { stream: u32, code: u32 }
+    /// The server sent GOAWAY.
+    GoAway { last: u32, code: u32 }
+}
+
+priv struct StreamEntry {
+    pub kind: ProtoStreamKind,
+    pub status: u16 = 0,
+    pub retry_after: str = "",
+    pub body: std.bytes.Bytes,
+    /// The stream is the streaming map poll.
+    pub is_map: bool = false,
+    /// The map stream got a non-200 response and is being read as a small error body.
+    pub map_rejected: bool = false,
+    pub done: bool = false,
+}
+
+priv fn stream_entry(kind: ProtoStreamKind) -> StreamEntry {
+    let is_map: bool = kind is .Map
+    StreamEntry { kind, body: std.bytes.Bytes.new(), is_map }
+}
+
+impl std.Default for StreamEntry {
+    fn default() -> StreamEntry { stream_entry(.Head) }
+}
+
+/// The ts2021 connection state machine after TCP/TLS is established.
+pub struct Proto {
+    priv base_path: str,
+    priv authority: str,
+    priv state: u8 = 0u8,
+    priv failed: bool = false,
+    priv hs: Option<tsnoise.ClientHandshake>,
+    priv conn: Option<tsnoise.Conn>,
+    priv early: tsnoise.EarlyNoise,
+    priv early_done: bool = false,
+    priv h2: Option<http.H2Conn>,
+    priv rx: std.bytes.Bytes,
+    priv plain: std.bytes.Bytes,
+    priv early_out: std.bytes.Bytes,
+    priv h2_in: std.bytes.Bytes,
+    priv h2_out: std.bytes.Bytes,
+    priv out_wire: std.bytes.Bytes,
+    priv streams: Map<u32, StreamEntry>,
+    priv events: Vec<ProtoEvent>,
+    pub goaway_seen: bool = false,
+}
+
+priv const STATE_HEAD: u8 = 0u8
+priv const STATE_NOISE: u8 = 1u8
+priv const STATE_H2: u8 = 2u8
+
+/// Joins a normalized base path ("" for root, otherwise "/prefix") with a path.
+pub fn join_path(base: str, path: str) -> str {
+    let out: str = ""
+    if base.len > 0u64 { out.push(base) }
+    out.push(path)
+    out
+}
+
+/// Normalizes a URL target into a base path: "/" becomes "", trailing slashes are removed.
+pub fn base_path_of(target: str) -> str {
+    if target == "/" { return "" }
+    let end: u64 = target.len
+    while end > 0u64 && target.byte(end - 1u64) == '/' { end -= 1u64 }
+    if end == 0u64 { return "" }
+    if end == target.len { return target.clone() }
+    // ASCII slices at a '/' boundary are valid UTF-8 boundaries.
+    let prefix: view str = target[..end]
+    prefix.clone()
+}
+
+/// Builds the `/ts2021` Upgrade request head.
+pub fn build_upgrade_request(base_path: str, authority: str, handshake_b64: str) -> str {
+    let out: str = "POST "
+    out.push(join_path(base_path, UPGRADE_PATH))
+    out.push(" HTTP/1.1\r\nHost: ")
+    out.push(authority)
+    out.push("\r\nUser-Agent: tailvein/0.1\r\nConnection: Upgrade\r\nUpgrade: ")
+    out.push(UPGRADE_PROTOCOL)
+    out.push("\r\n")
+    out.push(HANDSHAKE_HEADER)
+    out.push(": ")
+    out.push(handshake_b64)
+    out.push("\r\nContent-Length: 0\r\n\r\n")
+    out
+}
+
+/// Creates a protocol core with a fresh random ephemeral key.
+pub fn Proto.new(
+    machine_key: tskey.MachinePrivate,
+    control_key: tskey.MachinePublic,
+    protocol_version: u16,
+    base_path: str,
+    authority: str,
+) -> Proto needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => fail Error.RandomFailed,
+    }
+    let eph_raw: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { eph_raw[i] = raw[i] }
+    Proto.new_with_ephemeral(
+        machine_key,
+        control_key,
+        protocol_version,
+        tskey.MachinePrivate.from_raw32(eph_raw),
+        base_path,
+        authority,
+    )?
+}
+
+/// Creates a protocol core with a caller-chosen ephemeral key (tests and vectors).
+pub fn Proto.new_with_ephemeral(
+    machine_key: tskey.MachinePrivate,
+    control_key: tskey.MachinePublic,
+    protocol_version: u16,
+    ephemeral_key: tskey.MachinePrivate,
+    base_path: str,
+    authority: str,
+) -> Proto fails { Error } {
+    let hs = tsnoise.ClientHandshake.start_with_ephemeral(
+        machine_key,
+        control_key,
+        protocol_version,
+        ephemeral_key,
+    ) catch {
+        e => { let _ = e; fail Error.NoiseFailure },
+    }
+    let init: [u8; 101] = hs.initiation()
+    let b64: str = std.enc.base64_str(init, .Standard)
+    let request: str = build_upgrade_request(base_path, authority, b64)
+    let out_wire = std.bytes.Bytes.with_capacity(request.len() + 64u64)
+    out_wire.push_str(request)
+    Proto {
+        base_path: base_path.clone(),
+        authority: authority.clone(),
+        state: STATE_HEAD,
+        failed: false,
+        hs: .Some(hs),
+        conn: .None,
+        early: tsnoise.EarlyNoise.new(),
+        early_done: false,
+        h2: .None,
+        rx: std.bytes.Bytes.new(),
+        plain: std.bytes.Bytes.new(),
+        early_out: std.bytes.Bytes.new(),
+        h2_in: std.bytes.Bytes.new(),
+        h2_out: std.bytes.Bytes.new(),
+        out_wire,
+        streams: Map.new<u32, StreamEntry>(),
+        events: Vec.new<ProtoEvent>(),
+        goaway_seen: false,
+    }
+}
+
+/// The protocol version this core negotiated, once the handshake finished.
+pub fn Proto.negotiated_version(p: Proto) -> Option<u16> {
+    if p.conn is .Some(c) { return .Some(c.protocol_version()) }
+    .None
+}
+
+/// The authenticated control machine key, once the handshake finished.
+pub fn Proto.peer_key(p: Proto) -> Option<tskey.MachinePublic> {
+    if p.conn is .Some(c) { return .Some(c.peer()) }
+    .None
+}
+
+/// Whether the Noise handshake completed and HTTP/2 can be used.
+pub fn Proto.established(p: Proto) -> bool {
+    p.state == STATE_H2 && !p.failed
+}
+
+/// True after the first Noise failure; the core refuses further input.
+pub fn Proto.is_failed(p: Proto) -> bool {
+    p.failed
+}
+
+/// Drains pending wire bytes (request, Noise records, handshake response is inbound only) into
+/// `dst` and clears the internal output buffer.
+pub fn Proto.drain_out(mut p: Proto, mut dst: std.bytes.Bytes) {
+    if p.out_wire.len() > 0 {
+        dst.push_bytes(p.out_wire.view_of())
+        p.out_wire.clear()
+    }
+}
+
+/// Appends tokens to `out` in order and clears the internal event queue.
+pub fn Proto.drain_events(mut p: Proto, mut out: Vec<ProtoEvent>) {
+    if p.events.len() == 0u64 { return }
+    let evs: Vec<ProtoEvent> = []
+    std.mem.swap(mut p.events, mut evs)
+    for e in move evs { out.push(e) }
+}
+
+/// True while the core has unread protocol events.
+pub fn Proto.has_events(p: Proto) -> bool {
+    p.events.len() > 0u64
+}
+
+/// Buffered wire bytes waiting for the upgrade response head (diagnostics/tests).
+pub fn Proto.pending_head_bytes(p: Proto) -> u64 {
+    p.rx.len()
+}
+
+/// Feeds wire bytes (from TCP or a TLS stream) into the state machine.
+pub fn Proto.push_wire(mut p: Proto, data: [u8]) fails { Error } {
+    if p.failed { fail Error.Protocol }
+    if data.len == 0u64 { return }
+    if p.state == STATE_HEAD {
+        p.rx.push_bytes(data)
+        if p.rx.len() > MAX_HEAD_BYTES {
+            p.failed = true
+            fail Error.BadUpgradeResponse
+        }
+        let end_opt: Option<u64> = head_end(p.rx.view_of())
+        let .Some(head_len) = end_opt else { return }
+        let head_view: [u8] = p.rx.view_of()
+        let head: [u8] = head_view[..head_len]
+        let status_opt = response_status(head)
+        let .Some(status) = status_opt else {
+            p.failed = true
+            fail Error.BadUpgradeResponse
+        }
+        if status != 101u16 {
+            p.failed = true
+            fail Error.UpgradeStatus { status }
+        }
+        let upgrade_opt: Option<str> = header_value(head, "upgrade")
+        let .Some(upgrade_val) = upgrade_opt else {
+            p.failed = true
+            fail Error.BadUpgradeResponse
+        }
+        if !std.bytes.eq_ignore_ascii_case(upgrade_val, 0, upgrade_val.len, UPGRADE_PROTOCOL) {
+            p.failed = true
+            fail Error.BadUpgradeResponse
+        }
+        let conn_opt: Option<str> = header_value(head, "connection")
+        let .Some(conn_val) = conn_opt else {
+            p.failed = true
+            fail Error.BadUpgradeResponse
+        }
+        if !header_has_token(conn_val, "upgrade") {
+            p.failed = true
+            fail Error.BadUpgradeResponse
+        }
+        let rest = std.bytes.Bytes.new()
+        if p.rx.len() > head_len {
+            rest.push_bytes(p.rx.view_range(head_len, p.rx.len()))
+        }
+        p.rx.clear()
+        p.state = STATE_NOISE
+        try { p.feed_after_head(rest.view_of())? } catch {
+            e => {
+                p.failed = true
+                fail e
+            }
+        }
+        return
+    }
+    try { p.feed_after_head(data)? } catch {
+        e => {
+            p.failed = true
+            fail e
+        }
+    }
+}
+
+priv fn Proto.feed_after_head(mut p: Proto, data: [u8]) fails { Error } {
+    let off: u64 = 0
+    if p.state == STATE_NOISE {
+        let hs_o = std.mem.take(mut p.hs)
+        let .Some(hs0) = hs_o else { fail Error.Protocol }
+        let hs = hs0
+        let step: tsnoise.ClientStep = try {
+            hs.on_response(data[off..])?
+        } catch {
+            e => { let _ = e; fail Error.NoiseFailure },
+        }
+        match step {
+            .NeedMore => {
+                p.hs = .Some(hs)
+                return
+            },
+            .Done { conn, consumed } => {
+                p.conn = .Some(conn)
+                off += consumed
+                p.state = STATE_H2
+                p.open_h2()?
+            },
+        }
+    }
+    if p.state == STATE_H2 {
+        if off < data.len {
+            let c_o = std.mem.take(mut p.conn)
+            let .Some(conn0) = c_o else { fail Error.Protocol }
+            let conn = conn0
+            let opened: bool = try {
+                conn.open(data[off..], mut p.plain)?
+                true
+            } catch {
+                e => { let _ = e; false },
+            }
+            if !opened {
+                p.conn = .Some(conn)
+                fail Error.NoiseFailure
+            }
+            p.conn = .Some(conn)
+        }
+        try { p.consume_plain()? } catch { e => fail e }
+    }
+}
+
+priv fn Proto.open_h2(mut p: Proto) fails { Error } {
+    if p.h2 is .Some(_) { return }
+    let out: http.H2Conn = http.H2Conn.open(.Client, http.H2Config.streaming(), mut p.h2_out)
+    p.h2 = .Some(out)
+    p.seal_h2()?
+}
+
+/// Seals queued HTTP/2 frames into Noise records appended to `out_wire`.
+priv fn Proto.seal_h2(mut p: Proto) fails { Error } {
+    if p.h2_out.len() == 0u64 { return }
+    let c_o = std.mem.take(mut p.conn)
+    let .Some(conn0) = c_o else { fail Error.Protocol }
+    let conn = conn0
+    let ok: bool = try {
+        conn.seal(p.h2_out.view_of(), mut p.out_wire)?
+        true
+    } catch {
+        e => { let _ = e; false },
+    }
+    p.conn = .Some(conn)
+    if !ok { fail Error.NoiseFailure }
+    p.h2_out.clear()
+}
+
+/// Routes plaintext opened from Noise records through the early payload splitter into H2.
+priv fn Proto.consume_plain(mut p: Proto) fails { Error } {
+    if p.plain.len() == 0u64 { return }
+    let plain_in: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.mem.swap(mut p.plain, mut plain_in)
+    let res: tsnoise.EarlyResult = try {
+        p.early.feed(plain_in.view_of(), mut p.early_out, mut p.h2_in)?
+    } catch {
+        e => fail map_noise_error(e),
+    }
+    match res {
+        .NeedHeader | .NeedPayload => return,
+        .Http2 => {
+            p.early_done = true
+        },
+        .EarlyPayload => {
+            p.early_done = true
+            let decoded: tailcfg.EarlyNoise = std.json.decode_bytes<tailcfg.EarlyNoise>(p.early_out.view_of()) catch {
+                std.json.Bad { .. } => fail Error.BadJson,
+            }
+            p.events.push(ProtoEvent.EarlyNoise { challenge: decoded.node_key_challenge })
+            p.early_out.clear()
+        },
+    }
+    p.process_h2()?
+}
+
+priv fn map_noise_error(e: tsnoise.Error) -> Error {
+    match e {
+        tsnoise.Error.EarlyPayloadTooLarge { len: _ } => Error.ResponseTooLarge,
+        tsnoise.Error.Closed
+        | tsnoise.Error.WrongInitiationLength { .. }
+        | tsnoise.Error.WrongResponseLength { .. }
+        | tsnoise.Error.UnexpectedMessageType { .. }
+        | tsnoise.Error.ServerError { .. }
+        | tsnoise.Error.KeyRejected
+        | tsnoise.Error.CryptoFailure
+        | tsnoise.Error.BadRecord
+        | tsnoise.Error.TooLarge { .. }
+        | tsnoise.Error.CipherExhausted => Error.NoiseFailure,
+    }
+}
+
+/// Drains every complete HTTP/2 event from `h2_in`.
+priv fn Proto.process_h2(mut p: Proto) fails { Error } {
+    if p.h2_in.len() == 0u64 { return }
+    loop {
+        if p.h2_in.len() == 0u64 { break }
+        let h2_o = std.mem.take(mut p.h2)
+        let .Some(h2_0) = h2_o else { fail Error.Protocol }
+        let h2 = h2_0
+        let at: u64 = 0
+        let got: Option<http.H2StreamEvent> = try {
+            h2.receive_stream(p.h2_in.view_of(), mut at, mut p.h2_out)?
+        } catch {
+            http.H2Error { stream, code } => {
+                p.h2 = .Some(h2)
+                p.failed = true
+                fail Error.H2Failure { stream, code: http.H2Code.to_u32(code) }
+            },
+        }
+        if at > 0u64 { p.h2_in.consume(at) }
+        match move got {
+            .None => {
+                p.h2 = .Some(h2)
+                if at == 0u64 { break }
+            },
+            .Some(ev) => {
+                try { p.handle_h2(mut h2, move ev)? } catch { e => { p.failed = true; fail e } }
+                p.h2 = .Some(h2)
+            },
+        }
+    }
+    try { p.seal_h2()? } catch { e => fail e }
+}
+
+priv fn Proto.handle_h2(mut p: Proto, mut h2: http.H2Conn, move ev: http.H2StreamEvent) fails { Error } {
+    match move ev {
+        .Headers { stream, headers, end_stream } => {
+            if !p.streams.contains(stream) { return }
+            let entry = p.streams.take_or_default(stream)
+            let status_opt: Option<str> = find_h2_header(headers, ":status")
+            let status_raw: Option<u64> = match status_opt {
+                .Some(s) => parse_u64_opt(s),
+                .None => .None,
+            }
+            let status: u16 = match status_raw {
+                .Some(v) if v <= std.u16.MAX.to_u64() => v.to_u16(),
+                _ => 0u16,
+            }
+            let ra_opt: Option<str> = find_h2_header(headers, "retry-after")
+            let retry_after: str = match ra_opt { .Some(s) => s, .None => "" }
+            entry.status = status
+            entry.retry_after = retry_after.clone()
+            if entry.is_map && status != 200u16 {
+                entry.map_rejected = true
+                p.streams.insert(stream, entry)
+                if end_stream {
+                    p.finish_small(stream)
+                }
+                return
+            }
+            if entry.is_map {
+                p.streams.insert(stream, entry)
+                p.events.push(ProtoEvent.MapHeaders { stream, status, retry_after })
+                if end_stream {
+                    p.events.push(ProtoEvent.MapData { stream, data: [], end_stream: true })
+                    let _ = p.streams.remove(stream)
+                }
+                return
+            }
+            p.streams.insert(stream, entry)
+            if end_stream {
+                p.finish_small(stream)
+            }
+        },
+        .Data { stream, bytes: data, end_stream } => {
+            if !p.streams.contains(stream) { return }
+            let n: u64 = data.len()
+            if n > 0u64 {
+                try {
+                    h2.release_stream_capacity(stream, n, mut p.h2_out)?
+                } catch {
+                    http.H2Error { stream: hs, code } => fail Error.H2Failure { stream: hs, code: http.H2Code.to_u32(code) },
+                }
+            }
+            let entry = p.streams.take_or_default(stream)
+            if entry.is_map && !entry.map_rejected {
+                p.streams.insert(stream, entry)
+                let items: Vec<u8> = data
+                p.events.push(ProtoEvent.MapData { stream, data: items, end_stream })
+                if end_stream {
+                    let _ = p.streams.remove(stream)
+                }
+                return
+            }
+            let cap: u64 = if entry.map_rejected { MAX_ERROR_BODY } else { MAX_SMALL_RESPONSE }
+            if entry.body.len() + n > cap {
+                p.failed = true
+                fail Error.ResponseTooLarge
+            }
+            entry.body.push_bytes(data.view_of())
+            let done: bool = end_stream
+            p.streams.insert(stream, entry)
+            if done {
+                p.finish_small(stream)
+            }
+        },
+        .Trailers { stream, trailers: _ } => {
+            if !p.streams.contains(stream) { return }
+            let entry = p.streams.take_or_default(stream)
+            if entry.is_map && !entry.map_rejected {
+                p.streams.insert(stream, entry)
+                p.events.push(ProtoEvent.MapData { stream, data: [], end_stream: true })
+                let _ = p.streams.remove(stream)
+                return
+            }
+            p.streams.insert(stream, entry)
+            p.finish_small(stream)
+        },
+        .Informational { .. } => (),
+        .Reset { stream, code } => {
+            if !p.streams.contains(stream) { return }
+            let entry = p.streams.take_or_default(stream)
+            let _ = p.streams.remove(stream)
+            if entry.is_map && entry.status == 200u16 && !entry.map_rejected {
+                p.events.push(ProtoEvent.MapReset { stream, code })
+            } else {
+                p.events.push(ProtoEvent.SmallReset { stream, kind: entry.kind, code })
+            }
+        },
+        .GoAway { last, code } => {
+            p.goaway_seen = true
+            p.events.push(ProtoEvent.GoAway { last, code })
+        },
+    }
+}
+
+priv fn Proto.finish_small(mut p: Proto, stream: u32) {
+    let entry = p.streams.take_or_default(stream)
+    let _ = p.streams.remove(stream)
+    let body: Vec<u8> = entry.body.into_vec()
+    p.events.push(ProtoEvent.SmallResponse {
+        stream,
+        kind: entry.kind,
+        status: entry.status,
+        retry_after: entry.retry_after,
+        body,
+    })
+}
+
+/// Finds a response header value in a `Vec<H2Field>` and returns an owned bounded copy.
+pub fn find_h2_header(headers: Vec<http.H2Field>, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for f in headers {
+        if std.bytes.eq_ignore_ascii_case(f.name.view_of(), 0, f.name.len(), name) {
+            let raw: [u8] = f.value.view_of()
+            let take: u64 = std.num.min<u64>(raw.len, 512u64)
+            found = .Some(std.text.from_utf8_slice(raw[0..take]) ?? "")
+        }
+    }
+    found
+}
+
+/// Opens one HTTP/2 stream and sends its request headers and body. The stream id is returned;
+/// its events arrive through [[Proto.drain_events]].
+pub fn Proto.open_request(
+    mut p: Proto,
+    kind: ProtoStreamKind,
+    method: str,
+    path: str,
+    body: [u8],
+    end_stream: bool,
+) -> u32 fails { Error } {
+    if !p.established() { fail Error.Protocol }
+    let h2_o = std.mem.take(mut p.h2)
+    let .Some(h2_0) = h2_o else { fail Error.Protocol }
+    let h2 = h2_0
+    let method_v: Vec<u8> = std.bytes.of_str(method)
+    let auth_v: Vec<u8> = std.bytes.of_str(p.authority)
+    let path_v: Vec<u8> = std.bytes.of_str(path)
+    let has_body_ct: bool = (kind is .Register) || (kind is .Map) || (kind is .Update)
+    let headers: Vec<http.H2Field> = []
+    headers.push(http.H2Field.new(b":method", method_v.view_of()))
+    headers.push(http.H2Field.new(b":scheme", b"http"))
+    headers.push(http.H2Field.new(b":authority", auth_v.view_of()))
+    headers.push(http.H2Field.new(b":path", path_v.view_of()))
+    if has_body_ct {
+        headers.push(http.H2Field.new(b"content-type", b"application/json"))
+    }
+    headers.push(http.H2Field.new(b"accept", b"*/*"))
+    headers.push(http.H2Field.new(b"user-agent", b"tailvein/0.1"))
+    let id: u32 = try {
+        h2.open_stream(move headers, false, mut p.h2_out)?
+    } catch {
+        http.H2Error { stream, code } => {
+            p.h2 = .Some(h2)
+            fail Error.H2Failure { stream, code: http.H2Code.to_u32(code) }
+        },
+    }
+    p.streams.insert(id, stream_entry(kind))
+    if body.len > 0u64 || end_stream {
+        try {
+            h2.send_data(id, body, end_stream, mut p.h2_out)?
+        } catch {
+            http.H2Error { stream, code } => {
+                p.h2 = .Some(h2)
+                fail Error.H2Failure { stream, code: http.H2Code.to_u32(code) }
+            },
+        }
+    }
+    p.h2 = .Some(h2)
+    try { p.seal_h2()? } catch { e => fail e }
+    id
+}
+
+/// Opens a simple HEAD request over the Noise H2 connection (used for `PingRequest.URLIsNoise`).
+pub fn Proto.open_head_noise(mut p: Proto, path: str) -> u32 fails { Error } {
+    p.open_request(.Head, "HEAD", path, b"", true)?
+}
+
+/// True while `stream` has not completed yet.
+pub fn Proto.stream_active(p: Proto, stream: u32) -> bool {
+    p.streams.contains(stream)
+}
+
+/// Resets one open stream with CANCEL and forgets it (Go cancels the request context).
+pub fn Proto.cancel_stream(mut p: Proto, stream: u32) {
+    let _ = p.streams.remove(stream)
+    let h2_o = std.mem.take(mut p.h2)
+    if move h2_o is .Some(h2_0) {
+        let h2 = h2_0
+        h2.reset(stream, .Cancel, mut p.h2_out)
+        p.h2 = .Some(h2)
+        let ok: bool = try { p.seal_h2()?; true } catch { e => { let _ = e; false } }
+        let _ = ok
+    }
+}
+
+/// Wipes and drops the Noise connection.
+pub fn Proto.close(mut p: Proto) {
+    let c_o = std.mem.take(mut p.conn)
+    if move c_o is .Some(c0) {
+        let conn = c0
+        conn.close()
+    }
+    p.failed = true
+}
