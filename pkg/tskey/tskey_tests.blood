@@ -1,0 +1,528 @@
+// Ported from tailscale.com/types/key (BSD-3-Clause)
+/// Key vectors cross-checked against Go's tailscale.com/types/key (ports of machine_test.go,
+/// node_test.go, disco_test.go, util_test.go).
+namespace tskey
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    let v: Vec<u8> = std.enc.hex_decode_vec(s) ?? []
+    v
+}
+
+priv fn h32(s: str) -> [u8; 32] {
+    let v = hex_bytes(s)
+    let a: [u8; 32] = [0; 32]
+    for i in 0..32 { a[i] = v[i] }
+    a
+}
+
+priv fn check_machine_pair(priv_text: str, pub_text: str) -> bool {
+    let k = MachinePrivate.from_text(priv_text) catch { Error.ZeroKey => return false, Error.LowOrderPoint => return false, Error.TooShort => return false, Error.BadTag => return false, Error.BadPrefix => return false, Error.BadLength => return false, Error.BadHex => return false }
+    let want = MachinePublic.from_text(pub_text) catch { Error.ZeroKey => return false, Error.LowOrderPoint => return false, Error.TooShort => return false, Error.BadTag => return false, Error.BadPrefix => return false, Error.BadLength => return false, Error.BadHex => return false }
+    let got = k.public() catch { Error.ZeroKey => return false, Error.LowOrderPoint => return false, Error.TooShort => return false, Error.BadTag => return false, Error.BadPrefix => return false, Error.BadLength => return false, Error.BadHex => return false }
+    if !(got == want) { return false }
+    if got.to_text() != pub_text { return false }
+    if k.to_text() != priv_text { return false }
+    true
+}
+
+priv fn check_node_pair(priv_text: str, pub_text: str) -> bool {
+    let k = NodePrivate.from_text(priv_text) catch { Error.ZeroKey => return false, Error.LowOrderPoint => return false, Error.TooShort => return false, Error.BadTag => return false, Error.BadPrefix => return false, Error.BadLength => return false, Error.BadHex => return false }
+    let want = NodePublic.from_text(pub_text) catch { Error.ZeroKey => return false, Error.LowOrderPoint => return false, Error.TooShort => return false, Error.BadTag => return false, Error.BadPrefix => return false, Error.BadLength => return false, Error.BadHex => return false }
+    let got = k.public() catch { Error.ZeroKey => return false, Error.LowOrderPoint => return false, Error.TooShort => return false, Error.BadTag => return false, Error.BadPrefix => return false, Error.BadLength => return false, Error.BadHex => return false }
+    if !(got == want) { return false }
+    if got.to_text() != pub_text { return false }
+    if k.to_text() != priv_text { return false }
+    true
+}
+
+priv fn fails_machine_public_zero(k: MachinePrivate) -> bool {
+    try { let _ = k.public()?; false } catch { Error.ZeroKey => true, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadTag => false, Error.BadPrefix => false, Error.BadLength => false, Error.BadHex => false }
+}
+
+priv fn fails_node_public_zero(k: NodePrivate) -> bool {
+    try { let _ = k.public()?; false } catch { Error.ZeroKey => true, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadTag => false, Error.BadPrefix => false, Error.BadLength => false, Error.BadHex => false }
+}
+
+priv fn fails_disco_public_zero(k: DiscoPrivate) -> bool {
+    try { let _ = k.public()?; false } catch { Error.ZeroKey => true, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadTag => false, Error.BadPrefix => false, Error.BadLength => false, Error.BadHex => false }
+}
+
+priv fn fails_disco_shared_zero(k: DiscoPrivate, p: DiscoPublic) -> bool {
+    try { let _ = k.shared(p)?; false } catch { Error.ZeroKey => true, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadTag => false, Error.BadPrefix => false, Error.BadLength => false, Error.BadHex => false }
+}
+
+priv fn fails_shared_key_zero(k: MachinePrivate, p: MachinePublic) -> bool {
+    try { let _ = k.shared_key(p)?; false } catch { Error.ZeroKey => true, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadTag => false, Error.BadPrefix => false, Error.BadLength => false, Error.BadHex => false }
+}
+
+priv fn fails_machine_seal_zero(k: MachinePrivate, p: MachinePublic, mut out: std.bytes.Bytes) -> bool needs { std.sys.Random } {
+    try { k.seal_to(p, b"hi"[..], mut out)?; false } catch { Error.ZeroKey => true, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadTag => false, Error.BadPrefix => false, Error.BadLength => false, Error.BadHex => false, std.os.Errno { .. } => false }
+}
+
+priv fn fails_machine_seal_low(k: MachinePrivate, p: MachinePublic, mut out: std.bytes.Bytes) -> bool needs { std.sys.Random } {
+    try { k.seal_to(p, b"hi"[..], mut out)?; false } catch { Error.LowOrderPoint => true, Error.ZeroKey => true, Error.TooShort => false, Error.BadTag => false, Error.BadPrefix => false, Error.BadLength => false, Error.BadHex => false, std.os.Errno { .. } => false }
+}
+
+priv fn fails_node_seal_low(k: NodePrivate, p: NodePublic, mut out: std.bytes.Bytes) -> bool needs { std.sys.Random } {
+    try { k.seal_to(p, b"hi"[..], mut out)?; false } catch { Error.LowOrderPoint => true, Error.ZeroKey => true, Error.TooShort => false, Error.BadTag => false, Error.BadPrefix => false, Error.BadLength => false, Error.BadHex => false, std.os.Errno { .. } => false }
+}
+
+priv fn fails_challenge_seal_low(k: NodePrivate, p: ChallengePublic, mut out: std.bytes.Bytes) -> bool needs { std.sys.Random } {
+    try { k.seal_to_challenge(p, b"hi"[..], mut out)?; false } catch { Error.LowOrderPoint => true, Error.ZeroKey => true, Error.TooShort => false, Error.BadTag => false, Error.BadPrefix => false, Error.BadLength => false, Error.BadHex => false, std.os.Errno { .. } => false }
+}
+
+priv fn fails_shared_key_low(k: MachinePrivate, p: MachinePublic) -> bool {
+    try { let _ = k.shared_key(p)?; false } catch { Error.LowOrderPoint => true, Error.ZeroKey => true, Error.TooShort => false, Error.BadTag => false, Error.BadPrefix => false, Error.BadLength => false, Error.BadHex => false }
+}
+
+priv fn fails_disco_shared_low(k: DiscoPrivate, p: DiscoPublic) -> bool {
+    try { let _ = k.shared(p)?; false } catch { Error.LowOrderPoint => true, Error.ZeroKey => true, Error.TooShort => false, Error.BadTag => false, Error.BadPrefix => false, Error.BadLength => false, Error.BadHex => false }
+}
+
+priv fn fails_open_from(k: MachinePrivate, p: MachinePublic, ct: [u8], mut out: std.bytes.Bytes, want_bad_tag: bool) -> bool {
+    try { k.open_from(p, ct, mut out)?; false } catch { Error.BadTag => want_bad_tag, Error.TooShort => !want_bad_tag, Error.ZeroKey => false, Error.LowOrderPoint => false, Error.BadPrefix => false, Error.BadLength => false, Error.BadHex => false }
+}
+
+priv fn fails_disco_open(k: DiscoShared, ct: [u8], mut out: std.bytes.Bytes) -> bool {
+    try { k.open(ct, mut out)?; false } catch { Error.BadTag => true, Error.ZeroKey => false, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadPrefix => false, Error.BadLength => false, Error.BadHex => false }
+}
+
+priv fn check_clamped(text: str) -> bool {
+    let v = hex_bytes(text[8..])
+    if v.len() != 32 { return false }
+    if (v[0] & 7u8) != 0 { return false }
+    if (v[31] >> 6u8) != 1 { return false }
+    true
+}
+
+priv fn parse_error_is(which: u64) -> bool {
+    if which == 0 {
+        return try { let _ = MachinePublic.from_text("nodekey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765")?; false } catch { Error.BadPrefix => true, Error.ZeroKey => false, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadTag => false, Error.BadLength => false, Error.BadHex => false }
+    }
+    if which == 1 {
+        return try { let _ = MachinePublic.from_text("mkey:50d2")?; false } catch { Error.BadLength => true, Error.ZeroKey => false, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadTag => false, Error.BadPrefix => false, Error.BadHex => false }
+    }
+    if which == 2 {
+        return try { let _ = MachinePublic.from_text("mkey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f76g")?; false } catch { Error.BadHex => true, Error.ZeroKey => false, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadTag => false, Error.BadPrefix => false, Error.BadLength => false }
+    }
+    if which == 3 {
+        return try { let _ = NodePrivate.from_text("nodekey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765")?; false } catch { Error.BadPrefix => true, Error.ZeroKey => false, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadTag => false, Error.BadLength => false, Error.BadHex => false }
+    }
+    if which == 4 {
+        return try { let _ = DiscoPublic.from_text("mkey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765")?; false } catch { Error.BadPrefix => true, Error.ZeroKey => false, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadTag => false, Error.BadLength => false, Error.BadHex => false }
+    }
+    try { let _ = ChallengePublic.from_text("privkey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765")?; false } catch { Error.BadPrefix => true, Error.ZeroKey => false, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadTag => false, Error.BadLength => false, Error.BadHex => false }
+}
+
+priv fn bad_binary_is(raw: [u8]) -> bool {
+    try { let _ = NodePublic.from_binary(raw)?; false } catch { Error.BadPrefix => true, Error.BadLength => true, Error.ZeroKey => false, Error.LowOrderPoint => false, Error.TooShort => false, Error.BadTag => false, Error.BadHex => false }
+}
+
+test "machine key known-answer pairs match Go" {
+    assert check_machine_pair(
+        "privkey:40ab1b58e9076c7a4d9d07291f5edf9d1aa017eb949624ba683317f48a640369",
+        "mkey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765",
+    )
+    assert check_machine_pair(
+        "privkey:77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+        "mkey:8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+    )
+    assert check_machine_pair(
+        "privkey:5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb",
+        "mkey:de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+    )
+    assert check_machine_pair(
+        "privkey:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        "mkey:07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c",
+    )
+}
+
+test "node key known-answer pairs match Go" {
+    assert check_node_pair(
+        "privkey:40ab1b58e9076c7a4d9d07291f5edf9d1aa017eb949624ba683317f48a640369",
+        "nodekey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765",
+    )
+    assert check_node_pair(
+        "privkey:77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+        "nodekey:8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+    )
+    assert check_node_pair(
+        "privkey:0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        "nodekey:07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c",
+    )
+}
+
+test "disco key known-answer pairs match Go" {
+    let k = DiscoPrivate.from_raw32(h32("40ab1b58e9076c7a4d9d07291f5edf9d1aa017eb949624ba683317f48a640369"))
+    let p = k.public() catch { e => assert false }
+    assert p.to_text() == "discokey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765"
+    let back = DiscoPublic.from_text(p.to_text()) catch { e => assert false }
+    assert back == p
+}
+
+test "short strings match Go debug32 and disco format" {
+    let p1 = MachinePublic.from_text("mkey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765") catch { e => assert false }
+    assert p1.short_string() == "[UNILR]"
+    let p2 = NodePublic.from_text("nodekey:8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a") catch { e => assert false }
+    assert p2.short_string() == "[hSDwC]"
+    let p3 = NodePublic.from_text("nodekey:de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f") catch { e => assert false }
+    assert p3.short_string() == "[3p7bf]"
+    let p4 = NodePublic.from_text("nodekey:07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c") catch { e => assert false }
+    assert p4.short_string() == "[B6N8v]"
+
+    let d = DiscoPublic.from_text("discokey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765") catch { e => assert false }
+    assert d.short_string() == "d:50d20b455ecf12bc"
+
+    assert MachinePublic.from_raw32([0; 32]).short_string() == ""
+    assert NodePublic.from_raw32([0; 32]).short_string() == ""
+    assert DiscoPublic.from_raw32([0; 32]).short_string() == ""
+}
+
+test "NodePublic shard and compare match Go" {
+    let p1 = NodePublic.from_text("nodekey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765") catch { e => assert false }
+    let p2 = NodePublic.from_text("nodekey:8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a") catch { e => assert false }
+    let p3 = NodePublic.from_text("nodekey:de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f") catch { e => assert false }
+    let p4 = NodePublic.from_text("nodekey:07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c") catch { e => assert false }
+    assert p1.shard() == 91
+    assert p2.shard() == 122
+    assert p3.shard() == 18
+    assert p4.shard() == 142
+
+    assert p4.compare(p1) is .Less
+    assert p1.compare(p4) is .Greater
+    assert p1.compare(p1) is .Equal
+    assert p4.less(p1)
+    assert !p1.less(p4)
+}
+
+test "untyped hex and raw bytes round trip" {
+    let k = MachinePrivate.from_text(
+        "privkey:40ab1b58e9076c7a4d9d07291f5edf9d1aa017eb949624ba683317f48a640369",
+    ) catch { e => assert false }
+    let p = k.public() catch { e => assert false }
+    let untyped = p.untyped_hex_string()
+    assert untyped == "50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765"
+    let p2 = MachinePublic.parse_untyped(untyped) catch { e => assert false }
+    assert p2 == p
+    let raw = p.untyped_bytes()
+    assert raw.len() == 32
+    assert raw[0] == 0x50
+    assert k.untyped_bytes()[31] == 0x69
+    let nk = NodePrivate.parse_untyped(
+        "40ab1b58e9076c7a4d9d07291f5edf9d1aa017eb949624ba683317f48a640369",
+    ) catch { e => assert false }
+    assert nk.untyped_hex_string() == "40ab1b58e9076c7a4d9d07291f5edf9d1aa017eb949624ba683317f48a640369"
+}
+
+test "NodePublic binary encoding round trips" {
+    let p = NodePublic.from_text("nodekey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765") catch { e => assert false }
+    let bin = p.to_binary()
+    assert bin.len() == 34
+    assert bin[0] == 'n' && bin[1] == 'p'
+    let back = NodePublic.from_binary(bin.view_of()) catch { e => assert false }
+    assert back == p
+    assert bad_binary_is(b"xx"[..])
+    assert bad_binary_is(b"np"[..])
+}
+
+test "parse errors are typed" {
+    assert parse_error_is(0)
+    assert parse_error_is(1)
+    assert parse_error_is(2)
+    assert parse_error_is(3)
+    assert parse_error_is(4)
+    assert parse_error_is(5)
+}
+
+test "uppercase hex is accepted as Go does" {
+    let p = MachinePublic.from_text("mkey:50D20B455ECF12BC453F83C2CFDB2A24925D06CF2598DCAA54E91AF82CE9F765") catch { e => assert false }
+    assert p.to_text() == "mkey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765"
+}
+
+test "challenge key text round trips" {
+    let p = ChallengePublic.from_text("chalpub:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765") catch { e => assert false }
+    assert p.to_text() == "chalpub:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765"
+    assert !p.is_zero()
+    assert !p.is_low_order()
+}
+
+test "zero keys fail where Go panics" {
+    provide { std.sys.Random.Live } {
+        let zpriv = MachinePrivate.from_text("privkey:0000000000000000000000000000000000000000000000000000000000000000") catch { e => assert false }
+        let zpub = MachinePublic.from_raw32([0; 32])
+        assert zpriv.is_zero()
+        assert zpriv.equal(zpriv)
+        assert zpub.is_zero()
+        assert zpub.is_low_order()
+
+        assert fails_machine_public_zero(zpriv)
+        assert fails_node_public_zero(NodePrivate.from_raw32([0; 32]))
+        assert fails_disco_public_zero(DiscoPrivate.from_raw32([0; 32]))
+        assert fails_disco_shared_zero(DiscoPrivate.from_raw32([0; 32]), DiscoPublic.from_raw32([0; 32]))
+        assert fails_shared_key_zero(zpriv, zpub)
+
+        let out = std.bytes.Bytes.new()
+        assert fails_machine_seal_zero(zpriv, zpub, mut out)
+        assert out.len() == 0
+    }
+}
+
+test "low-order points are detected and rejected" {
+    let points = [
+        h32("0000000000000000000000000000000000000000000000000000000000000000"),
+        h32("0100000000000000000000000000000000000000000000000000000000000000"),
+        h32("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+        h32("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"),
+        h32("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        h32("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+        h32("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"),
+    ]
+    provide { std.sys.Random.Live } {
+        let k = MachinePrivate.new()?
+        let nk = NodePrivate.new()?
+        let dk = DiscoPrivate.new()?
+        for base in points {
+            for msb in [0u8, 0x80u8] {
+                let pt = base
+                pt[31] = pt[31] | msb
+                assert MachinePublic.from_raw32(pt).is_low_order()
+                assert NodePublic.from_raw32(pt).is_low_order()
+                assert DiscoPublic.from_raw32(pt).is_low_order()
+                assert ChallengePublic.from_raw32(pt).is_low_order()
+
+                let out = std.bytes.Bytes.new()
+                assert fails_machine_seal_low(k, MachinePublic.from_raw32(pt), mut out)
+                assert out.len() == 0
+                assert fails_node_seal_low(nk, NodePublic.from_raw32(pt), mut out)
+                assert out.len() == 0
+                assert fails_challenge_seal_low(nk, ChallengePublic.from_raw32(pt), mut out)
+                assert out.len() == 0
+                assert fails_shared_key_low(k, MachinePublic.from_raw32(pt))
+                assert fails_disco_shared_low(dk, DiscoPublic.from_raw32(pt))
+            }
+        }
+    }
+}
+
+test "generated keys are clamped and never low-order" {
+    provide { std.sys.Random.Live } {
+        for _ in 0..8 {
+            let k = MachinePrivate.new()?
+            assert !k.is_zero()
+            assert !k.public()?.is_low_order()
+            assert check_clamped(k.to_text())
+
+            let n = NodePrivate.new()?
+            assert !n.is_zero()
+            assert !n.public()?.is_low_order()
+            assert check_clamped(n.to_text())
+
+            let d = DiscoPrivate.new()?
+            assert !d.is_zero()
+            assert !d.public()?.is_low_order()
+        }
+    }
+}
+
+test "generated keys differ" {
+    provide { std.sys.Random.Live } {
+        let a = MachinePrivate.new()?
+        let b = MachinePrivate.new()?
+        assert !a.equal(b)
+        let n1 = NodePrivate.new()?
+        let n2 = NodePrivate.new()?
+        assert !n1.equal(n2)
+    }
+}
+
+test "machine shared key seal and open round trip (Go TestSealViaSharedKey)" {
+    let clear = "the eagle flies at midnight"
+    provide { std.sys.Random.Live } {
+        let a = MachinePrivate.new()?
+        let b = MachinePrivate.new()?
+        let apub = a.public()?
+        let bpub = b.public()?
+        let shared = a.shared_key(bpub)?
+
+        let ct = std.bytes.Bytes.new()
+        shared.seal(clear, mut ct)?
+        assert ct.len() == 24 + 16 + clear.len()
+
+        let back = std.bytes.Bytes.new()
+        b.open_from(apub, ct.view_of(), mut back)?
+        assert (back.to_str() ?? "") == clear
+
+        let back_shared = std.bytes.Bytes.new()
+        shared.open(ct.view_of(), mut back_shared)?
+        assert (back_shared.to_str() ?? "") == clear
+
+        let ct2 = std.bytes.Bytes.new()
+        a.seal_to(bpub, clear, mut ct2)?
+        let back2 = std.bytes.Bytes.new()
+        b.open_from(apub, ct2.view_of(), mut back2)?
+        assert (back2.to_str() ?? "") == clear
+
+        let shared_b = b.shared_key(apub)?
+        assert shared.equal(shared_b)
+        assert !shared.is_zero()
+        let back3 = std.bytes.Bytes.new()
+        shared_b.open(ct2.view_of(), mut back3)?
+        assert (back3.to_str() ?? "") == clear
+    }
+}
+
+test "node key seal open round trip and challenge seal" {
+    let clear = "node secret payload"
+    provide { std.sys.Random.Live } {
+        let a = NodePrivate.new()?
+        let b = NodePrivate.new()?
+        let apub = a.public()?
+        let bpub = b.public()?
+        let ct = std.bytes.Bytes.new()
+        a.seal_to(bpub, clear, mut ct)?
+        let back = std.bytes.Bytes.new()
+        b.open_from(apub, ct.view_of(), mut back)?
+        assert (back.to_str() ?? "") == clear
+
+        let challenge = ChallengePublic.from_raw32(bpub.raw32())
+        let cct = std.bytes.Bytes.new()
+        a.seal_to_challenge(challenge, clear, mut cct)?
+        let shared = nacl.precompute(a.raw32(), bpub.raw32()) ?? [0; 32]
+        let nonce: [u8; 24] = [0; 24]
+        for i in 0..24 { nonce[i] = cct.view_of()[i] }
+        let cback = std.bytes.Bytes.new()
+        nacl.open_precomputed(mut cback, cct.view_of()[24..], nonce, shared) catch { e => assert false }
+        assert (cback.to_str() ?? "") == clear
+    }
+}
+
+test "disco shared key seal and open round trip" {
+    let clear = "disco payload"
+    provide { std.sys.Random.Live } {
+        let k1 = DiscoPrivate.new()?
+        let k2 = DiscoPrivate.new()?
+        let s1 = k1.shared(k2.public()?)?
+        let s2 = k2.shared(k1.public()?)?
+        assert s1.equal(s2)
+        let ct = std.bytes.Bytes.new()
+        s1.seal(clear, mut ct)?
+        let back = std.bytes.Bytes.new()
+        s2.open(ct.view_of(), mut back)?
+        assert (back.to_str() ?? "") == clear
+    }
+}
+
+test "seal nonce prefix comes from std.sys.Random" {
+    provide { std.sys.Random.Fixed } {
+        let k = MachinePrivate.from_text(
+            "privkey:40ab1b58e9076c7a4d9d07291f5edf9d1aa017eb949624ba683317f48a640369",
+        ) catch { e => assert false }
+        let p = k.public() catch { e => assert false }
+        let ct = std.bytes.Bytes.new()
+        k.seal_to(p, b"abc"[..], mut ct) catch { e => assert false }
+        let want_nonce = std.rand.stream_bytes(0, 24)
+        let got_nonce = ct.view_of()[0..24]
+        assert got_nonce.len() == 24
+        assert std.crypto.ct_eq_fixed(got_nonce, want_nonce.view_of())
+        let back = std.bytes.Bytes.new()
+        k.open_from(p, ct.view_of(), mut back) catch { e => assert false }
+        assert (back.to_str() ?? "") == "abc"
+    }
+}
+
+test "open failures leave out unchanged and are typed" {
+    let clear = "tamper target"
+    provide { std.sys.Random.Live } {
+        let a = MachinePrivate.new()?
+        let b = MachinePrivate.new()?
+        let apub = a.public()?
+        let bpub = b.public()?
+        let ct = std.bytes.Bytes.new()
+        a.seal_to(bpub, clear, mut ct)?
+        let good_len = ct.len()
+
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(ct.view_of())
+        let tag = bad.slice_mut(0, 1)
+        tag[0] = tag[0] ^ 1u8
+        let out = std.bytes.Bytes.new()
+        out.push_str("keep")
+        assert fails_open_from(b, apub, bad.view_of(), mut out, true)
+        assert (out.to_str() ?? "x") == "keep"
+
+        let short = ct.view_of()[0..23]
+        let out2 = std.bytes.Bytes.new()
+        out2.push_byte(9)
+        assert fails_open_from(b, apub, short, mut out2, false)
+        assert out2.len() == 1 && out2.view_of()[0] == 9
+
+        let good_out = std.bytes.Bytes.new()
+        b.open_from(apub, ct.view_of(), mut good_out)?
+        assert good_out.len() == good_len - 24 - 16
+    }
+}
+
+test "disco shared open tamper fails with out unchanged" {
+    let clear = "disco tamper"
+    provide { std.sys.Random.Live } {
+        let k1 = DiscoPrivate.new()?
+        let k2 = DiscoPrivate.new()?
+        let s1 = k1.shared(k2.public()?)?
+        let ct = std.bytes.Bytes.new()
+        s1.seal(clear, mut ct)?
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(ct.view_of())
+        let body = bad.slice_mut(30, 31)
+        body[0] = body[0] ^ 0x40u8
+        let out = std.bytes.Bytes.new()
+        out.push_str("ok")
+        assert fails_disco_open(s1, bad.view_of(), mut out)
+        assert (out.to_str() ?? "x") == "ok"
+    }
+}
+
+test "SortedPairOfDiscoPublic sorts like Go" {
+    let a = DiscoPublic.from_raw32(h32("0100000000000000000000000000000000000000000000000000000000000000"))
+    let b = DiscoPublic.from_raw32(h32("0200000000000000000000000000000000000000000000000000000000000000"))
+    let sorted = SortedPairOfDiscoPublic.new(a, b)
+    let unsorted = SortedPairOfDiscoPublic.new(b, a)
+    assert sorted.equal(unsorted)
+    assert sorted.get()[0] == a
+    assert sorted.get()[1] == b
+    assert sorted.to_string() == "d:0100000000000000 <=> d:0200000000000000"
+}
+
+test "public keys work as Map keys" {
+    let mp = MachinePublic.from_text("mkey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765") catch { e => assert false }
+    let np = NodePublic.from_text("nodekey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765") catch { e => assert false }
+    let dp = DiscoPublic.from_text("discokey:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765") catch { e => assert false }
+    let cp = ChallengePublic.from_text("chalpub:50d20b455ecf12bc453f83c2cfdb2a24925d06cf2598dcaa54e91af82ce9f765") catch { e => assert false }
+
+    let mm = Map.new<MachinePublic, str>()
+    mm.insert(mp, "m")
+    assert mm.contains(mp)
+    assert (mm.lookup(mp) ?? "x") == "m"
+    let mn = Map.new<NodePublic, str>()
+    mn.insert(np, "n")
+    assert mn.contains(np)
+    let md = Map.new<DiscoPublic, str>()
+    md.insert(dp, "d")
+    assert md.contains(dp)
+    let mc = Map.new<ChallengePublic, str>()
+    mc.insert(cp, "c")
+    assert mc.contains(cp)
+}
+
+test "node public compare orders bytewise across boundaries" {
+    let a = NodePublic.from_raw32(h32("0000000000000000000000000000000000000000000000000000000000000001"))
+    let b = NodePublic.from_raw32(h32("0000000000000000000000000000000000000000000000000000000000000002"))
+    let c = NodePublic.from_raw32(h32("0000000000000000000000000000000000000000000000000000000000000100"))
+    assert c.compare(a) is .Greater
+    assert a.compare(b) is .Less
+    assert b.compare(c) is .Less
+    let d1 = DiscoPublic.from_raw32(h32("0100000000000000000000000000000000000000000000000000000000000000"))
+    let d2 = DiscoPublic.from_raw32(h32("0000000000000000000000000000000000000000000000000000000000000001"))
+    assert d2.compare(d1) is .Less
+    assert d1.compare(d2) is .Greater
+    assert d1.compare(d1) is .Equal
+}

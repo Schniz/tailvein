@@ -1,0 +1,754 @@
+// Ported from tailscale.com/types/key (BSD-3-Clause)
+/// Tailscale key types: machine, node, disco and challenge keys.
+///
+/// Text encodings, prefixes and short debug strings match Tailscale's `types/key`. Public keys
+/// satisfy `Eq` and `Hash` so they can be `Map` keys. Private keys have no `Show` impl and compare
+/// in constant time with [[MachinePrivate.equal]] and friends.
+namespace tskey
+
+/// Key size in bytes.
+pub const KEY_LEN: u64 = 32
+
+/// Key parse, format and sealing failures. Nothing here echoes key bytes.
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    /// A zero key was passed where the Go code panics, such as sealing or taking a public key.
+    ZeroKey
+    /// The peer is a low-order Curve25519 point (or zero), so X25519 gives an all-zero secret.
+    LowOrderPoint
+    /// Ciphertext is shorter than the 24-byte nonce prefix.
+    TooShort
+    /// The NaCl box tag did not verify.
+    BadTag
+    /// The text did not start with the expected type prefix.
+    BadPrefix
+    /// The hex payload length is not 64 characters.
+    BadLength
+    /// The hex payload contains a non-hex character.
+    BadHex
+}
+
+priv fn from_hex_char(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// Decodes `text` = `<prefix><64 hex>` into `out`, failing with a typed error.
+priv fn parse_key_text(prefix: str, text: str) -> [u8; 32] fails { Error } {
+    if !text.starts_with(prefix) { fail Error.BadPrefix }
+    let rest: view str = text[prefix.len()..]
+    if rest.len() != 64 { fail Error.BadLength }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        let .Some(hi) = from_hex_char(rest.byte(2 * i)) else { fail Error.BadHex }
+        let .Some(lo) = from_hex_char(rest.byte(2 * i + 1)) else { fail Error.BadHex }
+        out[i] = (hi << 4) | lo
+    }
+    out
+}
+
+/// Formats `k` as `<prefix><64 lowercase hex>`.
+priv fn format_key_text(prefix: str, k: [u8; 32]) -> str {
+    let s: str = prefix.clone()
+    std.enc.push_hex(mut s, k, 32)
+    s
+}
+
+/// Clamps a 32-byte Curve25519 private key as Go's `clamp25519Private` does.
+priv fn clamp25519_private(mut k: [u8; 32]) {
+    k[0] = k[0] & 248
+    k[31] = (k[31] & 127) | 64
+}
+
+/// Random bytes from `std.sys.Random`, failing if the layer returns the wrong length.
+priv fn random_raw(n: u64) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(n)?
+    if raw.len() != n { fail std.os.Errno { code: std.os.EIO } }
+    raw
+}
+
+/// Random 32-byte clamped key material.
+priv fn random_key() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = random_raw(32)?
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    clamp25519_private(mut out)
+    out
+}
+
+/// Random 24-byte NaCl nonce for seal operations.
+priv fn random_nonce() -> [u8; 24] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = random_raw(24)?
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    let out: [u8; 24] = [0; 24]
+    for i in 0..24 { out[i] = raw[i] }
+    out
+}
+
+/// The Curve25519 low-order u-coordinates (bit 255 cleared), including non-canonical encodings,
+/// from Tailscale's `lowOrder25519Points`.
+priv const LOW_ORDER_POINTS: [[u8; 32]; 7] = [
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4, 0x6a,
+        0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49, 0xb8, 0x00,
+    ],
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef, 0x5b,
+        0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f, 0x11, 0x57,
+    ],
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+    ],
+    [
+        0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+    ],
+    [
+        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+    ],
+]
+
+/// Whether `k` is a low-order Curve25519 point (bit 255 ignored), as Go's
+/// `isLowOrder25519Point`.
+priv fn is_low_order_25519_point(k: [u8; 32]) -> bool {
+    let cleared: [u8; 32] = k
+    cleared[31] = cleared[31] & 0x7f
+    for p in LOW_ORDER_POINTS {
+        if cleared == p { return true }
+    }
+    false
+}
+
+/// Tailscale's `debug32`: the first five base64 digits of the key in square brackets, or "" for
+/// the zero key.
+priv fn debug32(k: [u8; 32]) -> str {
+    let zero: [u8; 32] = [0; 32]
+    if k == zero { return "" }
+    let b64 = std.enc.base64_str(k[0..4], .Standard)
+    let s: str = "["
+    s.push(b64[0..5])
+    s.push("]")
+    s
+}
+
+/// Errors from a zero or low-order point map into `tskey.Error`.
+priv fn nacl_error(e: nacl.Error) -> Error {
+    match e {
+        nacl.Error.LowOrderPoint => Error.LowOrderPoint
+        nacl.Error.TooShort => Error.TooShort
+        nacl.Error.BadTag => Error.BadTag
+    }
+}
+
+// --- Machine keys ---
+
+/// Machine key used for communication with the Tailscale coordination server.
+@derive(Copy)
+pub struct MachinePrivate {
+    priv k: [u8; 32]
+}
+
+/// Creates a new machine private key from OS randomness, clamped as Go does.
+pub fn MachinePrivate.new() -> MachinePrivate needs { std.sys.Random } fails { std.os.Errno } {
+    let k = random_key()?
+    MachinePrivate { k }
+}
+
+/// Whether `k` is the zero value.
+pub fn MachinePrivate.is_zero(k: MachinePrivate) -> bool {
+    let zero: [u8; 32] = [0; 32]
+    std.crypto.ct_eq_fixed(k.k, zero)
+}
+
+/// Constant-time key comparison.
+pub fn MachinePrivate.equal(k: MachinePrivate, other: MachinePrivate) -> bool {
+    std.crypto.ct_eq_fixed(k.k, other.k)
+}
+
+/// The public key for `k`. Fails `ZeroKey` for the zero key, where Go panics.
+pub fn MachinePrivate.public(k: MachinePrivate) -> MachinePublic fails { Error } {
+    if k.is_zero() { fail Error.ZeroKey }
+    MachinePublic { k: std.crypto.x25519_public(k.k) }
+}
+
+/// Text form: `privkey:` followed by 64 lowercase hex digits.
+pub fn MachinePrivate.to_text(k: MachinePrivate) -> str {
+    format_key_text("privkey:", k.k)
+}
+
+/// Parses `privkey:<64 hex>`.
+pub fn MachinePrivate.from_text(text: str) -> MachinePrivate fails { Error } {
+    MachinePrivate { k: parse_key_text("privkey:", text)? }
+}
+
+/// Unprefixed 32 raw bytes.
+pub fn MachinePrivate.untyped_bytes(k: MachinePrivate) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(32)
+    for i in 0..32 { out.push(k.k[i]) }
+    out
+}
+
+/// Seals `cleartext` to `peer` with a random 24-byte nonce (prefix of the output), authenticating
+/// as `k`. Appends `nonce || box` to `out`. Fails `ZeroKey` or `LowOrderPoint` where Go panics.
+pub fn MachinePrivate.seal_to(
+    k: MachinePrivate,
+    peer: MachinePublic,
+    cleartext: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { Error, std.os.Errno } {
+    if k.is_zero() || peer.is_zero() { fail Error.ZeroKey }
+    let shared = try { nacl.precompute(k.k, peer.k)? } catch { e => fail nacl_error(e) }
+    defer std.mem.volatile_zero(mut shared)
+    let nonce = random_nonce()?
+    out.push_bytes(nonce)
+    nacl.seal(mut out, cleartext, nonce, shared)
+}
+
+/// Opens a ciphertext made by [[MachinePrivate.seal_to]] from `peer` to `k`. Appends the cleartext
+/// to `out`, or fails and leaves `out` unchanged.
+pub fn MachinePrivate.open_from(
+    k: MachinePrivate,
+    peer: MachinePublic,
+    ciphertext: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if k.is_zero() || peer.is_zero() { fail Error.ZeroKey }
+    if ciphertext.len < 24 { fail Error.TooShort }
+    let nonce: [u8; 24] = [0; 24]
+    for i in 0..24 { nonce[i] = ciphertext[i] }
+    try { nacl.open_box(mut out, ciphertext[24..], nonce, k.k, peer.k)? } catch {
+        e => fail nacl_error(e)
+    }
+}
+
+/// Precomputed NaCl box shared key between a machine key pair.
+pub fn MachinePrivate.shared_key(k: MachinePrivate, peer: MachinePublic) -> MachinePrecomputedSharedKey fails { Error } {
+    if k.is_zero() || peer.is_zero() { fail Error.ZeroKey }
+    let shared = try { nacl.precompute(k.k, peer.k)? } catch { e => fail nacl_error(e) }
+    MachinePrecomputedSharedKey { k: shared }
+}
+
+/// Precomputed NaCl box shared key.
+@derive(Copy)
+pub struct MachinePrecomputedSharedKey {
+    priv k: [u8; 32]
+}
+
+/// Whether `k` is the zero key.
+pub fn MachinePrecomputedSharedKey.is_zero(k: MachinePrecomputedSharedKey) -> bool {
+    let zero: [u8; 32] = [0; 32]
+    std.crypto.ct_eq_fixed(k.k, zero)
+}
+
+/// Constant-time key comparison.
+pub fn MachinePrecomputedSharedKey.equal(k: MachinePrecomputedSharedKey, other: MachinePrecomputedSharedKey) -> bool {
+    std.crypto.ct_eq_fixed(k.k, other.k)
+}
+
+/// Seals `cleartext` with a random nonce prefix (`nonce || box`), appending to `out`.
+pub fn MachinePrecomputedSharedKey.seal(
+    k: MachinePrecomputedSharedKey,
+    cleartext: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { Error, std.os.Errno } {
+    if k.is_zero() { fail Error.ZeroKey }
+    let nonce = random_nonce()?
+    out.push_bytes(nonce)
+    nacl.seal(mut out, cleartext, nonce, k.k)
+}
+
+/// Opens `nonce || box`, appending cleartext to `out` or failing with `out` unchanged.
+pub fn MachinePrecomputedSharedKey.open(
+    k: MachinePrecomputedSharedKey,
+    ciphertext: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if k.is_zero() { fail Error.ZeroKey }
+    if ciphertext.len < 24 { fail Error.TooShort }
+    let nonce: [u8; 24] = [0; 24]
+    for i in 0..24 { nonce[i] = ciphertext[i] }
+    try { nacl.open_precomputed(mut out, ciphertext[24..], nonce, k.k)? } catch {
+        e => fail nacl_error(e)
+    }
+}
+
+/// Public portion of a [[MachinePrivate]].
+@derive(Copy, Eq, Hash)
+pub struct MachinePublic {
+    priv k: [u8; 32]
+}
+
+/// Builds a public key from 32 raw bytes.
+pub fn MachinePublic.from_raw32(raw: [u8; 32]) -> MachinePublic {
+    MachinePublic { k: raw }
+}
+
+/// Parses an untyped 64-character hex string.
+pub fn MachinePublic.parse_untyped(text: str) -> MachinePublic fails { Error } {
+    MachinePublic { k: parse_key_text("", text)? }
+}
+
+/// Whether `k` is the zero key.
+pub fn MachinePublic.is_zero(k: MachinePublic) -> bool {
+    let zero: [u8; 32] = [0; 32]
+    k.k == zero
+}
+
+/// Whether `k` is a low-order Curve25519 point (including the zero key).
+pub fn MachinePublic.is_low_order(k: MachinePublic) -> bool {
+    is_low_order_25519_point(k.k)
+}
+
+/// First five base64 digits in brackets, or "" for the zero key.
+pub fn MachinePublic.short_string(k: MachinePublic) -> str {
+    debug32(k.k)
+}
+
+/// Unprefixed 64-character lowercase hex string.
+pub fn MachinePublic.untyped_hex_string(k: MachinePublic) -> str {
+    std.enc.hex_str(k.k)
+}
+
+/// Unprefixed 32 raw bytes.
+pub fn MachinePublic.untyped_bytes(k: MachinePublic) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(32)
+    for i in 0..32 { out.push(k.k[i]) }
+    out
+}
+
+/// Text form: `mkey:` followed by 64 lowercase hex digits.
+pub fn MachinePublic.to_text(k: MachinePublic) -> str {
+    format_key_text("mkey:", k.k)
+}
+
+/// Parses `mkey:<64 hex>`.
+pub fn MachinePublic.from_text(text: str) -> MachinePublic fails { Error } {
+    MachinePublic { k: parse_key_text("mkey:", text)? }
+}
+
+// --- Node keys ---
+
+/// Node key used for WireGuard tunnels and DERP communication.
+@derive(Copy)
+pub struct NodePrivate {
+    priv k: [u8; 32]
+}
+
+/// Creates a new node private key from OS randomness, clamped as Go does.
+pub fn NodePrivate.new() -> NodePrivate needs { std.sys.Random } fails { std.os.Errno } {
+    let k = random_key()?
+    NodePrivate { k }
+}
+
+/// The raw 32 bytes.
+pub fn NodePrivate.raw32(k: NodePrivate) -> [u8; 32] {
+    k.k
+}
+
+/// Builds a node private key from 32 raw bytes.
+pub fn NodePrivate.from_raw32(raw: [u8; 32]) -> NodePrivate {
+    NodePrivate { k: raw }
+}
+
+/// Parses an untyped 64-character hex string.
+pub fn NodePrivate.parse_untyped(text: str) -> NodePrivate fails { Error } {
+    NodePrivate { k: parse_key_text("", text)? }
+}
+
+/// Whether `k` is the zero key.
+pub fn NodePrivate.is_zero(k: NodePrivate) -> bool {
+    let zero: [u8; 32] = [0; 32]
+    std.crypto.ct_eq_fixed(k.k, zero)
+}
+
+/// Constant-time key comparison.
+pub fn NodePrivate.equal(k: NodePrivate, other: NodePrivate) -> bool {
+    std.crypto.ct_eq_fixed(k.k, other.k)
+}
+
+/// The public key for `k`. Fails `ZeroKey` for the zero key, where Go panics.
+pub fn NodePrivate.public(k: NodePrivate) -> NodePublic fails { Error } {
+    if k.is_zero() { fail Error.ZeroKey }
+    NodePublic { k: std.crypto.x25519_public(k.k) }
+}
+
+/// Text form: `privkey:` followed by 64 lowercase hex digits.
+pub fn NodePrivate.to_text(k: NodePrivate) -> str {
+    format_key_text("privkey:", k.k)
+}
+
+/// Parses `privkey:<64 hex>`.
+pub fn NodePrivate.from_text(text: str) -> NodePrivate fails { Error } {
+    NodePrivate { k: parse_key_text("privkey:", text)? }
+}
+
+/// Unprefixed 64-character lowercase hex string.
+pub fn NodePrivate.untyped_hex_string(k: NodePrivate) -> str {
+    std.enc.hex_str(k.k)
+}
+
+/// Seals `cleartext` to `peer` with a random nonce prefix, appending `nonce || box` to `out`.
+pub fn NodePrivate.seal_to(
+    k: NodePrivate,
+    peer: NodePublic,
+    cleartext: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { Error, std.os.Errno } {
+    if k.is_zero() || peer.is_zero() { fail Error.ZeroKey }
+    let shared = try { nacl.precompute(k.k, peer.k)? } catch { e => fail nacl_error(e) }
+    defer std.mem.volatile_zero(mut shared)
+    let nonce = random_nonce()?
+    out.push_bytes(nonce)
+    nacl.seal(mut out, cleartext, nonce, shared)
+}
+
+/// Opens a ciphertext made by [[NodePrivate.seal_to]] from `peer` to `k`. Appends cleartext to
+/// `out`, or fails and leaves `out` unchanged.
+pub fn NodePrivate.open_from(
+    k: NodePrivate,
+    peer: NodePublic,
+    ciphertext: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if k.is_zero() || peer.is_zero() { fail Error.ZeroKey }
+    if ciphertext.len < 24 { fail Error.TooShort }
+    let nonce: [u8; 24] = [0; 24]
+    for i in 0..24 { nonce[i] = ciphertext[i] }
+    try { nacl.open_box(mut out, ciphertext[24..], nonce, k.k, peer.k)? } catch {
+        e => fail nacl_error(e)
+    }
+}
+
+/// Like [[NodePrivate.seal_to]], but for a [[ChallengePublic]] peer.
+pub fn NodePrivate.seal_to_challenge(
+    k: NodePrivate,
+    peer: ChallengePublic,
+    cleartext: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { Error, std.os.Errno } {
+    if k.is_zero() || peer.is_zero() { fail Error.ZeroKey }
+    let shared = try { nacl.precompute(k.k, peer.k)? } catch { e => fail nacl_error(e) }
+    defer std.mem.volatile_zero(mut shared)
+    let nonce = random_nonce()?
+    out.push_bytes(nonce)
+    nacl.seal(mut out, cleartext, nonce, shared)
+}
+
+/// Public portion of a [[NodePrivate]].
+@derive(Copy, Eq, Hash)
+pub struct NodePublic {
+    priv k: [u8; 32]
+}
+
+/// Builds a public key from 32 raw bytes.
+pub fn NodePublic.from_raw32(raw: [u8; 32]) -> NodePublic {
+    NodePublic { k: raw }
+}
+
+/// Parses an untyped 64-character hex string.
+pub fn NodePublic.parse_untyped(text: str) -> NodePublic fails { Error } {
+    NodePublic { k: parse_key_text("", text)? }
+}
+
+/// A `uint8` with mostly-uniform distribution, from Go's `NodePublic.Shard`.
+@overflow(wrap)
+pub fn NodePublic.shard(p: NodePublic) -> u8 {
+    let s = p.k[31] + p.k[30] + p.k[20]
+    s ^ (p.k[2] + p.k[12])
+}
+
+/// Lexicographic byte comparison of two node public keys.
+pub fn NodePublic.compare(p: NodePublic, p2: NodePublic) -> std.Ordering {
+    for i in 0..32 {
+        if p.k[i] < p2.k[i] { return .Less }
+        if p.k[i] > p2.k[i] { return .Greater }
+    }
+    .Equal
+}
+
+/// Whether `p` orders before `other` by [[NodePublic.compare]].
+pub fn NodePublic.less(p: NodePublic, other: NodePublic) -> bool {
+    p.compare(other) is .Less
+}
+
+/// Whether `k` is the zero key.
+pub fn NodePublic.is_zero(k: NodePublic) -> bool {
+    let zero: [u8; 32] = [0; 32]
+    k.k == zero
+}
+
+/// Whether `k` is a low-order Curve25519 point (including the zero key).
+pub fn NodePublic.is_low_order(k: NodePublic) -> bool {
+    is_low_order_25519_point(k.k)
+}
+
+/// First five base64 digits in brackets, or "" for the zero key.
+pub fn NodePublic.short_string(k: NodePublic) -> str {
+    debug32(k.k)
+}
+
+/// Appends the raw 32 bytes to `out`.
+pub fn NodePublic.append_to(k: NodePublic, mut out: std.bytes.Bytes) {
+    out.push_bytes(k.k)
+}
+
+/// The raw 32 bytes.
+pub fn NodePublic.raw32(k: NodePublic) -> [u8; 32] {
+    k.k
+}
+
+/// Unprefixed 64-character lowercase hex string.
+pub fn NodePublic.untyped_hex_string(k: NodePublic) -> str {
+    std.enc.hex_str(k.k)
+}
+
+/// Text form: `nodekey:` followed by 64 lowercase hex digits.
+pub fn NodePublic.to_text(k: NodePublic) -> str {
+    format_key_text("nodekey:", k.k)
+}
+
+/// Parses `nodekey:<64 hex>`.
+pub fn NodePublic.from_text(text: str) -> NodePublic fails { Error } {
+    NodePublic { k: parse_key_text("nodekey:", text)? }
+}
+
+/// Binary form: the two-byte prefix `np` then 32 raw bytes (Go `MarshalBinary`).
+pub fn NodePublic.to_binary(k: NodePublic) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(34)
+    out.push('n')
+    out.push('p')
+    for i in 0..32 { out.push(k.k[i]) }
+    out
+}
+
+/// Parses the `np` + 32 raw bytes binary form.
+pub fn NodePublic.from_binary(raw: [u8]) -> NodePublic fails { Error } {
+    if raw.len < 2 { fail Error.BadPrefix }
+    if !(raw[0] == 'n' && raw[1] == 'p') { fail Error.BadPrefix }
+    if raw.len != 34 { fail Error.BadLength }
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32 { k[i] = raw[2 + i] }
+    NodePublic { k }
+}
+
+// --- Disco keys ---
+
+/// Disco key used for peer-to-peer path discovery.
+@derive(Copy)
+pub struct DiscoPrivate {
+    priv k: [u8; 32]
+}
+
+/// Creates a new disco private key from OS randomness, clamped for NaCl sealing.
+pub fn DiscoPrivate.new() -> DiscoPrivate needs { std.sys.Random } fails { std.os.Errno } {
+    let k = random_key()?
+    DiscoPrivate { k }
+}
+
+/// Builds a disco private key from 32 raw bytes.
+pub fn DiscoPrivate.from_raw32(raw: [u8; 32]) -> DiscoPrivate {
+    DiscoPrivate { k: raw }
+}
+
+/// Whether `k` is the zero key.
+pub fn DiscoPrivate.is_zero(k: DiscoPrivate) -> bool {
+    let zero: [u8; 32] = [0; 32]
+    std.crypto.ct_eq_fixed(k.k, zero)
+}
+
+/// Constant-time key comparison.
+pub fn DiscoPrivate.equal(k: DiscoPrivate, other: DiscoPrivate) -> bool {
+    std.crypto.ct_eq_fixed(k.k, other.k)
+}
+
+/// The public key for `k`. Fails `ZeroKey` for the zero key, where Go panics.
+pub fn DiscoPrivate.public(k: DiscoPrivate) -> DiscoPublic fails { Error } {
+    if k.is_zero() { fail Error.ZeroKey }
+    DiscoPublic { k: std.crypto.x25519_public(k.k) }
+}
+
+/// The shared key between `k` and `peer`. Fails `ZeroKey` or `LowOrderPoint` where Go panics.
+pub fn DiscoPrivate.shared(k: DiscoPrivate, peer: DiscoPublic) -> DiscoShared fails { Error } {
+    if k.is_zero() || peer.is_zero() { fail Error.ZeroKey }
+    let sk = try { nacl.precompute(k.k, peer.k)? } catch { e => fail nacl_error(e) }
+    DiscoShared { k: sk }
+}
+
+/// Public portion of a [[DiscoPrivate]].
+@derive(Copy, Eq, Hash)
+pub struct DiscoPublic {
+    priv k: [u8; 32]
+}
+
+/// Builds a public key from 32 raw bytes.
+pub fn DiscoPublic.from_raw32(raw: [u8; 32]) -> DiscoPublic {
+    DiscoPublic { k: raw }
+}
+
+/// Whether `k` is the zero key.
+pub fn DiscoPublic.is_zero(k: DiscoPublic) -> bool {
+    let zero: [u8; 32] = [0; 32]
+    k.k == zero
+}
+
+/// Whether `k` is a low-order Curve25519 point (including the zero key).
+pub fn DiscoPublic.is_low_order(k: DiscoPublic) -> bool {
+    is_low_order_25519_point(k.k)
+}
+
+/// The raw 32 bytes.
+pub fn DiscoPublic.raw32(k: DiscoPublic) -> [u8; 32] {
+    k.k
+}
+
+/// Short debug form: "" for the zero key, else `d:` plus 16 lowercase hex digits of the first 8
+/// bytes.
+pub fn DiscoPublic.short_string(k: DiscoPublic) -> str {
+    if k.is_zero() { return "" }
+    let s: str = "d:"
+    std.enc.push_hex(mut s, k.k[0..8], 8)
+    s
+}
+
+/// Appends the raw 32 bytes to `out`.
+pub fn DiscoPublic.append_to(k: DiscoPublic, mut out: std.bytes.Bytes) {
+    out.push_bytes(k.k)
+}
+
+/// Lexicographic byte comparison of two disco public keys.
+pub fn DiscoPublic.compare(k: DiscoPublic, other: DiscoPublic) -> std.Ordering {
+    for i in 0..32 {
+        if k.k[i] < other.k[i] { return .Less }
+        if k.k[i] > other.k[i] { return .Greater }
+    }
+    .Equal
+}
+
+/// Text form: `discokey:` followed by 64 lowercase hex digits.
+pub fn DiscoPublic.to_text(k: DiscoPublic) -> str {
+    format_key_text("discokey:", k.k)
+}
+
+/// Parses `discokey:<64 hex>`.
+pub fn DiscoPublic.from_text(text: str) -> DiscoPublic fails { Error } {
+    DiscoPublic { k: parse_key_text("discokey:", text)? }
+}
+
+/// Precomputed NaCl box shared key between two disco keys.
+@derive(Copy)
+pub struct DiscoShared {
+    priv k: [u8; 32]
+}
+
+/// Constant-time key comparison.
+pub fn DiscoShared.equal(k: DiscoShared, other: DiscoShared) -> bool {
+    std.crypto.ct_eq_fixed(k.k, other.k)
+}
+
+/// Whether `k` is the zero key.
+pub fn DiscoShared.is_zero(k: DiscoShared) -> bool {
+    let zero: [u8; 32] = [0; 32]
+    std.crypto.ct_eq_fixed(k.k, zero)
+}
+
+/// Seals `cleartext` with a random nonce prefix, appending `nonce || box` to `out`.
+pub fn DiscoShared.seal(
+    k: DiscoShared,
+    cleartext: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Random } fails { Error, std.os.Errno } {
+    if k.is_zero() { fail Error.ZeroKey }
+    let nonce = random_nonce()?
+    out.push_bytes(nonce)
+    nacl.seal(mut out, cleartext, nonce, k.k)
+}
+
+/// Opens `nonce || box`, appending cleartext to `out` or failing with `out` unchanged.
+pub fn DiscoShared.open(
+    k: DiscoShared,
+    ciphertext: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if k.is_zero() { fail Error.ZeroKey }
+    if ciphertext.len < 24 { fail Error.TooShort }
+    let nonce: [u8; 24] = [0; 24]
+    for i in 0..24 { nonce[i] = ciphertext[i] }
+    try { nacl.open_precomputed(mut out, ciphertext[24..], nonce, k.k)? } catch {
+        e => fail nacl_error(e)
+    }
+}
+
+/// Lexicographically sorted container of two [[DiscoPublic]] keys.
+@derive(Copy, Eq, Hash)
+pub struct SortedPairOfDiscoPublic {
+    priv k: [DiscoPublic; 2]
+}
+
+/// Returns a pair holding `a` and `b` in ascending order.
+pub fn SortedPairOfDiscoPublic.new(a: DiscoPublic, b: DiscoPublic) -> SortedPairOfDiscoPublic {
+    if a.compare(b) is .Less {
+        SortedPairOfDiscoPublic { k: [a, b] }
+    } else {
+        SortedPairOfDiscoPublic { k: [b, a] }
+    }
+}
+
+/// The underlying keys, lower first.
+pub fn SortedPairOfDiscoPublic.get(s: SortedPairOfDiscoPublic) -> [DiscoPublic; 2] {
+    s.k
+}
+
+/// Whether `s` and `b` hold the same two keys in order.
+pub fn SortedPairOfDiscoPublic.equal(s: SortedPairOfDiscoPublic, b: SortedPairOfDiscoPublic) -> bool {
+    s.k[0].compare(b.k[0]) is .Equal && s.k[1].compare(b.k[1]) is .Equal
+}
+
+/// Short debug form: `<a> <=> <b>`.
+pub fn SortedPairOfDiscoPublic.to_string(s: SortedPairOfDiscoPublic) -> str {
+    let out: str = ""
+    out.push(s.k[0].short_string())
+    out.push(" <=> ")
+    out.push(s.k[1].short_string())
+    out
+}
+
+// --- Challenge keys ---
+
+/// Public challenge key, used to test whether a client controls a node key.
+@derive(Copy, Eq, Hash)
+pub struct ChallengePublic {
+    priv k: [u8; 32]
+}
+
+/// Builds a challenge public key from 32 raw bytes.
+pub fn ChallengePublic.from_raw32(raw: [u8; 32]) -> ChallengePublic {
+    ChallengePublic { k: raw }
+}
+
+/// Whether `k` is the zero key.
+pub fn ChallengePublic.is_zero(k: ChallengePublic) -> bool {
+    let zero: [u8; 32] = [0; 32]
+    k.k == zero
+}
+
+/// Whether `k` is a low-order Curve25519 point (including the zero key).
+pub fn ChallengePublic.is_low_order(k: ChallengePublic) -> bool {
+    is_low_order_25519_point(k.k)
+}
+
+/// Text form: `chalpub:` followed by 64 lowercase hex digits.
+pub fn ChallengePublic.to_text(k: ChallengePublic) -> str {
+    format_key_text("chalpub:", k.k)
+}
+
+/// Parses `chalpub:<64 hex>`.
+pub fn ChallengePublic.from_text(text: str) -> ChallengePublic fails { Error } {
+    ChallengePublic { k: parse_key_text("chalpub:", text)? }
+}
