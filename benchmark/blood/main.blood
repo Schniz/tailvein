@@ -284,7 +284,7 @@ priv fn do_client(server: tsnet.Server, target: str, port: u16, op: str, n: u64)
     0u8
 }
 
-priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.os.Libc, std.sys.HostTelemetry } {
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.HostTelemetry } {
     let args = std.os.args()
     let opts_opt = parse_opts(args)
     let .Some(opts) = opts_opt else {
