@@ -274,3 +274,94 @@ pub fn Device.encrypt(
     dev.peers[pid].staged.push(copy)
     send_handshake_initiation(mut dev, pid, false, now_ms, wall_ms, mut out)?
 }
+
+/// Prepares one outbound IP packet for stateless off-thread transport sealing.
+/// On an active session, reserves `send_nonce`, updates WireGuard TX timers (which may append a
+/// handshake initiation or keepalive to `out`), and returns `Option.Some(PreparedTx)`.
+/// Otherwise stages the packet (bounded) and starts a handshake, returning `Option.None`.
+pub fn Device.prepare_encrypt_transport(
+    mut dev: Device,
+    ip_packet: [u8],
+    now_ms: u64,
+    wall_ms: u64,
+    mut out: DatagramArena,
+) -> Option<PreparedTx> needs { std.sys.Random } fails { std.os.Errno } {
+    if ip_packet.len == 0 || ip_packet.len > MAX_CONTENT_SIZE { return .None }
+    let version = ip_packet[0] >> 4
+    let route: Option<u64> = if version == 4 {
+        if ip_packet.len < 20 { return .None }
+        let dst: [u8; 4] = [ip_packet[16], ip_packet[17], ip_packet[18], ip_packet[19]]
+        dev.allowed.lookup_v4(dst)
+    } else if version == 6 {
+        if ip_packet.len < 40 { return .None }
+        let dst = slice16(ip_packet[24..40])
+        dev.allowed.lookup_v6(dst)
+    } else {
+        .None
+    }
+    let .Some(pid) = route else { return .None }
+
+    if has_valid_send_keypair(dev, pid, now_ms, wall_ms) {
+        let kp_opt = dev.peers[pid].current_kp
+        let .Some(kid) = kp_opt else { return .None }
+
+        let pad = calculate_padding_size(ip_packet.len, dev.mtu)
+        if pad > 16 { return .None }
+        let padded_len = ip_packet.len + pad
+        let datagram_len = MESSAGE_TRANSPORT_HEADER_SIZE + padded_len + 16
+        if datagram_len > MAX_MESSAGE_SIZE { return .None }
+
+        let nonce = dev.keypairs[kid].send_nonce
+        dev.keypairs[kid].send_nonce = nonce + 1
+        let key = dev.keypairs[kid].send_key
+        let remote_index = dev.keypairs[kid].remote_index
+        let peer = dev.peers[pid].public_key
+
+        timers_any_authenticated_packet_traversal(mut dev, pid, now_ms)
+        timers_any_authenticated_packet_sent(mut dev, pid)
+        timers_data_sent(mut dev, pid, now_ms, mut out)?
+        keep_key_fresh_sending(mut dev, pid, now_ms, wall_ms, mut out)?
+
+        return .Some(PreparedTx { peer, key, remote_index, nonce, pad })
+    }
+
+    // Stage while no session exists. The staged queue is bounded: drop the oldest packet.
+    if dev.peers[pid].staged.len() >= MAX_STAGED_PACKETS {
+        dev.peers[pid].staged.drop_front(1)
+    }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(ip_packet.len)
+    copy.push_bytes(ip_packet)
+    dev.peers[pid].staged.push(copy)
+    send_handshake_initiation(mut dev, pid, false, now_ms, wall_ms, mut out)?
+    .None
+}
+
+/// Pure stateless WireGuard transport sealing for a [[PreparedTx]].
+/// Writes the 16-byte transport header, ciphertext, padding and Poly1305 tag to `out`, then
+/// zeroes `tx.key`. On failure truncates `out` back to its starting length and returns `false`.
+pub fn seal_prepared_tx(mut tx: PreparedTx, plain: [u8], mut out: std.bytes.Bytes) -> bool {
+    if tx.pad > 16 {
+        std.mem.volatile_zero(mut tx.key)
+        return false
+    }
+    let off = out.len()
+    let header: [u8; 16] = [0; 16]
+    std.bytes.store_u32_le_slice(mut header, 0, 4)
+    std.bytes.store_u32_le_slice(mut header, 4, tx.remote_index)
+    std.bytes.store_u64_le_slice(mut header, 8, tx.nonce)
+    out.push_bytes(header)
+
+    let zeros: [u8; 16] = [0; 16]
+    let span_pad: [u8] = zeros[0..tx.pad]
+    let n12 = counter_nonce(tx.nonce)
+    let ok = std.crypto.chacha20_poly1305_seal_spans(tx.key, n12, b"", plain, span_pad, b"", mut out) catch {
+        std.crypto.AeadSealError.InputTooLong => {
+            out.truncate(off)
+            std.mem.volatile_zero(mut tx.key)
+            return false
+        },
+    }
+    let _ = ok
+    std.mem.volatile_zero(mut tx.key)
+    true
+}

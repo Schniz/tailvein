@@ -168,6 +168,40 @@ pub struct PacketArena {
     pub items: Vec<InPacket>
 }
 
+/// Prepared state for stateless off-thread transport encryption.
+/// Contains the symmetric send key; callers must pass it to [[seal_prepared_tx]] (which wipes the
+/// key) or wipe it explicitly on discard.
+pub struct PreparedTx {
+    pub peer: tskey.NodePublic
+    pub key: [u8; 32]
+    pub remote_index: u32
+    pub nonce: u64
+    pub pad: u64
+}
+
+/// Wipes key material inside a [[PreparedTx]].
+pub fn PreparedTx.wipe(mut tx: PreparedTx) {
+    std.mem.volatile_zero(mut tx.key)
+}
+
+/// Prepared state for stateless off-thread transport decryption.
+/// Contains the symmetric recv key; callers must pass it to [[open_prepared_rx]] (which wipes the
+/// key) or wipe it explicitly on discard.
+pub struct PreparedRx {
+    pub peer: tskey.NodePublic
+    pub key: [u8; 32]
+    pub kid: u64
+    pub local_index: u32
+    pub counter: u64
+    pub content_off: u64
+    pub content_len: u64
+}
+
+/// Wipes key material inside a [[PreparedRx]].
+pub fn PreparedRx.wipe(mut rx: PreparedRx) {
+    std.mem.volatile_zero(mut rx.key)
+}
+
 /// Creates an empty packet arena.
 pub fn PacketArena.new() -> PacketArena {
     PacketArena { bytes: std.bytes.Bytes.new(), items: [] }

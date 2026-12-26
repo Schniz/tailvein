@@ -715,7 +715,7 @@ priv fn ooo_insert(mut s: Stack, idx: u64, seq: u32, data: [u8]) -> bool {
     // Expand the merged range across overlaps and adjacencies.
     let changed: bool = true
     let guard: u64 = 0
-    while changed && guard < 64 {
+    while changed && guard < 128 {
         changed = false
         guard += 1
         let i: u64 = 0
@@ -1754,6 +1754,8 @@ priv fn process_ack(
         // Continue SACK recovery immediately (partial ACK or newly SACKed data).
         if s.sockets[idx].tcp.in_recovery {
             if s.sockets[idx].tcp.sack_ok && s.sockets[idx].tcp.sack_blocks.len() > 0 {
+                // Partial ACK proves forward progress; do not stall behind the RACK probe timer.
+                s.sockets[idx].tcp.recovery_probe_deadline = .None
                 tcp_sack_recover(mut s, idx, now_ms)
             } else {
                 let n = s.tcp_send_retransmit_len(idx, now_ms, ack, 0)

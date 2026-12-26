@@ -534,8 +534,8 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         user_log: tsnet.LogChoice.Silent
     }
     let offload_on: bool = match std.sys.Env.var_non_empty("TS_EXPERIMENTAL_UDP_OFFLOAD") {
-        .Some(v) => !(v == "" || v == "0" || v == "off"),
-        .None => false,
+        .Some(v) => !(v == "0" || v == "off"),
+        .None => true,
     }
     let start_res: Result<(tsnet.Server, std.sys.Thread<()>), tsnet.Error> = if offload_on {
         try { tsnet.Server.start_with_udp_offload(cfg)? }

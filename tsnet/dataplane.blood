@@ -767,6 +767,63 @@ pub fn DataPlane.outbound(mut dp: DataPlane, ip_packet: [u8], now_ms: u64, wall_
     verdict
 }
 
+/// Split outbound path for opt-in off-thread transport sealing.
+/// Runs the outbound filter and WireGuard routing/nonce/timer reservation; returns the filter
+/// verdict and, when a valid session exists, the [[wg.PreparedTx]] to seal off-thread.
+pub fn DataPlane.prepare_outbound(mut dp: DataPlane, ip_packet: [u8], now_ms: u64, wall_ms: u64, mut out: wg.DatagramArena) -> (pktfilter.Response, Option<wg.PreparedTx>) needs { std.sys.Random } fails { Error } {
+    if !dp.ready || dp.self_expired { return (pktfilter.Response.Drop, Option.None) }
+    let verdict = dp.filter.run_out(ip_packet)
+    if verdict.is_drop() { return (verdict, Option.None) }
+    let ptx = dp.dev.prepare_encrypt_transport(ip_packet, now_ms, wall_ms, mut out) catch {
+        std.os.Errno { code: _ } => fail Error.Io
+    }
+    (verdict, ptx)
+}
+
+/// Split inbound path (phase 1) for opt-in off-thread transport decryption.
+/// Non-transport packets (handshakes, cookie replies) execute inline into `out`/`events`.
+pub fn DataPlane.prepare_inbound(mut dp: DataPlane, datagram: [u8], src: std.sys.SocketAddr, now_ms: u64, wall_ms: u64, mut packets: wg.PacketArena, mut out: wg.DatagramArena, mut events: Vec<wg.Event>) -> Option<wg.PreparedRx> needs { std.sys.Random } fails { Error } {
+    if !dp.ready || dp.self_expired { return Option.None }
+    dp.dev.prepare_decrypt_transport(datagram, src, now_ms, wall_ms, mut packets, mut out, mut events) catch {
+        std.os.Errno { code: _ } => fail Error.Io
+    }
+}
+
+/// Split inbound path (phase 2): finishes replay/keypair/timer checks, source-IP route check and
+/// inbound packet filter for one off-thread decrypted transport packet.
+pub fn DataPlane.finish_inbound(mut dp: DataPlane, peer: tskey.NodePublic, kid: u64, local_index: u32, counter: u64, plain: [u8], now_ms: u64, wall_ms: u64, mut packets: wg.PacketArena, mut out: wg.DatagramArena, mut accepted: wg.PacketArena) -> u64 needs { std.sys.Random } fails { Error } {
+    if !dp.ready || dp.self_expired { return 0u64 }
+    let ok = dp.dev.finish_decrypt_transport(peer, kid, local_index, counter, plain, now_ms, wall_ms, mut packets, mut out) catch {
+        std.os.Errno { code: _ } => fail Error.Io
+    }
+    if !ok { return 0u64 }
+    let count: u64 = 0u64
+    for i in 0..packets.items.len() {
+        let item = packets.items[i]
+        let p = wg.PacketArena.view(packets, item)
+        let parsed = pktfilter.parse_packet(p)
+        let peer_id_opt: Option<i64> = match dp.routes.lookup(parsed.src.addr) {
+            .Some(v) => Option.Some(v.to_i64())
+            .None => Option.None
+        }
+        let peer_ok = match peer_id_opt {
+            .Some(pid) => match dp.peers.get_view(pid) {
+                .Some(pr) => pr.key == item.peer
+                .None => false
+            }
+            .None => false
+        }
+        if !peer_ok { continue }
+        let verdict = pktfilter.Filter.run_in_with_caps(mut dp.filter, p, dp.caps)
+        if verdict.is_drop() { continue }
+        let off = accepted.bytes.len()
+        accepted.bytes.push_bytes(p)
+        accepted.items.push(wg.InPacket { peer: item.peer, off, len: p.len() })
+        count += 1u64
+    }
+    count
+}
+
 /// Inbound WireGuard datagram. Handshake responses land in `out`, wg events in `events`, and
 /// accepted IP packets appended to `accepted` (caller clears arenas first). Returns the number of
 /// accepted IP packets. UnknownPeerInitiation events are forwarded but never add a peer.
@@ -787,7 +844,7 @@ pub fn DataPlane.inbound(mut dp: DataPlane, datagram: [u8], src: std.sys.SocketA
             .None => Option.None
         }
         let peer_ok = match peer_id_opt {
-            .Some(pid) => match dp.peers.lookup(pid) {
+            .Some(pid) => match dp.peers.get_view(pid) {
                 .Some(p) => p.key == item.peer
                 .None => false
             }
