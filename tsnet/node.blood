@@ -1170,6 +1170,9 @@ priv fn pump_derp_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64) -
                 live.mc.on_derp_state(derp_region, false)
             }
             .RecvPacket { derp_region, source, off, len } => {
+                if rt.events_sink is .Some(_) && !rt.netmap_peer_keys.contains(source) {
+                    let _ = static_emit(mut rt, .UnknownPeerPacket { from: source })
+                }
                 rt.scratch.clear()
                 let b = rt.derp_out.recv_bytes(off, len)
                 rt.scratch.push_bytes(b)
@@ -1215,7 +1218,16 @@ priv fn pump_mc_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
                     }
                 }
             }
-            .PathChanged { peer: _, kind: _, addr: _, derp_region: _, latency_ms: _, trusted: _ } => {}
+            .PathChanged { peer, kind, addr, derp_region, latency_ms: _, trusted } => {
+                if rt.events_sink is .Some(_) {
+                    let direct = match kind {
+                        magicsock.PathKind.Direct => true,
+                        magicsock.PathKind.None => false,
+                        magicsock.PathKind.Derp => false,
+                    }
+                    let _ = static_emit(mut rt, .PathChanged { peer, direct, addr, derp_region, trusted })
+                }
+            }
             .PingResult { peer: _, ok: _, latency_ms: _, via_derp: _, derp_region: _, addr: _ } => {}
             .RawDerpPacket { derp_region, from, off, len } => {
                 if rt.events_sink is .Some(_) {

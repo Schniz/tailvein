@@ -12,3 +12,15 @@ SSH, SFTP/file commands, exec, exit-node, SOCKS5, web browser, perf, QR codes, a
 WebSocket.
 
 Build with `blood build cmd/tailcat -o tailcat`.
+
+## DERP map snapshot
+
+The CLI tries `https://tailcat.dev/derpmap.json` first. tailcat.dev only speaks TLS 1.2,
+while Blood TLS is TLS 1.3 only, so a failed default fetch falls back to the built-in snapshot
+in `snapshot.blood` and prints one line on stderr. A custom `--derpmap-url` never falls back.
+
+Refresh after changing tailcat.dev's map:
+
+    curl -fsSL https://tailcat.dev/derpmap.json -o .tmp.dontcommit/snap/derpmap.json
+
+Then replace `DERPMAP_SNAPSHOT_JSON` and `DERPMAP_SNAPSHOT_DATE` in `cmd/tailcat/snapshot.blood`.

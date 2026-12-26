@@ -18,6 +18,16 @@ pub enum StaticEvent {
     RawDerpPacket { derp_region: u32, from: tskey.NodePublic, data: Vec<u8> }
     EndpointsChanged { endpoints: Vec<std.sys.SocketAddr> }
     HomeDerpChanged { derp_region: u32 }
+    PathChanged {
+        peer: tskey.NodePublic
+        direct: bool
+        addr: Option<std.sys.SocketAddr>
+        derp_region: u32
+        trusted: bool
+    }
+    /// A non-Meow DERP packet arrived from a key not in the current netmap (a set-aside
+    /// client waking up). The packet itself is still processed normally.
+    UnknownPeerPacket { from: tskey.NodePublic }
 }
 
 /// Default capacity of the static event channel.
@@ -144,6 +154,36 @@ pub fn Node.static_dropped_raw(n: Node) -> u64 {
     })
 }
 
+/// Remote peer addresses with an active netstack connection (TCP or UDP, any state).
+/// Used by the tailcat server idle sweep: a peer with a live connection stays in the netmap.
+pub fn Node.busy_peers(n: Node) -> Vec<std.sys.IpAddr> {
+    Shared.with_mutex<NodeState, Vec<std.sys.IpAddr>>(n.inner, |mut st: NodeState| -> Vec<std.sys.IpAddr> {
+        let out: Vec<std.sys.IpAddr> = []
+        match st.rt {
+            .Some(rt) => {
+                match rt.live {
+                    .Some(live) => {
+                        for sock in live.stack.sockets {
+                            if !sock.used { continue }
+                            if sock.remote.port() == 0u16 { continue }
+                            let ip: std.sys.IpAddr = sock.remote.ip()
+                            let t: str = ip.text()
+                            if t == "0.0.0.0" || t == "::" { continue }
+                            let seen: bool = for have in out {
+                                if have.text() == t { break true }
+                            } else { false }
+                            if !seen { out.push(ip) }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        out
+    })
+}
+
 /// Catch-all TCP listener: accepts a connection to any destination port on the tunnel.
 pub fn Node.listen_any(n: Node) -> u64
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
@@ -221,6 +261,17 @@ pub fn Server.static_dropped_raw(server: Server) -> u64 fails { Error } {
     match rep {
         .Count(n) => n
         .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn Server.busy_peers(server: Server) -> Vec<std.sys.IpAddr> fails { Error } {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(server.sink, server.waker, Cmd.BusyPeers { reply }, move ch)?
+    match rep {
+        .PeerAddrs(addrs) => addrs,
+        .Err(err) => fail err,
         _ => fail Error.Unsupported
     }
 }

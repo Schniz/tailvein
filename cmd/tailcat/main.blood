@@ -299,6 +299,7 @@ priv fn run() -> u8 needs {
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Dns,
+    std.sys.Signals,
     std.sys.TlsRoots,
     std.sys.Threads,
     std.sys.Net,
@@ -410,15 +411,16 @@ priv fn run() -> u8 needs {
         .Serve { spec, allow, full_address, hybrid, log, psk } => {
             run_serve(parsed, spec, allow, full_address, hybrid, psk, log)
         }
-        .Forward { bind: _, addr_arg, specs: _ } => {
-            let _ = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
-            eprint_line("tailcat forward needs the tsnet runtime (Phase B); Phase A parses arguments only")
-            1u8
-        }
-        .Ping { until_direct: _, timeout_ms: _, addr_arg } => {
-            let _ = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
-            eprint_line("tailcat ping needs the tsnet runtime (Phase B); Phase A parses arguments only")
-            1u8
+        .Forward { bind, addr_arg, specs } => run_forward(parsed, bind, addr_arg, specs),
+        .Ping { until_direct, timeout_ms, addr_arg } => {
+            let classified = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
+            match classified {
+                .Addr { addr } => run_ping(parsed, addr, until_direct, timeout_ms),
+                .DnsName { name: _ } => {
+                    eprint_line("DNS TXT address lookup is not supported")
+                    1u8
+                }
+            }
         }
     }
 }

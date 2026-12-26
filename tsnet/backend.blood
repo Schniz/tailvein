@@ -404,6 +404,16 @@ pub fn EngineBackend.static_dropped<F: Backend + ?Discard + std.Portable>(b: Eng
     }
 }
 
+pub fn EngineBackend.busy_peers<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> Vec<std.sys.IpAddr> {
+    match b {
+        .Real(n) => Node.busy_peers(n),
+        .Fake(f) => {
+            let _ = f
+            []
+        }
+    }
+}
+
 pub fn EngineBackend.listen_any<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> u64
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
     match b {
