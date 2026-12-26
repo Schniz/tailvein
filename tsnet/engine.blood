@@ -41,6 +41,7 @@ pub enum Reply {
     Status(Status)
     IPs { v4: Option<std.sys.IpAddr>, v6: Option<std.sys.IpAddr> }
     WhoIs(Option<PeerIdentity>)
+    Via(str)
     Pong { latency_ms: u64 }
     Count(u64)
     PeerAddrs(Vec<std.sys.IpAddr>)
@@ -67,6 +68,7 @@ priv enum Cmd {
     TailscaleIPs { reply: std.sync.Sink<Reply> }
     WhoIs { ip: std.sys.IpAddr, reply: std.sync.Sink<Reply> }
     WhoIsName { name: str, reply: std.sync.Sink<Reply> }
+    PeerVia { peer: tskey.NodePublic, reply: std.sync.Sink<Reply> }
     Ping { ip: std.sys.IpAddr, timeout_ns: u64, reply: std.sync.Sink<Reply> }
     SetNetmap { netmap: tailcfg.NetmapState, reply: std.sync.Sink<Reply> }
     SendRawDerp { derp_region: u32, to: tskey.NodePublic, data: Vec<u8>, reply: std.sync.Sink<Reply> }
@@ -114,6 +116,7 @@ priv fn reject_cmd(move cmd: Cmd) {
         .TailscaleIPs { reply } => reply_err(move reply, Error.Closed)
         .WhoIs { ip: _, reply } => reply_err(move reply, Error.Closed)
         .WhoIsName { name: _, reply } => reply_err(move reply, Error.Closed)
+        .PeerVia { peer: _, reply } => reply_err(move reply, Error.Closed)
         .Ping { ip: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
         .SetNetmap { netmap: _, reply } => reply_err(move reply, Error.Closed)
         .SendRawDerp { derp_region: _, to: _, data: _, reply } => reply_err(move reply, Error.Closed)
@@ -972,6 +975,11 @@ priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
                 .None => Option.None
             }
             reply_msg(move reply, Reply.WhoIs(found))
+            Option.None
+        }
+        .PeerVia { peer, reply } => {
+            let now_ms = std.sys.Clock.now() / 1_000_000u64
+            reply_msg(move reply, Reply.Via(EngineBackend.peer_via(backend, peer, now_ms)))
             Option.None
         }
         .Ping { ip, timeout_ns, reply } => {

@@ -58,6 +58,7 @@ priv struct FakeState {
     timer_calls: u64 = 0u64
     last_timer_wall_ms: i64 = 0i64
     timer_rx: Option<Vec<u8>> = Option.None
+    peer_via: str = "unknown"
     listeners: Map<u64, FakeListener>
     conns: Map<u64, FakeConn>
     pending_dials: Vec<FakePendingDial>
@@ -254,6 +255,12 @@ pub fn FakeBackend.last_timer_wall_ms(b: FakeBackend) -> i64 {
     Shared.with_mutex<FakeState, i64>(b.state, |mut s: FakeState| -> i64 { s.last_timer_wall_ms })
 }
 
+pub fn FakeBackend.set_peer_via(b: FakeBackend, via: str) {
+    Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+        s.peer_via = via.clone()
+    })
+}
+
 pub fn FakeBackend.on_timer_deliver(b: FakeBackend, data: [u8]) {
     Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
         let copy: Vec<u8> = std.slice.to_vec(data)
@@ -273,6 +280,11 @@ pub fn FakeBackend.machine_pub(b: FakeBackend) -> Option<[u8; 32]> {
 impl Backend for FakeBackend {
     fn start(b: FakeBackend) {
         let _ = b
+    }
+    fn peer_via(b: FakeBackend, peer: tskey.NodePublic, now_ms: u64) -> str {
+        let _ = peer
+        let _ = now_ms
+        Shared.with_mutex<FakeState, str>(b.state, |mut s: FakeState| -> str { s.peer_via.clone() })
     }
     fn on_ready(b: FakeBackend, events: Vec<std.sys.PollEvent>) {
         let _ = b
@@ -1692,5 +1704,23 @@ test "engine drains events produced by on_timer before waiting on the poller" {
         assert n == 4u64
         assert buf.view_of() == b"tick"
         assert ms < 500u64
+    }
+}
+
+test "engine peer_via reads the live backend path before any PathChanged event" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
+        let ctl = FakeBackend.share(backend)
+        defer FakeBackend.release(move ctl)
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let peer = tskey.NodePublic.from_raw32([7u8; 32])
+        ctl.set_peer_via("direct:172.30.0.2:41641")
+        assert server.peer_via(peer)? == "direct:172.30.0.2:41641"
+        ctl.set_peer_via("derp:1")
+        assert server.peer_via(peer)? == "derp:1"
+        ctl.set_peer_via("unknown")
+        assert server.peer_via(peer)? == "unknown"
     }
 }

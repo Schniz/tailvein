@@ -199,6 +199,8 @@ pub trait Backend {
     fn whois(b: Self, ip: std.sys.IpAddr) -> Option<PeerIdentity>;
     /// Current node status.
     fn status(b: Self) -> Status;
+    /// Current path label for `peer` at `now_ms` (direct:addr, derp:region, or unknown).
+    fn peer_via(b: Self, peer: tskey.NodePublic, now_ms: u64) -> str;
     /// `(ip4, ip6)` addresses assigned to this node, when known.
     fn tailscale_ips(b: Self) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>);
     /// True when the node is logged in and running.
@@ -325,6 +327,12 @@ impl Backend for NoBackend {
     fn status(b: NoBackend) -> Status {
         let _ = b
         Status { running: false, backend_state: "Stopped", tailscale_ips: [], tailnet: "" }
+    }
+    fn peer_via(b: NoBackend, peer: tskey.NodePublic, now_ms: u64) -> str {
+        let _ = b
+        let _ = peer
+        let _ = now_ms
+        "unknown"
     }
     fn tailscale_ips(b: NoBackend) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>) {
         let _ = b
@@ -584,6 +592,13 @@ pub fn EngineBackend.status<F: Backend + ?Discard + std.Portable>(b: EngineBacke
     match b {
         .Real(n) => Node.status(n),
         .Fake(f) => f.status(),
+    }
+}
+
+pub fn EngineBackend.peer_via<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, peer: tskey.NodePublic, now_ms: u64) -> str {
+    match b {
+        .Real(n) => Node.peer_via(n, peer, now_ms),
+        .Fake(f) => f.peer_via(peer, now_ms),
     }
 }
 

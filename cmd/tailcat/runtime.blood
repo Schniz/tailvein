@@ -608,7 +608,6 @@ priv struct ServerState {
     peer_keys: Set<tskey.NodePublic>
     next_id: i64
     my_eps: Vec<std.sys.SocketAddr>
-    paths: Map<str, str>
     last_busy: Map<tskey.NodePublic, u64>
     dormant: Map<tskey.NodePublic, DormantRec>
 }
@@ -619,7 +618,6 @@ priv fn rt_server_state() -> ServerState {
         peer_keys: Set.new<tskey.NodePublic>()
         next_id: 2i64
         my_eps: []
-        paths: Map.new<str, str>()
         last_busy: Map.new<tskey.NodePublic, u64>()
         dormant: Map.new<tskey.NodePublic, DormantRec>()
     }
@@ -725,17 +723,6 @@ priv fn rt_on_meow_ping(
     }
 }
 
-priv fn rt_update_path(mut st: ServerState, peer: tskey.NodePublic, direct: bool, addr: Option<std.sys.SocketAddr>) {
-    let key_text: str = peer.to_text()
-    let a_text: str = if !direct { "" } else {
-        match addr {
-            .Some(a) => a.text(),
-            .None => "",
-        }
-    }
-    st.paths.insert(key_text, a_text)
-}
-
 priv fn rt_server_drain_events(
     mut st: ServerState,
     server: tsnet.Server,
@@ -775,9 +762,7 @@ priv fn rt_server_drain_events(
                         }
                     }
                     .HomeDerpChanged { derp_region: _ } => {}
-                    .PathChanged { peer, direct, addr, derp_region: _, trusted: _ } => {
-                        rt_update_path(mut st, peer, direct, addr)
-                    }
+                    .PathChanged { peer: _, direct: _, addr: _, derp_region: _, trusted: _ } => {}
                     .UnknownPeerPacket { from } => {
                         match st.dormant.remove(from) {
                             .Some(rec) => {
@@ -870,12 +855,14 @@ priv fn rt_peer_key_for_ip(peers: Map<i64, tailcfg.Node>, ip_text: str) -> Optio
     Option.None
 }
 
-priv fn rt_conn_via(paths: Map<str, str>, key_text: str) -> str {
-    if key_text.len() == 0u64 { return "unknown" }
-    match paths.lookup(key_text) {
-        .Some(a) => {
-            if a.len() > 0u64 { return "direct:${a}" }
-            "unknown"
+priv fn rt_conn_via(server: tsnet.Server, key: Option<tskey.NodePublic>) -> str {
+    match key {
+        .Some(k) => {
+            let r: Result<str, tsnet.Error> = try { tsnet.Server.peer_via(server, k)? }
+            match move r {
+                .Ok(v) => v,
+                .Err(_) => "unknown",
+            }
         }
         .None => "unknown",
     }
@@ -1065,7 +1052,7 @@ priv fn run_serve(
                     }
                     let peer_text: str = if key_text.len() > 0u64 { "nodekey:${key_text}" } else { "unknown" }
                     let service: str = if one_shot { "stdout" } else { "forward" }
-                    let via: str = rt_conn_via(st.paths, key_text)
+                    let via: str = rt_conn_via(server, key_opt)
                     let open_ms: u64 = rt_now_ms()
                     if serve_log {
                         rt_log_line(true, "[conn] open peer=${peer_text} proto=tcp port=${port} service=${service} via=${via}")

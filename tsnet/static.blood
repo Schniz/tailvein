@@ -310,6 +310,47 @@ pub fn Server.drain_tcp(server: Server, timeout_ns: u64) -> () needs { std.sys.C
     }
 }
 
+/// Current path label for one peer from the live magicsock state at `now_ms`.
+pub fn Node.peer_via(n: Node, peer: tskey.NodePublic, now_ms: u64) -> str {
+    Shared.with_mutex<NodeState, str>(n.inner, |mut st: NodeState| -> str {
+        match st.rt {
+            .Some(rt) => match rt[0].live {
+                .Some(live) => match live[0].mc.peer_status(peer, now_ms) {
+                    .Some(ps) => match ps.kind {
+                        magicsock.PathKind.Direct => match ps.addr {
+                            .Some(a) => "direct:${a.text()}",
+                            .None => "unknown",
+                        },
+                        magicsock.PathKind.Derp => {
+                            if ps.derp_region != 0u32 {
+                                let out: str = "derp:"
+                                std.text.push_u64(mut out, ps.derp_region.to_u64())
+                                out
+                            } else { "unknown" }
+                        }
+                        magicsock.PathKind.None => "unknown",
+                    }
+                    .None => "unknown",
+                }
+                .None => "unknown",
+            }
+            .None => "unknown",
+        }
+    })
+}
+
+/// Reads the live path label for `peer` from the engine thread at call time.
+pub fn Server.peer_via(server: Server, peer: tskey.NodePublic) -> str fails { Error } {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(server.sink, server.waker, Cmd.PeerVia { peer, reply }, move ch)?
+    match rep {
+        .Via(v) => v,
+        .Err(err) => fail err,
+        _ => fail Error.Unsupported,
+    }
+}
+
 pub fn Server.busy_peers(server: Server) -> Vec<std.sys.IpAddr> fails { Error } {
     let ch = std.sync.Channel.unbounded<Reply>()
     let reply = ch.sink()
