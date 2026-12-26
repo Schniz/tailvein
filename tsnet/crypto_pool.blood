@@ -10,6 +10,9 @@ pub const CRYPTO_MAX_TX_IN_FLIGHT: u64 = 32u64
 pub const CRYPTO_MAX_RX_IN_FLIGHT: u64 = 32u64
 pub const CRYPTO_WORKER_QUEUE_CAP: u64 = 64u64
 pub const CRYPTO_DONE_QUEUE_CAP: u64 = 64u64
+priv const CRYPTO_FREE_BUF_CAP: u64 = 64u64
+priv const CRYPTO_FREE_VEC_CAP: u64 = 32u64
+priv const CRYPTO_BUF_INIT_CAP: u64 = 24576u64
 
 pub struct TxJob {
     pub tx: wg.PreparedTx
@@ -21,6 +24,8 @@ pub struct TxBatchReq {
     pub seq: u64
     pub jobs: Vec<TxJob>
     pub plain: std.bytes.Bytes
+    pub out_bytes: std.bytes.Bytes
+    pub out_items: Vec<TxDoneItem>
 }
 
 @derive(Copy)
@@ -35,6 +40,8 @@ pub struct TxDoneBatch {
     pub submitted: u64
     pub items: Vec<TxDoneItem>
     pub bytes: std.bytes.Bytes
+    pub plain: std.bytes.Bytes
+    pub jobs: Vec<TxJob>
 }
 
 pub struct RxJob {
@@ -50,6 +57,8 @@ pub struct RxBatchReq {
     pub seq: u64
     pub jobs: Vec<RxJob>
     pub cipher: std.bytes.Bytes
+    pub out_plain: std.bytes.Bytes
+    pub out_items: Vec<RxDoneItem>
 }
 
 pub struct RxDoneItem {
@@ -69,6 +78,8 @@ pub struct RxDoneBatch {
     pub seq: u64
     pub items: Vec<RxDoneItem>
     pub plain: std.bytes.Bytes
+    pub cipher: std.bytes.Bytes
+    pub jobs: Vec<RxJob>
 }
 
 pub enum CryptoWork {
@@ -88,14 +99,14 @@ priv struct CryptoWorkerArgs {
 }
 
 priv fn wipe_tx_req(move req: TxBatchReq) {
-    let TxBatchReq { seq: _, jobs, plain: _ } = move req
+    let TxBatchReq { seq: _, jobs, plain: _, out_bytes: _, out_items: _ } = move req
     for job in mut jobs {
         wg.PreparedTx.wipe(mut job.tx)
     }
 }
 
 priv fn wipe_rx_req(move req: RxBatchReq) {
-    let RxBatchReq { seq: _, jobs, cipher: _ } = move req
+    let RxBatchReq { seq: _, jobs, cipher: _, out_plain: _, out_items: _ } = move req
     for job in mut jobs {
         wg.PreparedRx.wipe(mut job.rx)
     }
@@ -109,26 +120,31 @@ priv fn wipe_work(move work: CryptoWork) {
 }
 
 priv fn exec_tx_batch(move req: TxBatchReq) -> TxDoneBatch {
-    let TxBatchReq { seq, jobs, plain } = move req
+    let TxBatchReq { seq, jobs, plain, out_bytes, out_items } = move req
+    out_bytes.clear()
+    out_items.clear()
     let submitted = jobs.len()
-    let out_bytes = std.bytes.Bytes.with_capacity(plain.len() + submitted * 48u64)
-    let items: Vec<TxDoneItem> = Vec.with_capacity<TxDoneItem>(submitted)
+    let need = plain.len() + submitted * 48u64
+    out_bytes.reserve(need)
     for i in 0..submitted {
         let off = out_bytes.len()
         let peer = jobs[i].tx.peer
         let p_slice = plain.view_range(jobs[i].plain_off, jobs[i].plain_off + jobs[i].plain_len)
         if wg.seal_prepared_tx(mut jobs[i].tx, p_slice, mut out_bytes) {
             let len = out_bytes.len() - off
-            items.push(TxDoneItem { peer, off, len })
+            out_items.push(TxDoneItem { peer, off, len })
         }
     }
-    TxDoneBatch { seq, submitted, items, bytes: out_bytes }
+    plain.clear()
+    jobs.clear()
+    TxDoneBatch { seq, submitted, items: out_items, bytes: out_bytes, plain, jobs }
 }
 
 priv fn exec_rx_batch(move req: RxBatchReq) -> RxDoneBatch {
-    let RxBatchReq { seq, jobs, cipher } = move req
-    let out_plain = std.bytes.Bytes.with_capacity(cipher.len())
-    let items: Vec<RxDoneItem> = Vec.with_capacity<RxDoneItem>(jobs.len())
+    let RxBatchReq { seq, jobs, cipher, out_plain, out_items } = move req
+    out_plain.clear()
+    out_items.clear()
+    out_plain.reserve(cipher.len())
     for job in mut jobs {
         let peer = job.rx.peer
         let kid = job.rx.kid
@@ -141,9 +157,11 @@ priv fn exec_rx_batch(move req: RxBatchReq) -> RxDoneBatch {
         let c_slice = cipher.view_range(job.content_off, job.content_off + job.content_len)
         let ok = wg.open_prepared_rx(mut job.rx, c_slice, mut out_plain)
         let len = if ok { out_plain.len() - off } else { 0u64 }
-        items.push(RxDoneItem { peer, kid, local_index, counter, off, len, ok, via_derp, derp_region, src })
+        out_items.push(RxDoneItem { peer, kid, local_index, counter, off, len, ok, via_derp, derp_region, src })
     }
-    RxDoneBatch { seq, items, plain: out_plain }
+    cipher.clear()
+    jobs.clear()
+    RxDoneBatch { seq, items: out_items, plain: out_plain, cipher, jobs }
 }
 
 priv fn crypto_worker_loop(move args: CryptoWorkerArgs) {
@@ -190,6 +208,11 @@ pub struct CryptoPool {
     pub rx_emit_seq: u64
     pub rx_in_flight_batches: u64
     pub rx_done_buf: Map<u64, RxDoneBatch>
+    priv free_bytes: Vec<std.bytes.Bytes>
+    priv free_tx_jobs: Vec<Vec<TxJob>>
+    priv free_tx_items: Vec<Vec<TxDoneItem>>
+    priv free_rx_jobs: Vec<Vec<RxJob>>
+    priv free_rx_items: Vec<Vec<RxDoneItem>>
 }
 
 pub fn CryptoPool.new(workers: u64, move waker: std.sys.Waker) -> Option<CryptoPool>
@@ -249,7 +272,75 @@ pub fn CryptoPool.new(workers: u64, move waker: std.sys.Waker) -> Option<CryptoP
         rx_emit_seq: 0u64,
         rx_in_flight_batches: 0u64,
         rx_done_buf: Map.new<u64, RxDoneBatch>(),
+        free_bytes: Vec.with_capacity<std.bytes.Bytes>(CRYPTO_FREE_BUF_CAP),
+        free_tx_jobs: Vec.with_capacity<Vec<TxJob>>(CRYPTO_FREE_VEC_CAP),
+        free_tx_items: Vec.with_capacity<Vec<TxDoneItem>>(CRYPTO_FREE_VEC_CAP),
+        free_rx_jobs: Vec.with_capacity<Vec<RxJob>>(CRYPTO_FREE_VEC_CAP),
+        free_rx_items: Vec.with_capacity<Vec<RxDoneItem>>(CRYPTO_FREE_VEC_CAP),
     })
+}
+
+priv fn take_bytes_buf(mut pool: CryptoPool) -> std.bytes.Bytes {
+    let got: Result<std.bytes.Bytes, std.NotFound> = try { pool.free_bytes.pop()? }
+    match move got {
+        .Ok(b) => { b.clear(); b }
+        .Err(_) => std.bytes.Bytes.with_capacity(CRYPTO_BUF_INIT_CAP),
+    }
+}
+
+priv fn put_bytes_buf(mut pool: CryptoPool, move b: std.bytes.Bytes) {
+    if pool.free_bytes.len() < CRYPTO_FREE_BUF_CAP {
+        b.clear()
+        pool.free_bytes.push(move b)
+    }
+}
+
+pub fn CryptoPool.take_tx_bufs(mut pool: CryptoPool) -> (Vec<TxJob>, std.bytes.Bytes) {
+    let jobs_got: Result<Vec<TxJob>, std.NotFound> = try { pool.free_tx_jobs.pop()? }
+    let jobs: Vec<TxJob> = match move jobs_got {
+        .Ok(v) => { v.clear(); v }
+        .Err(_) => Vec.with_capacity<TxJob>(CRYPTO_BATCH_SIZE),
+    }
+    let plain = take_bytes_buf(mut pool)
+    (jobs, plain)
+}
+
+pub fn CryptoPool.take_rx_bufs(mut pool: CryptoPool) -> (Vec<RxJob>, std.bytes.Bytes) {
+    let jobs_got: Result<Vec<RxJob>, std.NotFound> = try { pool.free_rx_jobs.pop()? }
+    let jobs: Vec<RxJob> = match move jobs_got {
+        .Ok(v) => { v.clear(); v }
+        .Err(_) => Vec.with_capacity<RxJob>(CRYPTO_BATCH_SIZE),
+    }
+    let cipher = take_bytes_buf(mut pool)
+    (jobs, cipher)
+}
+
+pub fn CryptoPool.recycle_tx_done(mut pool: CryptoPool, move b: TxDoneBatch) {
+    let TxDoneBatch { seq: _, submitted: _, items, bytes, plain, jobs } = move b
+    if pool.free_tx_items.len() < CRYPTO_FREE_VEC_CAP {
+        items.clear()
+        pool.free_tx_items.push(move items)
+    }
+    if pool.free_tx_jobs.len() < CRYPTO_FREE_VEC_CAP {
+        jobs.clear()
+        pool.free_tx_jobs.push(move jobs)
+    }
+    put_bytes_buf(mut pool, move bytes)
+    put_bytes_buf(mut pool, move plain)
+}
+
+pub fn CryptoPool.recycle_rx_done(mut pool: CryptoPool, move b: RxDoneBatch) {
+    let RxDoneBatch { seq: _, items, plain, cipher, jobs } = move b
+    if pool.free_rx_items.len() < CRYPTO_FREE_VEC_CAP {
+        items.clear()
+        pool.free_rx_items.push(move items)
+    }
+    if pool.free_rx_jobs.len() < CRYPTO_FREE_VEC_CAP {
+        jobs.clear()
+        pool.free_rx_jobs.push(move jobs)
+    }
+    put_bytes_buf(mut pool, move plain)
+    put_bytes_buf(mut pool, move cipher)
 }
 
 pub fn CryptoPool.worker_count(pool: CryptoPool) -> u64 {
@@ -275,7 +366,13 @@ pub fn CryptoPool.submit_tx(mut pool: CryptoPool, move jobs: Vec<TxJob>, move pl
     pool.tx_in_flight_batches += 1u64
     pool.tx_in_flight_packets += n_pkts
     let idx = seq % pool.num_workers
-    let req = TxBatchReq { seq, jobs, plain }
+    let out_bytes = take_bytes_buf(mut pool)
+    let items_got: Result<Vec<TxDoneItem>, std.NotFound> = try { pool.free_tx_items.pop()? }
+    let out_items: Vec<TxDoneItem> = match move items_got {
+        .Ok(v) => { v.clear(); v }
+        .Err(_) => Vec.with_capacity<TxDoneItem>(CRYPTO_BATCH_SIZE),
+    }
+    let req = TxBatchReq { seq, jobs, plain, out_bytes, out_items }
     let sent = std.sync.Sink.try_send<CryptoWork>(pool.work_sinks[idx], CryptoWork.Tx(move req))
     match move sent {
         .Ok(()) => {}
@@ -308,7 +405,13 @@ pub fn CryptoPool.submit_rx(mut pool: CryptoPool, move jobs: Vec<RxJob>, move ci
     pool.rx_next_seq += 1u64
     pool.rx_in_flight_batches += 1u64
     let idx = seq % pool.num_workers
-    let req = RxBatchReq { seq, jobs, cipher }
+    let out_plain = take_bytes_buf(mut pool)
+    let items_got: Result<Vec<RxDoneItem>, std.NotFound> = try { pool.free_rx_items.pop()? }
+    let out_items: Vec<RxDoneItem> = match move items_got {
+        .Ok(v) => { v.clear(); v }
+        .Err(_) => Vec.with_capacity<RxDoneItem>(CRYPTO_BATCH_SIZE),
+    }
+    let req = RxBatchReq { seq, jobs, cipher, out_plain, out_items }
     let sent = std.sync.Sink.try_send<CryptoWork>(pool.work_sinks[idx], CryptoWork.Rx(move req))
     match move sent {
         .Ok(()) => {}
@@ -397,6 +500,11 @@ pub fn CryptoPool.shutdown(move pool: CryptoPool) {
         rx_emit_seq: _,
         rx_in_flight_batches: _,
         rx_done_buf: _,
+        free_bytes: _,
+        free_tx_jobs: _,
+        free_tx_items: _,
+        free_rx_jobs: _,
+        free_rx_items: _,
     } = move pool
     std.Vec.drain_with(move work_sinks, |move s: std.sync.Sink<CryptoWork>| std.sync.Sink.release<CryptoWork>(move s))
     std.sync.Channel.close(done_rx)

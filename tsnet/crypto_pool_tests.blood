@@ -28,8 +28,8 @@ test "crypto pool startup, reorder FIFO and clean shutdown" {
         assert CryptoPool.rx_can_submit(pool)
 
         // Inject out-of-order completed TX batches (seq 1 before seq 0) and confirm FIFO emit.
-        let b1 = TxDoneBatch { seq: 1u64, submitted: 2u64, items: [], bytes: std.bytes.Bytes.new() }
-        let b0 = TxDoneBatch { seq: 0u64, submitted: 3u64, items: [], bytes: std.bytes.Bytes.new() }
+        let b1 = TxDoneBatch { seq: 1u64, submitted: 2u64, items: [], bytes: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), jobs: [] }
+        let b0 = TxDoneBatch { seq: 0u64, submitted: 3u64, items: [], bytes: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), jobs: [] }
         pool.tx_in_flight_batches = 2u64
         pool.tx_in_flight_packets = 5u64
         pool.tx_done_buf.insert(1u64, move b1)

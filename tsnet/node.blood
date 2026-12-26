@@ -2376,11 +2376,11 @@ priv fn pump_crypto_done(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, w
             .None => break,
         }
         did = true
-        for i in 0..batch.items.len() {
-            let it = batch.items[i]
+        for it in batch.items {
             let b = batch.bytes.view_range(it.off, it.off + it.len)
             live.mc.send(now_ms, it.peer, b, mut rt.mc_out)
         }
+        CryptoPool.recycle_tx_done(mut pool, move batch)
     }
     loop {
         let rx_opt = CryptoPool.pop_next_rx(mut pool)
@@ -2402,6 +2402,7 @@ priv fn pump_crypto_done(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, w
             route_wg_out_item(mut rt, mut live, now_ms, it.via_derp, it.derp_region, Option.Some(it.peer), it.src)
             deliver_wg_accepted(mut rt, mut live, now_ms, wall_ms)
         }
+        CryptoPool.recycle_rx_done(mut pool, move batch)
     }
     put_crypto_pool(mut live, Option.Some(pool))
     did
@@ -2419,8 +2420,7 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
             .Some(p) => p,
             .None => return false,
         }
-        let batch_jobs: Vec<RxJob> = Vec.with_capacity<RxJob>(CRYPTO_BATCH_SIZE)
-        let batch_cipher = std.bytes.Bytes.with_capacity(CRYPTO_BATCH_SIZE * 1500u64)
+        let (batch_jobs, batch_cipher) = CryptoPool.take_rx_bufs(mut pool)
         for rv in move items {
             did = true
             let b = rt.mc_out.recv_bytes(rv)
@@ -2451,8 +2451,9 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
                         src: rv.src,
                     })
                     if batch_jobs.len() >= CRYPTO_BATCH_SIZE {
-                        let jobs_send = std.mem.replace(mut batch_jobs, Vec.with_capacity<RxJob>(CRYPTO_BATCH_SIZE))
-                        let cipher_send = std.mem.replace(mut batch_cipher, std.bytes.Bytes.with_capacity(CRYPTO_BATCH_SIZE * 1500u64))
+                        let (next_jobs, next_cipher) = CryptoPool.take_rx_bufs(mut pool)
+                        let jobs_send = std.mem.replace(mut batch_jobs, next_jobs)
+                        let cipher_send = std.mem.replace(mut batch_cipher, next_cipher)
                         CryptoPool.submit_rx(mut pool, move jobs_send, move cipher_send)
                     }
                 }
@@ -2508,8 +2509,7 @@ priv fn pump_stack_out(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
             .Some(p) => p,
             .None => return false,
         }
-        let batch_jobs: Vec<TxJob> = Vec.with_capacity<TxJob>(CRYPTO_BATCH_SIZE)
-        let batch_plain = std.bytes.Bytes.with_capacity(CRYPTO_BATCH_SIZE * 1500u64)
+        let (batch_jobs, batch_plain) = CryptoPool.take_tx_bufs(mut pool)
         while idx < np && udp_outbox_stack_room(rt.udp_outbox, rt.mc_out.udp.len() + pool.tx_in_flight_packets + batch_jobs.len()) && CryptoPool.tx_can_submit(pool) {
             let sp = rt.stack_out.packets[idx]
             let pb = rt.stack_out.buf.view_range(sp.off, sp.off + sp.len)
@@ -2539,8 +2539,9 @@ priv fn pump_stack_out(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
                         batch_plain.push_bytes(pb)
                         batch_jobs.push(TxJob { tx: ptx, plain_off: p_off, plain_len: p_len })
                         if batch_jobs.len() >= CRYPTO_BATCH_SIZE {
-                            let jobs_send = std.mem.replace(mut batch_jobs, Vec.with_capacity<TxJob>(CRYPTO_BATCH_SIZE))
-                            let plain_send = std.mem.replace(mut batch_plain, std.bytes.Bytes.with_capacity(CRYPTO_BATCH_SIZE * 1500u64))
+                            let (next_jobs, next_plain) = CryptoPool.take_tx_bufs(mut pool)
+                            let jobs_send = std.mem.replace(mut batch_jobs, next_jobs)
+                            let plain_send = std.mem.replace(mut batch_plain, next_plain)
                             CryptoPool.submit_tx(mut pool, move jobs_send, move plain_send)
                         }
                     }
