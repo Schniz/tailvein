@@ -2423,9 +2423,7 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
         let batch_cipher = std.bytes.Bytes.with_capacity(CRYPTO_BATCH_SIZE * 1500u64)
         for rv in move items {
             did = true
-            rt.scratch.clear()
             let b = rt.mc_out.recv_bytes(rv)
-            rt.scratch.push_bytes(b)
             let src: std.sys.SocketAddr = match rv.src {
                 .Some(s) => s
                 .None => std.sys.SocketAddr.from_ip(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 3u8, 3u8, 40u8])), 0u16)
@@ -2435,15 +2433,14 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
             rt.wg_out.clear()
             rt.wg_events.clear()
             let prx_res: Result<Option<wg.PreparedRx>, Error> = try {
-                live.dp.prepare_inbound(rt.scratch.view_of(), src, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out, mut rt.wg_events)?
+                live.dp.prepare_inbound(b, src, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out, mut rt.wg_events)?
             }
             let prx_opt: Option<wg.PreparedRx> = match move prx_res { .Ok(v) => v, .Err(_) => Option.None }
-            route_wg_out_item(mut rt, mut live, now_ms, rv.via_derp, rv.derp_region, rv.from, rv.src)
             match move prx_opt {
                 .Some(prx) => {
                     let c_off = batch_cipher.len()
                     let c_len = prx.content_len
-                    let c_slice = rt.scratch.view_range(prx.content_off, prx.content_off + c_len)
+                    let c_slice = b[prx.content_off..prx.content_off + c_len]
                     batch_cipher.push_bytes(c_slice)
                     batch_jobs.push(RxJob {
                         rx: prx,
@@ -2459,7 +2456,9 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
                         CryptoPool.submit_rx(mut pool, move jobs_send, move cipher_send)
                     }
                 }
-                .None => {}
+                .None => {
+                    route_wg_out_item(mut rt, mut live, now_ms, rv.via_derp, rv.derp_region, rv.from, rv.src)
+                }
             }
             rt.wg_pkts.clear()
             rt.wg_acc.clear()
@@ -2472,9 +2471,7 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
     }
     for rv in move items {
         did = true
-        rt.scratch.clear()
         let b = rt.mc_out.recv_bytes(rv)
-        rt.scratch.push_bytes(b)
         let src: std.sys.SocketAddr = match rv.src {
             .Some(s) => s
             .None => std.sys.SocketAddr.from_ip(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 3u8, 3u8, 40u8])), 0u16)
@@ -2483,7 +2480,7 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
         rt.wg_acc.clear()
         rt.wg_out.clear()
         rt.wg_events.clear()
-        let r: Result<u64, Error> = try { live.dp.inbound(rt.scratch.view_of(), src, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out, mut rt.wg_events, mut rt.wg_acc)? }
+        let r: Result<u64, Error> = try { live.dp.inbound(b, src, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out, mut rt.wg_events, mut rt.wg_acc)? }
         let _ = match move r { .Ok(n) => n, .Err(_) => 0u64 }
         route_wg_out_item(mut rt, mut live, now_ms, rv.via_derp, rv.derp_region, rv.from, rv.src)
         deliver_wg_accepted(mut rt, mut live, now_ms, wall_ms)
@@ -2516,11 +2513,9 @@ priv fn pump_stack_out(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
         while idx < np && udp_outbox_stack_room(rt.udp_outbox, rt.mc_out.udp.len() + pool.tx_in_flight_packets + batch_jobs.len()) && CryptoPool.tx_can_submit(pool) {
             let sp = rt.stack_out.packets[idx]
             let pb = rt.stack_out.buf.view_range(sp.off, sp.off + sp.len)
-            rt.scratch.clear()
-            rt.scratch.push_bytes(pb)
             rt.wg_out.clear()
             let pr: Result<(pktfilter.Response, Option<wg.PreparedTx>), Error> = try {
-                live.dp.prepare_outbound(rt.scratch.view_of(), now_ms, wall_ms, mut rt.wg_out)?
+                live.dp.prepare_outbound(pb, now_ms, wall_ms, mut rt.wg_out)?
             }
             let (keep, ptx_opt): (bool, Option<wg.PreparedTx>) = match move pr {
                 .Ok(pair) => (!pair.0.is_drop(), pair.1),
@@ -2540,8 +2535,8 @@ priv fn pump_stack_out(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
                 match move ptx_opt {
                     .Some(ptx) => {
                         let p_off = batch_plain.len()
-                        let p_len = rt.scratch.len()
-                        batch_plain.push_bytes(rt.scratch.view_of())
+                        let p_len = pb.len()
+                        batch_plain.push_bytes(pb)
                         batch_jobs.push(TxJob { tx: ptx, plain_off: p_off, plain_len: p_len })
                         if batch_jobs.len() >= CRYPTO_BATCH_SIZE {
                             let jobs_send = std.mem.replace(mut batch_jobs, Vec.with_capacity<TxJob>(CRYPTO_BATCH_SIZE))
@@ -2575,10 +2570,8 @@ priv fn pump_stack_out(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
     while idx < np && udp_outbox_stack_room(rt.udp_outbox, rt.mc_out.udp.len()) {
         let sp = rt.stack_out.packets[idx]
         let pb = rt.stack_out.buf.view_range(sp.off, sp.off + sp.len)
-        rt.scratch.clear()
-        rt.scratch.push_bytes(pb)
         rt.wg_out.clear()
-        let vr: Result<pktfilter.Response, Error> = try { live.dp.outbound(rt.scratch.view_of(), now_ms, wall_ms, mut rt.wg_out)? }
+        let vr: Result<pktfilter.Response, Error> = try { live.dp.outbound(pb, now_ms, wall_ms, mut rt.wg_out)? }
         let keep = match move vr {
             .Ok(v) => !v.is_drop()
             .Err(_) => false

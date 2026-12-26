@@ -582,11 +582,29 @@ priv fn sync_pending_cmm(mut m: Magicsock, key: tskey.NodePublic) {
     }
 }
 
+priv fn Magicsock.emit_peer_status_idx(mut m: Magicsock, idx: u64, key: tskey.NodePublic, now_ms: u64, mut out: Output, force_timer_refresh: bool) {
+    let derp_region = choose_derp_region(m, m.peers.values_view()[idx])
+    let needs_changed = false
+    m.peers.with_value_mut(idx, |mut p| {
+        let prev_needs = p.next_heartbeat_ms is .Some(_) || p.sent_pings.len() > 0 || (p.emitted_trusted && p.trust_until_ms is .Some(_))
+        p.emit_path_if_changed(now_ms, derp_region, mut out)
+        let now_needs = p.next_heartbeat_ms is .Some(_) || p.sent_pings.len() > 0 || (p.emitted_trusted && p.trust_until_ms is .Some(_))
+        needs_changed = prev_needs != now_needs
+    })
+    if force_timer_refresh || needs_changed {
+        let p = m.peers.values_view()[idx]
+        let has_any = p.next_heartbeat_ms is .Some(_) || p.sent_pings.len() > 0 || (p.emitted_trusted && p.trust_until_ms is .Some(_))
+        if has_any {
+            let _ = m.timed_peers.insert(key)
+        } else {
+            let _ = m.timed_peers.remove(key)
+        }
+    }
+}
+
 priv fn Magicsock.emit_peer_status(mut m: Magicsock, key: tskey.NodePublic, now_ms: u64, mut out: Output) {
     let idx = peer_idx(mut m, key) ?? return
-    let derp_region = choose_derp_region(m, m.peers.values_view()[idx])
-    m.peers.with_value_mut(idx, |mut p| { p.emit_path_if_changed(now_ms, derp_region, mut out) })
-    refresh_timed_peer(mut m, key)
+    m.emit_peer_status_idx(idx, key, now_ms, mut out, true)
 }
 
 priv fn Magicsock.peers_with_disco(m: Magicsock, dk: tskey.DiscoPublic) -> Vec<tskey.NodePublic> {
@@ -890,10 +908,12 @@ pub fn Magicsock.send(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic, dat
         m.sync_peer_addr_index(peer, old_addrs)
         sync_pending_cmm(mut m, peer)
     }
+    let timer_dirty = false
     m.peers.with_value_mut(idx, |mut p| {
         p.last_send_ext_ms = .Some(now_ms)
         if p.next_heartbeat_ms is .None && !p.heartbeat_disabled {
             p.next_heartbeat_ms = .Some(now_ms + HEARTBEAT_INTERVAL_MS)
+            timer_dirty = true
         }
         p.last_send_any_ms = .Some(now_ms)
     })
@@ -914,7 +934,7 @@ pub fn Magicsock.send(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic, dat
         }
     }
     m.after_peer_ops(now_ms, mut out)
-    m.emit_peer_status(peer, now_ms, mut out)
+    m.emit_peer_status_idx(idx, peer, now_ms, mut out, !trusted || timer_dirty)
 }
 
 /// Sends a raw DERP packet to `to` at `derp_region`. Used by the tailcat extension point. The derp_region

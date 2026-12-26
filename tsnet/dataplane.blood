@@ -807,7 +807,7 @@ pub fn DataPlane.finish_inbound(mut dp: DataPlane, peer: tskey.NodePublic, kid: 
             .None => Option.None
         }
         let peer_ok = match peer_id_opt {
-            .Some(pid) => match dp.peers.lookup(pid) {
+            .Some(pid) => match dp.peers.get_view(pid) {
                 .Some(pr) => pr.key == item.peer
                 .None => false
             }
@@ -844,7 +844,7 @@ pub fn DataPlane.inbound(mut dp: DataPlane, datagram: [u8], src: std.sys.SocketA
             .None => Option.None
         }
         let peer_ok = match peer_id_opt {
-            .Some(pid) => match dp.peers.lookup(pid) {
+            .Some(pid) => match dp.peers.get_view(pid) {
                 .Some(p) => p.key == item.peer
                 .None => false
             }
