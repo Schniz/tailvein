@@ -41,6 +41,8 @@ def base_env(home):
     e = {k: v for k, v in os.environ.items() if not k.startswith("TS_DEBUG_") and k not in drop}
     e["HOME"] = home
     e["TS_NO_LOGS_NO_SUPPORT"] = "1"
+    # Benchmark explicitly enables the branch-local offload diagnostics.
+    e["TS_EXPERIMENTAL_UDP_OFFLOAD_DIAG"] = "1"
     return e
 def check_prereqs():
     if sys.version_info < (3, 9):

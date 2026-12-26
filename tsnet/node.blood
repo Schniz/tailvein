@@ -374,6 +374,9 @@ priv struct NodeRuntime {
     derp_only: bool
     udp_gso: bool
     udp_gro: bool
+    udp_retry_armed: bool
+    udp_retry_at_ms: u64
+    udp_retry_backoff_ms: u64
     offload_unavailable: bool
     offload_reported_unavailable: bool
     gro_recv_calls: u64
@@ -442,6 +445,9 @@ priv fn empty_runtime(
         derp_only: false
         udp_gso: false
         udp_gro: false
+        udp_retry_armed: false
+        udp_retry_at_ms: 0u64
+        udp_retry_backoff_ms: 0u64
         offload_unavailable: false
         offload_reported_unavailable: false
         gro_recv_calls: 0u64
@@ -1849,6 +1855,7 @@ priv struct UdpOutbox {
     gso_singles: u64
     datagrams_sent: u64
     gso_disabled: bool
+    resource_blocked: bool
 }
 
 priv fn udp_outbox_new() -> UdpOutbox {
@@ -1870,6 +1877,7 @@ priv fn udp_outbox_new() -> UdpOutbox {
         gso_singles: 0u64,
         datagrams_sent: 0u64,
         gso_disabled: false,
+        resource_blocked: false,
     }
 }
 
@@ -1996,9 +2004,9 @@ priv fn udp_modify_interest(mut poller: std.sys.Poller, raw: i32, token: u64, wa
 /// Mirrors the outbox state into the UDP sockets' poll interest: ask for writability only while
 /// packets are waiting, so the poller does not spin when the queue is empty. A failed modify
 /// leaves the remembered state unchanged so the next pump retries.
-priv fn udp_outbox_sync_interest(mut o: UdpOutbox, mut poller: std.sys.Poller, raw4: Option<i32>, raw6: Option<i32>)
+priv fn udp_outbox_sync_interest(mut o: UdpOutbox, mut poller: std.sys.Poller, allow_write: bool, raw4: Option<i32>, raw6: Option<i32>)
     needs { std.sys.Poll } {
-    let want4: bool = o.count4 > 0u64
+    let want4: bool = allow_write && o.count4 > 0u64
     if want4 != o.watch4 {
         match raw4 {
             .Some(raw) => {
@@ -2007,7 +2015,7 @@ priv fn udp_outbox_sync_interest(mut o: UdpOutbox, mut poller: std.sys.Poller, r
             .None => { o.watch4 = false }
         }
     }
-    let want6: bool = o.count6 > 0u64
+    let want6: bool = allow_write && o.count6 > 0u64
     if want6 != o.watch6 {
         match raw6 {
             .Some(raw) => {
@@ -2018,7 +2026,27 @@ priv fn udp_outbox_sync_interest(mut o: UdpOutbox, mut poller: std.sys.Poller, r
     }
 }
 
-priv fn rt_update_udp_write_interest(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller)
+/// Offload retry gate: a level-triggered writable UDP socket under persistent ENOBUFS must not
+/// spin the poller. EAGAIN waits for writable normally; ENOBUFS/ENOMEM stop watching writable
+/// and wake on a bounded backoff deadline instead.
+priv fn rt_flush_udp(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64) -> bool
+    needs { std.sys.Net, UdpOffload } {
+    if rt.udp_retry_armed && now_ms < rt.udp_retry_at_ms { return false }
+    let did: bool = flush_udp_queue(mut rt, mut live)
+    if did {
+        rt.udp_retry_armed = false
+        rt.udp_retry_backoff_ms = 0u64
+        return true
+    }
+    if rt.udp_gso && rt.udp_outbox.resource_blocked && (rt.udp_outbox.count4 > 0u64 || rt.udp_outbox.count6 > 0u64) {
+        rt.udp_retry_backoff_ms = next_offload_backoff(rt.udp_retry_backoff_ms)
+        rt.udp_retry_armed = true
+        rt.udp_retry_at_ms = now_ms + rt.udp_retry_backoff_ms
+    }
+    false
+}
+
+priv fn rt_update_udp_write_interest(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64)
     needs { std.sys.Poll, std.sys.Net } {
     let f4 = take_fd(mut live, true)
     let raw4: Option<i32> = match f4 {
@@ -2030,7 +2058,8 @@ priv fn rt_update_udp_write_interest(mut rt: NodeRuntime, mut live: NodeLive, mu
         .Some(fd) => Option.Some(std.os.into_raw(move fd)),
         .None => Option.None,
     }
-    udp_outbox_sync_interest(mut rt.udp_outbox, mut poller, raw4, raw6)
+    let allow_write: bool = !rt.udp_retry_armed || now_ms >= rt.udp_retry_at_ms
+    udp_outbox_sync_interest(mut rt.udp_outbox, mut poller, allow_write, raw4, raw6)
     match raw4 {
         .Some(raw) => put_fd(mut live, true, Option.Some(std.os.from_raw(raw))),
         .None => {}
@@ -2043,6 +2072,15 @@ priv fn rt_update_udp_write_interest(mut rt: NodeRuntime, mut live: NodeLive, mu
 
 priv const GSO_MAX_SEGMENTS: u64 = 32u64
 priv const GSO_MAX_BYTES: u64 = 60000u64
+priv const UDP_RETRY_BACKOFF_MAX_MS: u64 = 50u64
+
+/// Retry delay after a would-block GSO send: 1, 2, 4, 8, 16, 32, 50 ms.
+priv fn next_offload_backoff(ms: u64) -> u64 {
+    if ms == 0u64 { return 1u64 }
+    if ms >= UDP_RETRY_BACKOFF_MAX_MS { return UDP_RETRY_BACKOFF_MAX_MS }
+    let d = ms * 2u64
+    if d > UDP_RETRY_BACKOFF_MAX_MS { UDP_RETRY_BACKOFF_MAX_MS } else { d }
+}
 
 /// Opt-in send path: batches consecutive equal-size IPv4 datagrams to the same destination into
 /// one UDP_SEGMENT sendmsg. FIFO is preserved; EAGAIN/ENOBUFS restores the whole batch and waits
@@ -2159,7 +2197,9 @@ priv fn udp_outbox_flush_offload(mut o: UdpOutbox, raw4: Option<i32>, raw6: Opti
             continue
         }
         let code: i64 = 0i64 - sent_bytes
-        let wouldblock: bool = code == std.os.EAGAIN.to_i64() || code == std.os.ENOBUFS.to_i64() || code == std.os.ENOMEM.to_i64()
+        let resource_blocked: bool = code == std.os.ENOBUFS.to_i64() || code == std.os.ENOMEM.to_i64()
+        if resource_blocked { o.resource_blocked = true }
+        let wouldblock: bool = code == std.os.EAGAIN.to_i64() || resource_blocked
         let restore: Vec<PendingUdp> = move batch
         while restore.len() > 0u64 {
             let item = restore.pop() catch { NotFound => break }
@@ -2189,6 +2229,7 @@ priv fn flush_udp_queue(mut rt: NodeRuntime, mut live: NodeLive) -> bool
         .Some(fd) => Option.Some(std.os.into_raw(move fd)),
         .None => Option.None,
     }
+    rt.udp_outbox.resource_blocked = false
     let did: bool = if rt.udp_gso {
         udp_outbox_flush_offload(mut rt.udp_outbox, raw4, raw6)
     } else {
@@ -2544,10 +2585,10 @@ priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std
         let ev = events[i]
         if ev.token.raw == UDP4_TOKEN {
             if ev.readable { let _ = read_udp_fd(mut rt, mut live, true, now_ms) }
-            if ev.writable { let _ = flush_udp_queue(mut rt, mut live) }
+            if ev.writable { let _ = rt_flush_udp(mut rt, mut live, now_ms) }
         } else if ev.token.raw == UDP6_TOKEN {
             if ev.readable { let _ = read_udp_fd(mut rt, mut live, false, now_ms) }
-            if ev.writable { let _ = flush_udp_queue(mut rt, mut live) }
+            if ev.writable { let _ = rt_flush_udp(mut rt, mut live, now_ms) }
         } else {
             match magicsock.DerpManager.region_for_token(live.dermgr, ev.token) {
                 .Some(r) => {
@@ -2602,11 +2643,11 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
         if route_mc_out(mut rt, mut live, mut poller, now_ms) { did = true }
         if pump_stack_out(mut rt, mut live, now_ms, wall_ms) { did = true }
         if pump_stack_events(mut rt, mut live, now_ms) { did = true }
-        if flush_udp_queue(mut rt, mut live) { did = true }
+        if rt_flush_udp(mut rt, mut live, now_ms) { did = true }
         more = did
     }
-    rt_update_udp_write_interest(mut rt, mut live, mut poller)
-    if rt.offload_unavailable && !rt.offload_reported_unavailable {
+    rt_update_udp_write_interest(mut rt, mut live, mut poller, now_ms)
+    if rt.resolved.udp_offload_diag && rt.offload_unavailable && !rt.offload_reported_unavailable {
         rt.offload_reported_unavailable = true
         std.sys.Stdio.eprintln("tsnet udp-offload: unavailable, using normal sockets")
     }
@@ -2630,7 +2671,7 @@ priv fn put_node_live_quiet(mut rt: NodeRuntime, move live: Vec<NodeLive>)
 }
 
 priv fn report_offload(rt: NodeRuntime) needs { std.sys.Stdio } {
-    if rt.udp_gso || rt.udp_gro || rt.offload_unavailable {
+    if rt.resolved.udp_offload_diag && (rt.udp_gso || rt.udp_gro || rt.offload_unavailable) {
         let s: str = if rt.offload_unavailable && !rt.udp_gso && !rt.udp_gro {
             "tsnet udp-offload: unavailable, using normal sockets"
         } else {
@@ -2823,6 +2864,9 @@ pub fn Node.next_deadline(n: Node, now_ms: u64) -> Option<u64> {
         match st.rt {
             .Some(rt) => {
                 let best: Option<u64> = auth_prompt_next(rt[0].auth_prompt)
+                if rt[0].udp_retry_armed {
+                    best = min_opt(best, Option.Some(rt[0].udp_retry_at_ms))
+                }
                 match rt[0].live {
                     .Some(live) => {
                         match live[0].control {

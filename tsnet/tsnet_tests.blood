@@ -823,7 +823,7 @@ test "UDP outbox registers write interest and drains on a writable event with no
         let outbox: UdpOutbox = udp_outbox_new()
         let data: [u8; 1] = [0x11u8]
         assert udp_outbox_push(mut outbox, std.sys.SocketAddr.localhost(1u16), data, false)
-        udp_outbox_sync_interest(mut outbox, mut poller, Option.Some(fd), Option.None)
+        udp_outbox_sync_interest(mut outbox, mut poller, true, Option.Some(fd), Option.None)
         let interest = match std.sys.test_poll_interest(poller, fd) {
             .Some(v) => v,
             .None => std.sys.Interest.empty(),
@@ -842,7 +842,7 @@ test "UDP outbox registers write interest and drains on a writable event with no
         assert outbox.queue.len() == 1u64
         assert udp_outbox_flush(mut outbox, { _to, _data => UdpSendOutcome.Sent })
         assert outbox.queue.len() == 0u64
-        udp_outbox_sync_interest(mut outbox, mut poller, Option.Some(fd), Option.None)
+        udp_outbox_sync_interest(mut outbox, mut poller, true, Option.Some(fd), Option.None)
         let i2 = match std.sys.test_poll_interest(poller, fd) {
             .Some(v) => v,
             .None => std.sys.Interest.empty(),
@@ -865,4 +865,18 @@ test "draining DERP output releases received bytes and keeps queued events" {
     assert out.bytes.len() == 0u64
     assert out.bytes.cap() <= 1024u64 * 1024u64
     assert out.events.len() == 1u64
+}
+
+test "UDP offload diagnostics default off and parse explicit values" {
+    assert !parse_udp_offload_diag("")
+    assert !parse_udp_offload_diag("0")
+    assert !parse_udp_offload_diag("off")
+    assert parse_udp_offload_diag("1")
+    assert parse_udp_offload_diag("true")
+    let env = EnvValues { auth_key: "tskey-env-diag", control_url: "https://env-control.example", config_dir: "/cfg", prog: "myprog" }
+    let r = resolved_ok(Config {}, env)?
+    assert !r.udp_offload_diag
+    let env2 = EnvValues { auth_key: "tskey-env-diag", control_url: "https://env-control.example", config_dir: "/cfg", prog: "myprog", udp_offload_diag: true }
+    let r2 = resolved_ok(Config {}, env2)?
+    assert r2.udp_offload_diag
 }

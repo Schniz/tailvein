@@ -84,6 +84,8 @@ pub struct EnvValues {
     /// Opt-in Linux UDP_SEGMENT / UDP_GRO adapter (`TS_EXPERIMENTAL_UDP_OFFLOAD=off|gso|gro|both|1`).
     pub udp_gso: bool = false
     pub udp_gro: bool = false
+    /// Print offload diagnostics to stderr (`TS_EXPERIMENTAL_UDP_OFFLOAD_DIAG=1`). Default off.
+    pub udp_offload_diag: bool = false
 }
 
 /// Resolved configuration handed to the engine.
@@ -108,6 +110,7 @@ pub struct Resolved {
     pub relay_only: bool
     pub udp_gso: bool
     pub udp_gro: bool
+    pub udp_offload_diag: bool
 }
 
 priv fn get_opt(opt: Option<str>) -> str {
@@ -137,6 +140,7 @@ pub fn EnvValues.from_env() -> EnvValues needs { std.sys.Env } {
     }
     let off_mode = get_opt(std.sys.Env.var("TS_EXPERIMENTAL_UDP_OFFLOAD"))
     let off_flags = parse_udp_offload_mode(off_mode)
+    let off_diag = parse_udp_offload_diag(get_opt(std.sys.Env.var("TS_EXPERIMENTAL_UDP_OFFLOAD_DIAG")))
     EnvValues {
         auth_key: get_opt(std.sys.Env.var("TS_AUTHKEY")),
         auth_key_alt: get_opt(std.sys.Env.var("TS_AUTH_KEY")),
@@ -151,6 +155,7 @@ pub fn EnvValues.from_env() -> EnvValues needs { std.sys.Env } {
         relay_only: relay_only_from_env(),
         udp_gso: off_flags.0,
         udp_gro: off_flags.1,
+        udp_offload_diag: off_diag,
     }
 }
 
@@ -161,6 +166,12 @@ pub fn parse_udp_offload_mode(v: str) -> (bool, bool) {
     if v == "gso" { return (true, false) }
     if v == "gro" { return (false, true) }
     (false, false)
+}
+
+/// Parse `TS_EXPERIMENTAL_UDP_OFFLOAD_DIAG`: explicit truthy values enable diagnostics.
+pub fn parse_udp_offload_diag(v: str) -> bool {
+    if v == "1" || v == "true" || v == "yes" || v == "on" { return true }
+    false
 }
 
 /// Lowercase ASCII, strip directories and a trailing `.exe`: Go's default hostname rule.
@@ -288,6 +299,7 @@ pub fn Config.resolve(config: Config, env: EnvValues) -> Resolved fails { Error 
         relay_only: env.relay_only,
         udp_gso: env.udp_gso,
         udp_gro: env.udp_gro,
+        udp_offload_diag: env.udp_offload_diag,
     }
 }
 
