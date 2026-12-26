@@ -387,7 +387,7 @@ test "corrupt file store fails StoreCorrupt and is never overwritten" {
 }
 
 test "file store uses 0700 directory and 0600 file modes on the host" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("tsnet-store")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.join(td, "state")?
@@ -508,7 +508,7 @@ test "dns worker resolves off the engine thread, posts a reply and wakes the pol
 }
 
 test "engine identity persists in Go state format across restart" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("tsnet-ident")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.join(td, "state")?
@@ -552,7 +552,7 @@ test "engine identity persists in Go state format across restart" {
 }
 
 test "corrupt stored identity fails StoreCorrupt and is not overwritten" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let td = std.r#test.TempDir.with_prefix("tsnet-badident")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.join(td, "state")?
@@ -694,7 +694,7 @@ test "UDP outbox keeps every packet across a full send buffer and preserves orde
     let outbox: UdpOutbox = udp_outbox_new()
     for i in 0..300u64 {
         let one: [u8; 1] = [(i % 256u64).to_u8()]
-        udp_outbox_push(mut outbox, std.sys.SocketAddr.localhost(1u16), one)
+        assert udp_outbox_push(mut outbox, std.sys.SocketAddr.localhost(1u16), one, false)
     }
     assert outbox.count4 == 300u64
     assert outbox.count6 == 0u64
@@ -719,4 +719,136 @@ test "UDP outbox keeps every packet across a full send buffer and preserves orde
     std.sync.Shared.release_atomic<u64>(move release)
     std.sync.Shared.release_atomic<u64>(move expected)
     std.sync.Shared.release_atomic<u64>(move order_ok)
+}
+
+priv fn outbox_blocked_send(
+    release: std.sync.Shared<std.sync.Atomic<u64>>,
+    expected: std.sync.Shared<std.sync.Atomic<u64>>,
+    order_ok: std.sync.Shared<std.sync.Atomic<u64>>,
+    data: [u8],
+) -> UdpSendOutcome {
+    let rel = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(release, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Acquire)
+    })
+    if rel == 0u64 { return UdpSendOutcome.Full }
+    let exp = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(expected, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Acquire)
+    })
+    let want: [u8; 2] = [((exp >> 8u64) & 0xffu64).to_u8(), (exp & 0xffu64).to_u8()]
+    if data.len() != 2u64 || data[0] != want[0] || data[1] != want[1] {
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(order_ok, |a: std.sync.Atomic<u64>| {
+            a.store(0u64, std.sync.Ordering.Release)
+        })
+    }
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(expected, |a: std.sync.Atomic<u64>| {
+        a.store(exp + 1u64, std.sync.Ordering.Release)
+    })
+    UdpSendOutcome.Sent
+}
+
+test "UDP outbox bounds waitable packets and keeps a small urgent reserve" {
+    let outbox: UdpOutbox = udp_outbox_new()
+    let one: [u8; 1] = [0x44u8]
+    let addr = std.sys.SocketAddr.localhost(1u16)
+    for i in 0..(UDP_OUTBOX_LIMIT + 20u64) {
+        let ok = udp_outbox_push(mut outbox, addr, one, false)
+        assert ok == (i < UDP_OUTBOX_LIMIT)
+    }
+    assert outbox.queue.len() == UDP_OUTBOX_LIMIT
+    assert outbox.dropped == 20u64
+    for i in 0..(UDP_OUTBOX_RESERVE + 5u64) {
+        let ok = udp_outbox_push(mut outbox, addr, one, true)
+        assert ok == (i < UDP_OUTBOX_RESERVE)
+    }
+    assert outbox.queue.len() == UDP_OUTBOX_LIMIT + UDP_OUTBOX_RESERVE
+    assert outbox.dropped == 25u64
+}
+
+test "UDP outbox backpressure bounds a blocked large stream and drains without loss" {
+    let outbox: UdpOutbox = udp_outbox_new()
+    let addr = std.sys.SocketAddr.localhost(1u16)
+    let total: u64 = 3000u64
+    let produced: u64 = 0u64
+    while produced < total && udp_outbox_stack_room(outbox, 0u64) {
+        let data: [u8; 2] = [((produced >> 8u64) & 0xffu64).to_u8(), (produced & 0xffu64).to_u8()]
+        assert udp_outbox_push(mut outbox, addr, data, false)
+        produced += 1u64
+        assert outbox.queue.len() <= UDP_OUTBOX_LIMIT
+    }
+    assert outbox.queue.len() <= UDP_OUTBOX_LIMIT
+    assert outbox.queue.len() > 0u64
+    let blocked_len = outbox.queue.len()
+    let release = std.sync.Shared.new_atomic<u64>(0u64)
+    let expected = std.sync.Shared.new_atomic<u64>(0u64)
+    let order_ok = std.sync.Shared.new_atomic<u64>(1u64)
+    assert !udp_outbox_flush(mut outbox, { _to, data => outbox_blocked_send(release, expected, order_ok, data) })
+    assert outbox.queue.len() == blocked_len
+    assert outbox.dropped == 0u64
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(release, |a: std.sync.Atomic<u64>| {
+        a.store(1u64, std.sync.Ordering.Release)
+    })
+    let done: bool = false
+    while !done {
+        let _ = udp_outbox_flush(mut outbox, { _to, data => outbox_blocked_send(release, expected, order_ok, data) })
+        while produced < total && udp_outbox_stack_room(outbox, 0u64) {
+            let data: [u8; 2] = [((produced >> 8u64) & 0xffu64).to_u8(), (produced & 0xffu64).to_u8()]
+            assert udp_outbox_push(mut outbox, addr, data, false)
+            produced += 1u64
+            assert outbox.queue.len() <= UDP_OUTBOX_LIMIT
+        }
+        let drained = outbox.queue.len() == 0u64 && produced >= total
+        if drained { done = true }
+    }
+    assert outbox.queue.len() == 0u64
+    assert outbox.count4 == 0u64
+    assert outbox.dropped == 0u64
+    let sent = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(expected, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Acquire)
+    })
+    let ok = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(order_ok, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Acquire)
+    })
+    assert sent == total
+    assert ok == 1u64
+    std.sync.Shared.release_atomic<u64>(move release)
+    std.sync.Shared.release_atomic<u64>(move expected)
+    std.sync.Shared.release_atomic<u64>(move order_ok)
+}
+
+test "UDP outbox registers write interest and drains on a writable event with no timer" {
+    provide { std.sys.Poll.Test } {
+        let poller = std.sys.Poll.open()?
+        let fd: i32 = 10i32
+        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: UDP4_TOKEN }, std.sys.Interest.of(.Readable))?
+        let outbox: UdpOutbox = udp_outbox_new()
+        let data: [u8; 1] = [0x11u8]
+        assert udp_outbox_push(mut outbox, std.sys.SocketAddr.localhost(1u16), data, false)
+        udp_outbox_sync_interest(mut outbox, mut poller, Option.Some(fd), Option.None)
+        let interest = match std.sys.test_poll_interest(poller, fd) {
+            .Some(v) => v,
+            .None => std.sys.Interest.empty(),
+        }
+        assert interest.contains(.Readable)
+        assert interest.contains(.Writable)
+        // No other descriptor is ready and no timer exists: only writable wakes the wait.
+        std.sys.test_poll_ready(mut poller, fd, std.sys.ReadySet.of(.Writable))?
+        let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+        let n = std.sys.Poll.wait(mut poller, mut ready, Option.Some(1_000_000u64))?
+        assert n == 1u64
+        assert ready[0].token.raw == UDP4_TOKEN
+        assert ready[0].writable
+        // The send buffer is still full: the packet stays and the interest stays writable.
+        assert !udp_outbox_flush(mut outbox, { _to, _data => UdpSendOutcome.Full })
+        assert outbox.queue.len() == 1u64
+        assert udp_outbox_flush(mut outbox, { _to, _data => UdpSendOutcome.Sent })
+        assert outbox.queue.len() == 0u64
+        udp_outbox_sync_interest(mut outbox, mut poller, Option.Some(fd), Option.None)
+        let i2 = match std.sys.test_poll_interest(poller, fd) {
+            .Some(v) => v,
+            .None => std.sys.Interest.empty(),
+        }
+        assert i2.contains(.Readable)
+        assert !i2.contains(.Writable)
+        std.sys.Poll.close(mut poller)?
+    }
 }

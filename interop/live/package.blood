@@ -3,8 +3,7 @@ Package {
     version: "0.1.0"
     entry: "live.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
-    ffi: Ffi {}
     deps: [
-        Dep { name: "tsnet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "tsnet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
     ]
 }

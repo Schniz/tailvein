@@ -944,7 +944,6 @@ priv fn run_serve(
     std.sys.Threads,
     std.sys.Net,
     std.sys.Unix,
-    std.os.Libc,
     http.Client,
 } {
     if hybrid {
@@ -1215,7 +1214,6 @@ priv fn rt_client_start(parsed: Parsed, addr: tailcat.Addr) -> ClientCtx needs {
     std.sys.TlsRoots,
     std.sys.Threads,
     std.sys.Net,
-    std.os.Libc,
     http.Client,
 } fails { CliError } {
     let expanded: Result<(tailcat.ConnInfo, tailcfg.DERPMap), CliError> = try { rt_expand_client(addr, parsed.derpmap_url)? }
@@ -1363,7 +1361,6 @@ pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str) -> u8 needs {
     std.sys.Threads,
     std.sys.Net,
     std.sys.Signals,
-    std.os.Libc,
     http.Client,
 } {
     let cr: Result<ClientCtx, CliError> = try { rt_client_start(parsed, addr)? }
@@ -1406,7 +1403,6 @@ pub fn run_ping(parsed: Parsed, addr: tailcat.Addr, until_direct: bool, timeout_
     std.sys.TlsRoots,
     std.sys.Threads,
     std.sys.Net,
-    std.os.Libc,
     http.Client,
 } {
     let cr: Result<ClientCtx, CliError> = try { rt_client_start(parsed, addr)? }
@@ -1507,7 +1503,6 @@ pub fn run_forward(parsed: Parsed, bind: str, addr_arg: str, specs: Vec<str>) ->
     std.sys.TlsRoots,
     std.sys.Threads,
     std.sys.Net,
-    std.os.Libc,
     http.Client,
 } {
     let classified = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }

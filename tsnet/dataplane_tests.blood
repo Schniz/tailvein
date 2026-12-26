@@ -711,7 +711,7 @@ test "data plane: MagicDNS resolves short name and FQDN from the netmap" {
 }
 
 test "data plane: one peer delta with 10000 peers does not copy the netmap" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host } {
         let now: i64 = 1_700_000_000_000i64
         let ska = tskey.NodePrivate.new()?
         let pka = ska.public()?

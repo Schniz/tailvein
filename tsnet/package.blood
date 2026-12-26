@@ -2,7 +2,6 @@ Package {
     name: "tsnet"
     version: "0.1.0"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-    ffi: Ffi {}
     deps: [
         Dep { name: "nacl", caps: [] }
         Dep { name: "tskey", caps: [.Random] }

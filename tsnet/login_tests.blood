@@ -60,7 +60,7 @@ test "login errors map to typed tsnet errors with redacted text" {
 }
 
 test "Status exposes auth_url and last_error; Up fails at once on LoginFailed" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let backend0 = FakeBackend.new(test_node4()?, test_node6()?, false, "t")
         let ctl = FakeBackend.share(backend0)
         defer FakeBackend.release(move ctl)

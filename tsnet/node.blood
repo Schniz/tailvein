@@ -340,6 +340,7 @@ priv struct NodeRuntime {
     wg_acc: wg.PacketArena
     wg_events: Vec<wg.Event>
     stack_out: ipstack.OutArena
+    stack_out_next: u64
     udp_rx: std.bytes.Bytes
     stack_rx: std.bytes.Bytes
     scratch: Vec<u8>
@@ -351,8 +352,6 @@ priv struct NodeRuntime {
     pending_rebuild: bool
     pending_nm: Option<tailcfg.NetmapState>
     udp_outbox: UdpOutbox
-    udp4_write_watch: bool
-    udp6_write_watch: bool
     up_now: bool
     up_event_sent: bool
     ping_active: bool
@@ -399,6 +398,7 @@ priv fn empty_runtime(
         wg_acc: wg.PacketArena.new()
         wg_events: []
         stack_out: ipstack.OutArena.new()
+        stack_out_next: 0u64
         udp_rx: std.bytes.Bytes.new()
         stack_rx: std.bytes.Bytes.new()
         scratch: Vec.with_capacity<u8>(2048u64)
@@ -410,8 +410,6 @@ priv fn empty_runtime(
         pending_rebuild: false
         pending_nm: Option.None
         udp_outbox: udp_outbox_new()
-        udp4_write_watch: false
-        udp6_write_watch: false
         up_now: false
         up_event_sent: false
         ping_active: false
@@ -487,18 +485,12 @@ pub fn Node.set_identity(n: Node, machine: tskey.MachinePrivate, node: tskey.Nod
     })
 }
 
-priv fn set_socket_buffers(fd: std.os.Fd) needs { std.os.Libc } {
-    let _ = try { std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, 7_340_032i32)?; true } catch { std.os.Errno { .. } => false }
-    let _ = try { std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 7_340_032i32)?; true } catch { std.os.Errno { .. } => false }
-}
-
-priv fn bind_udp_socket(mut poll: std.sys.Poller, addr: std.sys.SocketAddr, token: u64) -> Result<std.os.Fd, Error> needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+priv fn bind_udp_socket(mut poll: std.sys.Poller, addr: std.sys.SocketAddr, token: u64) -> Result<std.os.Fd, Error> needs { std.sys.Net, std.sys.Poll } {
     let fd_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.bind_udp(addr)? }
     let fd = match move fd_res {
         .Ok(f) => f
         .Err(_) => return Result.Err(Error.Io)
     }
-    set_socket_buffers(fd)
     let nb_res: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(fd, true)? }
     match move nb_res {
         .Ok(()) => {}
@@ -659,7 +651,7 @@ priv fn put_node_live(mut rt: NodeRuntime, move live: NodeLive, mut poller: std.
 }
 
 pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, std.os.Libc } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs } {
     let keys: Option<(tskey.MachinePrivate, tskey.NodePrivate)> = Shared.with_mutex<NodeState, Option<(tskey.MachinePrivate, tskey.NodePrivate)>>(n.inner, |mut st: NodeState| -> Option<(tskey.MachinePrivate, tskey.NodePrivate)> {
         match (st.machine_key, st.node_key) {
             (.Some(m), .Some(nd)) => Option.Some((m, nd))
@@ -724,7 +716,7 @@ priv fn build_runtime(
     persisted_node_key: tskey.NodePrivate,
     static_identity: Option<StaticIdentity>,
 ) -> Result<NodeRuntime, Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, std.os.Libc } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs } {
     let is_static: bool = static_identity is .Some(_)
     let node_key: tskey.NodePrivate = match static_identity {
         .Some(si) => si.node_key,
@@ -1742,6 +1734,7 @@ priv fn sync_netmap(
 priv struct PendingUdp {
     to: std.sys.SocketAddr
     data: Vec<u8>
+    urgent: bool
 }
 
 @derive(Copy, Eq)
@@ -1751,18 +1744,53 @@ priv enum UdpSendOutcome {
     Discarded
 }
 
+priv const UDP_OUTBOX_LIMIT: u64 = 1024
+priv const UDP_OUTBOX_RESERVE: u64 = 64
+priv const UDP_OUTBOX_STACK_MARGIN: u64 = 8
+
 /// FIFO of outbound UDP datagrams whose destination socket had no send-buffer space.
+/// `queue.len()` stays at or below [[UDP_OUTBOX_LIMIT]] for waitable packets. Disco and
+/// handshake packets may use [[UDP_OUTBOX_RESERVE]] extra slots; drops are counted.
 priv struct UdpOutbox {
     queue: std.VecDeque<PendingUdp>
     count4: u64
     count6: u64
+    watch4: bool
+    watch6: bool
+    urgent: u64
+    dropped: u64
 }
 
 priv fn udp_outbox_new() -> UdpOutbox {
-    UdpOutbox { queue: std.VecDeque.new<PendingUdp>(), count4: 0u64, count6: 0u64 }
+    UdpOutbox {
+        queue: std.VecDeque.new<PendingUdp>(),
+        count4: 0u64,
+        count6: 0u64,
+        watch4: false,
+        watch6: false,
+        urgent: 0u64,
+        dropped: 0u64,
+    }
 }
 
-priv fn udp_outbox_push(mut o: UdpOutbox, to: std.sys.SocketAddr, data: [u8]) {
+priv fn udp_packet_is_urgent(data: [u8]) -> bool {
+    if disco.looks_like_wrapper(data) { return true }
+    if data.len > 0u64 {
+        let t: u8 = data[0] & 0x7fu8
+        if t >= 1u8 && t <= 3u8 { return true }
+    }
+    false
+}
+
+/// Adds one datagram if there is room; returns false and counts the drop when it is full.
+priv fn udp_outbox_push(mut o: UdpOutbox, to: std.sys.SocketAddr, data: [u8], urgent: bool) -> bool {
+    let total_cap: u64 = UDP_OUTBOX_LIMIT + UDP_OUTBOX_RESERVE
+    let waitable: u64 = o.queue.len() - o.urgent
+    let full = if urgent { o.queue.len() >= total_cap } else { waitable >= UDP_OUTBOX_LIMIT || o.queue.len() >= total_cap }
+    if full {
+        o.dropped += 1u64
+        return false
+    }
     let copy: Vec<u8> = Vec.with_capacity<u8>(data.len())
     copy.push_bytes(data)
     if std.sys.SocketAddr.family(to) is .V4 {
@@ -1770,7 +1798,9 @@ priv fn udp_outbox_push(mut o: UdpOutbox, to: std.sys.SocketAddr, data: [u8]) {
     } else {
         o.count6 += 1u64
     }
-    o.queue.push_back(PendingUdp { to, data: copy })
+    if urgent { o.urgent += 1u64 }
+    o.queue.push_back(PendingUdp { to, data: copy, urgent })
+    true
 }
 
 /// Sends queued datagrams in order until the first send reports a full send buffer (kept at the
@@ -1789,11 +1819,13 @@ priv fn udp_outbox_flush(mut o: UdpOutbox, send: (std.sys.SocketAddr, [u8]) -> U
             }
         }
         let v4: bool = std.sys.SocketAddr.family(pkt.to) is .V4
+        let was_urgent: bool = pkt.urgent
         let outcome: UdpSendOutcome = send(pkt.to, pkt.data.view_of())
         match outcome {
             .Sent => {
                 did = true
                 if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
+                if was_urgent { o.urgent -= 1u64 }
             }
             .Full => {
                 o.queue.push_front(move pkt)
@@ -1802,14 +1834,23 @@ priv fn udp_outbox_flush(mut o: UdpOutbox, send: (std.sys.SocketAddr, [u8]) -> U
             .Discarded => {
                 did = true
                 if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
+                if was_urgent { o.urgent -= 1u64 }
             }
         }
     }
     did
 }
 
-priv fn queue_udp_packet(mut rt: NodeRuntime, to: std.sys.SocketAddr, data: [u8]) {
-    udp_outbox_push(mut rt.udp_outbox, to, data)
+/// Whether the stack may emit another packet without risking an outbox overflow. `pending` is
+/// the number of already generated UDP packets not yet moved into the outbox.
+priv fn udp_outbox_stack_room(o: UdpOutbox, pending: u64) -> bool {
+    let used: u64 = o.queue.len() + pending
+    used + UDP_OUTBOX_STACK_MARGIN <= UDP_OUTBOX_LIMIT
+}
+
+priv fn queue_udp_packet(mut rt: NodeRuntime, to: std.sys.SocketAddr, data: [u8]) -> bool {
+    let urgent: bool = udp_packet_is_urgent(data)
+    udp_outbox_push(mut rt.udp_outbox, to, data, urgent)
 }
 
 priv fn rt_udp_send_raw(raw4: Option<i32>, raw6: Option<i32>, to: std.sys.SocketAddr, data: [u8]) -> UdpSendOutcome
@@ -1842,39 +1883,60 @@ priv fn rt_udp_interest(watch_write: bool) -> std.sys.Interest {
     i
 }
 
-/// Mirrors the pending-queue state into the UDP sockets' poll interest: ask for writability only
-/// while packets are waiting, so the poller does not spin when the queue is empty.
+priv fn udp_modify_interest(mut poller: std.sys.Poller, raw: i32, token: u64, watch_write: bool) -> bool
+    needs { std.sys.Poll } {
+    let ok = try {
+        std.sys.Poll.modify(mut poller, raw, std.sys.Token { raw: token }, rt_udp_interest(watch_write))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+/// Mirrors the outbox state into the UDP sockets' poll interest: ask for writability only while
+/// packets are waiting, so the poller does not spin when the queue is empty. A failed modify
+/// leaves the remembered state unchanged so the next pump retries.
+priv fn udp_outbox_sync_interest(mut o: UdpOutbox, mut poller: std.sys.Poller, raw4: Option<i32>, raw6: Option<i32>)
+    needs { std.sys.Poll } {
+    let want4: bool = o.count4 > 0u64
+    if want4 != o.watch4 {
+        match raw4 {
+            .Some(raw) => {
+                if udp_modify_interest(mut poller, raw, UDP4_TOKEN, want4) { o.watch4 = want4 }
+            }
+            .None => { o.watch4 = false }
+        }
+    }
+    let want6: bool = o.count6 > 0u64
+    if want6 != o.watch6 {
+        match raw6 {
+            .Some(raw) => {
+                if udp_modify_interest(mut poller, raw, UDP6_TOKEN, want6) { o.watch6 = want6 }
+            }
+            .None => { o.watch6 = false }
+        }
+    }
+}
+
 priv fn rt_update_udp_write_interest(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller)
     needs { std.sys.Poll, std.sys.Net } {
-    let want4: bool = rt.udp_outbox.count4 > 0u64
-    if want4 != rt.udp4_write_watch {
-        let fop = take_fd(mut live, true)
-        match fop {
-            .Some(fd) => {
-                let _ = try {
-                    std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: UDP4_TOKEN }, rt_udp_interest(want4))?
-                    true
-                } catch { std.sys.IoError { .. } => false }
-                put_fd(mut live, true, Option.Some(fd))
-            }
-            .None => {}
-        }
-        rt.udp4_write_watch = want4
+    let f4 = take_fd(mut live, true)
+    let raw4: Option<i32> = match f4 {
+        .Some(fd) => Option.Some(std.os.into_raw(move fd)),
+        .None => Option.None,
     }
-    let want6: bool = rt.udp_outbox.count6 > 0u64
-    if want6 != rt.udp6_write_watch {
-        let fop = take_fd(mut live, false)
-        match fop {
-            .Some(fd) => {
-                let _ = try {
-                    std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: UDP6_TOKEN }, rt_udp_interest(want6))?
-                    true
-                } catch { std.sys.IoError { .. } => false }
-                put_fd(mut live, false, Option.Some(fd))
-            }
-            .None => {}
-        }
-        rt.udp6_write_watch = want6
+    let f6 = take_fd(mut live, false)
+    let raw6: Option<i32> = match f6 {
+        .Some(fd) => Option.Some(std.os.into_raw(move fd)),
+        .None => Option.None,
+    }
+    udp_outbox_sync_interest(mut rt.udp_outbox, mut poller, raw4, raw6)
+    match raw4 {
+        .Some(raw) => put_fd(mut live, true, Option.Some(std.os.from_raw(raw))),
+        .None => {}
+    }
+    match raw6 {
+        .Some(raw) => put_fd(mut live, false, Option.Some(std.os.from_raw(raw))),
+        .None => {}
     }
 }
 
@@ -1911,7 +1973,7 @@ priv fn route_mc_out(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
     for i in 0..nu {
         let p = rt.mc_out.udp[i]
         let b = rt.mc_out.udp_bytes(p)
-        queue_udp_packet(mut rt, p.to, b)
+        let _ = queue_udp_packet(mut rt, p.to, b)
         did = true
     }
     rt.mc_out.udp.clear()
@@ -1964,7 +2026,7 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
                 } else {
                     match rv.src {
                         .Some(s) => {
-                            queue_udp_packet(mut rt, s, rt.scratch2.view_of())
+                            let _ = queue_udp_packet(mut rt, s, rt.scratch2.view_of())
                         }
                         .None => {}
                     }
@@ -1994,12 +2056,17 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
 
 priv fn pump_stack_out(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) -> bool
     needs { std.sys.Random } {
-    rt.stack_out.clear()
-    let _ = live.stack.poll(now_ms, mut rt.stack_out)
+    let did = false
+    if rt.stack_out_next >= rt.stack_out.packets.len() {
+        rt.stack_out.clear()
+        rt.stack_out_next = 0u64
+        if !udp_outbox_stack_room(rt.udp_outbox, rt.mc_out.udp.len()) { return false }
+        let _ = live.stack.poll(now_ms, mut rt.stack_out)
+    }
     let np = rt.stack_out.packets.len()
-    let did = np > 0u64
-    for i in 0..np {
-        let sp = rt.stack_out.packets[i]
+    let idx = rt.stack_out_next
+    while idx < np && udp_outbox_stack_room(rt.udp_outbox, rt.mc_out.udp.len()) {
+        let sp = rt.stack_out.packets[idx]
         let pb = rt.stack_out.buf.view_range(sp.off, sp.off + sp.len)
         rt.scratch.clear()
         rt.scratch.push_bytes(pb)
@@ -2022,6 +2089,13 @@ priv fn pump_stack_out(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
             }
         }
         rt.wg_out.clear()
+        idx += 1u64
+        did = true
+    }
+    rt.stack_out_next = idx
+    if rt.stack_out_next >= np {
+        rt.stack_out.clear()
+        rt.stack_out_next = 0u64
     }
     did
 }
@@ -2178,9 +2252,11 @@ priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std
     for i in 0..events.len() {
         let ev = events[i]
         if ev.token.raw == UDP4_TOKEN {
-            let _ = read_udp_fd(mut rt, mut live, true, now_ms)
+            if ev.readable { let _ = read_udp_fd(mut rt, mut live, true, now_ms) }
+            if ev.writable { let _ = flush_udp_queue(mut rt, mut live) }
         } else if ev.token.raw == UDP6_TOKEN {
-            let _ = read_udp_fd(mut rt, mut live, false, now_ms)
+            if ev.readable { let _ = read_udp_fd(mut rt, mut live, false, now_ms) }
+            if ev.writable { let _ = flush_udp_queue(mut rt, mut live) }
         } else {
             match magicsock.DerpManager.region_for_token(live.dermgr, ev.token) {
                 .Some(r) => {
@@ -2414,7 +2490,9 @@ pub fn Node.next_deadline(n: Node, now_ms: u64) -> Option<u64> {
                         best = min_opt(best, magicsock.Magicsock.next_deadline(live.mc, now_ms))
                         best = min_opt(best, magicsock.DerpManager.next_deadline(live.dermgr, now_ms))
                         best = min_opt(best, live.dp.next_deadline(now_ms))
-                        best = min_opt(best, live.stack.next_deadline())
+                        if udp_outbox_stack_room(rt.udp_outbox, rt.mc_out.udp.len()) {
+                            best = min_opt(best, live.stack.next_deadline())
+                        }
                     }
                     .None => {}
                 }
