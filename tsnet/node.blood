@@ -372,6 +372,16 @@ priv struct NodeRuntime {
     pending_raw_derp: Vec<PendingRawDerp>
     netmap_peer_keys: Set<tskey.NodePublic>
     derp_only: bool
+    udp_offload: bool
+    offload_unavailable: bool
+    offload_reported_unavailable: bool
+    offload_report_ms: u64
+    offload_last_gso: u64
+    offload_last_gro: u64
+    gro_recv_calls: u64
+    gro_segments: u64
+    gro_bytes: u64
+    gro_buf: Vec<u8>
 }
 
 priv fn empty_runtime(
@@ -430,6 +440,16 @@ priv fn empty_runtime(
         pending_raw_derp: []
         netmap_peer_keys: Set.new<tskey.NodePublic>()
         derp_only: false
+        udp_offload: false
+        offload_unavailable: false
+        offload_reported_unavailable: false
+        offload_report_ms: 0u64
+        offload_last_gso: 0u64
+        offload_last_gro: 0u64
+        gro_recv_calls: 0u64
+        gro_segments: 0u64
+        gro_bytes: 0u64
+        gro_buf: if resolved.udp_offload { Vec.zeroed_u8(65536u64) } else { Vec.new<u8>() }
     }
 }
 
@@ -668,7 +688,7 @@ priv fn put_node_live_box(mut rt: NodeRuntime, move live: Vec<NodeLive>, mut pol
 }
 
 pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, UdpOffload } {
     let keys: Option<(tskey.MachinePrivate, tskey.NodePrivate)> = Shared.with_mutex<NodeState, Option<(tskey.MachinePrivate, tskey.NodePrivate)>>(n.inner, |mut st: NodeState| -> Option<(tskey.MachinePrivate, tskey.NodePrivate)> {
         match (st.machine_key, st.node_key) {
             (.Some(m), .Some(nd)) => Option.Some((m, nd))
@@ -733,7 +753,7 @@ priv fn build_runtime(
     persisted_node_key: tskey.NodePrivate,
     static_identity: Option<StaticIdentity>,
 ) -> Result<NodeRuntime, Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, UdpOffload } {
     let is_static: bool = static_identity is .Some(_)
     let node_key: tskey.NodePrivate = match static_identity {
         .Some(si) => si.node_key,
@@ -760,6 +780,7 @@ priv fn build_runtime(
             return Result.Err(e)
         }
     }
+    let offload_requested: bool = resolved.udp_offload
     let port_res: Result<u16, std.sys.IoError> = try { std.sys.Net.local_port(fd4)? }
     let port4 = match move port_res {
         .Ok(p) => p
@@ -774,6 +795,26 @@ priv fn build_runtime(
     let fd6: Option<std.os.Fd> = match move fd6_res {
         .Ok(f) => Option.Some(f)
         .Err(_) => Option.None
+    }
+    let raw4_offload: i32 = std.os.into_raw(move fd4)
+    let raw6_offload: Option<i32> = match move fd6 {
+        .Some(f) => Option.Some(std.os.into_raw(move f)),
+        .None => Option.None,
+    }
+    let offload_active: bool = if offload_requested {
+        let ok4: bool = UdpOffload.enable_gro(raw4_offload)
+        let ok6: bool = match raw6_offload {
+            .Some(r6) => UdpOffload.enable_gro(r6),
+            .None => true,
+        }
+        ok4 && ok6
+    } else {
+        false
+    }
+    let fd4: std.os.Fd = std.os.from_raw(raw4_offload)
+    let fd6: Option<std.os.Fd> = match raw6_offload {
+        .Some(r6) => Option.Some(std.os.from_raw(r6)),
+        .None => Option.None,
     }
     let la_res: Result<Vec<std.sys.Ipv4Addr>, std.sys.IoError> = try { std.sys.Net.local_addrs()? }
     let leps: Vec<std.sys.SocketAddr> = []
@@ -968,6 +1009,8 @@ priv fn build_runtime(
     }
     let rt = empty_runtime(resolved, machine_key, node_key, disco_priv, port4, leps)
     rt.derp_only = derp_only
+    rt.udp_offload = offload_active
+    rt.offload_unavailable = offload_requested && !offload_active
     if is_static {
         rt.control_state = .Running
         rt.backend_state = "Running"
@@ -1792,6 +1835,12 @@ priv struct UdpOutbox {
     watch6: bool
     urgent: u64
     dropped: u64
+    gso_buf: std.bytes.Bytes
+    gso_batches: u64
+    gso_segments: u64
+    gso_bytes: u64
+    gso_fallbacks: u64
+    gso_disabled: bool
 }
 
 priv fn udp_outbox_new() -> UdpOutbox {
@@ -1803,6 +1852,12 @@ priv fn udp_outbox_new() -> UdpOutbox {
         watch6: false,
         urgent: 0u64,
         dropped: 0u64,
+        gso_buf: std.bytes.Bytes.with_capacity(0u64),
+        gso_batches: 0u64,
+        gso_segments: 0u64,
+        gso_bytes: 0u64,
+        gso_fallbacks: 0u64,
+        gso_disabled: false,
     }
 }
 
@@ -1973,10 +2028,136 @@ priv fn rt_update_udp_write_interest(mut rt: NodeRuntime, mut live: NodeLive, mu
     }
 }
 
+priv const GSO_MAX_SEGMENTS: u64 = 32u64
+priv const GSO_MAX_BYTES: u64 = 60000u64
+
+/// Opt-in send path: batches consecutive equal-size IPv4 datagrams to the same destination into
+/// one UDP_SEGMENT sendmsg. FIFO is preserved; EAGAIN/ENOBUFS restores the whole batch and waits
+/// for writability; any other error falls back to single-datagram sends for the rest of the run.
+priv fn udp_outbox_flush_offload(mut o: UdpOutbox, raw4: Option<i32>, raw6: Option<i32>) -> bool
+    needs { std.sys.Net, UdpOffload } {
+    let did = false
+    let retry = true
+    while retry {
+        let item_opt = o.queue.pop_front()
+        let pkt: PendingUdp = match move item_opt {
+            .Some(v) => v,
+            .None => {
+                retry = false
+                break
+            }
+        }
+        let v4: bool = std.sys.SocketAddr.family(pkt.to) is .V4
+        let has_fd: bool = if v4 { raw4 is .Some(_) } else { raw6 is .Some(_) }
+        let was_urgent: bool = pkt.urgent
+        let eligible: bool = !o.gso_disabled && has_fd && !was_urgent && pkt.data.len() > 0u64 && pkt.data.len() <= 65507u64
+        if !eligible {
+            let outcome: UdpSendOutcome = rt_udp_send_raw(raw4, raw6, pkt.to, pkt.data.view_of())
+            match outcome {
+                .Sent => {
+                    did = true
+                    if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
+                    if was_urgent { o.urgent -= 1u64 }
+                }
+                .Full => {
+                    o.queue.push_front(move pkt)
+                    retry = false
+                }
+                .Discarded => {
+                    did = true
+                    if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
+                    if was_urgent { o.urgent -= 1u64 }
+                }
+            }
+            continue
+        }
+        let seg: u64 = pkt.data.len()
+        let batch: Vec<PendingUdp> = Vec.with_capacity<PendingUdp>(GSO_MAX_SEGMENTS)
+        batch.push(move pkt)
+        let total: u64 = seg
+        while batch.len() < GSO_MAX_SEGMENTS && total + seg <= GSO_MAX_BYTES {
+            let mut_more: bool = false
+            match o.queue.front() {
+                .Some(v) => {
+                    if !v.urgent && v.data.len() == seg && v.to == batch[0].to {
+                        mut_more = true
+                    }
+                }
+                .None => {}
+            }
+            if !mut_more { break }
+            match o.queue.pop_front() {
+                .Some(v) => batch.push(move v),
+                .None => break,
+            }
+            total += seg
+        }
+        if batch.len() < 2u64 {
+            let item = batch.pop() catch { NotFound => continue }
+            let urgent: bool = item.urgent
+            let outcome: UdpSendOutcome = rt_udp_send_raw(raw4, raw6, item.to, item.data.view_of())
+            match outcome {
+                .Sent => {
+                    did = true
+                    if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
+                    if urgent { o.urgent -= 1u64 }
+                }
+                .Full => {
+                    o.queue.push_front(move item)
+                    retry = false
+                }
+                .Discarded => {
+                    did = true
+                    if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
+                    if urgent { o.urgent -= 1u64 }
+                }
+            }
+            continue
+        }
+        o.gso_buf.clear()
+        for i in 0..batch.len() {
+            o.gso_buf.push_bytes(batch[i].data.view_of())
+        }
+        let dst = batch[0].to
+        let sent_bytes: i64 = match dst {
+            .V4 { ip, port } => match raw4 {
+                .Some(r4) => UdpOffload.send_gso_v4(r4, ip.bits(), port, o.gso_buf.view_of(), seg.to_u16()),
+                .None => 0i64 - 38i64,
+            },
+            .V6 { ip, port, scope_id } => match raw6 {
+                .Some(r6) => UdpOffload.send_gso_v6(r6, ip.hi, ip.lo, port, scope_id, o.gso_buf.view_of(), seg.to_u16()),
+                .None => 0i64 - 38i64,
+            },
+        }
+        if sent_bytes == total.to_i64() {
+            did = true
+            o.gso_batches += 1u64
+            o.gso_segments += batch.len()
+            o.gso_bytes += total
+            if v4 { o.count4 -= batch.len() } else { o.count6 -= batch.len() }
+            continue
+        }
+        let code: i64 = 0i64 - sent_bytes
+        let wouldblock: bool = code == std.os.EAGAIN.to_i64() || code == std.os.ENOBUFS.to_i64() || code == std.os.ENOMEM.to_i64()
+        let restore: Vec<PendingUdp> = move batch
+        while restore.len() > 0u64 {
+            let item = restore.pop() catch { NotFound => break }
+            o.queue.push_front(move item)
+        }
+        if wouldblock {
+            retry = false
+        } else {
+            o.gso_fallbacks += 1u64
+            o.gso_disabled = true
+        }
+    }
+    did
+}
+
 /// Sends queued UDP datagrams in order. A full kernel send buffer keeps the current packet at the
 /// front and returns; the engine waits for the UDP socket to become writable.
 priv fn flush_udp_queue(mut rt: NodeRuntime, mut live: NodeLive) -> bool
-    needs { std.sys.Net } {
+    needs { std.sys.Net, UdpOffload } {
     let f4 = take_fd(mut live, true)
     let raw4: Option<i32> = match f4 {
         .Some(fd) => Option.Some(std.os.into_raw(move fd)),
@@ -1987,7 +2168,11 @@ priv fn flush_udp_queue(mut rt: NodeRuntime, mut live: NodeLive) -> bool
         .Some(fd) => Option.Some(std.os.into_raw(move fd)),
         .None => Option.None,
     }
-    let did: bool = udp_outbox_flush(mut rt.udp_outbox, { to, data => rt_udp_send_raw(raw4, raw6, to, data) })
+    let did: bool = if rt.udp_offload {
+        udp_outbox_flush_offload(mut rt.udp_outbox, raw4, raw6)
+    } else {
+        udp_outbox_flush(mut rt.udp_outbox, { to, data => rt_udp_send_raw(raw4, raw6, to, data) })
+    }
     match raw4 {
         .Some(raw) => put_fd(mut live, true, Option.Some(std.os.from_raw(raw))),
         .None => {}
@@ -2251,28 +2436,78 @@ priv fn update_up_state(mut rt: NodeRuntime, live: NodeLive) {
 }
 
 priv fn read_udp_fd(mut rt: NodeRuntime, mut live: NodeLive, is_v4: bool, now_ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Random, UdpOffload } {
     let fop = take_fd(mut live, is_v4)
     let any = false
     match fop {
         .Some(fd) => {
-            let count = 0u64
-            while count < 64u64 {
-                rt.udp_rx.clear()
-                let res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { std.sys.Net.recv_from(fd, mut rt.udp_rx, 65535u64)? }
-                match move res {
-                    .Ok(info) => {
-                        count += 1u64
-                        any = true
-                        rt.scratch.clear()
-                        let b = rt.udp_rx.view_range(0, info.len)
-                        rt.scratch.push_bytes(b)
-                        live.mc.on_udp(now_ms, info.addr, rt.scratch.view_of(), mut rt.mc_out)
+            if rt.udp_offload {
+                let raw: i32 = std.os.into_raw(move fd)
+                let count = 0u64
+                let reading = true
+                while reading && count < 64u64 {
+                    let n: i64 = 0i64
+                    let src: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_bits(0u32), port: 0u16 }
+                    let seg: u64 = 0u64
+                    if is_v4 {
+                        let out = GroOut { src_bits: 0u32, port: 0u16, seg_size: 0u16 }
+                        n = UdpOffload.recv_gro_v4(raw, mut rt.gro_buf.slice_mut(0u64, 65536u64), mut out)
+                        if n <= 0i64 { break }
+                        src = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_bits(out.src_bits), port: out.port }
+                        seg = out.seg_size.to_u64()
+                    } else {
+                        let out6 = GroOutV6 { src_hi: 0u64, src_lo: 0u64, port: 0u16, seg_size: 0u16, scope_id: 0u32 }
+                        n = UdpOffload.recv_gro_v6(raw, mut rt.gro_buf.slice_mut(0u64, 65536u64), mut out6)
+                        if n <= 0i64 { break }
+                        let ip6 = std.sys.Ipv6Addr { hi: out6.src_hi, lo: out6.src_lo }
+                        src = std.sys.SocketAddr.V6 { ip: ip6, port: out6.port, scope_id: out6.scope_id }
+                        seg = out6.seg_size.to_u64()
                     }
-                    .Err(_) => break
+                    let got: u64 = n.to_u64()
+                    count += 1u64
+                    any = true
+                    rt.gro_recv_calls += 1u64
+                    rt.gro_bytes += got
+                    if seg > 0u64 && seg < got {
+                        let off = 0u64
+                        while off < got {
+                            let rem: u64 = got - off
+                            let len: u64 = if rem < seg { rem } else { seg }
+                            rt.scratch.clear()
+                            let b = rt.gro_buf.view_range(off, off + len)
+                            rt.scratch.push_bytes(b)
+                            live.mc.on_udp(now_ms, src, rt.scratch.view_of(), mut rt.mc_out)
+                            rt.gro_segments += 1u64
+                            off += len
+                        }
+                    } else {
+                        rt.scratch.clear()
+                        let b = rt.gro_buf.view_range(0u64, got)
+                        rt.scratch.push_bytes(b)
+                        live.mc.on_udp(now_ms, src, rt.scratch.view_of(), mut rt.mc_out)
+                        rt.gro_segments += 1u64
+                    }
                 }
+                put_fd(mut live, is_v4, Option.Some(std.os.from_raw(raw)))
+            } else {
+                let count = 0u64
+                while count < 64u64 {
+                    rt.udp_rx.clear()
+                    let res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { std.sys.Net.recv_from(fd, mut rt.udp_rx, 65535u64)? }
+                    match move res {
+                        .Ok(info) => {
+                            count += 1u64
+                            any = true
+                            rt.scratch.clear()
+                            let b = rt.udp_rx.view_range(0, info.len)
+                            rt.scratch.push_bytes(b)
+                            live.mc.on_udp(now_ms, info.addr, rt.scratch.view_of(), mut rt.mc_out)
+                        }
+                        .Err(_) => break
+                    }
+                }
+                put_fd(mut live, is_v4, Option.Some(fd))
             }
-            put_fd(mut live, is_v4, Option.Some(fd))
         }
         .None => {}
     }
@@ -2280,7 +2515,7 @@ priv fn read_udp_fd(mut rt: NodeRuntime, mut live: NodeLive, is_v4: bool, now_ms
 }
 
 priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, events: Vec<std.sys.PollEvent>, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, UdpOffload } {
     let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
     for i in 0..events.len() {
         let ev = events[i]
@@ -2313,7 +2548,7 @@ priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std
 }
 
 priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, UdpOffload } {
     let round = 0u64
     let more = true
     while more && round < 16u64 {
@@ -2348,6 +2583,31 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
         more = did
     }
     rt_update_udp_write_interest(mut rt, mut live, mut poller)
+    if rt.offload_unavailable && !rt.offload_reported_unavailable {
+        rt.offload_reported_unavailable = true
+        std.sys.Stdio.eprintln("tsnet udp-offload: unavailable, using normal sockets")
+    }
+    let offload_changed: bool = rt.udp_outbox.gso_segments != rt.offload_last_gso || rt.gro_segments != rt.offload_last_gro
+    if rt.udp_offload && offload_changed && now_ms >= rt.offload_report_ms + 25u64 {
+        rt.offload_report_ms = now_ms
+        rt.offload_last_gso = rt.udp_outbox.gso_segments
+        rt.offload_last_gro = rt.gro_segments
+        let s: str = "tsnet udp-offload: gso_batches="
+        std.text.push_u64(mut s, rt.udp_outbox.gso_batches)
+        s.push(" gso_segments=")
+        std.text.push_u64(mut s, rt.udp_outbox.gso_segments)
+        s.push(" gso_bytes=")
+        std.text.push_u64(mut s, rt.udp_outbox.gso_bytes)
+        s.push(" gso_fallbacks=")
+        std.text.push_u64(mut s, rt.udp_outbox.gso_fallbacks)
+        s.push(" gro_recv=")
+        std.text.push_u64(mut s, rt.gro_recv_calls)
+        s.push(" gro_segments=")
+        std.text.push_u64(mut s, rt.gro_segments)
+        s.push(" gro_bytes=")
+        std.text.push_u64(mut s, rt.gro_bytes)
+        std.sys.Stdio.eprintln(s)
+    }
     match auth_prompt_take_due(mut rt.auth_prompt, now_ms) {
         .Some(url) => log_auth_prompt(rt, url)
         .None => {}
@@ -2447,7 +2707,7 @@ pub fn Node.release(move n: Node, mut poller: std.sys.Poller)
 }
 
 pub fn Node.on_ready(n: Node, mut poller: std.sys.Poller, events: Vec<std.sys.PollEvent>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, UdpOffload } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -2472,7 +2732,7 @@ pub fn Node.on_ready(n: Node, mut poller: std.sys.Poller, events: Vec<std.sys.Po
 }
 
 pub fn Node.on_timer(n: Node, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, UdpOffload } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {

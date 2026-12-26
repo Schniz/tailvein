@@ -1,0 +1,75 @@
+namespace tsnet
+
+/// Result of one Linux UDP_GRO recvmsg. `src_bits` is the IPv4 address as a host-order u32
+/// (first octet in the most significant byte, matching std.sys.Ipv4Addr.bits).
+@repr(C) @derive(Copy)
+pub struct GroOut {
+    pub src_bits: u32
+    pub port: u16
+    pub seg_size: u16
+}
+
+@repr(C) @derive(Copy)
+pub struct GroOutV6 {
+    pub src_hi: u64
+    pub src_lo: u64
+    pub port: u16
+    pub seg_size: u16
+    pub scope_id: u32
+}
+
+/// Isolated Linux UDP_SEGMENT / UDP_GRO adapter (tsnet/csrc/udpoffload.c). On other hosts every
+/// call fails with -ENOSYS so callers stay on the normal socket path.
+pub shareable extern service UdpOffloadSys {
+    fn enable_gro(fd: i32) -> i32 = "udpoffload_enable_gro";
+    fn send_gso_v4(fd: i32, addr_bits: u32, port_host: u16, data: [u8], seg_size: u16) -> i64 = "udpoffload_send_gso_v4";
+    fn send_gso_v6(fd: i32, addr_hi: u64, addr_lo: u64, port_host: u16, scope_id: u32, data: [u8], seg_size: u16) -> i64 = "udpoffload_send_gso_v6";
+    fn recv_gro_v4(fd: i32, mut buf: [u8], mut out: GroOut) -> i64 = "udpoffload_recv_gro_v4";
+    fn recv_gro_v6(fd: i32, mut buf: [u8], mut out: GroOutV6) -> i64 = "udpoffload_recv_gro_v6";
+}
+
+pub shareable service UdpOffload {
+    fn enable_gro(fd: i32) -> bool;
+    fn send_gso_v4(fd: i32, addr_bits: u32, port_host: u16, data: [u8], seg_size: u16) -> i64;
+    fn send_gso_v6(fd: i32, addr_hi: u64, addr_lo: u64, port_host: u16, scope_id: u32, data: [u8], seg_size: u16) -> i64;
+    fn recv_gro_v4(fd: i32, mut buf: [u8], mut out: GroOut) -> i64;
+    fn recv_gro_v6(fd: i32, mut buf: [u8], mut out: GroOutV6) -> i64;
+}
+
+/// Default: normal sockets, no offload.
+pub layer UdpOffload.Disabled: UdpOffload {
+    fn enable_gro(fd: i32) -> bool { let _ = fd; false }
+    fn send_gso_v4(fd: i32, addr_bits: u32, port_host: u16, data: [u8], seg_size: u16) -> i64 {
+        let _ = fd; let _ = addr_bits; let _ = port_host; let _ = data; let _ = seg_size
+        0i64 - 38i64
+    }
+    fn send_gso_v6(fd: i32, addr_hi: u64, addr_lo: u64, port_host: u16, scope_id: u32, data: [u8], seg_size: u16) -> i64 {
+        let _ = fd; let _ = addr_hi; let _ = addr_lo; let _ = port_host; let _ = scope_id; let _ = data; let _ = seg_size
+        0i64 - 38i64
+    }
+    fn recv_gro_v4(fd: i32, mut buf: [u8], mut out: GroOut) -> i64 {
+        let _ = fd; let _ = buf; let _ = out
+        0i64 - 38i64
+    }
+    fn recv_gro_v6(fd: i32, mut buf: [u8], mut out: GroOutV6) -> i64 {
+        let _ = fd; let _ = buf; let _ = out
+        0i64 - 38i64
+    }
+}
+
+/// Live Linux layer. A program root that opts in provides [[UdpOffloadSys]] and this layer.
+pub layer UdpOffload.Linux: UdpOffload needs { UdpOffloadSys } {
+    fn enable_gro(fd: i32) -> bool { UdpOffloadSys.enable_gro(fd) == 0 }
+    fn send_gso_v4(fd: i32, addr_bits: u32, port_host: u16, data: [u8], seg_size: u16) -> i64 {
+        UdpOffloadSys.send_gso_v4(fd, addr_bits, port_host, data, seg_size)
+    }
+    fn send_gso_v6(fd: i32, addr_hi: u64, addr_lo: u64, port_host: u16, scope_id: u32, data: [u8], seg_size: u16) -> i64 {
+        UdpOffloadSys.send_gso_v6(fd, addr_hi, addr_lo, port_host, scope_id, data, seg_size)
+    }
+    fn recv_gro_v4(fd: i32, mut buf: [u8], mut out: GroOut) -> i64 {
+        UdpOffloadSys.recv_gro_v4(fd, mut buf, mut out)
+    }
+    fn recv_gro_v6(fd: i32, mut buf: [u8], mut out: GroOutV6) -> i64 {
+        UdpOffloadSys.recv_gro_v6(fd, mut buf, mut out)
+    }
+}

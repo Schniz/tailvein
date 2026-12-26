@@ -81,6 +81,8 @@ pub struct EnvValues {
     pub prog: str = "tsnet"
     /// Tailscale debug knobs: `TS_DEBUG_ALWAYS_USE_DERP` or `TS_DEBUG_NEVER_DIRECT_UDP`.
     pub relay_only: bool = false
+    /// Opt-in Linux UDP_SEGMENT / UDP_GRO adapter (`TS_EXPERIMENTAL_UDP_OFFLOAD=1`).
+    pub udp_offload: bool = false
 }
 
 /// Resolved configuration handed to the engine.
@@ -103,6 +105,7 @@ pub struct Resolved {
     pub udp_buffer_bytes: u64
     pub accept_backlog: u64
     pub relay_only: bool
+    pub udp_offload: bool
 }
 
 priv fn get_opt(opt: Option<str>) -> str {
@@ -142,6 +145,7 @@ pub fn EnvValues.from_env() -> EnvValues needs { std.sys.Env } {
         config_dir: cfg_dir,
         prog,
         relay_only: relay_only_from_env(),
+        udp_offload: parse_go_bool(get_opt(std.sys.Env.var("TS_EXPERIMENTAL_UDP_OFFLOAD"))),
     }
 }
 
@@ -268,6 +272,7 @@ pub fn Config.resolve(config: Config, env: EnvValues) -> Resolved fails { Error 
         udp_buffer_bytes: config.udp_buffer_bytes,
         accept_backlog: config.accept_backlog,
         relay_only: env.relay_only,
+        udp_offload: env.udp_offload,
     }
 }
 

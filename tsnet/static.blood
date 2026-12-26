@@ -386,6 +386,11 @@ pub fn Server.start_static(config: Config, move identity: StaticIdentity) -> (Se
 
 pub fn Server.start_static_with_capacity(config: Config, move identity: StaticIdentity, capacity: u64) -> (Server, std.sync.Channel<StaticEvent>, std.sys.Thread<()>)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.sys.Threads } fails { Error } {
+    provide { UdpOffload.Disabled } { start_static_with_capacity_impl(config, move identity, capacity)? }
+}
+
+priv fn start_static_with_capacity_impl(config: Config, move identity: StaticIdentity, capacity: u64) -> (Server, std.sync.Channel<StaticEvent>, std.sys.Thread<()>)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.sys.Threads, UdpOffload } fails { Error } {
     let env = EnvValues.from_env()
     let resolved0 = match try { config.resolve(env)? } {
         .Ok(r) => r

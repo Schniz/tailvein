@@ -239,8 +239,9 @@ def run_once(bins, env, work, info, pairing, path, op, size, timeout):
             src, s_peak = resources.wait_rusage(srv, timeout)
         except RuntimeError as err:
             raise BenchError("%s: server timed out waiting for client ack (%s)" % (tag, err))
+        srv_err = srv.stderr.read()
         if src != 0:
-            raise BenchError("%s: server exit %s: %s" % (tag, src, srv.stderr.read()[-1000:]))
+            raise BenchError("%s: server exit %s: %s" % (tag, src, srv_err[-1000:]))
         srv_out = srv.stdout.read()
         cli.stdin.close()
         try:
@@ -269,8 +270,18 @@ def run_once(bins, env, work, info, pairing, path, op, size, timeout):
         via = redact(receiver.get("via")) if isinstance(receiver.get("via"), str) else receiver.get("via")
         server_via = redact(sr.get("via")) if isinstance(sr.get("via"), str) else sr.get("via")
         client_via = redact(cr.get("via")) if isinstance(cr.get("via"), str) else cr.get("via")
+        offload_counters = ""
+        for line in srv_err.splitlines():
+            if line.startswith("tsnet udp-offload:"):
+                offload_counters = line.strip()
+        client_offload_counters = ""
+        for line in cli_err.splitlines():
+            if line.startswith("tsnet udp-offload:"):
+                client_offload_counters = line.strip()
         return {"kind": "tsnet", "path": path, "op": op, "server": server_kind,
                 "client": client_kind, "pair": PAIR_TAG[pairing], "bytes": size,
+                "offload_counters": offload_counters,
+                "client_offload_counters": client_offload_counters,
                 "relayed_bytes": relayed,
                 "via": via, "server_via": server_via, "client_via": client_via,
                 "seconds": secs, "mbps": (size / 1e6) / secs, "exact": True, "load1": os.getloadavg()[0],
