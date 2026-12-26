@@ -169,3 +169,64 @@ test "drop-tail queue 160: burst loss 50..1700 recovers within time limit" {
         assert ms <= limit_ms
     }
 }
+
+test "partial ACK in SACK recovery immediately sends next batch without RACK wait" {
+    let s = loss_new(0)?
+    let (c, srv) = loss_connect(mut s)?
+    let cidx = handle_index(c)
+    s.a.sockets[cidx].tcp.cwnd = 4_000_000
+    s.a.sockets[cidx].tcp.ssthresh = 4_000_000
+    let payload: Vec<u8> = Vec.filled(80_000, 0x42)
+    let sent = s.a.tcp_send(s.now, c, payload.view_of()) ?? 0
+    assert sent == 80_000
+
+    // Emit all data segments from A at the same timestamp.
+    let _ = s.a.poll(s.now, mut s.arena_a)
+    let pkts = loss_collect(s.arena_a)
+    s.arena_a.clear()
+    assert pkts.len() > 43
+
+    // Deliver first 3 segments, drop the next 40, and deliver the tail one by one so B emits
+    // a SACK dupACK for each out-of-order segment (triggering 3 dupACKs -> fast recovery).
+    let i: u64 = 0
+    while i < pkts.len() {
+        if i < 3 || i >= 43 {
+            s.b.on_packet(s.now, pkts[i].view_of())
+            let _ = s.b.poll(s.now, mut s.arena_b)
+            let acks = loss_collect(s.arena_b)
+            s.arena_b.clear()
+            for a in acks {
+                if !s.a.sockets[cidx].tcp.in_recovery {
+                    s.a.on_packet(s.now, a.view_of())
+                }
+            }
+        }
+        i += 1
+    }
+    assert s.a.sockets[cidx].tcp.in_recovery
+    let probe_dl = s.a.sockets[cidx].tcp.recovery_probe_deadline ?? 0
+    assert probe_dl > s.now
+    let first_batch = s.a.stats.sack_retransmits
+    assert first_batch == 32
+
+    // Poll A to emit the first 32 retransmitted segments and deliver them to B at the same s.now.
+    let _ = s.a.poll(s.now, mut s.arena_a)
+    let retx1 = loss_collect(s.arena_a)
+    s.arena_a.clear()
+    assert retx1.len() >= 32
+    for p in retx1 {
+        s.b.on_packet(s.now, p.view_of())
+    }
+
+    // B emits a partial ACK advancing snd_una past the first 32 holes; deliver it strictly before probe_dl.
+    let _ = s.b.poll(s.now, mut s.arena_b)
+    let acks2 = loss_collect(s.arena_b)
+    s.arena_b.clear()
+    assert s.now < probe_dl
+    for a in acks2 {
+        s.a.on_packet(s.now, a.view_of())
+    }
+    // Partial ACK must have cleared the RACK wait and immediately sent the next batch (> 32).
+    assert s.a.stats.sack_retransmits > first_batch
+    let _ = srv
+}

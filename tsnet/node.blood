@@ -2299,6 +2299,13 @@ priv fn live_rx_can_submit(live: NodeLive) -> bool {
     }
 }
 
+priv fn live_pool_rx_can_submit(live: NodeLive) -> bool {
+    match live.crypto_pool {
+        .Some(p) => CryptoPool.rx_can_submit(p),
+        .None => false,
+    }
+}
+
 priv fn live_use_rx_pool(live: NodeLive, items_len: u64) -> bool {
     match live.crypto_pool {
         .Some(p) => p.rx_in_flight_batches > 0u64 || items_len > CRYPTO_INLINE_THRESHOLD,
@@ -2861,7 +2868,7 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
         if pump_stack_out(mut rt, mut live, now_ms, wall_ms) { did = true }
         if pump_stack_events(mut rt, mut live, now_ms) { did = true }
         if rt_flush_udp(mut rt, mut live, now_ms) { did = true }
-        if did && live_rx_can_submit(live) {
+        if did && live_pool_rx_can_submit(live) {
             if read_udp_fd(mut rt, mut live, true, now_ms) { did = true }
         }
         more = did
