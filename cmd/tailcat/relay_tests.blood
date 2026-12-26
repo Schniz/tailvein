@@ -1,0 +1,345 @@
+// Ported from github.com/tailscale/tailcat tailcat.go (ProxyConns) tests (BSD-3-Clause)
+namespace tailcatcli
+
+priv fn r_test_opts() -> std.sys.Thread.Options {
+    std.sys.Thread.Options { name: Option.None, stack_bytes: Option.Some(262144u64) }
+}
+
+priv fn r_listen() -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 512 })?
+    let r: Result<u16, std.sys.IoError> = try { std.sys.Net.local_port(fd)? }
+    let raw = std.os.into_raw(move fd)
+    match r {
+        .Ok(port) => (raw, port)
+        .Err(e) => fail e
+    }
+}
+
+priv fn r_connect(port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+    std.os.into_raw(move fd)
+}
+
+priv fn r_accept(listener_raw: i32) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l: std.os.Fd = std.os.from_raw(listener_raw)
+    let r: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(l)? }
+    let _ = std.os.into_raw(move l)
+    match r {
+        .Ok(c) => std.os.into_raw(move c)
+        .Err(e) => fail e
+    }
+}
+
+priv fn r_pair() -> (i32, i32) needs { std.sys.Net } {
+    let res: Result<(i32, i32), std.sys.IoError> = try {
+        let (l, port) = r_listen()?
+        let x = r_connect(port)?
+        let a = r_accept(l)?
+        fd_close(l)
+        (a, x)
+    }
+    match res {
+        .Ok(v) => v
+        .Err(_) => (-1i32, -1i32)
+    }
+}
+
+priv fn r_read_all(raw: i32) -> Vec<u8> needs { std.sys.Net } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    loop {
+        match fd_recv_some(raw, 65536u64) {
+            .Data(data) => out.push_bytes(data.view_of()),
+            .Eof => break,
+            .Failed => break,
+        }
+    }
+    out
+}
+
+priv fn r_vec_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// --- half-close both ways ---
+
+priv fn r_halfclose_server(raw: i32) -> Vec<u8> needs { std.sys.Net } {
+    let got = r_read_all(raw)
+    let _ = fd_send_all(raw, b"pong")
+    fd_shutdown_write(raw)
+    fd_close(raw)
+    got
+}
+
+test "relay: half-close propagates in both directions" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (a, x) = r_pair()
+        let (b, y) = r_pair()
+        let server = std.sys.Thread.spawn<i32, Vec<u8>>(y, relay_thread_options(), { move raw => r_halfclose_server(raw) })
+        let sth = match server {
+            .Ok(t) => t,
+            .Err(e) => { let _ = e; assert false; return }
+        }
+        let relay = relay_fd_fd_spawn(a, b, RELAY_CHUNK)
+        let rt = match relay {
+            .Some(t) => t,
+            .None => { assert false; return }
+        }
+        assert fd_send_all(x, b"ping")
+        fd_shutdown_write(x)
+        let got = r_read_all(x)
+        fd_close(x)
+        assert r_vec_eq(got, std.bytes.of_str("pong"))
+        let srv_got = std.sys.Thread.join(move sth)
+        assert r_vec_eq(srv_got, std.bytes.of_str("ping"))
+        std.sys.Thread.join(move rt)
+    }
+}
+
+// --- 100 MB with checksum in both directions ---
+
+@overflow(wrap)
+priv fn r_fnv(h0: u64, data: [u8]) -> u64 {
+    let h: u64 = h0
+    for i in 0..data.len() {
+        h = (h ^ data[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn r_fill_pattern(mut buf: [u8], off: u64) {
+    for i in 0..buf.len() {
+        let v: u64 = off + i
+        buf[i] = ((v * 131u64) + (v >> 7u64)).to_u8()
+    }
+}
+
+@derive(Copy)
+priv struct RBigArg {
+    priv raw: i32
+    priv total: u64
+}
+
+priv fn r_big_send(raw: i32, total: u64) -> u64 needs { std.sys.Net } {
+    let chunk: u64 = 65536u64
+    let buf: Vec<u8> = Vec.filled<u8>(chunk, 0u8)
+    let mut_h: u64 = 14695981039346656037u64
+    let off: u64 = 0u64
+    while off < total {
+        let n: u64 = if total - off < chunk { total - off } else { chunk }
+        let s = buf.slice_mut(0u64, n)
+        r_fill_pattern(mut s, off)
+        mut_h = r_fnv(mut_h, s)
+        if !fd_send_all(raw, s) { return 0u64 }
+        off += n
+    }
+    fd_shutdown_write(raw)
+    mut_h
+}
+
+priv fn r_big_recv(raw: i32) -> (u64, u64) needs { std.sys.Net } {
+    let mut_h: u64 = 14695981039346656037u64
+    let mut_n: u64 = 0u64
+    loop {
+        match fd_recv_some(raw, 65536u64) {
+            .Data(data) => {
+                mut_n += data.len()
+                mut_h = r_fnv(mut_h, data.view_of())
+            }
+            .Eof => break,
+            .Failed => return (0u64, 0u64),
+        }
+    }
+    (mut_n, mut_h)
+}
+
+priv fn r_big_send_entry(move arg: RBigArg) -> u64 needs { std.sys.Net } {
+    let RBigArg { raw, total } = move arg
+    r_big_send(raw, total)
+}
+
+priv fn r_big_recv_entry(move arg: RBigArg) -> (u64, u64) needs { std.sys.Net } {
+    let RBigArg { raw, total: _ } = move arg
+    r_big_recv(raw)
+}
+
+test "relay: 100 MB with checksum in both directions over loopback" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let total: u64 = 100_000_000u64
+        let (a, x) = r_pair()
+        let (b, y) = r_pair()
+        let relay = relay_fd_fd_spawn(a, b, RELAY_CHUNK)
+        let rt = match relay {
+            .Some(t) => t,
+            .None => { assert false; return }
+        }
+        let cw = std.sys.Thread.spawn<RBigArg, u64>(RBigArg { raw: x, total: total }, r_test_opts(), { move arg => r_big_send_entry(move arg) })
+        let cr = std.sys.Thread.spawn<RBigArg, (u64, u64)>(RBigArg { raw: x, total: total }, r_test_opts(), { move arg => r_big_recv_entry(move arg) })
+        let sw = std.sys.Thread.spawn<RBigArg, u64>(RBigArg { raw: y, total: total }, r_test_opts(), { move arg => r_big_send_entry(move arg) })
+        let sr = std.sys.Thread.spawn<RBigArg, (u64, u64)>(RBigArg { raw: y, total: total }, r_test_opts(), { move arg => r_big_recv_entry(move arg) })
+        let t_cw = match cw { .Ok(t) => t, .Err(e) => { let _ = e; assert false; return } }
+        let t_cr = match cr { .Ok(t) => t, .Err(e) => { let _ = e; assert false; return } }
+        let t_sw = match sw { .Ok(t) => t, .Err(e) => { let _ = e; assert false; return } }
+        let t_sr = match sr { .Ok(t) => t, .Err(e) => { let _ = e; assert false; return } }
+        let h_cw = std.sys.Thread.join(move t_cw)
+        let r_cr = std.sys.Thread.join(move t_cr)
+        let h_sw = std.sys.Thread.join(move t_sw)
+        let r_sr = std.sys.Thread.join(move t_sr)
+        assert h_cw != 0u64 && h_sw != 0u64
+        assert r_sr.0 == total && r_sr.1 == h_cw
+        assert r_cr.0 == total && r_cr.1 == h_sw
+        fd_close(x)
+        fd_close(y)
+        std.sys.Thread.join(move rt)
+    }
+}
+
+// --- slow reader ---
+
+priv fn r_slow_reader_entry(move arg: RBigArg) -> (u64, u64) needs { std.sys.Net, std.sys.Clock } {
+    let RBigArg { raw, total: _ } = move arg
+    let mut_h: u64 = 14695981039346656037u64
+    let mut_n: u64 = 0u64
+    let mut_reads: u64 = 0u64
+    loop {
+        match fd_recv_some(raw, 16384u64) {
+            .Data(data) => {
+                mut_n += data.len()
+                mut_h = r_fnv(mut_h, data.view_of())
+                mut_reads += 1u64
+                if (mut_reads % 4u64) == 0u64 {
+                    std.time.sleep(std.time.millis(1i64))
+                }
+            }
+            .Eof => break,
+            .Failed => return (0u64, 0u64),
+        }
+    }
+    fd_close(raw)
+    (mut_n, mut_h)
+}
+
+test "relay: slow reader backpressures but loses no bytes" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let total: u64 = 2_000_000u64
+        let (a, x) = r_pair()
+        let (b, y) = r_pair()
+        let relay = relay_fd_fd_spawn(a, b, RELAY_CHUNK)
+        let rt = match relay {
+            .Some(t) => t,
+            .None => { assert false; return }
+        }
+        let reader = std.sys.Thread.spawn<RBigArg, (u64, u64)>(RBigArg { raw: y, total: total }, r_test_opts(), { move arg => r_slow_reader_entry(move arg) })
+        let tr = match reader { .Ok(t) => t, .Err(e) => { let _ = e; assert false; return } }
+        let h = r_big_send(x, total)
+        assert h != 0u64
+        fd_close(x)
+        let got = std.sys.Thread.join(move tr)
+        assert got.0 == total
+        assert got.1 == h
+        std.sys.Thread.join(move rt)
+    }
+}
+
+// --- 210 parallel connections ---
+
+priv struct RParArg {
+    priv id: u64
+    priv raw: i32
+    priv gate: std.sync.Shared<std.sync.WaitFlag>
+}
+
+priv fn r_echo_entry(raw: i32) needs { std.sys.Net } {
+    loop {
+        match fd_recv_some(raw, 4096u64) {
+            .Data(data) => {
+                let _ = fd_send_all(raw, data.view_of())
+            }
+            .Eof => break,
+            .Failed => break,
+        }
+    }
+    fd_shutdown_write(raw)
+    fd_close(raw)
+}
+
+priv fn r_par_client(move arg: RParArg) -> bool needs { std.sys.Net } {
+    let RParArg { id, raw, gate } = move arg
+    let _ = gate.with(|f: std.sync.WaitFlag| -> bool { f.wait_timeout(10_000_000_000u64) })
+    std.sync.Shared.release<std.sync.WaitFlag>(move gate)
+    let payload: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    let text: str = "hello-connection-${id}"
+    payload.push_bytes(std.bytes.of_str(text).view_of())
+    let mut_j: u64 = id
+    while payload.len() < 512u64 {
+        payload.push_byte((mut_j % 251u64).to_u8())
+        mut_j += 7u64
+    }
+    if !fd_send_all(raw, payload.view_of()) {
+        fd_close(raw)
+        return false
+    }
+    fd_shutdown_write(raw)
+    let got = r_read_all(raw)
+    fd_close(raw)
+    r_vec_eq(got, payload)
+}
+
+test "relay: 210 parallel connections complete with half-close" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let n: u64 = 210u64
+        let gate: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        let relay_threads: Vec<std.sys.Thread<()>> = Vec.with_capacity<std.sys.Thread<()>>(n)
+        let echo_threads: Vec<std.sys.Thread<()>> = Vec.with_capacity<std.sys.Thread<()>>(n)
+        let client_threads: Vec<std.sys.Thread<bool>> = Vec.with_capacity<std.sys.Thread<bool>>(n)
+        let mut_fail: u64 = 0u64
+        for i in 0..n {
+            let (a, x) = r_pair()
+            let (b, y) = r_pair()
+            let relay = relay_fd_fd_spawn(a, b, RELAY_CHUNK)
+            match relay {
+                .Some(t) => relay_threads.push(move t),
+                .None => { mut_fail += 1u64 }
+            }
+            let echo = std.sys.Thread.spawn<i32, ()>(y, r_test_opts(), { move raw => r_echo_entry(raw) })
+            match echo {
+                .Ok(t) => echo_threads.push(move t),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg: raw, error: _ } = move e
+                    fd_close(raw)
+                    mut_fail += 1u64
+                }
+            }
+            let g = gate.share()
+            let client = std.sys.Thread.spawn<RParArg, bool>(RParArg { id: i, raw: x, gate: move g }, r_test_opts(), { move arg => r_par_client(move arg) })
+            match client {
+                .Ok(t) => client_threads.push(move t),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                    let RParArg { id: _, raw, gate: g2 } = move arg
+                    fd_close(raw)
+                    std.sync.Shared.release<std.sync.WaitFlag>(move g2)
+                    mut_fail += 1u64
+                }
+            }
+        }
+        assert mut_fail == 0u64
+        gate.with(|f: std.sync.WaitFlag| { f.notify_all() })
+        std.sync.Shared.release<std.sync.WaitFlag>(move gate)
+        let mut_ok: bool = true
+        std.Vec.drain_with<std.sys.Thread<bool>>(move client_threads) { move t =>
+            if !std.sys.Thread.join(move t) { mut_ok = false }
+        }
+        assert mut_ok
+        std.Vec.drain_with<std.sys.Thread<()>>(move echo_threads) { move t =>
+            let _ = std.sys.Thread.join(move t)
+        }
+        std.Vec.drain_with<std.sys.Thread<()>>(move relay_threads) { move t =>
+            let _ = std.sys.Thread.join(move t)
+        }
+    }
+}

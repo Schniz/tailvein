@@ -1,0 +1,277 @@
+// Ported from github.com/tailscale/tailcat cmd/tailcat/tailcat.go (clientMode, DrainTCP)
+// (BSD-3-Clause)
+/// Stdin/stdout pipe mode: reads standard input into the connection and the connection into
+/// standard output at the same time.
+///
+/// stdin EOF half-closes the connection write side (`close_write`) and keeps reading the
+/// connection. A remote EOF stops the stdin side and exits 0. Errors exit 1. SIGINT, SIGTERM and
+/// SIGHUP close the connection, drain and exit 1 (the first signal; the watcher stays installed
+/// during the short exit sequence). Closed stdout (`EPIPE`) is an ordinary write failure, so it
+/// exits 1 instead of killing the process with `SIGPIPE`.
+///
+/// The connection side is the [[Peer]] trait (scripted fake peers in tests, `tsnet.Conn` in
+/// production); stdin/stdout are raw descriptors (`0` and `1` in production, socket pairs in
+/// tests) read with `std.sys.Fs` under a poller so a remote EOF can stop a blocked stdin read.
+namespace tailcatcli
+
+priv const PIPE_STDIN_TOKEN: std.sys.Token = std.sys.Token { raw: 1u64 }
+priv const PIPE_SIGNAL_TOKEN: std.sys.Token = std.sys.Token { raw: 2u64 }
+
+priv fn pipe_flag_set(s: std.sync.Shared<std.sync.Atomic<u64>>, v: u64) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(s, |a: std.sync.Atomic<u64>| { a.store(v, std.sync.Ordering.Release) })
+}
+
+priv fn pipe_flag_get(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(s, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn pipe_poller_close(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let r: Result<(), std.sys.IoError> = try { std.sys.Poll.close(mut poller)? }
+    let _ = r
+}
+
+priv fn pipe_watcher_close(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let r: Result<(), std.sys.IoError> = try { std.sys.SignalWatcher.close(move watcher)? }
+    let _ = r
+}
+
+priv struct PipeInArg<W> {
+    priv writer: W
+    priv stdin_raw: i32
+    priv chunk: u64
+    priv poller: std.sys.Poller
+    priv stop: std.sync.Shared<std.sync.Atomic<u64>>
+    priv failed: std.sync.Shared<std.sync.Atomic<u64>>
+    priv signaled: std.sync.Shared<std.sync.Atomic<u64>>
+    priv signal_on: bool
+}
+
+/// Stdin -> connection direction (plus signal wake-up). Returns the writer peer on a normal stop
+/// or stdin EOF, or None when it failed, saw a signal, or disposed the writer to wake main.
+priv fn pipe_in_entry<W: Peer + ?Discard + std.Portable>(move arg: PipeInArg<W>) -> Option<W> needs { std.sys.Fs, std.sys.Poll } {
+    let PipeInArg { writer, stdin_raw, chunk, poller, stop, failed, signaled, signal_on } = move arg
+    defer std.sync.Shared.release_atomic<u64>(move stop)
+    defer std.sync.Shared.release_atomic<u64>(move failed)
+    defer std.sync.Shared.release_atomic<u64>(move signaled)
+    defer pipe_poller_close(mut poller)
+    let fd0: std.os.Fd = std.os.from_raw(stdin_raw)
+    let reg: Result<(), std.sys.IoError> = try { std.sys.Poll.register_fd(mut poller, fd0.borrow(), PIPE_STDIN_TOKEN, std.sys.Interest.of(.Readable))? }
+    match reg {
+        .Err(_) => {
+            pipe_flag_set(failed, 1u64)
+            writer.peer_dispose()
+            let _ = std.os.into_raw(move fd0)
+            return Option.None
+        }
+        .Ok(()) => {}
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let buf = std.bytes.Bytes.with_capacity(chunk)
+    let result: Option<W> = loop {
+        if pipe_flag_get(stop) != 0u64 {
+            break Option.Some(writer)
+        }
+        let waited: Result<u64, std.sys.IoError> = try { std.sys.Poll.wait(mut poller, mut ready, Option.None)? }
+        let got: u64 = match waited {
+            .Ok(n) => n
+            .Err(e) => {
+                if e.kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                pipe_flag_set(failed, 1u64)
+                writer.peer_dispose()
+                break Option.None
+            }
+        }
+        if got == 0u64 { continue }
+        let mut_signal: bool = false
+        let mut_stdin: bool = false
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if signal_on && ev.token.raw == PIPE_SIGNAL_TOKEN.raw {
+                mut_signal = true
+            } else if ev.token.raw == PIPE_STDIN_TOKEN.raw {
+                mut_stdin = true
+            } else if ev.token.raw == std.sys.WAKE_TOKEN.raw {
+                // The stop flag is checked at the top of the loop.
+            }
+        }
+        if mut_signal {
+            pipe_flag_set(signaled, 1u64)
+            writer.peer_dispose()
+            break Option.None
+        }
+        if !mut_stdin { continue }
+        buf.clear()
+        let rr: Result<u64, std.sys.IoError> = try { std.sys.Fs.read_some_max(fd0, mut buf, chunk)? }
+        let n: u64 = match rr {
+            .Ok(v) => v
+            .Err(e) => {
+                if e.kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                pipe_flag_set(failed, 1u64)
+                writer.peer_dispose()
+                break Option.None
+            }
+        }
+        if n == 0u64 {
+            writer.peer_close_write()
+            break Option.Some(writer)
+        }
+        if !writer.peer_write(buf.view_of()) {
+            pipe_flag_set(failed, 1u64)
+            writer.peer_dispose()
+            break Option.None
+        }
+    }
+    let _ = std.os.into_raw(move fd0)
+    result
+}
+
+/// Shared pipe implementation over the [[Peer]] seam and raw stdin/stdout descriptors.
+/// `stdin_raw` and `stdout_raw` are borrowed (never closed). `drain` runs after both directions
+/// stop, before the peers are disposed, on a clean EOF or a signal (like Go's `DrainTCP`); an
+/// ordinary copy error skips it, as Go exits before the drain.
+priv fn pipe_peer<R: Peer + ?Discard + std.Portable, W: Peer + ?Discard + std.Portable>(
+    move reader: R,
+    move writer: W,
+    stdin_raw: i32,
+    stdout_raw: i32,
+    chunk: u64,
+    drain: () -> (),
+) -> u8 needs { std.sys.Fs, std.sys.Poll, std.sys.Threads, std.sys.Signals, std.sys.Process } {
+    std.sys.Process.ignore_sigpipe()
+    let size: u64 = if chunk == 0u64 { RELAY_CHUNK } else { chunk }
+    let stop = std.sync.Shared.new_atomic<u64>(0u64)
+    let failed = std.sync.Shared.new_atomic<u64>(0u64)
+    let signaled = std.sync.Shared.new_atomic<u64>(0u64)
+    let watch_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+    }
+    let watcher: std.sys.SignalWatcher = match watch_res {
+        .Ok(w) => w
+        .Err(_) => {
+            reader.peer_dispose()
+            writer.peer_dispose()
+            std.sync.Shared.release_atomic<u64>(move stop)
+            std.sync.Shared.release_atomic<u64>(move failed)
+            std.sync.Shared.release_atomic<u64>(move signaled)
+            return 1u8
+        }
+    }
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
+    let code: u8 = 1u8
+    match poll_res {
+        .Err(_) => {
+            pipe_watcher_close(move watcher)
+            reader.peer_dispose()
+            writer.peer_dispose()
+        }
+        .Ok(poller) => {
+            let mut_signal_on: bool = false
+            match std.sys.Signals.poll_fd(watcher) {
+                .Some(bf) => {
+                    let rr: Result<(), std.sys.IoError> = try {
+                        std.sys.Poll.register_fd(mut poller, bf, PIPE_SIGNAL_TOKEN, std.sys.Interest.of(.Readable))?
+                    }
+                    match rr {
+                        .Ok(()) => mut_signal_on = true
+                        .Err(_) => {}
+                    }
+                }
+                .None => {}
+            }
+            let waker_res: Result<std.sys.Waker, std.sys.IoError> = try { std.sys.Poller.waker(mut poller, std.sys.WAKE_TOKEN)? }
+            match waker_res {
+                .Err(_) => {
+                    pipe_poller_close(mut poller)
+                    pipe_watcher_close(move watcher)
+                    reader.peer_dispose()
+                    writer.peer_dispose()
+                }
+                .Ok(waker) => {
+                    let arg = PipeInArg {
+                        writer: move writer
+                        stdin_raw
+                        chunk: size
+                        poller: move poller
+                        stop: stop.share()
+                        failed: failed.share()
+                        signaled: signaled.share()
+                        signal_on: mut_signal_on
+                    }
+                    let spawned = std.sys.Thread.spawn<PipeInArg<W>, Option<W>>(move arg, relay_thread_options(), { move a => pipe_in_entry(move a) })
+                    match spawned {
+                        .Err(err) => {
+                            let std.sys.Thread.SpawnError { arg: bad, error: _ } = move err
+                            let PipeInArg { writer: w0, stdin_raw: _, chunk: _, poller: p0, stop: s0, failed: f0, signaled: sg0, signal_on: _ } = move bad
+                            pipe_poller_close(mut p0)
+                            std.sync.Shared.release_atomic<u64>(move s0)
+                            std.sync.Shared.release_atomic<u64>(move f0)
+                            std.sync.Shared.release_atomic<u64>(move sg0)
+                            waker.release()
+                            pipe_watcher_close(move watcher)
+                            reader.peer_dispose()
+                            w0.peer_dispose()
+                        }
+                        .Ok(thread) => {
+                            let out_fd: std.os.Fd = std.os.from_raw(stdout_raw)
+                            let mut_copy_failed: bool = false
+                            loop {
+                                match reader.peer_read(size) {
+                                    .Data(data) => {
+                                        let r: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(out_fd, data.view_of())? }
+                                        match r {
+                                            .Ok(()) => {}
+                                            .Err(_) => {
+                                                mut_copy_failed = true
+                                                break
+                                            }
+                                        }
+                                    }
+                                    .Eof => break,
+                                    .Failed => {
+                                        mut_copy_failed = true
+                                        break
+                                    }
+                                }
+                            }
+                            let _ = std.os.into_raw(move out_fd)
+                            pipe_flag_set(stop, 1u64)
+                            waker.wake()
+                            let back: Option<W> = std.sys.Thread.join(move thread)
+                            let was_failed: bool = mut_copy_failed || pipe_flag_get(failed) != 0u64
+                            let was_signaled: bool = pipe_flag_get(signaled) != 0u64
+                            if was_signaled || !was_failed {
+                                drain()
+                            }
+                            reader.peer_dispose()
+                            match back {
+                                .Some(w) => w.peer_dispose()
+                                .None => {}
+                            }
+                            waker.release()
+                            pipe_watcher_close(move watcher)
+                            if was_failed || was_signaled {
+                                code = 1u8
+                            } else {
+                                code = 0u8
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std.sync.Shared.release_atomic<u64>(move stop)
+    std.sync.Shared.release_atomic<u64>(move failed)
+    std.sync.Shared.release_atomic<u64>(move signaled)
+    code
+}
+
+/// Production pipe: connection keys, process stdin (0) and stdout (1).
+priv fn pipe_conn(move conn: tsnet.Conn, chunk: u64, drain: () -> ()) -> u8 needs { std.sys.Fs, std.sys.Poll, std.sys.Threads, std.sys.Signals, std.sys.Process } {
+    let writer_conn = tsnet.Conn.share(conn)
+    pipe_peer(conn_peer_new(move conn), conn_peer_new(move writer_conn), 0i32, 1i32, chunk, drain)
+}

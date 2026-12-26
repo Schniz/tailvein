@@ -1,0 +1,340 @@
+// Ported from github.com/tailscale/tailcat cmd/tailcat/pipe_test.go and tailcat.go (clientMode)
+// tests (BSD-3-Clause)
+namespace tailcatcli
+
+priv struct FakeState {
+    priv to_peer: Vec<u8>
+    priv from_peer: Vec<u8>
+    priv from_pos: u64
+    priv write_ok: bool
+    priv block_reads: bool
+    priv write_closed: bool
+    priv close_write_calls: u64
+    priv write_calls: u64
+    priv disposed: bool
+    priv dispose_calls: u64
+}
+
+priv struct FakeSnap {
+    priv written: Vec<u8>
+    priv write_closed: bool
+    priv write_calls: u64
+    priv close_write_calls: u64
+    priv disposed: bool
+    priv dispose_calls: u64
+}
+
+priv enum FakeStep {
+    Data(Vec<u8>)
+    Eof
+    Failed
+    Wait
+}
+
+priv struct FakePeer {
+    priv state: std.sync.Shared<std.sync.Mutex<FakeState>>
+    priv wake: std.sync.Shared<std.sync.WaitFlag>
+}
+
+impl Peer for FakePeer {
+    fn peer_read(p: FakePeer, max: u64) -> PeerRead {
+        loop {
+            let step: FakeStep = std.sync.Shared.with_mutex<FakeState, FakeStep>(p.state, |mut st: FakeState| -> FakeStep {
+                if st.disposed { return FakeStep.Failed }
+                if st.from_pos < st.from_peer.len() {
+                    let left: u64 = st.from_peer.len() - st.from_pos
+                    let take: u64 = if left < max { left } else { max }
+                    let out: Vec<u8> = Vec.with_capacity(take)
+                    for i in 0..take {
+                        out.push_byte(st.from_peer[st.from_pos + i])
+                    }
+                    st.from_pos += take
+                    return FakeStep.Data(out)
+                }
+                if st.block_reads {
+                    if st.write_closed { return FakeStep.Eof }
+                    return FakeStep.Wait
+                }
+                return FakeStep.Eof
+            })
+            match step {
+                .Data(d) => return PeerRead.Data(d)
+                .Eof => return PeerRead.Eof
+                .Failed => return PeerRead.Failed
+                .Wait => {
+                    let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(p.wake, |f: std.sync.WaitFlag| -> bool { f.wait_timeout(20_000_000u64) })
+                }
+            }
+        }
+    }
+    fn peer_write(p: FakePeer, data: [u8]) -> bool {
+        std.sync.Shared.with_mutex<FakeState, bool>(p.state, |mut st: FakeState| -> bool {
+            st.write_calls += 1u64
+            if st.disposed || !st.write_ok { return false }
+            st.to_peer.push_bytes(data)
+            true
+        })
+    }
+    fn peer_close_write(p: FakePeer) {
+        std.sync.Shared.with_mutex<FakeState, ()>(p.state, |mut st: FakeState| {
+            st.write_closed = true
+            st.close_write_calls += 1u64
+        })
+    }
+    fn peer_share(p: FakePeer) -> FakePeer {
+        FakePeer { state: p.state.share(), wake: p.wake.share() }
+    }
+    fn peer_dispose(move p: FakePeer) {
+        let FakePeer { state, wake } = move p
+        std.sync.Shared.with_mutex<FakeState, ()>(state, |mut st: FakeState| {
+            st.disposed = true
+            st.dispose_calls += 1u64
+        })
+        std.sync.Shared.with<std.sync.WaitFlag, ()>(wake, |f: std.sync.WaitFlag| { f.notify_all() })
+        std.sync.Shared.release_mutex<FakeState>(move state)
+        std.sync.Shared.release<std.sync.WaitFlag>(move wake)
+    }
+}
+
+priv fn fake_shared_new(move from_peer: Vec<u8>, block_reads: bool, write_ok: bool) -> (std.sync.Shared<std.sync.Mutex<FakeState>>, std.sync.Shared<std.sync.WaitFlag>) {
+    let st = FakeState {
+        to_peer: Vec.new<u8>()
+        from_peer
+        from_pos: 0u64
+        write_ok
+        block_reads
+        write_closed: false
+        close_write_calls: 0u64
+        write_calls: 0u64
+        disposed: false
+        dispose_calls: 0u64
+    }
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(move st)
+    let wake: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    (state, wake)
+}
+
+priv fn fake_peer_of(obs: std.sync.Shared<std.sync.Mutex<FakeState>>, wake: std.sync.Shared<std.sync.WaitFlag>) -> FakePeer {
+    FakePeer { state: obs.share(), wake: wake.share() }
+}
+
+priv fn fake_pair_new(move from_peer: Vec<u8>, block_reads: bool, write_ok: bool) -> (FakePeer, FakePeer, std.sync.Shared<std.sync.Mutex<FakeState>>) {
+    let st = FakeState {
+        to_peer: Vec.new<u8>()
+        from_peer
+        from_pos: 0u64
+        write_ok
+        block_reads
+        write_closed: false
+        close_write_calls: 0u64
+        write_calls: 0u64
+        disposed: false
+        dispose_calls: 0u64
+    }
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(move st)
+    let wake: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let a = FakePeer { state: state.share(), wake: wake.share() }
+    let b = FakePeer { state: state.share(), wake: wake.share() }
+    std.sync.Shared.release<std.sync.WaitFlag>(move wake)
+    (a, b, state)
+}
+
+priv fn fake_snap(obs: std.sync.Shared<std.sync.Mutex<FakeState>>) -> FakeSnap {
+    std.sync.Shared.with_mutex<FakeState, FakeSnap>(obs, |mut st: FakeState| -> FakeSnap {
+        let written: Vec<u8> = Vec.with_capacity<u8>(st.to_peer.len())
+        written.push_bytes(st.to_peer.view_of())
+        FakeSnap {
+            written
+            write_closed: st.write_closed
+            write_calls: st.write_calls
+            close_write_calls: st.close_write_calls
+            disposed: st.disposed
+            dispose_calls: st.dispose_calls
+        }
+    })
+}
+
+priv fn fake_release(move obs: std.sync.Shared<std.sync.Mutex<FakeState>>) {
+    std.sync.Shared.release_mutex<FakeState>(move obs)
+}
+
+// --- stdin/stdout socket pairs for tests ---
+
+priv fn p_pair() -> (i32, i32) needs { std.sys.Unix } {
+    let r: Result<(std.os.Fd, std.os.Fd), std.sys.IoError> = try { std.sys.Unix.pair()? }
+    match r {
+        .Ok(v) => {
+            let (a, b) = v
+            (std.os.into_raw(move a), std.os.into_raw(move b))
+        }
+        .Err(_) => (-1i32, -1i32)
+    }
+}
+
+priv fn p_read_all(raw: i32) -> Vec<u8> needs { std.sys.Net } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(128u64)
+    loop {
+        match fd_recv_some(raw, 65536u64) {
+            .Data(data) => out.push_bytes(data.view_of()),
+            .Eof => break,
+            .Failed => break,
+        }
+    }
+    out
+}
+
+priv fn p_vec_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// --- tests ---
+
+test "pipe: stdin EOF half-closes and the response still arrives" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (in_r, in_w) = p_pair()
+        let (out_w, out_r) = p_pair()
+        let (reader, writer, obs) = fake_pair_new(std.bytes.of_str("the response"), true, true)
+        let stdin_w_data: Vec<u8> = std.bytes.of_str("the request")
+        let _ = fd_send_all(in_w, stdin_w_data.view_of())
+        fd_shutdown_write(in_w)
+        let drains = std.sync.Shared.new_atomic<u64>(0u64)
+        let code: u8 = pipe_peer(reader, writer, in_r, out_w, RELAY_CHUNK, { => {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(drains, |a: std.sync.Atomic<u64>| { a.store(1u64, std.sync.Ordering.Release) })
+        } })
+        assert code == 0u8
+        let drain_v = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(drains, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+        assert drain_v == 1u64
+        // Close our output writer so reading the response sees EOF.
+        fd_close(out_w)
+        let got_resp = p_read_all(out_r)
+        assert p_vec_eq(got_resp, std.bytes.of_str("the response"))
+        let snap = fake_snap(obs)
+        assert p_vec_eq(snap.written, std.bytes.of_str("the request"))
+        assert snap.write_closed
+        assert snap.close_write_calls == 1u64
+        assert snap.dispose_calls == 2u64
+        fake_release(move obs)
+        std.sync.Shared.release_atomic<u64>(move drains)
+        fd_close(in_r)
+        fd_close(in_w)
+        fd_close(out_r)
+    }
+}
+
+test "pipe: remote EOF stops a blocked stdin read and exits 0" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (in_r, in_w) = p_pair()
+        let (out_w, out_r) = p_pair()
+        let (reader, writer, obs) = fake_pair_new(Vec.new<u8>(), false, true)
+        let code: u8 = pipe_peer(reader, writer, in_r, out_w, RELAY_CHUNK, { => () })
+        assert code == 0u8
+        fd_close(out_w)
+        let got = p_read_all(out_r)
+        assert got.len() == 0u64
+        let snap = fake_snap(obs)
+        assert snap.written.len() == 0u64
+        assert snap.dispose_calls == 2u64
+        fake_release(move obs)
+        fd_close(in_r)
+        fd_close(in_w)
+        fd_close(out_r)
+    }
+}
+
+test "pipe: closed stdout (EPIPE) is an error exit code and skips the drain" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (in_r, in_w) = p_pair()
+        let (out_w, out_r) = p_pair()
+        fd_close(out_r)
+        let input: Vec<u8> = std.bytes.of_str("x")
+        let _ = fd_send_all(in_w, input.view_of())
+        fd_shutdown_write(in_w)
+        let (reader, writer, obs) = fake_pair_new(std.bytes.of_str("some response bytes"), false, true)
+        let drains = std.sync.Shared.new_atomic<u64>(0u64)
+        let code: u8 = pipe_peer(reader, writer, in_r, out_w, RELAY_CHUNK, { => {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(drains, |a: std.sync.Atomic<u64>| { a.store(1u64, std.sync.Ordering.Release) })
+        } })
+        assert code == 1u8
+        let drain_v = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(drains, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+        assert drain_v == 0u64
+        fake_release(move obs)
+        std.sync.Shared.release_atomic<u64>(move drains)
+        fd_close(in_r)
+        fd_close(in_w)
+        fd_close(out_w)
+    }
+}
+
+test "pipe: stdin write failure closes the peer and exits 1" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (in_r, in_w) = p_pair()
+        let (out_w, out_r) = p_pair()
+        let data: Vec<u8> = std.bytes.of_str("hello")
+        let _ = fd_send_all(in_w, data.view_of())
+        fd_shutdown_write(in_w)
+        let (reader, writer, obs) = fake_pair_new(Vec.new<u8>(), true, false)
+        let code: u8 = pipe_peer(reader, writer, in_r, out_w, RELAY_CHUNK, { => () })
+        assert code == 1u8
+        let snap = fake_snap(obs)
+        assert snap.write_calls >= 1u64
+        assert snap.disposed
+        fake_release(move obs)
+        fd_close(in_r)
+        fd_close(in_w)
+        fd_close(out_w)
+        fd_close(out_r)
+    }
+}
+
+priv fn p_signal_after(pid: u64, ms: u64) needs { std.sys.Clock, std.sys.Process } {
+    std.time.sleep(std.time.millis(ms.to_i64()))
+    let r: Result<(), std.os.Errno> = try { std.sys.Process.kill(pid, std.os.SIGINT)? }
+    let _ = r
+}
+
+test "pipe: SIGINT closes the connection, drains and exits 1" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (in_r, in_w) = p_pair()
+        let (out_w, out_r) = p_pair()
+        let (reader, writer, obs) = fake_pair_new(Vec.new<u8>(), true, true)
+        let pid: u64 = std.sys.Process.pid().to_u64()
+        let sig = std.sys.Thread.spawn<(u64, u64), ()>((pid, 300u64), r_test_opts(), { move a =>
+            let (p, ms) = move a
+            p_signal_after(p, ms)
+        })
+        let sth = match sig {
+            .Ok(t) => t
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                let _ = arg
+                fd_close(in_r)
+                fd_close(in_w)
+                fd_close(out_w)
+                fd_close(out_r)
+                fake_release(move obs)
+                assert false
+                return
+            }
+        }
+        let drains = std.sync.Shared.new_atomic<u64>(0u64)
+        let code: u8 = pipe_peer(reader, writer, in_r, out_w, RELAY_CHUNK, { => {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(drains, |a: std.sync.Atomic<u64>| { a.store(1u64, std.sync.Ordering.Release) })
+        } })
+        std.sys.Thread.join(move sth)
+        assert code == 1u8
+        let drain_v = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(drains, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+        assert drain_v == 1u64
+        let snap = fake_snap(obs)
+        assert snap.disposed
+        fake_release(move obs)
+        std.sync.Shared.release_atomic<u64>(move drains)
+        fd_close(in_r)
+        fd_close(in_w)
+        fd_close(out_w)
+        fd_close(out_r)
+    }
+}

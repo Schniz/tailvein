@@ -1,0 +1,389 @@
+// Ported from github.com/tailscale/tailcat tailcat.go (ProxyConns, closeWriter) and
+// cmd/tailcat/tailcat.go (tcpForwardTo) (BSD-3-Clause)
+/// Bidirectional byte relay with TCP half-close in both directions.
+///
+/// One dedicated OS thread per connection direction (two per relayed connection), each using
+/// blocking I/O with a bounded chunk buffer. Backpressure comes from the blocking writes on both
+/// sides. Dedicated threads do not consume `std.tasks.PoolTasks` carriers (the host parks only
+/// about 253 tasks at once), so hundreds of relayed connections work; the measured limit is the
+/// host's OS thread count (800 threads with 256 KiB stacks measured on this host). Spawn failure
+/// closes both sides instead of leaking them.
+///
+/// The relay logic is written over the small `Peer` trait so tests run it with scripted fake
+/// peers, and over raw socket descriptors so loopback tests exercise real sockets.
+namespace tailcatcli
+
+/// Default per-direction read chunk (Go's `io.Copy` buffer size).
+priv const RELAY_CHUNK: u64 = 32768u64
+
+/// Stack size for relay helper threads.
+priv const RELAY_THREAD_STACK: u64 = 524288u64
+
+priv enum PeerRead {
+    Data(Vec<u8>)
+    Eof
+    Failed
+}
+
+/// One side of a relayed stream. Implementations have no ambient capabilities so a relay thread
+/// can call them without owning a service layer; the local socket side goes through free
+/// functions that name `std.sys.Net`.
+priv trait Peer {
+    /// Reads up to `max` bytes: data, end of stream, or failure.
+    fn peer_read(p: Self, max: u64) -> PeerRead;
+    /// Writes all bytes; false when the write failed.
+    fn peer_write(p: Self, data: [u8]) -> bool;
+    /// Half-closes the write side.
+    fn peer_close_write(p: Self);
+    /// Shares this handle (for the other relay direction).
+    fn peer_share(p: Self) -> Self;
+    /// Releases the handle, closing its underlying stream when this is the last handle.
+    fn peer_dispose(move p: Self);
+}
+
+@derive(Copy)
+priv enum CopyEnd {
+    SourceEof
+    SourceFailed
+    DestFailed
+}
+
+priv fn relay_thread_options() -> std.sys.Thread.Options {
+    std.sys.Thread.Options { name: Option.None, stack_bytes: Option.Some(RELAY_THREAD_STACK) }
+}
+
+// ---------------------------------------------------------------------------
+// Socket descriptor helpers (local side of relay, forward listeners)
+// ---------------------------------------------------------------------------
+
+priv fn fd_recv_some(raw: i32, max: u64) -> PeerRead needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let buf = std.bytes.Bytes.with_capacity(max)
+    let r: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(fd, mut buf, max)? }
+    let _ = std.os.into_raw(move fd)
+    match r {
+        .Ok(0u64) => PeerRead.Eof
+        .Ok(_) => PeerRead.Data(buf.into_vec())
+        .Err(_) => PeerRead.Failed
+    }
+}
+
+priv fn fd_send_all(raw: i32, data: [u8]) -> bool needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let r: Result<(), std.sys.IoError> = try { std.sys.Net.send(fd, data)? }
+    let _ = std.os.into_raw(move fd)
+    match r {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
+
+priv fn fd_shutdown_write(raw: i32) needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let r: Result<(), std.sys.IoError> = try { std.sys.Net.shutdown_write(fd)? }
+    let _ = std.os.into_raw(move fd)
+    let _ = r
+}
+
+/// Closes an owned raw descriptor, ignoring a close error like a deferred `Close`.
+priv fn fd_close(move raw: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+}
+
+// ---------------------------------------------------------------------------
+// Copy loop, shared by fake peers and socket descriptors
+// ---------------------------------------------------------------------------
+
+/// Copies bytes until `read` reports EOF or failure, then half-closes the destination (as Go
+/// `ProxyConns` always calls `CloseWrite` after `io.Copy`, even on error). A destination write
+/// failure ends the copy and half-closes it too. Each `Data` chunk is at most `chunk` bytes.
+priv fn copy_loop(
+    read: (u64) -> PeerRead,
+    write: ([u8]) -> bool,
+    close_write: () -> (),
+    chunk: u64,
+) -> CopyEnd {
+    let size: u64 = if chunk == 0u64 { RELAY_CHUNK } else { chunk }
+    loop {
+        match read(size) {
+            .Data(data) => {
+                if data.len() == 0u64 { continue }
+                if !write(data.view_of()) {
+                    close_write()
+                    return CopyEnd.DestFailed
+                }
+            }
+            .Eof => {
+                close_write()
+                return CopyEnd.SourceEof
+            }
+            .Failed => {
+                close_write()
+                return CopyEnd.SourceFailed
+            }
+        }
+    }
+}
+
+priv fn copy_peer_to_fd<P: Peer + ?Discard>(src: P, dst_raw: i32, chunk: u64) -> CopyEnd needs { std.sys.Net } {
+    copy_loop(
+        { max => src.peer_read(max) },
+        { data => fd_send_all(dst_raw, data) },
+        { => fd_shutdown_write(dst_raw) },
+        chunk,
+    )
+}
+
+priv fn copy_fd_to_peer<P: Peer + ?Discard>(src_raw: i32, dst: P, chunk: u64) -> CopyEnd needs { std.sys.Net } {
+    copy_loop(
+        { max => fd_recv_some(src_raw, max) },
+        { data => dst.peer_write(data) },
+        { => dst.peer_close_write() },
+        chunk,
+    )
+}
+
+priv fn copy_fd_to_fd(src_raw: i32, dst_raw: i32, chunk: u64) -> CopyEnd needs { std.sys.Net } {
+    copy_loop(
+        { max => fd_recv_some(src_raw, max) },
+        { data => fd_send_all(dst_raw, data) },
+        { => fd_shutdown_write(dst_raw) },
+        chunk,
+    )
+}
+
+/// Copies a whole peer stream to `out_raw` (the one-shot `serve` stdout mode). Returns true on a
+/// clean EOF, false on a read or write failure.
+priv fn copy_peer_to_raw<P: Peer + ?Discard>(move peer: P, out_raw: i32, chunk: u64) -> bool needs { std.sys.Net } {
+    let ok = match copy_peer_to_fd(peer, out_raw, chunk) {
+        .SourceEof => true
+        .SourceFailed => false
+        .DestFailed => false
+    }
+    peer.peer_dispose()
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// tsnet.Conn adapter
+// ---------------------------------------------------------------------------
+
+/// Adapter from a `tsnet.Conn` handle to the capability-free [[Peer]] seam.
+priv struct ConnPeer {
+    priv conn: tsnet.Conn
+}
+
+priv fn conn_peer_new(move conn: tsnet.Conn) -> ConnPeer {
+    ConnPeer { conn }
+}
+
+impl Peer for ConnPeer {
+    fn peer_read(p: ConnPeer, max: u64) -> PeerRead {
+        let want: u64 = if max == 0u64 { RELAY_CHUNK } else { max }
+        let buf = std.bytes.Bytes.with_capacity(want)
+        let r: Result<u64, tsnet.Error> = try { tsnet.Conn.read(p.conn, mut buf, want)? }
+        match r {
+            .Ok(0u64) => PeerRead.Eof
+            .Ok(_) => PeerRead.Data(buf.into_vec())
+            .Err(_) => PeerRead.Failed
+        }
+    }
+    fn peer_write(p: ConnPeer, data: [u8]) -> bool {
+        let r: Result<(), tsnet.Error> = try { tsnet.Conn.write(p.conn, data)? }
+        match r {
+            .Ok(()) => true
+            .Err(_) => false
+        }
+    }
+    fn peer_close_write(p: ConnPeer) {
+        let r: Result<(), tsnet.Error> = try { tsnet.Conn.close_write(p.conn)? }
+        let _ = r
+    }
+    fn peer_share(p: ConnPeer) -> ConnPeer {
+        ConnPeer { conn: tsnet.Conn.share(p.conn) }
+    }
+    fn peer_dispose(move p: ConnPeer) {
+        let ConnPeer { conn } = move p
+        tsnet.Conn.close(move conn)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Threaded relay: Peer <-> local socket descriptor
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct PeerFdArg<P> {
+    priv peer: P
+    priv raw: i32
+    priv chunk: u64
+}
+
+@derive(Copy)
+priv struct PeerFdChildArg<P> {
+    priv peer: P
+    priv raw: i32
+    priv chunk: u64
+}
+
+priv fn peer_fd_child<P: Peer + ?Discard + std.Portable>(move arg: PeerFdChildArg<P>) -> P needs { std.sys.Net } {
+    let PeerFdChildArg { peer, raw, chunk } = move arg
+    let _ = copy_fd_to_peer(raw, peer, chunk)
+    peer
+}
+
+/// Supervisor: copies peer -> local fd, joins the local fd -> peer child, then closes the local
+/// descriptor and disposes both peer handles. Its own thread handle is joined by the listener's
+/// reaper.
+priv fn peer_fd_supervisor<P: Peer + ?Discard + std.Portable>(move arg: PeerFdArg<P>) needs { std.sys.Net, std.sys.Threads } {
+    let PeerFdArg { peer, raw, chunk } = move arg
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let out_peer = peer.peer_share()
+    let child = PeerFdChildArg { peer: out_peer, raw, chunk }
+    let spawned = std.sys.Thread.spawn<PeerFdChildArg<P>, P>(move child, relay_thread_options(), { move a => peer_fd_child(move a) })
+    match spawned {
+        .Ok(thread) => {
+            let _ = copy_peer_to_fd(peer, raw, chunk)
+            let child_peer = std.sys.Thread.join(move thread)
+            std.sys.Net.close_quiet(move fd)
+            child_peer.peer_dispose()
+            peer.peer_dispose()
+        }
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: bad_arg, error: _ } = move err
+            let PeerFdChildArg { peer: child_peer, raw: _, chunk: _ } = move bad_arg
+            std.sys.Net.close_quiet(move fd)
+            child_peer.peer_dispose()
+            peer.peer_dispose()
+        }
+    }
+}
+
+/// Starts relaying a `tsnet.Conn` to a connected local socket descriptor. Takes ownership of
+/// both; on thread-spawn failure it closes both and returns None. The returned thread handle
+/// joins when the relay ends and must be reaped/joined by the caller.
+priv fn relay_peer_fd_spawn<P: Peer + ?Discard + std.Portable>(move peer: P, local_raw: i32, chunk: u64) -> Option<std.sys.Thread<()>> needs { std.sys.Net, std.sys.Threads } {
+    let arg = PeerFdArg { peer, raw: local_raw, chunk }
+    let spawned = std.sys.Thread.spawn<PeerFdArg<P>, ()>(move arg, relay_thread_options(), { move a => peer_fd_supervisor(move a) })
+    match spawned {
+        .Ok(thread) => Option.Some(thread),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: bad_arg, error: _ } = move err
+            let PeerFdArg { peer: failed_peer, raw, chunk: _ } = move bad_arg
+            fd_close(raw)
+            failed_peer.peer_dispose()
+            Option.None
+        }
+    }
+}
+
+/// Starts relaying a `tsnet.Conn` to a connected local socket descriptor.
+priv fn relay_conn_fd_spawn(move conn: tsnet.Conn, local_raw: i32, chunk: u64) -> Option<std.sys.Thread<()>> needs { std.sys.Net, std.sys.Threads } {
+    relay_peer_fd_spawn(ConnPeer { conn }, local_raw, chunk)
+}
+
+// ---------------------------------------------------------------------------
+// Threaded loopback relay: socket descriptor <-> socket descriptor (tests, probes)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct FdFdArg {
+    priv a: i32
+    priv b: i32
+    priv chunk: u64
+}
+
+@derive(Copy)
+priv struct FdFdChildArg {
+    priv src: i32
+    priv dst: i32
+    priv chunk: u64
+}
+
+priv fn fd_fd_child(move arg: FdFdChildArg) needs { std.sys.Net } {
+    let FdFdChildArg { src, dst, chunk } = move arg
+    let _ = copy_fd_to_fd(src, dst, chunk)
+}
+
+priv fn fd_fd_supervisor(move arg: FdFdArg) needs { std.sys.Net, std.sys.Threads } {
+    let FdFdArg { a, b, chunk } = move arg
+    let fa: std.os.Fd = std.os.from_raw(a)
+    let fb: std.os.Fd = std.os.from_raw(b)
+    let child = FdFdChildArg { src: b, dst: a, chunk }
+    let spawned = std.sys.Thread.spawn<FdFdChildArg, ()>(move child, relay_thread_options(), { move x => fd_fd_child(move x) })
+    match spawned {
+        .Ok(thread) => {
+            let _ = copy_fd_to_fd(a, b, chunk)
+            std.sys.Thread.join(move thread)
+            std.sys.Net.close_quiet(move fa)
+            std.sys.Net.close_quiet(move fb)
+        }
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: bad_arg, error: _ } = move err
+            let FdFdChildArg { src: _, dst: _, chunk: _ } = move bad_arg
+            std.sys.Net.close_quiet(move fa)
+            std.sys.Net.close_quiet(move fb)
+        }
+    }
+}
+
+/// Starts relaying between two connected socket descriptors, taking ownership of both. Used by
+/// tests and by `serve`'s loopback path; production pairs a `tsnet.Conn` with a local socket.
+priv fn relay_fd_fd_spawn(a_raw: i32, b_raw: i32, chunk: u64) -> Option<std.sys.Thread<()>> needs { std.sys.Net, std.sys.Threads } {
+    let arg = FdFdArg { a: a_raw, b: b_raw, chunk }
+    let spawned = std.sys.Thread.spawn<FdFdArg, ()>(move arg, relay_thread_options(), { move x => fd_fd_supervisor(move x) })
+    match spawned {
+        .Ok(thread) => Option.Some(thread),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: bad_arg, error: _ } = move err
+            let FdFdArg { a, b, chunk: _ } = move bad_arg
+            fd_close(a)
+            fd_close(b)
+            Option.None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reaper: joins finished relay supervisor threads without blocking the accept loop
+// ---------------------------------------------------------------------------
+
+/// Holds linear supervisor thread handles and joins the finished ones; `close` joins the rest.
+priv struct Reaper {
+    priv threads: Vec<std.sys.Thread<()>>
+}
+
+priv fn reaper_new() -> Reaper {
+    Reaper { threads: Vec.new<std.sys.Thread<()>>() }
+}
+
+priv fn reaper_add(mut r: Reaper, move thread: std.sys.Thread<()>) {
+    r.threads.push(move thread)
+}
+
+/// Joins every finished thread and keeps the rest.
+priv fn reaper_reap(mut r: Reaper) {
+    let keep: Vec<std.sys.Thread<()>> = Vec.new<std.sys.Thread<()>>()
+    loop {
+        match r.threads.try_pop() {
+            .Some(t) => {
+                if std.sys.Thread.is_finished(t) {
+                    let _ = std.sys.Thread.join(move t)
+                } else {
+                    keep.push(move t)
+                }
+            }
+            .None => break
+        }
+    }
+    std.Vec.drain_with<std.sys.Thread<()>>(move keep) { move t =>
+        r.threads.push(move t)
+    }
+}
+
+/// Joins every remaining relay thread (blocks until each relay finishes).
+priv fn reaper_close(move r: Reaper) {
+    std.Vec.drain_with<std.sys.Thread<()>>(move r.threads) { move t =>
+        let _ = std.sys.Thread.join(move t)
+    }
+}
