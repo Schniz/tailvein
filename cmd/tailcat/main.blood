@@ -1,0 +1,411 @@
+// Ported from github.com/tailscale/tailcat cmd/tailcat/tailcat.go (main, parse, resolve,
+// genkey, printpub, version) (BSD-3-Clause)
+/// The tailcat CLI. Phase A implements argument parsing and the address/key commands (parse,
+/// resolve, genkey, printpub, version, help). Runtime commands need the tsnet engine (Phase B).
+namespace tailcatcli
+
+pub const VERSION: str = "0.1.0"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { http.DnsLookup } {
+            let cfg: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { http.ClientFetch(cfg) } {
+                run()
+            }
+        }
+    }
+}
+
+priv fn out_raw(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn err_raw(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    let _ = try { std.sys.Stdio.write_err_bytes(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let t: str = s.clone()
+    t.push("\n")
+    out_raw(t)
+}
+
+priv fn eprint_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn fail_cli(e: CliError) -> u8 needs { std.sys.Stdio } {
+    if e.shows_help() {
+        err_raw(help_text(e.help_topic()))
+        err_raw("\n")
+    }
+    eprint_line(e.message())
+    1u8
+}
+
+priv fn contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        if ca >= 65u8 && ca <= 90u8 { ca += 32u8 }
+        if cb >= 65u8 && cb <= 90u8 { cb += 32u8 }
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn ascii_contains_ignore_case(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > hay.len() { return false }
+    for start in 0..hay.len() - needle.len() + 1u64 {
+        if ascii_eq_ignore_case(hay[start..start + needle.len()], needle) { return true }
+    }
+    false
+}
+
+priv fn list_regions_err(dm: tailcfg.DERPMap) needs { std.sys.Stdio } {
+    let ids: Vec<i64> = tailcat.derp_map_region_ids(dm)
+    for id in ids {
+        match tailcat.derp_map_region(dm, id) {
+            .Some(r) => {
+                let id_s: str = ""
+                std.text.push_i64(mut id_s, r.region_id)
+                let line: str = "  "
+                let pad: u64 = if id_s.len() < 3u64 { 3u64 - id_s.len() } else { 0u64 }
+                for _ in 0..pad { line.push(" ") }
+                line.push(id_s)
+                line.push(" ")
+                line.push(r.region_code)
+                line.push(" ")
+                line.push(r.region_name)
+                eprint_line(line)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn find_region_id_from_substring(dm: tailcfg.DERPMap, s: str) -> i64 {
+    if s == "list" { return 0i64 }
+    let ids: Vec<i64> = tailcat.derp_map_region_ids(dm)
+    for id in ids {
+        match tailcat.derp_map_region(dm, id) {
+            .Some(r) => {
+                if ascii_eq_ignore_case(r.region_code, s) { return r.region_id }
+            }
+            .None => {}
+        }
+    }
+    for id in ids {
+        match tailcat.derp_map_region(dm, id) {
+            .Some(r) => {
+                if ascii_contains_ignore_case(r.region_name, s) { return r.region_id }
+            }
+            .None => {}
+        }
+    }
+    0i64
+}
+
+priv fn key_public_text(k: tskey.NodePrivate) -> str fails { CliError } {
+    let pub = k.public() catch {
+        tskey.Error.ZeroKey => fail CliError.Failed { message: "invalid node key" },
+        tskey.Error.LowOrderPoint => fail CliError.Failed { message: "invalid node key" },
+        tskey.Error.TooShort => fail CliError.Failed { message: "invalid node key" },
+        tskey.Error.BadTag => fail CliError.Failed { message: "invalid node key" },
+        tskey.Error.BadPrefix => fail CliError.Failed { message: "invalid node key" },
+        tskey.Error.BadLength => fail CliError.Failed { message: "invalid node key" },
+        tskey.Error.BadHex => fail CliError.Failed { message: "invalid node key" },
+    }
+    pub.to_text()
+}
+
+priv fn run_genkey(
+    key: str,
+    client: bool,
+    force: bool,
+    delete: bool,
+    list: bool,
+    region_value: str,
+    embed_derp_map: bool,
+    psk: bool,
+    derpmap_url: str,
+) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, http.Client } {
+    if list {
+        let dir: str = keys_dir() catch { e => return fail_cli(e) }
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { kind, path: _ } => {
+                match kind {
+                    std.sys.IoKind.NotFound => return 0u8,
+                    _ => {
+                        eprint_line("could not list keys directory")
+                        return 1u8
+                    }
+                }
+            }
+        }
+        for e in entries {
+            let name: str = e.name
+            if name.ends_with(".private.json") {
+                out_line(name[0..name.len() - 13u64].clone())
+            }
+        }
+        return 0u8
+    }
+    if delete {
+        let path: str = key_path(key) catch { e => return fail_cli(e) }
+        std.sys.Fs.remove(path) catch {
+            std.sys.IoError { kind: _, path: _ } => {
+                eprint_line("could not delete key ${qstr(key)}")
+                return 1u8
+            }
+        }
+        return 0u8
+    }
+    let path: str = key_path(key) catch { e => return fail_cli(e) }
+    if !key_is_path(key) {
+        let dir: str = keys_dir() catch { e => return fail_cli(e) }
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { kind: _, path: _ } => {
+                eprint_line("could not create keys directory")
+                return 1u8
+            }
+        }
+    }
+    let exists: bool = std.sys.Fs.exists(path) catch { std.sys.IoError { kind: _, path: _ } => false }
+    if exists && !force && region_value != "list" {
+        eprint_line("${path} already exists; use --force to overwrite")
+        return 1u8
+    }
+    let pk: tailcat.PrivateKey = tailcat.PrivateKey.new() catch {
+        std.os.Errno { .. } => {
+            eprint_line("could not generate a key")
+            return 1u8
+        }
+    }
+    if !psk { pk.public.preshared_key = tailcat.PresharedKey.zero() }
+    if client {
+        let j: str = tailcat.private_key_to_json(pk)
+        write_key_file(path, j) catch { e => return fail_cli(e) }
+        eprint_line("# wrote file to ${path}")
+        let line: str = key_public_text(pk.private) catch { e => return fail_cli(e) }
+        out_line(line)
+        return 0u8
+    }
+    // server key
+    let match_str: str = ""
+    if region_value == "auto" {
+        pk.public.region_id = -1i64
+    } else {
+        match parse_i64_dec(region_value) {
+            .Some(n) => pk.public.region_id = n
+            .None => {
+                if region_value.contains(".") {
+                    let reg: tailcfg.DERPRegion = std.Default.default()
+                    for host in region_value.split(",") {
+                        let node: tailcfg.DERPNode = std.Default.default()
+                        node.host_name = host.clone()
+                        reg.nodes.push(move node)
+                    }
+                    pk.public.regions.push(move reg)
+                } else {
+                    match_str = region_value.clone()
+                }
+            }
+        }
+    }
+    let need_fetch: bool = match_str.len() > 0u64 || region_value.len() == 0u64 || embed_derp_map
+    let dm: Option<tailcfg.DERPMap> = Option.None
+    if need_fetch {
+        let fetched = fetch_derp_map(derpmap_url, "server") catch { e => return fail_cli(e) }
+        dm = Option.Some(fetched)
+    }
+    if match_str == "list" {
+        match dm {
+            .Some(d) => list_regions_err(d),
+            .None => {}
+        }
+        return 0u8
+    }
+    if region_value.len() == 0u64 {
+        eprint_line("selecting the nearest DERP region with netcheck is not available in Phase A; specify --region")
+        return 1u8
+    }
+    if match_str.len() > 0u64 {
+        match dm {
+            .Some(d) => {
+                let found: i64 = find_region_id_from_substring(d, match_str)
+                if found == 0i64 {
+                    list_regions_err(d)
+                    eprint_line("no region found matching ${qstr(match_str)}")
+                    return 1u8
+                }
+                pk.public.region_id = found
+            }
+            .None => {}
+        }
+    }
+    if embed_derp_map {
+        match dm {
+            .Some(d) => {
+                match tailcat.derp_map_region(d, pk.public.region_id) {
+                    .Some(reg) => {
+                        let reg_copy: tailcfg.DERPRegion = reg.clone()
+                        let count: u64 = std.num.min(2u64, reg_copy.nodes.len())
+                        let nodes: Vec<tailcfg.DERPNode> = []
+                        for i in 0..count {
+                            let node: tailcfg.DERPNode = reg_copy.nodes[i].clone()
+                            node.ipv6 = ""
+                            nodes.push(move node)
+                        }
+                        reg_copy.nodes = nodes
+                        pk.public.regions.push(reg_copy)
+                        pk.public.region_id = 0i64
+                    }
+                    .None => {
+                        eprint_line("no DERP region ${pk.public.region_id} in the DERP map; can't embed its nodes")
+                        return 1u8
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    let j: str = tailcat.private_key_to_json(pk)
+    write_key_file(path, j) catch { e => return fail_cli(e) }
+    eprint_line("# wrote file to ${path}")
+    out_line(pk.public.addr().text())
+    0u8
+}
+
+priv fn run() -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Random,
+    http.Client,
+} {
+    let args: Vec<str> = std.os.args()
+    let env_url: Option<str> = std.sys.Env.var_non_empty("TAILCAT_DERPMAP_URL")
+    let parsed = parse_args(args.view_of(), env_url) catch {
+        e => {
+            if contains_str(args, "--version") {
+                out_line(VERSION)
+                return 0u8
+            }
+            let msg: str = e.message()
+            if msg.contains("missing value") && args.len() > 0u64 && args[args.len() - 1u64] == "--serve" {
+                out_raw(help_text("serve"))
+                return 0u8
+            }
+            return fail_cli(e)
+        }
+    }
+    match parsed.command {
+        .Help { topic } => {
+            out_raw(help_text(topic))
+            0u8
+        }
+        .Version => {
+            out_line(VERSION)
+            0u8
+        }
+        .Readme => {
+            out_raw("tailcat: see the project README for usage examples.\n")
+            0u8
+        }
+        .Parse { addr_arg } => {
+            let a: tailcat.Addr = tailcat.Addr.new(addr_arg)
+            let raw = tailcat.parse_addr_raw(a) catch {
+                e => {
+                    eprint_line(tailcat.Error.message(e))
+                    return 1u8
+                }
+            }
+            out_line(tailcat.wire_conn_info_json(raw))
+            0u8
+        }
+        .Resolve { addr_arg } => {
+            let classified = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
+            let addr: tailcat.Addr = match classified {
+                .Addr { addr } => addr,
+                .DnsName { name: _ } => {
+                    eprint_line("DNS TXT address lookup is not supported in Phase A")
+                    return 1u8
+                }
+            }
+            let ci = tailcat.parse_addr(addr) catch {
+                e => {
+                    eprint_line(tailcat.Error.message(e))
+                    return 1u8
+                }
+            }
+            if ci.regions.len() > 0u64 {
+                out_line(addr.text())
+                return 0u8
+            }
+            let dm: tailcfg.DERPMap = fetch_derp_map(parsed.derpmap_url, "client") catch { e => return fail_cli(e) }
+            let resolved = addr.resolve_with_map(tailcat.ExpandOptions {
+                derp_map: Option.Some(dm)
+                report: Option.None
+            }) catch {
+                e => {
+                    eprint_line(tailcat.Error.message(e))
+                    return 1u8
+                }
+            }
+            out_line(resolved.text())
+            0u8
+        }
+        .Printpub => {
+            let node = client_node_key(parsed.key) catch { e => return fail_cli(e) }
+            let line: str = key_public_text(node) catch { e => return fail_cli(e) }
+            out_line(line)
+            0u8
+        }
+        .Genkey {
+            key
+            key_set: _
+            client
+            force
+            delete
+            list
+            region_value
+            region_set: _
+            fixed_region: _
+            embed_derp_map
+            psk
+            psk_set: _
+        } => run_genkey(key, client, force, delete, list, region_value, embed_derp_map, psk, parsed.derpmap_url),
+        .Connect { addr_arg, dest: _ } => {
+            let _ = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
+            eprint_line("tailcat connect needs the tsnet runtime (Phase B); Phase A parses arguments only")
+            1u8
+        }
+        .Serve { spec: _, allow: _, full_address: _, hybrid: _, log: _, psk: _ } => {
+            eprint_line("tailcat serve needs the tsnet runtime (Phase B); Phase A parses arguments only")
+            1u8
+        }
+        .Forward { bind: _, addr_arg, specs: _ } => {
+            let _ = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
+            eprint_line("tailcat forward needs the tsnet runtime (Phase B); Phase A parses arguments only")
+            1u8
+        }
+        .Ping { until_direct: _, timeout_ms: _, addr_arg } => {
+            let _ = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
+            eprint_line("tailcat ping needs the tsnet runtime (Phase B); Phase A parses arguments only")
+            1u8
+        }
+    }
+}

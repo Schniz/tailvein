@@ -1,0 +1,24 @@
+// Ported from github.com/tailscale/tailcat cmd/tailcat fetchDERPMap and tailcat.go
+// fetchDERPMap (BSD-3-Clause)
+/// HTTP DERP map fetching through pkg/http's single-hop client.
+namespace tailcatcli
+
+pub fn fetch_derp_map(url: str, mode: str) -> tailcfg.DERPMap needs { http.Client } fails { CliError } {
+    let base: http.ClientRequest = http.ClientRequest.get(url)
+    let req: http.ClientRequest = base.with_header("Tailcat-Mode", mode) catch {
+        http.InvalidHeader.EmptyName => fail CliError.Failed { message: "invalid DERP map request header" },
+        http.InvalidHeader.BadNameByte { name: _, at: _, byte: _ } => fail CliError.Failed { message: "invalid DERP map request header" },
+        http.InvalidHeader.BadValueByte { name: _, at: _, byte: _ } => fail CliError.Failed { message: "invalid DERP map request header" },
+        http.InvalidHeader.EmptyBearerToken => fail CliError.Failed { message: "invalid DERP map request header" },
+    }
+    let resp: http.ClientResponse = http.Client.execute(req) catch {
+        e => fail CliError.Failed { message: "fetching ${url}: ${e}" },
+    }
+    if resp.status != 200u16 {
+        fail CliError.Failed { message: "fetching ${url}: HTTP ${resp.status}" }
+    }
+    match tailcat.decode_derp_map(resp.body.view_of()) {
+        .Some(dm) => dm,
+        .None => fail CliError.Failed { message: "invalid DERP map JSON from ${url}" },
+    }
+}

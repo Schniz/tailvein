@@ -1,5 +1,5 @@
 Workspace {
-    members: ["pkg/*", "tsnet", "interop/live"]
+    members: ["pkg/*", "tsnet", "interop/live", "cmd/*"]
     toolchain: "0.0.23"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

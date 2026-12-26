@@ -1,0 +1,96 @@
+// Ported from github.com/tailscale/tailcat cmd/tailcat (keyPath, clientKey, derpMapCache)
+// (BSD-3-Clause)
+/// Config/cache paths, saved key file I/O, and the client/server key defaults.
+namespace tailcatcli
+
+pub fn key_is_path(name: str) -> bool {
+    name.contains("/") || name.contains("\\")
+}
+
+pub fn user_config_dir() -> str needs { std.sys.Env } fails { CliError } {
+    match std.sys.Env.var_non_empty("XDG_CONFIG_HOME") {
+        .Some(x) => return x.clone(),
+        .None => {}
+    }
+    let home: str = match std.sys.Env.var_non_empty("HOME") {
+        .Some(h) => h.clone(),
+        .None => fail CliError.Failed { message: "neither XDG_CONFIG_HOME nor HOME is set" },
+    }
+    match std.os.target() {
+        .MacOs => "${home}/Library/Application Support",
+        .Windows => {
+            match std.sys.Env.var_non_empty("APPDATA") {
+                .Some(a) => a.clone(),
+                .None => "${home}/AppData/Roaming",
+            }
+        }
+        _ => "${home}/.config",
+    }
+}
+
+pub fn keys_dir() -> str needs { std.sys.Env } fails { CliError } {
+    "${user_config_dir()?}/tailcat/keys"
+}
+
+pub fn key_path(name: str) -> str needs { std.sys.Env } fails { CliError } {
+    if key_is_path(name) { return name.clone() }
+    "${keys_dir()?}/${name}.private.json"
+}
+
+pub fn read_key_file(path: str) -> tailcat.PrivateKey needs { std.sys.Fs } fails { CliError } {
+    let text: str = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail CliError.Failed { message: "could not read key file ${qstr(path)}" },
+        std.Malformed { .. } => fail CliError.Failed { message: "key file ${qstr(path)} is not valid UTF-8" },
+    }
+    tailcat.private_key_from_json(text) catch {
+        e => fail CliError.Failed { message: tailcat.Error.message(e) },
+    }
+}
+
+pub fn write_key_file(path: str, content: str) needs { std.sys.Fs } fails { CliError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600) catch {
+        std.sys.IoError { .. } => fail CliError.Failed { message: "could not write key file ${qstr(path)}" },
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    let w = try { std.sys.Fs.write_all(fd, bytes.view_of())?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let closed: bool = try { std.sys.Fs.close(fd)?; true } catch { std.sys.IoError { .. } => false }
+    if !w || !closed { fail CliError.Failed { message: "could not write key file ${qstr(path)}" } }
+}
+
+/// Resolves the client key as Go `clientKey`: `--key=new`, a saved key, the automatic
+/// `client-default` key when present, or a fresh ephemeral node key.
+pub fn client_node_key(key_flag: str) -> tskey.NodePrivate needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
+    let name: str = key_flag.clone()
+    if name.len() == 0u64 {
+        let default_path: str = key_path("client-default")?
+        let exists: bool = std.sys.Fs.exists(default_path) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return tskey.NodePrivate.new() catch { std.os.Errno { .. } => fail CliError.Failed { message: "could not generate a node key" } }
+        }
+        name = "client-default"
+    }
+    if name == "new" {
+        return tskey.NodePrivate.new() catch { std.os.Errno { .. } => fail CliError.Failed { message: "could not generate a node key" } }
+    }
+    let path: str = key_path(name)?
+    let pk: tailcat.PrivateKey = read_key_file(path)?
+    pk.private
+}
+
+/// Resolves the server key: `--key=new`, a saved key, the automatic `default` key when present,
+/// or a fresh key (Go server()).
+pub fn server_private_key(key_flag: str) -> tailcat.PrivateKey needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
+    let name: str = key_flag.clone()
+    if name.len() == 0u64 {
+        let default_path: str = key_path("default")?
+        let exists: bool = std.sys.Fs.exists(default_path) catch { std.sys.IoError { .. } => false }
+        if !exists { name = "new" } else { name = "default" }
+    }
+    if name == "new" {
+        return tailcat.PrivateKey.new() catch { std.os.Errno { .. } => fail CliError.Failed { message: "could not generate a key" } }
+    }
+    let path: str = key_path(name)?
+    read_key_file(path)?
+}

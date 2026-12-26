@@ -1,0 +1,12 @@
+Package {
+    name: "tailcatcli"
+    version: "0.1.0"
+    entry: "tailcatcli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "tailcat", caps: [.Random] }
+        Dep { name: "tskey", caps: [.Random] }
+        Dep { name: "tailcfg", caps: [.Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

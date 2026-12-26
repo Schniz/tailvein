@@ -1,0 +1,386 @@
+// Ported from github.com/tailscale/tailcat cmd/tailcat/cli_test.go and forward_test.go
+// (BSD-3-Clause)
+namespace tailcatcli
+
+priv const C_BAD_ADDR: str = "not-an-address"
+priv const C_VALID_ADDR: str = "tcomFwWCCT9nVDvjJ-nAqg_jTtIoa4sIrGXIukXt2nw82bJ1cCPGFrWCAakguQwYABZI6R-6YdnbG5Ua-rAbYMvaRTQdsdGW5HNQ"
+
+priv fn f_remote_target(s: ForwardSpec) -> str {
+    if s.has_target_addr { s.target_addr.clone() } else { "localhost:${s.port}" }
+}
+
+priv fn c_attempt(args: [str]) -> Option<CliError> {
+    try { let _ = parse_args(args, Option.None)?; Option.None } catch { e => Option.Some(e) }
+}
+
+priv fn c_parse(args: [str]) -> Parsed {
+    parse_args(args, Option.None) ?? Parsed {
+        command: Command.Version
+        key: ""
+        verbose: false
+        json: false
+        derpmap_url: ""
+    }
+}
+
+test "tailcat CLI classify address arguments like Go" {
+    let cases: Vec<(str, str)> = [
+        (C_VALID_ADDR, ""),
+        ("server.example.com", ""),
+        ("server.example.com.", ""),
+        ("tc-server.example.com", ""),
+        ("${C_VALID_ADDR}.", "refusing DNS lookup"),
+        ("prefix.${C_VALID_ADDR}.example", "refusing DNS lookup"),
+        ("server_name.example", "invalid character"),
+        ("server..example", "empty label"),
+        ("not-an-address", "neither a valid tailcat address nor a DNS name"),
+    ]
+    for c in cases {
+        let arg: str = c.0
+        let want_err: str = c.1
+        let res: Option<CliError> = try {
+            let r = classify_addr_arg(arg)?
+            let _ = r
+            Option.None
+        } catch { e => Option.Some(e) }
+        match res {
+            .None => assert want_err.len() == 0u64,
+            .Some(e) => {
+                assert want_err.len() > 0u64
+                assert CliError.message(e).contains(want_err)
+            }
+        }
+    }
+    // Long label.
+    let long_arg: str = ""
+    for _ in 0..64 { long_arg.push("a") }
+    long_arg.push(".example")
+    let res2: Option<CliError> = try {
+        let _ = classify_addr_arg(long_arg)?
+        Option.None
+    } catch { e => Option.Some(e) }
+    match res2 {
+        .Some(e) => assert CliError.message(e).contains("longer than 63 bytes"),
+        .None => assert false,
+    }
+    // Success classification values.
+    let ok = classify_addr_arg("server.example.com.") ?? AddrArg.DnsName { name: "" }
+    match ok {
+        .DnsName { name } => assert name == "server.example.com.",
+        .Addr { addr: _ } => assert false,
+    }
+    let ok_addr = classify_addr_arg(C_VALID_ADDR) ?? AddrArg.DnsName { name: "" }
+    match ok_addr {
+        .Addr { addr } => assert addr.text() == C_VALID_ADDR,
+        .DnsName { name: _ } => assert false,
+    }
+}
+
+test "tailcat CLI derpmap URL default and environment" {
+    let p = parse_args(["resolve", C_VALID_ADDR], Option.None) ?? Parsed { command: Command.Version, key: "", verbose: false, json: false, derpmap_url: "" }
+    assert p.derpmap_url == tailcat.DEFAULT_DERPMAP_URL
+    let p2 = parse_args(["resolve", C_VALID_ADDR], Option.Some("http://env/")) ?? p
+    assert p2.derpmap_url == "http://env/"
+    let p3 = parse_args(["--derpmap-url=http://flag/", "resolve", C_VALID_ADDR], Option.Some("http://env/")) ?? p
+    assert p3.derpmap_url == "http://flag/"
+}
+
+test "tailcat CLI root flags, help and client mode" {
+    // Global flags before and after ping.
+    let p1 = c_parse(["--key=new", "--derpmap-url=http://d/", "ping", "--timeout=5s", "tcaddr"])
+    assert p1.key == "new"
+    assert p1.derpmap_url == "http://d/"
+    match p1.command {
+        .Ping { until_direct, timeout_ms, addr_arg } => {
+            assert !until_direct
+            assert timeout_ms == 5000u64
+            assert addr_arg == "tcaddr"
+        }
+        _ => assert false,
+    }
+    let p2 = c_parse(["ping", "--key=new", "--derpmap-url=http://d/", "--timeout=5s", "tcaddr"])
+    assert p2.key == "new"
+    assert p2.derpmap_url == "http://d/"
+
+    // Help forms.
+    let h = c_parse(["-h"])
+    match h.command { .Help { topic } => assert topic == "tailcat", _ => assert false }
+    let hs = c_parse(["serve", "--help"])
+    match hs.command { .Help { topic } => assert topic == "serve", _ => assert false }
+    let hg = c_parse(["genkey", "--help"])
+    match hg.command { .Help { topic } => assert topic == "genkey", _ => assert false }
+    let hh = c_parse(["help"])
+    match hh.command { .Help { topic } => assert topic == "tailcat", _ => assert false }
+    let hv = c_parse(["version"])
+    match hv.command { .Version => {}, _ => assert false }
+
+    // Root client mode.
+    let c = c_parse(["tcSOMEBLOB", "80"])
+    match c.command {
+        .Connect { addr_arg, dest } => {
+            assert addr_arg == "tcSOMEBLOB"
+            assert dest == "80"
+        }
+        _ => assert false,
+    }
+    let c2 = c_parse(["tcSOMEBLOB"])
+    match c2.command {
+        .Connect { addr_arg: _, dest } => assert dest == "",
+        _ => assert false,
+    }
+    let e1 = c_attempt(["tcSOMEBLOB", "99999"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e1) == "invalid port number \"99999\""
+    let e2 = c_attempt(["tcSOMEBLOB", "80", "extra"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e2) == "too many arguments; client mode takes <tc-addr> [<port>]"
+    let e3 = c_attempt(["--serve=80", "tcaddr"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e3) == "no positional arguments are valid along with --serve"
+    let e4 = c_attempt(["serve", "--serve=80", "443"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e4) == "use either --serve or positional port/service arguments, not both"
+    let e5 = c_attempt(["--bad"]) ?? CliError.Failed { message: "" }
+    assert CliError.shows_help(e5)
+    assert CliError.message(e5) == "tailcat: parse args: \"--bad\": unknown flag"
+    let e6 = c_attempt(["--key"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e6) == "tailcat: parse args: missing value"
+    let e7 = c_attempt(["printpub", "--key=x"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e7) == "printpub: parse args: \"--key\": unknown flag"
+    let e8 = c_attempt(["parse", "--key=new", C_VALID_ADDR]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e8) == "parse: parse args: \"--key\": unknown flag"
+    let e9 = c_attempt(["serve", "--psk=maybe"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e9).contains("strconv.ParseBool")
+}
+
+test "tailcat CLI serve parsing and out-of-scope errors" {
+    let p = c_parse(["serve", "--key=new", "--allow=none", "--full-address", "--hybrid", "--log", "--psk=false", "80,443", "8000-8001"])
+    assert p.key == "new"
+    match p.command {
+        .Serve { spec, allow, full_address, hybrid, log, psk } => {
+            assert spec == "80,443,8000-8001"
+            assert allow == "none"
+            assert full_address
+            assert hybrid
+            assert log
+            assert !psk
+        }
+        _ => assert false,
+    }
+    let def = c_parse(["serve"])
+    match def.command {
+        .Serve { spec, psk, hybrid, .. } => {
+            assert spec == ""
+            assert psk
+            assert !hybrid
+        }
+        _ => assert false,
+    }
+    let root_def = c_parse([])
+    match root_def.command { .Serve { spec, .. } => assert spec == "", _ => assert false }
+    let root_srv = c_parse(["--serve=8080"])
+    match root_srv.command { .Serve { spec, .. } => assert spec == "8080", _ => assert false }
+    let sub_srv = c_parse(["serve", "--serve=80"])
+    match sub_srv.command { .Serve { spec, .. } => assert spec == "80", _ => assert false }
+
+    // Out-of-scope services and flags give clear not-supported errors.
+    let ns_ssh = c_attempt(["serve", "80,no-auth-ssh"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(ns_ssh).contains("not supported")
+    assert !CliError.shows_help(ns_ssh)
+    let ns_files = c_attempt(["serve", "files"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(ns_files).contains("not supported")
+    let ns_exec = c_attempt(["serve", "exec"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(ns_exec).contains("not supported")
+    let ns_exit = c_attempt(["serve", "exit-node"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(ns_exit).contains("not supported")
+    let ns_qr = c_attempt(["serve", "--qr", "8080"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(ns_qr).contains("not supported")
+    let ns_files_flag = c_attempt(["serve", "--files=/tmp", "files"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(ns_files_flag).contains("not supported")
+    let ns_ssh_key = c_attempt(["serve", "--ssh-authorized-keys=x", "ssh"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(ns_ssh_key).contains("not supported")
+    let ns_cmd = c_attempt(["serve", "80", "--", "echo", "hi"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(ns_cmd).contains("not supported")
+    let no_cmd = c_attempt(["serve", "--"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(no_cmd) == "no command given after --"
+    let ns_socks = c_attempt(["socks"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(ns_socks).contains("not supported")
+    let ns_ssh_cmd = c_attempt(["ssh", "tcaddr"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(ns_ssh_cmd).contains("not supported")
+    let ns_cp = c_attempt(["cp", "a", "b"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(ns_cp).contains("not supported")
+    let ns_ls = c_attempt(["ls", "tcaddr"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(ns_ls).contains("not supported")
+    let ns_browse = c_attempt(["browse", "tcaddr"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(ns_browse).contains("not supported")
+
+    // Invalid serve specs keep Go's error text.
+    let bad0 = c_attempt(["serve", "0"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(bad0).contains("invalid port or service to serve: \"0\" includes port 0, which is not a valid port")
+    let badmap = c_attempt(["serve", "5555:10.2.200.213"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(badmap).contains("is not a port or host:port")
+    let badsock = c_attempt(["serve", "/a.sock,exit-node"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(badsock).contains("exit-node service")
+    let badallow = c_attempt(["serve", "--allow=nodekey:xyz", "80"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(badallow).contains("invalid key")
+}
+
+test "tailcat CLI parsePortSet targets and ranges" {
+    let p = parse_port_set("5555:10.2.200.213:5555,8080:80,443") ?? PortSpec.new()
+    assert p.ports.contains(5555u16) && p.ports.contains(8080u16) && p.ports.contains(443u16)
+    assert p.targets.lookup(5555u16) == Option.Some("10.2.200.213:5555")
+    assert p.targets.lookup(8080u16) == Option.Some("localhost:80")
+    assert p.targets.lookup(443u16) == Option.None
+    let p2 = parse_port_set("5555:[fd7a::1]:5555") ?? PortSpec.new()
+    assert p2.targets.lookup(5555u16) == Option.Some("[fd7a::1]:5555")
+    let p3 = parse_port_set("8022:/run/annex.sock") ?? PortSpec.new()
+    assert p3.targets.lookup(8022u16) == Option.Some("unix:/run/annex.sock")
+    let p4 = parse_port_set("8022:/run/a:b.sock") ?? PortSpec.new()
+    assert p4.targets.lookup(8022u16) == Option.Some("unix:/run/a:b.sock")
+    let p5 = parse_port_set("/run/annex.sock") ?? PortSpec.new()
+    assert p5.ports.len() == 0u64
+    assert p5.catch_all_socket == "unix:/run/annex.sock"
+    let p6 = parse_port_set("22, /run/a:b.sock ,8080:80") ?? PortSpec.new()
+    assert p6.ports.contains(22u16) && p6.ports.contains(8080u16)
+    assert p6.catch_all_socket == "unix:/run/a:b.sock"
+    let p7 = parse_port_set("8000-8002") ?? PortSpec.new()
+    assert p7.ports.contains(8000u16) && p7.ports.contains(8001u16) && p7.ports.contains(8002u16)
+    assert p7.ports.len() == 3u64
+    let p8 = parse_port_set("10-8") ?? PortSpec.new()
+    assert p8.ports.len() == 3u64
+    let pall = parse_port_set("all") ?? PortSpec.new()
+    assert pall.ports.len() == 65535u64
+    assert pall.ports.contains(1u16) && pall.ports.contains(65535u16)
+    let p9 = parse_port_set("80,ssh") ?? PortSpec.new()
+    assert p9.services.contains("ssh")
+
+    let cases: Vec<(str, str)> = [
+        ("5555:10.2.200.213:5555,5555:10.2.200.214:5555", "mapped to both"),
+        ("5555:10.2.200.213", "not a port or host:port"),
+        ("0:10.2.200.213:5555", "not a valid port"),
+        ("5555:10.2.200.213:0", "not a valid port"),
+        ("5555:10.2.200.213:99999", "not a valid port"),
+        ("5555::5555", "not a port or host:port"),
+        ("http:10.2.200.213:5555", "not a valid port"),
+        ("0", "not a valid port"),
+        ("0-100", "includes port 0"),
+        ("100-0", "includes port 0"),
+        ("5555:0", "not a valid port"),
+        ("5555:65536", "not a valid port"),
+        ("unix:", "no Unix socket path"),
+        ("8022:unix:", "no Unix socket path"),
+        ("/a.sock,/b.sock", "more than one Unix socket"),
+        ("/a.sock,exec", "exec service"),
+        ("exit-node,/a.sock", "exit-node service"),
+        ("all,/a.sock", "\"all\""),
+        ("run/a.sock", "is not a port"),
+    ]
+    for c in cases {
+        let res: Option<CliError> = try {
+            let _ = parse_port_set(c.0)?
+            Option.None
+        } catch { e => Option.Some(e) }
+        match res {
+            .Some(e) => assert CliError.message(e).contains(c.1),
+            .None => assert false,
+        }
+    }
+}
+
+test "tailcat CLI forward parsing" {
+    let p = c_parse(["forward", "--bind=0.0.0.0", "tcaddr", "18080:8080", "9090"])
+    match p.command {
+        .Forward { bind, addr_arg, specs } => {
+            assert bind == "0.0.0.0"
+            assert addr_arg == "tcaddr"
+            assert specs.len() == 2u64
+            assert specs[0] == "18080:8080"
+            assert specs[1] == "9090"
+        }
+        _ => assert false,
+    }
+    let f1 = parse_forward_spec("127.0.0.1", "8080") ?? ForwardSpec { listen_addr: "", target_addr: "", has_target_addr: false, port: 0u16 }
+    assert f1.listen_addr == "127.0.0.1:8080"
+    assert f1.port == 8080u16
+    assert f_remote_target(f1) == "localhost:8080"
+    let f2 = parse_forward_spec("127.0.0.1", "18080:8080") ?? f1
+    assert f2.listen_addr == "127.0.0.1:18080"
+    assert f2.port == 8080u16
+    let f3 = parse_forward_spec("127.0.0.1", "0:8080") ?? f1
+    assert f3.listen_addr == "127.0.0.1:0"
+    assert f3.port == 8080u16
+    let f4 = parse_forward_spec("127.0.0.1", "13306:192.168.1.10:3306") ?? f1
+    assert f4.has_target_addr
+    assert f4.target_addr == "192.168.1.10:3306"
+    assert f_remote_target(f4) == "192.168.1.10:3306"
+
+    let e1 = c_attempt(["forward"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e1) == "forward takes a <tc-addr> and at least one port mapping"
+    let e2 = c_attempt(["forward", "tcaddr"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e2) == "forward takes a <tc-addr> and at least one port mapping"
+    let e3 = c_attempt(["forward", "tcaddr", "bad:spec"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e3).contains("mapping \"bad:spec\" is invalid: local port: invalid port \"bad\"")
+    let e4 = c_attempt(["forward", "tcaddr", "8080", "8081:8081:1.2.3.4"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e4).contains("remote target")
+    let e5 = c_attempt(["forward", "--open-browser", "tcaddr", "8080", "8081"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e5) == "--open-browser requires exactly one port mapping"
+    let e6 = c_attempt(["forward", "--open-browser", "tcaddr", "0:80"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e6).contains("not supported")
+}
+
+test "tailcat CLI genkey parsing and help requirements" {
+    let p = c_parse(["genkey", "--key=k", "--region=1"])
+    match p.command {
+        .Genkey { key, client, region_value, psk, psk_set, .. } => {
+            assert key == "k"
+            assert !client
+            assert region_value == "1"
+            assert psk
+            assert !psk_set
+        }
+        _ => assert false,
+    }
+    let p2 = c_parse(["genkey", "--key=k", "--region=1", "--psk=false"])
+    match p2.command {
+        .Genkey { psk, psk_set, .. } => { assert !psk; assert psk_set }
+        _ => assert false,
+    }
+    let p3 = c_parse(["genkey", "--client", "--key=client-default"])
+    match p3.command {
+        .Genkey { client, key, .. } => { assert client; assert key == "client-default" }
+        _ => assert false,
+    }
+    // Usage errors carry the message Go tests look for.
+    let e1 = c_attempt(["genkey"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e1).contains("--key=<name>")
+    assert CliError.message(e1).contains("\"default\"")
+    let e2 = c_attempt(["genkey", "--client"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e2).contains("--key=<name>")
+    assert CliError.message(e2).contains("\"client-default\"")
+    let e3 = c_attempt(["genkey", "--client", "--key=default"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e3).contains("--key=client-default")
+    let e4 = c_attempt(["genkey", "--client", "--key=k", "--region=1"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e4).contains("does not take --region")
+    let e5 = c_attempt(["genkey", "--key=k", "--fixed-region", "--region=1"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e5).contains("mutually exclusive")
+    let e6 = c_attempt(["genkey", "--key=k", "--embed-derp-map", "--region=auto"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e6).contains("mutually exclusive")
+    let e7 = c_attempt(["genkey", "--key=k", "--embed-derp-map", "--region=derp.example.com"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e7).contains("does not take DERP hostnames")
+    let e8 = c_attempt(["--key=new", "genkey"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e8) == "genkey's --key argument must be after \"genkey\""
+    let e9 = c_attempt(["genkey", "positional"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e9) == "genkey takes no positional arguments"
+    let e10 = c_attempt(["genkey", "--delete"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e10).contains("--key=<name>")
+    let e11 = c_attempt(["genkey", "--delete", "--key=a/b"]) ?? CliError.Failed { message: "" }
+    assert CliError.message(e11).contains("it's a path")
+
+    // Help requirements from Go's cli_test.
+    let root_help = help_text("tailcat")
+    for want in ["SUBCOMMANDS", "serve", "recv", "ping", "socks", "ssh", "cp", "parse", "resolve", "forward", "genkey", "printpub", "version", "readme", "--serve", "--key", "--derpmap-url"] {
+        assert root_help.contains(want)
+    }
+    let serve_help = help_text("serve")
+    for want in ["--allow", "--full-address", "--hybrid", "--key", "--psk", "--ssh-authorized-keys"] {
+        assert serve_help.contains(want)
+    }
+    assert serve_help.contains("tailcat serve [flags]")
+    assert help_text("genkey").contains("--key=<name>")
+}

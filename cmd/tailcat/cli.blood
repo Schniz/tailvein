@@ -1,0 +1,1657 @@
+// Ported from github.com/tailscale/tailcat cmd/tailcat (flag parsing, parsePortSet,
+// parseForwardSpec, classifyTailcatAddrArg) (BSD-3-Clause)
+/// Pure CLI parsing for the core tailcat commands. I/O lives in main.blood.
+namespace tailcatcli
+
+
+@derive(Eq)
+pub enum CliError {
+    /// A command validation error: main prints the selected command's help, then the message.
+    Usage { topic: str, message: str }
+    /// An unknown flag: main prints help, then the message (Go treats ff.ErrUnknownFlag so).
+    UnknownFlag { topic: str, message: str }
+    /// Flag syntax or value error: main prints only the message.
+    Parse { message: str }
+    /// A feature that is out of scope in this port.
+    NotSupported { feature: str }
+    /// A runtime failure message.
+    Failed { message: str }
+}
+
+pub fn CliError.message(e: CliError) -> str {
+    match e {
+        .Usage { topic: _, message } => message.clone()
+        .UnknownFlag { topic: _, message } => message.clone()
+        .Parse { message } => message.clone()
+        .NotSupported { feature } => "tailcat: not supported: ${feature}",
+        .Failed { message } => message.clone()
+    }
+}
+
+pub fn CliError.shows_help(e: CliError) -> bool {
+    match e {
+        .Usage { topic: _, message: _ } => true,
+        .UnknownFlag { topic: _, message: _ } => true,
+        _ => false,
+    }
+}
+
+pub fn CliError.help_topic(e: CliError) -> str {
+    match e {
+        .Usage { topic, message: _ } => topic.clone()
+        .UnknownFlag { topic, message: _ } => topic.clone()
+        _ => "tailcat",
+    }
+}
+
+@derive(Eq)
+pub enum Command {
+    Serve { spec: str, allow: str, full_address: bool, hybrid: bool, log: bool, psk: bool }
+    Connect { addr_arg: str, dest: str }
+    Forward { bind: str, addr_arg: str, specs: Vec<str> }
+    Ping { until_direct: bool, timeout_ms: u64, addr_arg: str }
+    Parse { addr_arg: str }
+    Resolve { addr_arg: str }
+    Genkey {
+        key: str
+        key_set: bool
+        client: bool
+        force: bool
+        delete: bool
+        list: bool
+        region_value: str
+        region_set: bool
+        fixed_region: bool
+        embed_derp_map: bool
+        psk: bool
+        psk_set: bool
+    }
+    Printpub
+    Version
+    Readme
+    Help { topic: str }
+}
+
+pub struct Parsed {
+    pub command: Command
+    pub key: str
+    pub verbose: bool
+    pub json: bool
+    pub derpmap_url: str
+}
+
+@derive(Eq)
+pub struct PortSpec {
+    pub ports: Set<u16>
+    pub services: Set<str>
+    pub targets: Map<u16, str>
+    pub catch_all_socket: str
+}
+
+pub fn PortSpec.new() -> PortSpec {
+    PortSpec {
+        ports: Set.new<u16>()
+        services: Set.new<str>()
+        targets: Map.new<u16, str>()
+        catch_all_socket: ""
+    }
+}
+
+
+@derive(Eq)
+pub struct ForwardSpec {
+    pub listen_addr: str
+    pub target_addr: str
+    pub has_target_addr: bool
+    pub port: u16
+}
+
+priv fn ForwardSpec.remote_target(s: ForwardSpec) -> str {
+    if s.has_target_addr { s.target_addr.clone() } else { "localhost:${s.port}" }
+}
+
+// --- string helpers ---
+
+pub fn qstr(s: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+priv fn qbyte(b: u8) -> str {
+    if b >= 32u8 && b <= 126u8 && b != 39u8 && b != 92u8 {
+        let s: str = "'"
+        s.push_byte(b)
+        s.push("'")
+        return s
+    }
+    if b == 39u8 { return "'\\''" }
+    if b == 92u8 { return "'\\\\'" }
+    let s: str = "'\\x"
+    std.enc.push_hex(mut s, [b, 0u8, 0u8, 0u8], 1u64)
+    s.push("'")
+    s
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_port_range(s: str) -> bool {
+    let dash: Option<u64> = Option.None
+    for i in 0..s.len() {
+        if s.byte(i) == 45u8 {
+            if dash.is_some() { return false }
+            dash = Option.Some(i)
+        }
+    }
+    match dash {
+        .None => false,
+        .Some(d) => {
+            if d == 0u64 || d + 1u64 >= s.len() { return false }
+            all_digits(s[0..d]) && all_digits(s[d + 1u64..])
+        }
+    }
+}
+
+priv fn parse_u16(s: str) -> Option<u16> {
+    if !all_digits(s) { return Option.None }
+    let v: u64 = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    if v > 65535u64 { return Option.None }
+    Option.Some(v.to_u16())
+}
+
+priv fn parse_i64_dec(s: str) -> Option<i64> {
+    if s.len() == 0u64 { return Option.None }
+    let body: view str = if s.byte(0) == 45u8 || s.byte(0) == 43u8 { s[1..] } else { s }
+    if !all_digits(body) { return Option.None }
+    let parsed: i64 = try { std.num.parse_i64(s)? } catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    Option.Some(parsed)
+}
+
+priv fn join_host_port(host: str, port: str) -> str {
+    let has_colon: bool = false
+    for i in 0..host.len() {
+        if host.byte(i) == 58u8 { has_colon = true }
+    }
+    if has_colon {
+        let s: str = "["
+        s.push(host)
+        s.push("]:")
+        s.push(port)
+        return s
+    }
+    let s: str = host.clone()
+    s.push(":")
+    s.push(port)
+    s
+}
+
+priv fn split_host_port(s: str) -> Option<(str, str)> {
+    if s.len() == 0u64 { return Option.None }
+    if s.byte(0) == 91u8 { // '['
+        let close: u64 = for i in 1..s.len() {
+            if s.byte(i) == 93u8 { break i }
+        } else {
+            0u64
+        }
+        if close == 0u64 { return Option.None }
+        if close + 1u64 >= s.len() || s.byte(close + 1u64) != 58u8 { return Option.None }
+        return Option.Some((s[1..close].clone(), s[close + 2u64..].clone()))
+    }
+    let colon: Option<u64> = Option.None
+    for i in 0..s.len() {
+        if s.byte(i) == 58u8 {
+            if colon.is_some() { return Option.None }
+            colon = Option.Some(i)
+        }
+    }
+    match colon {
+        .None => Option.None,
+        .Some(c) => Option.Some((s[0..c].clone(), s[c + 1u64..].clone())),
+    }
+}
+
+// --- duration ---
+
+pub fn parse_duration_ms(s: str) -> Option<u64> {
+    if s == "0" { return Option.Some(0u64) }
+    if s.len() == 0u64 { return Option.None }
+    let total_ns: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_digit(s.byte(i)) { return Option.None }
+        let start: u64 = i
+        while i < s.len() && is_digit(s.byte(i)) { i += 1u64 }
+        let num_txt: view str = s[start..i]
+        let n: u64 = try { std.num.parse_u64(num_txt)? } catch {
+            std.Malformed { .. } => return Option.None,
+            std.Overflow { .. } => return Option.None,
+        }
+        if i >= s.len() { return Option.None }
+        let unit_ns: u64 = if s.byte(i) == 110u8 { // n
+            if i + 1u64 >= s.len() || s.byte(i + 1u64) != 115u8 { return Option.None }
+            i += 2u64
+            1u64
+        } else if s.byte(i) == 117u8 { // u
+            if i + 1u64 >= s.len() || s.byte(i + 1u64) != 115u8 { return Option.None }
+            i += 2u64
+            1000u64
+        } else if s.byte(i) == 181u8 { // micro sign first byte (0xc2 0xb5)
+            if i + 2u64 >= s.len() || s.byte(i + 1u64) != 181u8 || s.byte(i + 2u64) != 115u8 { return Option.None }
+            i += 3u64
+            1000u64
+        } else if s.byte(i) == 109u8 { // m
+            if i + 1u64 < s.len() && s.byte(i + 1u64) == 115u8 {
+                i += 2u64
+                1000000u64
+            } else {
+                i += 1u64
+                60000000000u64
+            }
+        } else if s.byte(i) == 115u8 { // s
+            i += 1u64
+            1000000000u64
+        } else if s.byte(i) == 104u8 { // h
+            i += 1u64
+            3600000000000u64
+        } else {
+            return Option.None
+        }
+        if n > std.u64.MAX / unit_ns { return Option.None }
+        let part: u64 = n * unit_ns
+        if total_ns > std.u64.MAX - part { return Option.None }
+        total_ns += part
+    }
+    Option.Some(total_ns / 1000000u64)
+}
+
+// --- serve spec (parsePortSet) ---
+
+priv fn socket_path(target: str) -> str {
+    if target.starts_with("unix:") {
+        target[5..].clone()
+    } else {
+        target.clone()
+    }
+}
+
+pub fn is_socket_target(target: str) -> bool {
+    target.starts_with("unix:")
+}
+
+priv fn parse_socket_target(s: str) -> (str, bool, Option<str>) {
+    let path: str = s.clone()
+    let has_prefix: bool = s.starts_with("unix:")
+    if has_prefix { path = s[5..].clone() }
+    if !has_prefix && !s.starts_with("/") {
+        return ("", false, Option.None)
+    }
+    if path.len() == 0u64 {
+        return ("", true, Option.Some("${qstr(s)} has no Unix socket path"))
+    }
+    let canon: str = "unix:"
+    canon.push(path)
+    (canon, true, Option.None)
+}
+
+priv fn parse_port_target(port_str: str, target_str: str) -> (u16, str, Option<str>) {
+    let r: str = port_str.clone()
+    r.push(":")
+    r.push(target_str)
+    let port_opt = parse_u16(port_str)
+    match port_opt {
+        .None => return (0u16, "", Option.Some("${qstr(port_str)} is not a valid port in mapping ${qstr(r)}")),
+        .Some(p) => {
+            if p == 0u16 {
+                return (0u16, "", Option.Some("${qstr(port_str)} is not a valid port in mapping ${qstr(r)}"))
+            }
+            let (socket_target, is_socket, sock_err) = parse_socket_target(target_str)
+            if is_socket {
+                match sock_err {
+                    .Some(e) => return (0u16, "", Option.Some(e)),
+                    .None => return (p, socket_target, Option.None),
+                }
+            }
+            if all_digits(target_str) {
+                let tp = parse_u16(target_str)
+                match tp {
+                    .Some(tpv) => if tpv == 0u16 {
+                        return (0u16, "", Option.Some("${qstr(target_str)} is not a valid port in mapping ${qstr(r)}"))
+                    },
+                    .None => return (0u16, "", Option.Some("${qstr(target_str)} is not a valid port in mapping ${qstr(r)}")),
+                }
+                let target: str = "localhost:"
+                target.push(target_str)
+                return (p, target, Option.None)
+            }
+            match split_host_port(target_str) {
+                .None => return (0u16, "", Option.Some("target ${qstr(target_str)} in mapping ${qstr(r)} is not a port or host:port")),
+                .Some((host, target_port)) => {
+                    if host.len() == 0u64 {
+                        return (0u16, "", Option.Some("target ${qstr(target_str)} in mapping ${qstr(r)} is not a port or host:port"))
+                    }
+                    let port_ok = parse_u16(target_port)
+                    match port_ok {
+                        .Some(tpv) => {
+                            if tpv == 0u16 {
+                                return (0u16, "", Option.Some("${qstr(target_port)} is not a valid port in mapping ${qstr(r)}"))
+                            }
+                        }
+                        .None => return (0u16, "", Option.Some("${qstr(target_port)} is not a valid port in mapping ${qstr(r)}")),
+                    }
+                    return (p, join_host_port(host, target_port), Option.None)
+                }
+            }
+        }
+    }
+    (0u16, "", Option.Some("unreachable"))
+}
+
+/// Parses a serve spec, matching Go `parsePortSet`. Out-of-scope services are recognized then
+/// rejected with `NotSupported` once combinations are validated.
+pub fn parse_port_set(s: str) -> PortSpec fails { CliError } {
+    let spec = PortSpec.new()
+    let trimmed: str = s.trim()
+    if trimmed.len() == 0u64 { return spec }
+    for raw in trimmed.split(",") {
+        let r: str = raw.trim()
+        if r == "all" {
+            for i in 1..=65535u64 { let _ = spec.ports.insert(i.to_u16()) }
+            continue
+        }
+        if r == "ssh" || r == "no-auth-ssh" || r == "files" {
+            let _ = spec.services.insert(r.clone())
+            continue
+        }
+        if r == "exec" || r == "exit-node" || r == "perf" {
+            let _ = spec.services.insert(r.clone())
+            continue
+        }
+        let (socket_target, is_socket, sock_err) = parse_socket_target(r)
+        if is_socket {
+            match sock_err {
+                .Some(e) => fail CliError.Usage { topic: "serve", message: e },
+                .None => {}
+            }
+            if spec.catch_all_socket.len() > 0u64 {
+                let msg: str = "more than one Unix socket ("
+                msg.push(socket_path(spec.catch_all_socket))
+                msg.push(" and ")
+                msg.push(socket_path(socket_target))
+                msg.push(") to serve all other ports; give each one a port, as in \"8022:")
+                msg.push(r)
+                msg.push("\"")
+                fail CliError.Usage { topic: "serve", message: msg }
+            }
+            spec.catch_all_socket = socket_target
+            continue
+        }
+        let colon: Option<u64> = Option.None
+        for i in 0..r.len() {
+            if r.byte(i) == 58u8 { colon = Option.Some(i); break }
+        }
+        match colon {
+            .Some(ci) => {
+                let port_str: str = r[0..ci].clone()
+                let target_str: str = r[ci + 1u64..].clone()
+                let (port, target, err_opt) = parse_port_target(port_str, target_str)
+                match err_opt {
+                    .Some(e) => fail CliError.Usage { topic: "serve", message: e },
+                    .None => {}
+                }
+                match spec.targets.lookup(port) {
+                    .Some(prev) => {
+                        if prev != target {
+                            let msg: str = "port $port is mapped to both $prev and $target"
+                            fail CliError.Usage { topic: "serve", message: msg }
+                        }
+                    }
+                    .None => {}
+                }
+                let _ = spec.ports.insert(port)
+                spec.targets.insert(port, target)
+                continue
+            }
+            .None => {}
+        }
+        if !all_digits(r) && !is_port_range(r) {
+            let msg: str = "${qstr(r)} is not a port, port range, port mapping, Unix socket path (starting with \"/\" or \"unix:\"), or service name (all, ssh, no-auth-ssh, files, exec, exit-node, perf)"
+            fail CliError.Usage { topic: "serve", message: msg }
+        }
+        let a: str = r.clone()
+        let b: str = ""
+        let range: bool = is_port_range(r)
+        if range {
+            for i in 0..r.len() {
+                if r.byte(i) == 45u8 {
+                    a = r[0..i].clone()
+                    b = r[i + 1u64..].clone()
+                    break
+                }
+            }
+        }
+        let lo_opt = parse_u16(a)
+        let lo: u16 = match lo_opt {
+            .Some(v) => v,
+            .None => fail CliError.Usage { topic: "serve", message: "${qstr(a)} is not a valid port" },
+        }
+        let hi: u16 = if b.len() > 0u64 {
+            match parse_u16(b) {
+                .Some(v) => v,
+                .None => fail CliError.Usage { topic: "serve", message: "${qstr(b)} is not a valid port number" },
+            }
+        } else {
+            lo
+        }
+        let lo2: u16 = if hi < lo { hi } else { lo }
+        let hi2: u16 = if hi < lo { lo } else { hi }
+        if lo2 == 0u16 {
+            fail CliError.Usage { topic: "serve", message: "${qstr(r)} includes port 0, which is not a valid port" }
+        }
+        let p: u32 = lo2.to_u32()
+        while p <= hi2.to_u32() {
+            let _ = spec.ports.insert(p.to_u16())
+            p += 1u32
+        }
+    }
+    if spec.catch_all_socket.len() > 0u64 {
+        for svc in ["exec", "exit-node"] {
+            if spec.services.contains(svc) {
+                let msg: str = "a Unix socket for all other ports can't be combined with the $svc service, which also accepts all ports"
+                fail CliError.Usage { topic: "serve", message: msg }
+            }
+        }
+        if spec.ports.len() == 65535u64 {
+            fail CliError.Usage { topic: "serve", message: "a Unix socket for all other ports can't be combined with \"all\", which serves every port" }
+        }
+    }
+    spec
+}
+
+// --- forward spec ---
+
+priv fn parse_forward_port(s: str) -> Option<u16> {
+    match parse_u16(s) {
+        .None => Option.None,
+        .Some(p) => {
+            if p == 0u16 { Option.None } else { Option.Some(p) }
+        }
+    }
+}
+
+pub fn parse_forward_spec(bind: str, spec: str) -> ForwardSpec fails { CliError } {
+    let colon: Option<u64> = Option.None
+    for i in 0..spec.len() {
+        if spec.byte(i) == 58u8 { colon = Option.Some(i); break }
+    }
+    let has_colon: bool = colon.is_some()
+    let local: str = if has_colon { spec[0..colon.unwrap_or(0u64)].clone() } else { spec.clone() }
+    let target: str = if has_colon { spec[colon.unwrap_or(0u64) + 1u64..].clone() } else { spec.clone() }
+    let local_port: u16 = 0u16
+    if !has_colon || local != "0" {
+        match parse_forward_port(local) {
+            .Some(p) => local_port = p,
+            .None => fail CliError.Usage { topic: "forward", message: "mapping ${qstr(spec)} is invalid: local port: invalid port ${qstr(local)}" },
+        }
+    }
+    let listen_addr: str = join_host_port(bind, "$local_port")
+    let out = ForwardSpec { listen_addr, target_addr: "", has_target_addr: false, port: 0u16 }
+    if !has_colon {
+        match parse_forward_port(target) {
+            .Some(p) => out.port = p,
+            .None => fail CliError.Usage { topic: "forward", message: "mapping ${qstr(spec)} is invalid: remote port: invalid port ${qstr(target)}" },
+        }
+        return out
+    }
+    let remote_port = parse_forward_port(target)
+    match remote_port {
+        .Some(p) => {
+            out.port = p
+            return out
+        }
+        .None => {}
+    }
+    // netip.ParseAddrPort
+    let parsed = try { std.sys.SocketAddr.parse(target)? } catch {
+        std.Malformed { .. } => fail CliError.Usage { topic: "forward", message: "mapping ${qstr(spec)} is invalid: remote target ${qstr(target)} is not a port or address:port" },
+    }
+    if parsed.port() == 0u16 {
+        fail CliError.Usage { topic: "forward", message: "mapping ${qstr(spec)} is invalid: remote target ${qstr(target)} is not a port or address:port" }
+    }
+    out.has_target_addr = true
+    out.port = parsed.port()
+    // Go netip.AddrPort.String canonicalizes; SocketAddr.text prints the same shape.
+    out.target_addr = parsed.text()
+    out
+}
+
+// --- address/DNS argument classification ---
+
+@derive(Eq)
+pub enum AddrArg {
+    Addr { addr: tailcat.Addr }
+    DnsName { name: str }
+}
+
+priv fn validate_dns_name(name: str) -> Option<str> {
+    if name.len() == 0u64 { return Option.Some("name is empty") }
+    if name.len() > 253u64 { return Option.Some("name is longer than 253 bytes") }
+    for label in name.split(".") {
+        if label.len() == 0u64 { return Option.Some("name contains an empty label") }
+        if label.len() > 63u64 { return Option.Some("name contains a label longer than 63 bytes") }
+        if label.byte(0) == 45u8 || label.byte(label.len() - 1u64) == 45u8 {
+            return Option.Some("name contains a label beginning or ending with a hyphen")
+        }
+        for i in 0..label.len() {
+            let c: u8 = label.byte(i)
+            let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8)
+                || (c >= 48u8 && c <= 57u8) || c == 45u8
+            if !ok { return Option.Some("name contains invalid character ${qbyte(c)}") }
+        }
+    }
+    Option.None
+}
+
+priv fn tc_addr_valid(a: tailcat.Addr) -> bool {
+    try { let _ = tailcat.parse_addr(a)?; true } catch {
+        tailcat.Error.BadAddressPrefix => false,
+        tailcat.Error.BadBase64 => false,
+        tailcat.Error.CborEmpty => false,
+        tailcat.Error.CborEof => false,
+        tailcat.Error.CborSyntax => false,
+        tailcat.Error.CborUnexpectedBreak => false,
+        tailcat.Error.CborTrailing { at: _, n: _ } => false,
+        tailcat.Error.CborNodeKeyLength { got: _, want: _ } => false,
+        tailcat.Error.CborDiscoKeyLength { got: _, want: _ } => false,
+        tailcat.Error.PskLength { got: _, want: _ } => false,
+        tailcat.Error.NullRegion { index: _ } => false,
+        tailcat.Error.NullNode { region_index: _, node: _ } => false,
+        tailcat.Error.NoDerpRegions => false,
+        tailcat.Error.RegionNotFound { region_id: _ } => false,
+        tailcat.Error.BadPrivateKey => false,
+        tailcat.Error.BadPresharedKey => false,
+        tailcat.Error.BadPrivateKeyJson => false,
+        tailcat.Error.BadDerpMapJson => false,
+        tailcat.Error.PeerLimit => false,
+        tailcat.Error.RandomFailed => false,
+    }
+}
+
+/// Classifies a CLI destination argument as a tailcat address or a DNS name, as Go
+/// `classifyTailcatAddrArg`, without doing DNS.
+pub fn classify_addr_arg(arg: str) -> AddrArg fails { CliError } {
+    let a = tailcat.Addr.new(arg)
+    let valid_addr: bool = tc_addr_valid(a)
+    if valid_addr { return AddrArg.Addr { addr: a } }
+    let has_dot: bool = arg.contains(".")
+    if !has_dot {
+        fail CliError.Failed { message: "argument ${qstr(arg)} is neither a valid tailcat address nor a DNS name" }
+    }
+    let name: str = if arg.ends_with(".") { arg[0..arg.len() - 1u64].clone() } else { arg.clone() }
+    for label in name.split(".") {
+        let la = tailcat.Addr.new(label)
+        let is_addr: bool = tc_addr_valid(la)
+        if is_addr {
+            fail CliError.Failed { message: "argument contains a valid tailcat address as a DNS label; refusing DNS lookup" }
+        }
+    }
+    match validate_dns_name(name) {
+        .Some(reason) => fail CliError.Failed { message: "invalid DNS name ${qstr(arg)}: $reason" },
+        .None => {}
+    }
+    AddrArg.DnsName { name: arg.clone() }
+}
+
+// --- parser state ---
+
+priv struct FlagState {
+    serve: str
+    key: str
+    key_set: bool
+    verbose: bool
+    json: bool
+    derpmap_url: str
+    allow: str
+    full_address: bool
+    qr: bool
+    files: str
+    ssh_keys: str
+    psk: bool
+    psk_set: bool
+    hybrid: bool
+    log: bool
+    bind: str
+    open_browser: bool
+    until_direct: bool
+    timeout_ms: u64
+    gk_key: str
+    gk_key_set: bool
+    gk_client: bool
+    gk_force: bool
+    gk_delete: bool
+    gk_list: bool
+    gk_region: str
+    gk_region_set: bool
+    gk_fixed_region: bool
+    gk_embed_derp_map: bool
+    gk_psk: bool
+    gk_psk_set: bool
+}
+
+priv fn new_state(env_derpmap_url: Option<str>) -> FlagState {
+    let url: str = match env_derpmap_url {
+        .Some(u) => u.clone(),
+        .None => tailcat.DEFAULT_DERPMAP_URL.clone(),
+    }
+    FlagState {
+        serve: ""
+        key: ""
+        key_set: false
+        verbose: false
+        json: false
+        derpmap_url: url
+        allow: ""
+        full_address: false
+        qr: false
+        files: ""
+        ssh_keys: ""
+        psk: true
+        psk_set: false
+        hybrid: false
+        log: false
+        bind: "127.0.0.1"
+        open_browser: false
+        until_direct: false
+        timeout_ms: 10000u64
+        gk_key: ""
+        gk_key_set: false
+        gk_client: false
+        gk_force: false
+        gk_delete: false
+        gk_list: false
+        gk_region: "auto"
+        gk_region_set: false
+        gk_fixed_region: false
+        gk_embed_derp_map: false
+        gk_psk: true
+        gk_psk_set: false
+    }
+}
+
+priv struct FlagTok {
+    pub name: str
+    pub has_eq: bool
+    pub value: str
+}
+
+priv fn split_flag(tok: str) -> Option<FlagTok> {
+    if tok == "-h" || tok == "--help" || tok == "-help" { return Option.Some(FlagTok { name: "help", has_eq: false, value: "" }) }
+    if tok.starts_with("--") {
+        let body: str = tok[2..].clone()
+        let eq: Option<u64> = Option.None
+        for i in 0..body.len() {
+            if body.byte(i) == 61u8 { eq = Option.Some(i); break }
+        }
+        match eq {
+            .Some(i) => {
+                let n: str = body[0..i].clone()
+                let v: str = body[i + 1u64..].clone()
+                return Option.Some(FlagTok { name: n, has_eq: true, value: v })
+            }
+            .None => {
+                let n: str = body.clone()
+                return Option.Some(FlagTok { name: n, has_eq: false, value: "" })
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn parse_bool_value(v: str) -> Option<bool> {
+    if v == "true" || v == "1" || v == "t" || v == "T" || v == "TRUE" || v == "True" { return Option.Some(true) }
+    if v == "false" || v == "0" || v == "f" || v == "F" || v == "FALSE" || v == "False" { return Option.Some(false) }
+    Option.None
+}
+
+priv fn cmd_name(topic: str) -> str {
+    if topic == "root" { "tailcat" } else { topic.clone() }
+}
+
+priv fn usage(topic: str, message: str) -> CliError {
+    CliError.Usage { topic: topic.clone(), message: message.clone() }
+}
+
+priv fn unknown_flag(topic: str, tok: str) -> CliError {
+    CliError.UnknownFlag { topic: topic.clone(), message: "${cmd_name(topic)}: parse args: ${qstr(tok)}: unknown flag" }
+}
+
+priv fn missing_value(topic: str) -> CliError {
+    CliError.Parse { message: "${cmd_name(topic)}: parse args: missing value" }
+}
+
+priv fn bad_bool(topic: str, name: str, v: str) -> CliError {
+    CliError.Parse { message: "${cmd_name(topic)}: parse args: --$name: set ${qstr(v)}: parse error: strconv.ParseBool: parsing ${qstr(v)}: invalid syntax" }
+}
+
+priv fn bad_duration(topic: str, v: str) -> CliError {
+    CliError.Parse { message: "${cmd_name(topic)}: parse args: --timeout: set ${qstr(v)}: parse error: time: invalid duration ${qstr(v)}" }
+}
+
+priv fn needs_value(tok: FlagTok) -> bool {
+    !tok.has_eq
+}
+
+// Applies one flag and returns true when it was accepted.
+priv fn apply_flag(
+    mut st: FlagState,
+    topic: str,
+    tok: FlagTok,
+    args: [str],
+    mut idx: u64,
+) -> bool fails { CliError } {
+    let name: str = tok.name.clone()
+    let mut_val: Option<str> = if tok.has_eq { Option.Some(tok.value.clone()) } else { Option.None }
+    // global flags, accepted by every command (genkey shadows --key)
+    if name == "help" {
+        if tok.has_eq { return false }
+        fail CliError.Failed { message: "help" }
+    }
+    if name == "verbose" || name == "json" {
+        let v: bool = true
+        if tok.has_eq {
+            match parse_bool_value(tok.value) {
+                .Some(b) => v = b,
+                .None => fail bad_bool(topic, name, tok.value),
+            }
+        }
+        if name == "verbose" { st.verbose = v } else { st.json = v }
+        return true
+    }
+    let is_genkey_key: bool = topic == "genkey" && name == "key"
+    if name == "key" && !is_genkey_key {
+        let v: str = match mut_val {
+            .Some(x) => x,
+            .None => {
+                if idx + 1u64 >= args.len() { fail missing_value(topic) }
+                idx += 1u64
+                args[idx].clone()
+            }
+        }
+        st.key = v
+        st.key_set = true
+        return true
+    }
+    if name == "serve" || name == "derpmap-url" {
+        let v: str = match mut_val {
+            .Some(x) => x,
+            .None => {
+                if idx + 1u64 >= args.len() { fail missing_value(topic) }
+                idx += 1u64
+                args[idx].clone()
+            }
+        }
+        if name == "serve" { st.serve = v } else { st.derpmap_url = v }
+        return true
+    }
+    // serve command flags
+    if topic == "serve" {
+        if name == "allow" || name == "files" || name == "ssh-authorized-keys" {
+            let v: str = match mut_val {
+                .Some(x) => x,
+                .None => {
+                    if idx + 1u64 >= args.len() { fail missing_value(topic) }
+                    idx += 1u64
+                    args[idx].clone()
+                }
+            }
+            if name == "allow" { st.allow = v }
+            else if name == "files" { st.files = v }
+            else { st.ssh_keys = v }
+            return true
+        }
+        if name == "full-address" || name == "qr" || name == "hybrid" || name == "log" || name == "psk" {
+            let v: bool = true
+            if tok.has_eq {
+                match parse_bool_value(tok.value) {
+                    .Some(b) => v = b,
+                    .None => fail bad_bool(topic, name, tok.value),
+                }
+            }
+            if name == "full-address" { st.full_address = v }
+            else if name == "qr" { st.qr = v }
+            else if name == "hybrid" { st.hybrid = v }
+            else if name == "log" { st.log = v }
+            else { st.psk = v; st.psk_set = true }
+            return true
+        }
+        fail unknown_flag(topic, "--${name}")
+    }
+    // forward flags
+    if topic == "forward" {
+        if name == "bind" {
+            let v: str = match mut_val {
+                .Some(x) => x,
+                .None => {
+                    if idx + 1u64 >= args.len() { fail missing_value(topic) }
+                    idx += 1u64
+                    args[idx].clone()
+                }
+            }
+            st.bind = v
+            return true
+        }
+        if name == "open-browser" {
+            let v: bool = true
+            if tok.has_eq {
+                match parse_bool_value(tok.value) {
+                    .Some(b) => v = b,
+                    .None => fail bad_bool(topic, name, tok.value),
+                }
+            }
+            st.open_browser = v
+            return true
+        }
+        fail unknown_flag(topic, "--${name}")
+    }
+    // ping flags
+    if topic == "ping" {
+        if name == "until-direct" {
+            let v: bool = true
+            if tok.has_eq {
+                match parse_bool_value(tok.value) {
+                    .Some(b) => v = b,
+                    .None => fail bad_bool(topic, name, tok.value),
+                }
+            }
+            st.until_direct = v
+            return true
+        }
+        if name == "timeout" {
+            let v: str = match mut_val {
+                .Some(x) => x,
+                .None => {
+                    if idx + 1u64 >= args.len() { fail missing_value(topic) }
+                    idx += 1u64
+                    args[idx].clone()
+                }
+            }
+            match parse_duration_ms(v) {
+                .Some(ms) => st.timeout_ms = ms,
+                .None => fail bad_duration(topic, v),
+            }
+            return true
+        }
+        fail unknown_flag(topic, "--${name}")
+    }
+    // genkey flags
+    if topic == "genkey" {
+        if name == "key" {
+            let v: str = match mut_val {
+                .Some(x) => x,
+                .None => {
+                    if idx + 1u64 >= args.len() { fail missing_value(topic) }
+                    idx += 1u64
+                    args[idx].clone()
+                }
+            }
+            st.gk_key = v
+            st.gk_key_set = true
+            return true
+        }
+        if name == "region" {
+            let v: str = match mut_val {
+                .Some(x) => x,
+                .None => {
+                    if idx + 1u64 >= args.len() { fail missing_value(topic) }
+                    idx += 1u64
+                    args[idx].clone()
+                }
+            }
+            st.gk_region = v
+            st.gk_region_set = true
+            return true
+        }
+        if name == "client" || name == "force" || name == "delete" || name == "list"
+            || name == "fixed-region" || name == "embed-derp-map" || name == "psk" {
+            let v: bool = true
+            if tok.has_eq {
+                match parse_bool_value(tok.value) {
+                    .Some(b) => v = b,
+                    .None => fail bad_bool(topic, name, tok.value),
+                }
+            }
+            if name == "client" { st.gk_client = v }
+            else if name == "force" { st.gk_force = v }
+            else if name == "delete" { st.gk_delete = v }
+            else if name == "list" { st.gk_list = v }
+            else if name == "fixed-region" { st.gk_fixed_region = v }
+            else if name == "embed-derp-map" { st.gk_embed_derp_map = v }
+            else { st.gk_psk = v; st.gk_psk_set = true }
+            return true
+        }
+        fail unknown_flag(topic, "--${name}")
+    }
+    // parse/resolve/version/printpub/readme have no own flags
+    fail unknown_flag(topic, "--${name}")
+}
+
+priv struct ParseOut {
+    pub positional: Vec<str>
+    pub exec_args: Option<Vec<str>>
+    pub idx: u64
+    pub help: bool
+    pub help_topic: str
+}
+
+priv fn parse_command_flags(topic: str, args: [str], start: u64, mut st: FlagState) -> ParseOut fails { CliError } {
+    let positional: Vec<str> = []
+    let exec_args: Option<Vec<str>> = Option.None
+    let i: u64 = start
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "--" {
+            let rest: Vec<str> = []
+            let j: u64 = i + 1u64
+            while j < args.len() { rest.push(args[j].clone()); j += 1u64 }
+            return ParseOut { positional, exec_args: Option.Some(rest), idx: args.len(), help: false, help_topic: topic.clone() }
+        }
+        if tok.len() == 0u64 || tok.byte(0) != 45u8 || tok == "-" {
+            // First positional: flag parsing stops (Go ff passes the rest through). A later
+            // "--" splits the exec command, as Go splitExecArgs does.
+            let rest: Vec<str> = []
+            let j: u64 = i
+            while j < args.len() { rest.push(args[j].clone()); j += 1u64 }
+            let sep: Option<u64> = Option.None
+            for k in 0..rest.len() {
+                if rest[k] == "--" { sep = Option.Some(k); break }
+            }
+            match sep {
+                .Some(k) => {
+                    let positional: Vec<str> = []
+                    for m in 0..k { positional.push(rest[m].clone()) }
+                    let exec_args: Vec<str> = []
+                    for m in k + 1u64..rest.len() { exec_args.push(rest[m].clone()) }
+                    return ParseOut { positional, exec_args: Option.Some(exec_args), idx: args.len(), help: false, help_topic: topic.clone() }
+                }
+                .None => return ParseOut { positional: rest, exec_args: Option.None, idx: args.len(), help: false, help_topic: topic.clone() },
+            }
+        }
+        let ft = split_flag(tok)
+        match ft {
+            .None => fail unknown_flag(topic, tok),
+            .Some(f) => {
+                if f.name == "help" {
+                    if f.has_eq { fail unknown_flag(topic, tok) }
+                    return ParseOut { positional, exec_args: Option.None, idx: i, help: true, help_topic: topic.clone() }
+                }
+                let before: Vec<str> = []
+                let _ = before
+                let accepted = apply_flag(mut st, topic, f, args, mut i) catch { e => fail e }
+                if !accepted { fail unknown_flag(topic, tok) }
+            }
+        }
+        i += 1u64
+    }
+    ParseOut { positional, exec_args, idx: args.len(), help: false, help_topic: topic.clone() }
+}
+
+// --- validation helpers ---
+
+priv fn validate_dest(dest: str) -> bool {
+    if dest.len() == 0u64 { return true }
+    if !dest.contains(":") {
+        return parse_u16(dest).is_some()
+    }
+    let parsed = try { std.sys.SocketAddr.parse(dest)?; true } catch { std.Malformed { .. } => false }
+    parsed
+}
+
+priv fn validate_allow(allow: str) -> () fails { CliError } {
+    if allow.len() == 0u64 { return }
+    for raw in allow.split(",") {
+        let ks: str = raw.clone()
+        if ks == "none" { continue }
+        let node = tskey.NodePublic.from_text(ks) catch {
+            tskey.Error.ZeroKey => fail CliError.Failed { message: "invalid key ${qstr(ks)} in --allow" },
+            tskey.Error.LowOrderPoint => fail CliError.Failed { message: "invalid key ${qstr(ks)} in --allow" },
+            tskey.Error.TooShort => fail CliError.Failed { message: "invalid key ${qstr(ks)} in --allow" },
+            tskey.Error.BadTag => fail CliError.Failed { message: "invalid key ${qstr(ks)} in --allow" },
+            tskey.Error.BadPrefix => fail CliError.Failed { message: "invalid key ${qstr(ks)} in --allow" },
+            tskey.Error.BadLength => fail CliError.Failed { message: "invalid key ${qstr(ks)} in --allow" },
+            tskey.Error.BadHex => fail CliError.Failed { message: "invalid key ${qstr(ks)} in --allow" },
+        }
+        let _ = node
+    }
+}
+
+priv fn check_serve_out_of_scope(st: FlagState, spec: PortSpec) fails { CliError } {
+    if st.files.len() > 0u64 { fail CliError.NotSupported { feature: "SFTP file service" } }
+    if st.ssh_keys.len() > 0u64 { fail CliError.NotSupported { feature: "SSH" } }
+    if st.qr { fail CliError.NotSupported { feature: "QR codes" } }
+    if spec.services.contains("ssh") || spec.services.contains("no-auth-ssh") {
+        fail CliError.NotSupported { feature: "SSH" }
+    }
+    if spec.services.contains("files") { fail CliError.NotSupported { feature: "SFTP file service" } }
+    if spec.services.contains("exec") { fail CliError.NotSupported { feature: "exec" } }
+    if spec.services.contains("exit-node") { fail CliError.NotSupported { feature: "exit-node" } }
+    if spec.services.contains("perf") { fail CliError.NotSupported { feature: "perf" } }
+}
+
+priv fn validate_serve_spec(spec_text: str) -> PortSpec fails { CliError } {
+    parse_port_set(spec_text) catch { e => {
+        match e {
+            .Usage { message, .. } => fail CliError.Usage { topic: "serve", message: "invalid port or service to serve: ${message}" },
+            .NotSupported { feature } => fail CliError.NotSupported { feature },
+            .UnknownFlag { message, .. } => fail CliError.Usage { topic: "serve", message },
+            .Parse { message } => fail CliError.Usage { topic: "serve", message },
+            .Failed { message } => fail CliError.Usage { topic: "serve", message },
+        }
+    } }
+}
+
+priv fn join_positional(args: Vec<str>) -> str {
+    let s: str = ""
+    for i in 0..args.len() {
+        if i > 0u64 { s.push(",") }
+        s.push(args[i])
+    }
+    s
+}
+
+// --- subcommand parsing ---
+
+priv fn parse_serve(st: FlagState, out: ParseOut) -> Parsed fails { CliError } {
+    let spec: str = st.serve.clone()
+    if out.positional.len() > 0u64 {
+        if st.serve.len() > 0u64 {
+            fail CliError.Usage { topic: "serve", message: "use either --serve or positional port/service arguments, not both" }
+        }
+        spec = join_positional(out.positional)
+    }
+    let ps = validate_serve_spec(spec) catch { e => fail e }
+    match out.exec_args {
+        .Some(rest) => {
+            if rest.len() == 0u64 {
+                fail CliError.Usage { topic: "serve", message: "no command given after --" }
+            }
+            if ps.services.contains("ssh") || ps.services.contains("no-auth-ssh") {
+                fail CliError.NotSupported { feature: "SSH" }
+            }
+            if ps.services.contains("files") {
+                fail CliError.NotSupported { feature: "SFTP file service" }
+            }
+            fail CliError.NotSupported { feature: "exec" }
+        }
+        .None => {}
+    }
+    check_serve_out_of_scope(st, ps) catch { e => fail e }
+    validate_allow(st.allow) catch { e => fail e }
+    Parsed {
+        command: Command.Serve { spec, allow: st.allow.clone(), full_address: st.full_address, hybrid: st.hybrid, log: st.log, psk: st.psk }
+        key: st.key.clone()
+        verbose: st.verbose
+        json: st.json
+        derpmap_url: st.derpmap_url.clone()
+    }
+}
+
+priv fn parse_forward(st: FlagState, out: ParseOut) -> Parsed fails { CliError } {
+    if out.positional.len() < 2u64 {
+        fail CliError.Usage { topic: "forward", message: "forward takes a <tc-addr> and at least one port mapping" }
+    }
+    if st.open_browser && out.positional.len() > 2u64 {
+        fail CliError.Usage { topic: "forward", message: "--open-browser requires exactly one port mapping" }
+    }
+    let specs: Vec<str> = []
+    for i in 1..out.positional.len() {
+        let _ = parse_forward_spec(st.bind, out.positional[i]) catch { e => fail e }
+        specs.push(out.positional[i].clone())
+    }
+    if st.open_browser { fail CliError.NotSupported { feature: "web browser" } }
+    Parsed {
+        command: Command.Forward { bind: st.bind.clone(), addr_arg: out.positional[0].clone(), specs }
+        key: st.key.clone()
+        verbose: st.verbose
+        json: st.json
+        derpmap_url: st.derpmap_url.clone()
+    }
+}
+
+priv fn parse_ping(st: FlagState, out: ParseOut) -> Parsed fails { CliError } {
+    if out.positional.len() != 1u64 {
+        fail CliError.Usage { topic: "ping", message: "ping requires one <tc-addr> argument" }
+    }
+    Parsed {
+        command: Command.Ping { until_direct: st.until_direct, timeout_ms: st.timeout_ms, addr_arg: out.positional[0].clone() }
+        key: st.key.clone()
+        verbose: st.verbose
+        json: st.json
+        derpmap_url: st.derpmap_url.clone()
+    }
+}
+
+priv fn parse_genkey(st: FlagState, out: ParseOut) -> Parsed fails { CliError } {
+    if st.key_set {
+        fail CliError.Usage { topic: "genkey", message: "genkey's --key argument must be after \"genkey\"" }
+    }
+    if out.positional.len() > 0u64 {
+        fail CliError.Usage { topic: "genkey", message: "genkey takes no positional arguments" }
+    }
+    let key: str = st.gk_key.clone()
+    let region_value: str = st.gk_region.clone()
+    if st.gk_list {
+        return Parsed {
+            command: Command.Genkey {
+                key
+                key_set: st.gk_key_set
+                client: st.gk_client
+                force: st.gk_force
+                delete: st.gk_delete
+                list: true
+                region_value
+                region_set: st.gk_region_set
+                fixed_region: st.gk_fixed_region
+                embed_derp_map: st.gk_embed_derp_map
+                psk: st.gk_psk
+                psk_set: st.gk_psk_set
+            }
+            key: st.key.clone()
+            verbose: st.verbose
+            json: st.json
+            derpmap_url: st.derpmap_url.clone()
+        }
+    }
+    if st.gk_delete {
+        if key.len() == 0u64 {
+            fail CliError.Usage { topic: "genkey", message: "genkey --delete requires saying which key to delete with --key=<name> (see genkey --list)" }
+        }
+        if key.contains("/") || key.contains("\\") {
+            fail CliError.Usage { topic: "genkey", message: "can't delete key ${qstr(key)}; it's a path" }
+        }
+        return Parsed {
+            command: Command.Genkey {
+                key
+                key_set: st.gk_key_set
+                client: st.gk_client
+                force: st.gk_force
+                delete: true
+                list: false
+                region_value
+                region_set: st.gk_region_set
+                fixed_region: st.gk_fixed_region
+                embed_derp_map: st.gk_embed_derp_map
+                psk: st.gk_psk
+                psk_set: st.gk_psk_set
+            }
+            key: st.key.clone()
+            verbose: st.verbose
+            json: st.json
+            derpmap_url: st.derpmap_url.clone()
+        }
+    }
+    if key.len() == 0u64 && region_value != "list" {
+        if st.gk_client {
+            fail CliError.Usage { topic: "genkey", message: "genkey requires a --key=<name>; client modes automatically load the key named \"client-default\" when it exists, making it the usual choice" }
+        }
+        fail CliError.Usage { topic: "genkey", message: "genkey requires a --key=<name>; server mode automatically loads the key named \"default\" when it exists, making it the usual choice" }
+    }
+    if st.gk_client {
+        if st.gk_region_set {
+            fail CliError.Usage { topic: "genkey", message: "genkey --client does not take --region; client keys have no DERP region" }
+        }
+        if st.gk_fixed_region {
+            fail CliError.Usage { topic: "genkey", message: "genkey --client does not take --fixed-region; client keys have no DERP region" }
+        }
+        if st.gk_embed_derp_map {
+            fail CliError.Usage { topic: "genkey", message: "genkey --client does not take --embed-derp-map; client keys have no DERP region" }
+        }
+        if st.gk_psk_set {
+            fail CliError.Usage { topic: "genkey", message: "genkey --client does not take --psk; pre-shared keys belong to server addresses" }
+        }
+        if key == "default" {
+            fail CliError.Usage { topic: "genkey", message: "genkey --client with --key=default is probably a mistake: \"default\" is the name server mode loads automatically, and client modes load \"client-default\", so you likely want --key=client-default" }
+        }
+    }
+    if st.gk_fixed_region {
+        if st.gk_region_set {
+            fail CliError.Usage { topic: "genkey", message: "genkey --fixed-region and --region are mutually exclusive" }
+        }
+        region_value = ""
+    }
+    if st.gk_embed_derp_map {
+        if st.gk_region_set && region_value == "auto" {
+            fail CliError.Usage { topic: "genkey", message: "genkey --embed-derp-map and --region=auto are mutually exclusive; embedding needs a region chosen now, so use --fixed-region or name a region with --region" }
+        }
+        if region_value.contains(".") {
+            fail CliError.Usage { topic: "genkey", message: "genkey --embed-derp-map does not take DERP hostnames in --region; naming hosts already embeds them in the address" }
+        }
+        if !st.gk_region_set {
+            region_value = ""
+        }
+    }
+    Parsed {
+        command: Command.Genkey {
+            key
+            key_set: st.gk_key_set
+            client: st.gk_client
+            force: st.gk_force
+            delete: false
+            list: false
+            region_value
+            region_set: st.gk_region_set
+            fixed_region: st.gk_fixed_region
+            embed_derp_map: st.gk_embed_derp_map
+            psk: st.gk_psk
+            psk_set: st.gk_psk_set
+        }
+        key: st.key.clone()
+        verbose: st.verbose
+        json: st.json
+        derpmap_url: st.derpmap_url.clone()
+    }
+}
+
+priv fn flag_display(tok: str) -> str {
+    if tok.starts_with("--") {
+        for i in 0..tok.len() {
+            if tok.byte(i) == 61u8 { return tok[0..i].clone() }
+        }
+    }
+    tok.clone()
+}
+
+/// Commands without their own flag set (printpub, version, readme) reject flags after the
+/// subcommand, as Go does.
+priv fn scan_flagless(topic: str, args: [str], start: u64) -> Option<str> fails { CliError } {
+    let i: u64 = start
+    while i < args.len() {
+        let t: str = args[i]
+        if t == "--" { return Option.None }
+        if t == "-h" || t == "--help" || t == "-help" { return Option.Some(topic.clone()) }
+        if t.len() > 0u64 && t.byte(0) == 45u8 && t != "-" {
+            fail unknown_flag(topic, flag_display(t))
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn scan_flagless_command(topic: str, args: [str], start: u64) -> ParseOut fails { CliError } {
+    let i: u64 = start
+    while i < args.len() {
+        let t: str = args[i]
+        if t == "--" {
+            let rest: Vec<str> = []
+            let j: u64 = i + 1u64
+            while j < args.len() { rest.push(args[j].clone()); j += 1u64 }
+            return ParseOut { positional: rest, exec_args: Option.None, idx: args.len(), help: false, help_topic: topic.clone() }
+        }
+        if t == "-h" || t == "--help" || t == "-help" {
+            return ParseOut { positional: [], exec_args: Option.None, idx: i, help: true, help_topic: topic.clone() }
+        }
+        if t.len() > 0u64 && t.byte(0) == 45u8 && t != "-" {
+            fail unknown_flag(topic, flag_display(t))
+        }
+        let rest: Vec<str> = []
+        let j: u64 = i
+        while j < args.len() { rest.push(args[j].clone()); j += 1u64 }
+        return ParseOut { positional: rest, exec_args: Option.None, idx: args.len(), help: false, help_topic: topic.clone() }
+    }
+    ParseOut { positional: [], exec_args: Option.None, idx: args.len(), help: false, help_topic: topic.clone() }
+}
+
+pub fn parse_args(args: [str], env_derpmap_url: Option<str>) -> Parsed fails { CliError } {
+    let st = new_state(env_derpmap_url)
+    // Root flag scan.
+    let i: u64 = 0u64
+    let root_pos: Option<u64> = Option.None
+    let root_exec: Option<Vec<str>> = Option.None
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "--" {
+            let rest: Vec<str> = []
+            let j: u64 = i + 1u64
+            while j < args.len() { rest.push(args[j].clone()); j += 1u64 }
+            root_exec = Option.Some(rest)
+            i = args.len()
+            break
+        }
+        if tok.len() == 0u64 || tok.byte(0) != 45u8 || tok == "-" {
+            root_pos = Option.Some(i)
+            break
+        }
+        let ft = split_flag(tok)
+        match ft {
+            .None => fail unknown_flag("root", tok),
+            .Some(f) => {
+                if f.name == "help" {
+                    if f.has_eq { fail unknown_flag("root", tok) }
+                    return Parsed {
+                        command: Command.Help { topic: "tailcat" }
+                        key: st.key.clone()
+                        verbose: st.verbose
+                        json: st.json
+                        derpmap_url: st.derpmap_url.clone()
+                    }
+                }
+                // Only root/global flags are valid before a subcommand.
+                if f.name == "key" || f.name == "serve" || f.name == "derpmap-url" {
+                    let accepted = apply_flag(mut st, "root", f, args, mut i) catch { e => fail e }
+                    if !accepted { fail unknown_flag("root", tok) }
+                } else if f.name == "verbose" || f.name == "json" {
+                    let accepted = apply_flag(mut st, "root", f, args, mut i) catch { e => fail e }
+                    if !accepted { fail unknown_flag("root", tok) }
+                } else {
+                    fail unknown_flag("root", tok)
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // No positional and no exec: root server mode or help/version? Empty args => server.
+    match root_pos {
+        .None => {
+            // root flags only (and maybe -- exec)
+            if root_exec is .Some(_) {
+                // server mode with exec command
+                let rest = root_exec ?? Vec.new<str>()
+                if rest.len() == 0u64 {
+                    fail CliError.Usage { topic: "root", message: "no command given after --" }
+                }
+                fail CliError.NotSupported { feature: "exec" }
+            }
+            if st.serve.len() > 0u64 {
+                let ps = validate_serve_spec(st.serve) catch { e => fail e }
+                check_serve_out_of_scope(st, ps) catch { e => fail e }
+                return Parsed {
+                    command: Command.Serve { spec: st.serve.clone(), allow: st.allow.clone(), full_address: st.full_address, hybrid: st.hybrid, log: st.log, psk: st.psk }
+                    key: st.key.clone()
+                    verbose: st.verbose
+                    json: st.json
+                    derpmap_url: st.derpmap_url.clone()
+                }
+            }
+            return Parsed {
+                command: Command.Serve { spec: "", allow: st.allow.clone(), full_address: st.full_address, hybrid: st.hybrid, log: st.log, psk: st.psk }
+                key: st.key.clone()
+                verbose: st.verbose
+                json: st.json
+                derpmap_url: st.derpmap_url.clone()
+            }
+        }
+        .Some(pi) => {
+            let first: str = args[pi]
+            if first == "help" {
+                return Parsed {
+                    command: Command.Help { topic: "tailcat" }
+                    key: st.key.clone()
+                    verbose: st.verbose
+                    json: st.json
+                    derpmap_url: st.derpmap_url.clone()
+                }
+            }
+            if first == "version" {
+                match scan_flagless("version", args, pi + 1u64) catch { e => fail e } {
+                    .Some(t) => return Parsed { command: Command.Help { topic: t }, key: st.key.clone(), verbose: st.verbose, json: st.json, derpmap_url: st.derpmap_url.clone() },
+                    .None => {}
+                }
+                return Parsed {
+                    command: Command.Version
+                    key: st.key.clone()
+                    verbose: st.verbose
+                    json: st.json
+                    derpmap_url: st.derpmap_url.clone()
+                }
+            }
+            if first == "printpub" {
+                match scan_flagless("printpub", args, pi + 1u64) catch { e => fail e } {
+                    .Some(t) => return Parsed { command: Command.Help { topic: t }, key: st.key.clone(), verbose: st.verbose, json: st.json, derpmap_url: st.derpmap_url.clone() },
+                    .None => {}
+                }
+                return Parsed {
+                    command: Command.Printpub
+                    key: st.key.clone()
+                    verbose: st.verbose
+                    json: st.json
+                    derpmap_url: st.derpmap_url.clone()
+                }
+            }
+            if first == "readme" {
+                match scan_flagless("readme", args, pi + 1u64) catch { e => fail e } {
+                    .Some(t) => return Parsed { command: Command.Help { topic: t }, key: st.key.clone(), verbose: st.verbose, json: st.json, derpmap_url: st.derpmap_url.clone() },
+                    .None => {}
+                }
+                return Parsed {
+                    command: Command.Readme
+                    key: st.key.clone()
+                    verbose: st.verbose
+                    json: st.json
+                    derpmap_url: st.derpmap_url.clone()
+                }
+            }
+            if first == "ssh" || first == "cp" || first == "ls" || first == "recv" || first == "socks"
+                || first == "browse" || first == "perf" {
+                // Help still works on out-of-scope subcommands.
+                if has_help(args, pi + 1u64) {
+                    return Parsed {
+                        command: Command.Help { topic: help_topic_for_subcommand(first) }
+                        key: st.key.clone()
+                        verbose: st.verbose
+                        json: st.json
+                        derpmap_url: st.derpmap_url.clone()
+                    }
+                }
+                let feature: str = if first == "ssh" { "SSH" }
+                    else if first == "cp" || first == "ls" || first == "recv" { "SFTP/file commands" }
+                    else if first == "socks" { "SOCKS5" }
+                    else if first == "browse" { "web browser" }
+                    else { "perf" }
+                fail CliError.NotSupported { feature }
+            }
+            if first == "parse" || first == "resolve" {
+                let out = scan_flagless_command(first, args, pi + 1u64) catch { e => fail e }
+                if out.help {
+                    return Parsed {
+                        command: Command.Help { topic: help_topic_for_subcommand(first) }
+                        key: st.key.clone()
+                        verbose: st.verbose
+                        json: st.json
+                        derpmap_url: st.derpmap_url.clone()
+                    }
+                }
+                if first == "parse" {
+                    if out.positional.len() != 1u64 {
+                        fail CliError.Usage { topic: "parse", message: "parse requires one <tc-addr> argument" }
+                    }
+                    return Parsed {
+                        command: Command.Parse { addr_arg: out.positional[0].clone() }
+                        key: st.key.clone()
+                        verbose: st.verbose
+                        json: st.json
+                        derpmap_url: st.derpmap_url.clone()
+                    }
+                }
+                if out.positional.len() != 1u64 {
+                    fail CliError.Usage { topic: "resolve", message: "resolve requires one <tc-addr> argument" }
+                }
+                return Parsed {
+                    command: Command.Resolve { addr_arg: out.positional[0].clone() }
+                    key: st.key.clone()
+                    verbose: st.verbose
+                    json: st.json
+                    derpmap_url: st.derpmap_url.clone()
+                }
+            }
+            if first == "serve" || first == "forward" || first == "ping" || first == "genkey" {
+                let out = parse_command_flags(first, args, pi + 1u64, mut st) catch { e => fail e }
+                if out.help {
+                    return Parsed {
+                        command: Command.Help { topic: help_topic_for_subcommand(first) }
+                        key: st.key.clone()
+                        verbose: st.verbose
+                        json: st.json
+                        derpmap_url: st.derpmap_url.clone()
+                    }
+                }
+                if first == "serve" { return parse_serve(st, out)? }
+                if first == "forward" { return parse_forward(st, out)? }
+                if first == "ping" { return parse_ping(st, out)? }
+                if first == "genkey" { return parse_genkey(st, out)? }
+            }
+            // Root client mode or root server with --serve.
+            let positional: Vec<str> = []
+            let j: u64 = pi
+            while j < args.len() { positional.push(args[j].clone()); j += 1u64 }
+            if st.serve.len() > 0u64 || positional.len() == 0u64 {
+                if positional.len() > 0u64 {
+                    fail CliError.Usage { topic: "root", message: "no positional arguments are valid along with --serve" }
+                }
+            }
+            // Root mode with -- exec (only if -- appears after positional? flags stopped at positional)
+            if root_exec is .Some(_) {
+                fail CliError.Usage { topic: "root", message: "a -- command is only valid in server mode" }
+            }
+            let exec_sep: Option<u64> = Option.None
+            for k in 0..positional.len() {
+                if positional[k] == "--" { exec_sep = Option.Some(k); break }
+            }
+            match exec_sep {
+                .Some(k) => {
+                    if positional.len() <= k + 1u64 {
+                        // `tailcat --` means server with exec? root server mode only.
+                        fail CliError.Usage { topic: "root", message: "a -- command is only valid in server mode" }
+                    }
+                    fail CliError.Usage { topic: "root", message: "a -- command is only valid in server mode" }
+                }
+                .None => {}
+            }
+            if st.serve.len() > 0u64 {
+                let ps = validate_serve_spec(st.serve) catch { e => fail e }
+                check_serve_out_of_scope(st, ps) catch { e => fail e }
+                return Parsed {
+                    command: Command.Serve { spec: st.serve.clone(), allow: st.allow.clone(), full_address: st.full_address, hybrid: st.hybrid, log: st.log, psk: st.psk }
+                    key: st.key.clone()
+                    verbose: st.verbose
+                    json: st.json
+                    derpmap_url: st.derpmap_url.clone()
+                }
+            }
+            if positional.len() > 2u64 {
+                fail CliError.Usage { topic: "root", message: "too many arguments; client mode takes <tc-addr> [<port>]" }
+            }
+            let dest: str = if positional.len() == 2u64 { positional[1].clone() } else { "" }
+            if dest.len() > 0u64 && !validate_dest(dest) {
+                let has_colon: bool = dest.contains(":")
+                if has_colon {
+                    fail CliError.Usage { topic: "root", message: "invalid IP:port ${qstr(dest)}" }
+                }
+                fail CliError.Usage { topic: "root", message: "invalid port number ${qstr(dest)}" }
+            }
+            return Parsed {
+                command: Command.Connect { addr_arg: positional[0].clone(), dest }
+                key: st.key.clone()
+                verbose: st.verbose
+                json: st.json
+                derpmap_url: st.derpmap_url.clone()
+            }
+        }
+    }
+}
+
+priv fn help_topic_for_subcommand(name: str) -> str {
+    if name == "serve" { "serve" }
+    else if name == "forward" { "forward" }
+    else if name == "parse" { "parse" }
+    else if name == "resolve" { "resolve" }
+    else if name == "ping" { "ping" }
+    else if name == "genkey" { "genkey" }
+    else if name == "ssh" { "ssh" }
+    else if name == "cp" { "cp" }
+    else if name == "ls" { "ls" }
+    else if name == "recv" { "recv" }
+    else if name == "socks" { "socks" }
+    else if name == "browse" { "browse" }
+    else if name == "perf" { "perf" }
+    else { "tailcat" }
+}
+
+priv fn has_help(args: [str], start: u64) -> bool {
+    for i in start..args.len() {
+        let t: str = args[i]
+        if t == "--" { break }
+        if t == "-h" || t == "--help" || t == "-help" { return true }
+        if t.len() > 0u64 && t.byte(0) != 45u8 { break }
+    }
+    false
+}
+
+// --- help text ---
+
+pub fn help_text(topic: str) -> str {
+    if topic == "serve" {
+        return "COMMAND\n  serve -- run a server (the default when tailcat is run with no arguments)\n\nUSAGE\n  tailcat serve [flags] [<port,service,...> ...] [-- <command> [args...]]\n\nFLAGS\n  --allow STRING\n  --full-address\n  --qr\n  --files STRING\n  --ssh-authorized-keys STRING\n  --psk BOOL (default: true)\n  --hybrid\n  --log\n  --key STRING\n  --serve STRING\n  --verbose\n  --json\n  --derpmap-url STRING\n"
+    }
+    if topic == "forward" {
+        return "COMMAND\n  forward -- forward local TCP ports to a tailcat server\n\nUSAGE\n  tailcat forward [flags] <tc-addr> <[local:]remote-port|local-port:remote-ip:remote-port> [<...> ...]\n\nFLAGS\n  --bind STRING (default: 127.0.0.1)\n  --open-browser\n  --key STRING\n  --verbose\n  --json\n  --derpmap-url STRING\n"
+    }
+    if topic == "parse" {
+        return "COMMAND\n  parse -- decode a tailcat address and print its fields as JSON\n\nUSAGE\n  tailcat parse <tc-addr>\n"
+    }
+    if topic == "resolve" {
+        return "COMMAND\n  resolve -- expand a short tailcat address to embed its DERP server info\n\nUSAGE\n  tailcat resolve <tc-addr>\n"
+    }
+    if topic == "ping" {
+        return "COMMAND\n  ping -- ping a server, reporting DERP or direct paths\n\nUSAGE\n  tailcat ping [--until-direct] [--timeout=10s] <tc-addr>\n\nFLAGS\n  --until-direct\n  --timeout DURATION (default: 10s)\n  --key STRING\n  --verbose\n  --json\n  --derpmap-url STRING\n"
+    }
+    if topic == "genkey" {
+        return "COMMAND\n  genkey -- generate, list, or delete saved keys\n\nUSAGE\n  tailcat genkey --key=<name> [--client] [--force] [--list] [--delete]\n\nFLAGS\n  --key STRING\n  --client\n  --force\n  --delete\n  --list\n  --region STRING (default: auto)\n  --fixed-region\n  --embed-derp-map\n  --psk BOOL (default: true)\n\nExamples:\n\ttailcat genkey --key=default\n\ttailcat genkey --client --key=client-default\n"
+    }
+    if topic == "ssh" {
+        return "COMMAND\n  ssh -- connect the system ssh client through a tailcat server\n\nUSAGE\n  tailcat ssh [-p <port|ip:port>] [-i <identity-file>] [user@]<tc-addr> [<command> [args...]]\n"
+    }
+    if topic == "cp" {
+        return "COMMAND\n  cp -- copy files to or from a tailcat server, using the system scp\n\nUSAGE\n  tailcat cp [-r] [-p] [-i <identity-file>] <source>... <target>\n"
+    }
+    if topic == "ls" {
+        return "COMMAND\n  ls -- list files on a tailcat server\n\nUSAGE\n  tailcat ls [-l] <tc-addr>[:path]\n"
+    }
+    if topic == "recv" {
+        return "COMMAND\n  recv -- receive files: serve a directory as a write-only drop box\n\nUSAGE\n  tailcat recv [flags] [<dir>]\n"
+    }
+    if topic == "socks" {
+        return "COMMAND\n  socks -- run a SOCKS5 proxy that dials tailcat servers\n\nUSAGE\n  tailcat socks [--listen=<addr:port>] [<tc-addr>] [<cmd> [args...]]\n"
+    }
+    if topic == "browse" {
+        return "COMMAND\n  browse -- open a web browser to a tailcat server's port 80\n\nUSAGE\n  tailcat browse <tc-addr>\n"
+    }
+    if topic == "perf" {
+        return "COMMAND\n  perf -- measure throughput and latency to a server (iperf-like)\n\nUSAGE\n  tailcat perf [flags] <tc-addr>\n"
+    }
+    if topic == "printpub" {
+        return "COMMAND\n  printpub -- print the public key of the client key that would be used\n\nUSAGE\n  tailcat printpub\n"
+    }
+    if topic == "version" {
+        return "COMMAND\n  version -- print the tailcat version\n\nUSAGE\n  tailcat version\n"
+    }
+    if topic == "readme" {
+        return "COMMAND\n  readme -- print the tailcat README (documentation with usage examples)\n\nUSAGE\n  tailcat readme\n"
+    }
+    // root
+    return "COMMAND\n  tailcat -- securely pipe or serve network connections over Tailscale's data plane (WireGuard®, NAT traversal), without Tailscale's control plane (central server, accounts)\n\nUSAGE\n  tailcat [flags] [<subcommand> [flags]] [args...]\n\nSUBCOMMANDS\n  serve     run a server\n  ping      ping a server, reporting DERP or direct paths\n  perf      measure throughput and latency to a server\n  socks     run a SOCKS5 proxy that dials tailcat servers\n  recv      receive files into a directory\n  ssh       connect the system ssh client through a tailcat server\n  cp        copy files to or from a tailcat server\n  ls        list files on a tailcat server\n  forward   forward local TCP ports to a tailcat server\n  browse    open a web browser to a tailcat server's port 80\n  parse     decode a tailcat address and print its fields as JSON\n  resolve   expand a short tailcat address to embed its DERP server info\n  genkey    generate, list, or delete saved keys\n  printpub  print the public key of the client key that would be used\n  version   print the tailcat version\n  readme    print the tailcat README\n\nFLAGS\n  --serve STRING\n  --key STRING\n  --verbose\n  --json\n  --derpmap-url STRING\n"
+}
