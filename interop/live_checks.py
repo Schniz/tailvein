@@ -14,7 +14,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -665,56 +664,37 @@ def check_item6(t, live_bin, ready, tmp):
 
 
 def run_throughput(live_bin, ready, state_dir, mode, addr, nbytes, timeout=180):
-    """Runs one throughput transfer and samples Go-peer path status for the Blood node."""
+    """Runs one throughput transfer; after it exits, samples the Go-peer path for the Blood node."""
     b = Blood(live_bin, ready, state_dir, mode=mode, extra=[str(nbytes), addr])
     ip = b.ip4
-    captured = {}
-    def reader():
-        lines = []
-        try:
-            while True:
-                line = b.proc.stdout.readline()
-                if not line:
-                    break
-                line = line.strip()
-                if line:
-                    lines.append(line)
-        except Exception:
-            pass
-        captured["lines"] = lines
-        try:
-            captured["stderr"] = b.proc.stderr.read() if b.proc.stderr else ""
-        except Exception:
-            captured["stderr"] = ""
-    th = threading.Thread(target=reader, daemon=True)
-    th.start()
-    observed = []
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if b.proc.poll() is not None:
-            break
-        try:
-            p = peer_status(t_global[0], ip)
-            if p:
-                observed.append(p)
-        except Exception:
-            pass
-        time.sleep(0.02)
-    th.join(timeout=10)
-    rc = b.proc.wait(timeout=10)
-    lines = captured.get("lines", [])
-    err = captured.get("stderr", "")
-    if not observed:
-        try:
-            p = peer_status(t_global[0], ip)
-            if p:
-                observed.append(p)
-        except Exception:
-            pass
+    try:
+        rc = b.proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        b.proc.kill()
+        rc = b.proc.wait()
+    out = ""
+    err = ""
+    try:
+        out = b.proc.stdout.read()
+    except Exception:
+        pass
+    try:
+        err = b.proc.stderr.read() if b.proc.stderr else ""
+    except Exception:
+        pass
+    lines = [l.strip() for l in out.splitlines() if l.strip()]
     tp = None
     for l in lines:
         if l.startswith("TP "):
             tp = kv(l)
+    observed = []
+    time.sleep(0.15)
+    try:
+        p = peer_status(t_global[0], ip)
+        if p:
+            observed.append(p)
+    except Exception:
+        pass
     return {
         "rc": rc,
         "lines": lines,
