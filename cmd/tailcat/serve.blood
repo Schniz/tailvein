@@ -1,0 +1,308 @@
+// Ported from github.com/tailscale/tailcat cmd/tailcat/tailcat.go (serve target selection,
+// tcpForwardTo, one-shot stdout mode) (BSD-3-Clause)
+/// `serve` target selection and per-connection dispatch.
+///
+/// The packet filter / `Server.ServedTCPPorts` and the accept-any-port listener live in the
+/// tsnet layer; this module chooses the local target from the parsed [[PortSpec]] and the
+/// accepted connection's destination port, dials it, and relays.
+namespace tailcatcli
+
+priv enum ServeTarget {
+    Tcp { host: str, port: u16 }
+    Unix { path: str }
+    Stdout
+    Reject
+}
+
+priv enum ServeOutcome {
+    Relayed { thread: std.sys.Thread<()> }
+    Stdout { ok: bool }
+    DialFailed
+    SpawnFailed
+    Rejected
+}
+
+priv fn serve_strip_unix(s: str) -> str {
+    if s.starts_with("unix:") {
+        s[5..].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn serve_dec_u16(s: str) -> Option<u16> {
+    if s.len() == 0u64 || s.len() > 5u64 { return Option.None }
+    let v: u64 = 0u64
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+        v = v * 10u64 + (b - 48u8).to_u64()
+    }
+    if v == 0u64 || v > 65535u64 { return Option.None }
+    Option.Some(v.to_u16())
+}
+
+/// Parses a canonical serve target ("host:port" or "unix:path"). Target text comes from
+/// `parse_port_set`, so brackets around IPv6 hosts and the "unix:" prefix are the only shapes.
+priv fn serve_parse_target(t: str) -> ServeTarget {
+    if t.starts_with("unix:") {
+        return ServeTarget.Unix { path: serve_strip_unix(t) }
+    }
+    if t.starts_with("[") {
+        for i in 0..t.len() {
+            if t.byte(i) == 93u8 {
+                if i + 2u64 <= t.len() && t.byte(i + 1u64) == 58u8 {
+                    let host: str = t[1..i].clone()
+                    let ps: str = t[i + 2u64..].clone()
+                    match serve_dec_u16(ps) {
+                        .Some(p) => return ServeTarget.Tcp { host, port: p }
+                        .None => return ServeTarget.Reject
+                    }
+                }
+                return ServeTarget.Reject
+            }
+        }
+        return ServeTarget.Reject
+    }
+    let colon: Option<u64> = Option.None
+    for i in 0..t.len() {
+        if t.byte(i) == 58u8 { colon = Option.Some(i) }
+    }
+    match colon {
+        .Some(ci) => {
+            let host: str = t[0..ci].clone()
+            let ps: str = t[ci + 1u64..].clone()
+            if host.len() == 0u64 { return ServeTarget.Reject }
+            match serve_dec_u16(ps) {
+                .Some(p) => ServeTarget.Tcp { host, port: p }
+                .None => ServeTarget.Reject
+            }
+        }
+        .None => ServeTarget.Reject
+    }
+}
+
+/// Chooses the target for an incoming connection to `port`, matching Go's `tcpHandler`.
+/// A mapped port wins, then the catch-all Unix socket, then the empty-spec one-shot stdout mode;
+/// any other port is rejected (RST) in Go, here a closed connection.
+priv fn serve_target(spec: PortSpec, port: u16) -> ServeTarget {
+    if spec.ports.contains(port) {
+        match spec.targets.lookup(port) {
+            .Some(t) => return serve_parse_target(t)
+            .None => return ServeTarget.Tcp { host: "localhost", port }
+        }
+    }
+    if spec.catch_all_socket.len() > 0u64 {
+        return ServeTarget.Unix { path: serve_strip_unix(spec.catch_all_socket) }
+    }
+    if spec.ports.len() == 0u64 && spec.services.len() == 0u64 && spec.catch_all_socket.len() == 0u64 {
+        return ServeTarget.Stdout
+    }
+    ServeTarget.Reject
+}
+
+priv fn serve_target_label(target: ServeTarget) -> str {
+    match target {
+        .Tcp { host, port } => {
+            let s: str = ""
+            if host.contains(":") {
+                s.push("[")
+                s.push(host)
+                s.push("]")
+            } else {
+                s.push(host)
+            }
+            s.push(":")
+            std.text.push_u64(mut s, port.to_u64())
+            s
+        }
+        .Unix { path } => {
+            let s: str = "unix:"
+            s.push(path)
+            s
+        }
+        .Stdout => "stdout",
+        .Reject => "",
+    }
+}
+
+priv fn serve_connect_ip(ip: std.sys.IpAddr, port: u16) -> Option<i32> needs { std.sys.Net } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.from_ip(ip, port)
+    let r: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.connect(addr, Option.None)? }
+    match r {
+        .Ok(fd) => Option.Some(std.os.into_raw(move fd))
+        .Err(_) => Option.None
+    }
+}
+
+priv fn serve_dial_ip_text(text: str, port: u16) -> Option<i32> needs { std.sys.Net } {
+    let parsed: Result<std.sys.IpAddr, std.Malformed> = try { std.sys.IpAddr.parse(text)? }
+    match parsed {
+        .Ok(ip) => serve_connect_ip(ip, port)
+        .Err(_) => Option.None
+    }
+}
+
+/// Dials a TCP target like Go's `targetDialer`: IP literals directly, "localhost" to the
+/// loopback addresses, any other host through `std.sys.Dns` (the system resolver; no
+/// localhost-only resolver failure).
+priv fn serve_dial_tcp(host: str, port: u16) -> Option<i32> needs { std.sys.Net, std.sys.Dns } {
+    let literal: Result<std.sys.IpAddr, std.Malformed> = try { std.sys.IpAddr.parse(host)? }
+    match literal {
+        .Ok(ip) => return serve_connect_ip(ip, port)
+        .Err(_) => {}
+    }
+    if host == "localhost" {
+        match serve_dial_ip_text("127.0.0.1", port) {
+            .Some(fd) => return Option.Some(fd)
+            .None => {}
+        }
+        return serve_dial_ip_text("::1", port)
+    }
+    let resolved: Result<Vec<str>, std.sys.DnsError> = try { std.sys.Dns.resolve(host)? }
+    match resolved {
+        .Ok(addrs) => {
+            for i in 0..addrs.len() {
+                match serve_dial_ip_text(addrs[i], port) {
+                    .Some(fd) => return Option.Some(fd)
+                    .None => {}
+                }
+            }
+            Option.None
+        }
+        .Err(_) => Option.None
+    }
+}
+
+priv fn serve_dial_unix(path: str) -> Option<i32> needs { std.sys.Unix } {
+    let r: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Unix.connect(path)? }
+    match r {
+        .Ok(fd) => Option.Some(std.os.into_raw(move fd))
+        .Err(_) => Option.None
+    }
+}
+
+/// Dials a resolved [[ServeTarget]]. `Stdout` and `Reject` have no local target.
+priv fn dial_serve_target(target: ServeTarget) -> Option<i32> needs { std.sys.Net, std.sys.Dns, std.sys.Unix } {
+    match target {
+        .Tcp { host, port } => serve_dial_tcp(host, port),
+        .Unix { path } => serve_dial_unix(path),
+        .Stdout => Option.None,
+        .Reject => Option.None,
+    }
+}
+
+/// Handles one accepted connection: picks the target by `port`, dials, and starts the relay.
+/// A rejected port, a failed target dial, or a failed relay start disposes the peer (closes the
+/// accepted connection, as Go `c.Close()` does). `Stdout` copies the whole stream to `stdout_raw`
+/// (the one-shot server mode).
+priv fn serve_dispatch<P: Peer + ?Discard + std.Portable>(
+    move peer: P,
+    port: u16,
+    spec: PortSpec,
+    stdout_raw: i32,
+    chunk: u64,
+    verbose: bool,
+) -> ServeOutcome needs { std.sys.Net, std.sys.Dns, std.sys.Unix, std.sys.Threads, std.sys.Stdio } {
+    let target = serve_target(spec, port)
+    let label: str = serve_target_label(target)
+    match target {
+        .Reject => {
+            peer.peer_dispose()
+            ServeOutcome.Rejected
+        }
+        .Stdout => {
+            let ok = copy_peer_to_raw(move peer, stdout_raw, chunk)
+            ServeOutcome.Stdout { ok }
+        }
+        .Tcp { host, port: tport } => {
+            match serve_dial_tcp(host, tport) {
+                .Some(raw) => {
+                    match relay_peer_fd_spawn(peer, raw, chunk) {
+                        .Some(thread) => ServeOutcome.Relayed { thread }
+                        .None => {
+                            if verbose { std.sys.Stdio.eprintln("error proxying to ${label}: relay thread failed") }
+                            ServeOutcome.SpawnFailed
+                        }
+                    }
+                }
+                .None => {
+                    if verbose { std.sys.Stdio.eprintln("error proxying to ${label}: dial failed") }
+                    peer.peer_dispose()
+                    ServeOutcome.DialFailed
+                }
+            }
+        }
+        .Unix { path } => {
+            match serve_dial_unix(path) {
+                .Some(raw) => {
+                    match relay_peer_fd_spawn(peer, raw, chunk) {
+                        .Some(thread) => ServeOutcome.Relayed { thread }
+                        .None => {
+                            if verbose { std.sys.Stdio.eprintln("error proxying to ${label}: relay thread failed") }
+                            ServeOutcome.SpawnFailed
+                        }
+                    }
+                }
+                .None => {
+                    if verbose { std.sys.Stdio.eprintln("error proxying to ${label}: dial failed") }
+                    peer.peer_dispose()
+                    ServeOutcome.DialFailed
+                }
+            }
+        }
+    }
+}
+
+/// Handles one accepted `tsnet.Conn`, using its local (destination) port to choose the target.
+priv fn serve_accepted(move conn: tsnet.Conn, spec: PortSpec, stdout_raw: i32, chunk: u64, verbose: bool) -> ServeOutcome needs { std.sys.Net, std.sys.Dns, std.sys.Unix, std.sys.Threads, std.sys.Stdio } {
+    let local: std.sys.SocketAddr = tsnet.Conn.local_addr(conn)
+    let port: u16 = local.port()
+    serve_dispatch(conn_peer_new(move conn), port, spec, stdout_raw, chunk, verbose)
+}
+
+/// Runs the `serve` accept loop until the listener closes (or one-shot stdout mode completes).
+/// Each relayed connection's supervisor thread is reaped as it finishes; `close` joins the rest.
+/// `drain` is called in one-shot stdout mode, after the connection is closed and before return
+/// (Go's `Server.DrainTCP`; pass a no-op until tsnet exposes drain).
+priv fn serve_run(move listener: tsnet.Listener, spec: PortSpec, chunk: u64, verbose: bool, drain: () -> ()) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Unix, std.sys.Threads, std.sys.Stdio } {
+    let reaper: Reaper = reaper_new()
+    let code: u8 = 0u8
+    loop {
+        let acc: Result<tsnet.Conn, tsnet.Error> = try { tsnet.Listener.accept(listener)? }
+        match acc {
+            .Ok(conn) => {
+                let outcome = serve_accepted(move conn, spec, 1i32, chunk, verbose)
+                match outcome {
+                    .Relayed { thread } => {
+                        reaper_add(mut reaper, move thread)
+                        reaper_reap(mut reaper)
+                    }
+                    .Stdout { ok } => {
+                        tsnet.Listener.close(move listener)
+                        drain()
+                        reaper_close(move reaper)
+                        if ok { return 0u8 } else { return 1u8 }
+                    }
+                    .DialFailed => {
+                        reaper_reap(mut reaper)
+                    }
+                    .SpawnFailed => {
+                        reaper_reap(mut reaper)
+                    }
+                    .Rejected => {
+                        reaper_reap(mut reaper)
+                    }
+                }
+            }
+            .Err(tsnet.Error.Closed) => break,
+            .Err(_) => {
+                code = 1u8
+                break
+            }
+        }
+    }
+    tsnet.Listener.close(move listener)
+    reaper_close(move reaper)
+    code
+}

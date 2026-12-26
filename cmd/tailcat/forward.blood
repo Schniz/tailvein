@@ -1,0 +1,497 @@
+// Ported from github.com/tailscale/tailcat cmd/tailcat/forward.go (runForward, forwardListener,
+// parseForwardSpec) and tailcat.go (ProxyConns over tsnet dial) (BSD-3-Clause)
+/// `forward`: local TCP listeners relayed to a tailcat server through `Server.dial`.
+///
+/// One dedicated accept-loop thread polls all local listener descriptors; every accepted
+/// connection is dialed on the remote side (by a [[ForwardDial]] implementation) and relayed by
+/// two relay threads. Idle connections cost two parked OS threads and one poller wait for all
+/// listeners. Shutdown stops accepting, half-closes every active local connection, and joins the
+/// relays.
+namespace tailcatcli
+
+priv const FORWARD_DIAL_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const FORWARD_BACKLOG: i32 = 128i32
+
+/// A local listener created for one `forward` mapping, owning its descriptor.
+priv struct ForwardListener {
+    priv raw: i32
+    priv local_text: str
+    priv port: u16
+    priv remote_port: u16
+    priv target_addr: str
+    priv has_target_addr: bool
+}
+
+/// Dialing seam: production dials `tsnet.Server`, tests dial a scripted peer.
+priv trait ForwardDial<P: ?Discard> {
+    fn dial_forward(d: Self, port: u16, target_addr: str, has_target_addr: bool) -> Option<P>;
+    fn close_forward(move d: Self);
+}
+
+@derive(Copy)
+priv struct ForwardPhantom<P> {
+    priv _x: u64
+}
+
+// --- bind address and listener creation ---
+
+priv fn forward_dec_port(s: str) -> Option<u16> {
+    if s.len() == 0u64 || s.len() > 5u64 { return Option.None }
+    let v: u64 = 0u64
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+        v = v * 10u64 + (b - 48u8).to_u64()
+    }
+    if v > 65535u64 { return Option.None }
+    Option.Some(v.to_u16())
+}
+
+priv fn forward_split_addr(s: str) -> Option<(str, u16)> {
+    if s.len() == 0u64 { return Option.None }
+    if s.byte(0) == 91u8 {
+        let close: u64 = for i in 1..s.len() {
+            if s.byte(i) == 93u8 { break i }
+        } else {
+            0u64
+        }
+        if close == 0u64 || close + 1u64 >= s.len() || s.byte(close + 1u64) != 58u8 {
+            return Option.None
+        }
+        let host: str = s[1..close].clone()
+        match forward_dec_port(s[close + 2u64..]) {
+            .Some(p) => Option.Some((host, p))
+            .None => Option.None
+        }
+    } else {
+        let colon: Option<u64> = Option.None
+        for i in 0..s.len() {
+            if s.byte(i) == 58u8 { colon = Option.Some(i) }
+        }
+        match colon {
+            .Some(c) => {
+                let host: str = s[0..c].clone()
+                let ps: str = s[c + 1u64..].clone()
+                // listen port 0 is valid here (OS picks one), unlike serve ports.
+                if ps.len() == 0u64 || ps.len() > 5u64 { return Option.None }
+                let v: u64 = 0u64
+                for i in 0..ps.len() {
+                    let b: u8 = ps.byte(i)
+                    if b < 48u8 || b > 57u8 { return Option.None }
+                    v = v * 10u64 + (b - 48u8).to_u64()
+                }
+                if v > 65535u64 { return Option.None }
+                Option.Some((host, v.to_u16()))
+            }
+            .None => Option.None
+        }
+    }
+}
+
+priv fn forward_resolve_bind(host: str, port: u16) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if host.len() == 0u64 {
+        return Option.Some(std.sys.SocketAddr.unspecified(port))
+    }
+    let lit: Result<std.sys.IpAddr, std.Malformed> = try { std.sys.IpAddr.parse(host)? }
+    match lit {
+        .Ok(ip) => return Option.Some(std.sys.SocketAddr.from_ip(ip, port))
+        .Err(_) => {}
+    }
+    if host == "localhost" {
+        return Option.Some(std.sys.SocketAddr.localhost(port))
+    }
+    let addrs: Result<Vec<str>, std.sys.DnsError> = try { std.sys.Dns.resolve(host)? }
+    match addrs {
+        .Ok(list) => {
+            for i in 0..list.len() {
+                let one: Result<std.sys.IpAddr, std.Malformed> = try { std.sys.IpAddr.parse(list[i])? }
+                match one {
+                    .Ok(ip) => return Option.Some(std.sys.SocketAddr.from_ip(ip, port))
+                    .Err(_) => {}
+                }
+            }
+            Option.None
+        }
+        .Err(_) => Option.None
+    }
+}
+
+/// Binds the mapping's local listen address (`bind` + local port from `parse_forward_spec`).
+/// `localhost` maps to 127.0.0.1, IPv6 literals keep brackets in text, an empty host means the
+/// wildcard address, and port 0 asks the OS for a free port (reported in `local_text`).
+priv fn forward_listen(spec: ForwardSpec) -> ForwardListener needs { std.sys.Net, std.sys.Dns } fails { CliError } {
+    let split: Option<(str, u16)> = forward_split_addr(spec.listen_addr)
+    let (host, port): (str, u16) = match split {
+        .Some(v) => v
+        .None => fail CliError.Failed { message: "listen on ${spec.listen_addr}: invalid address" }
+    }
+    let addr: std.sys.SocketAddr = match forward_resolve_bind(host, port) {
+        .Some(a) => a
+        .None => fail CliError.Failed { message: "listen on ${spec.listen_addr}: cannot resolve host" }
+    }
+    let lr: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: FORWARD_BACKLOG, reuse_addr: true }) ? }
+    let lfd = match lr {
+        .Ok(f) => f
+        .Err(e) => fail CliError.Failed { message: "listen on ${spec.listen_addr}: ${std.text.show(e)}" }
+    }
+    let pr: Result<u16, std.sys.IoError> = try { std.sys.Net.local_port(lfd)? }
+    let actual_port: u16 = match pr {
+        .Ok(p) => p
+        .Err(e) => {
+            let bad: std.os.Fd = lfd
+            std.sys.Net.close_quiet(move bad)
+            fail CliError.Failed { message: "listen on ${spec.listen_addr}: ${std.text.show(e)}" }
+        }
+    }
+    let nr: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(lfd, true)? }
+    match nr {
+        .Ok(()) => {}
+        .Err(e) => {
+            let bad: std.os.Fd = lfd
+            std.sys.Net.close_quiet(move bad)
+            fail CliError.Failed { message: "listen on ${spec.listen_addr}: ${std.text.show(e)}" }
+        }
+    }
+    let bound: std.sys.SocketAddr = std.sys.SocketAddr.with_port(addr, actual_port)
+    let local_text: str = bound.text()
+    ForwardListener {
+        raw: std.os.into_raw(move lfd)
+        local_text
+        port: actual_port
+        remote_port: spec.port
+        target_addr: spec.target_addr.clone()
+        has_target_addr: spec.has_target_addr
+    }
+}
+
+priv fn forward_close_listeners(move listeners: Vec<ForwardListener>) needs { std.sys.Net } {
+    std.Vec.drain_with<ForwardListener>(move listeners) { move l =>
+        fd_close(l.raw)
+    }
+}
+
+priv fn forward_remote_target(port: u16, target_addr: str, has_target_addr: bool) -> str {
+    if has_target_addr {
+        target_addr.clone()
+    } else {
+        let s: str = "localhost:"
+        std.text.push_u64(mut s, port.to_u64())
+        s
+    }
+}
+
+// --- production dialer over tsnet.Server ---
+
+priv struct ServerDialer {
+    priv server: tsnet.Server
+    priv server_ip: str
+    priv timeout_ns: u64
+}
+
+priv fn server_dialer_new(move server: tsnet.Server, move server_ip: str, timeout_ns: u64) -> ServerDialer {
+    ServerDialer { server, server_ip, timeout_ns }
+}
+
+impl ForwardDial<ConnPeer> for ServerDialer {
+    fn dial_forward(d: ServerDialer, port: u16, target_addr: str, has_target_addr: bool) -> Option<ConnPeer> {
+        let address: str = if has_target_addr {
+            target_addr.clone()
+        } else {
+            let s: str = "["
+            s.push(d.server_ip)
+            s.push("]:")
+            std.text.push_u64(mut s, port.to_u64())
+            s
+        }
+        let r: Result<tsnet.Conn, tsnet.Error> = try { tsnet.Server.dial(d.server, "tcp", address, d.timeout_ns)? }
+        match r {
+            .Ok(conn) => Option.Some(conn_peer_new(move conn))
+            .Err(_) => Option.None
+        }
+    }
+    fn close_forward(move d: ServerDialer) {
+        let ServerDialer { server, server_ip: _, timeout_ns: _ } = move d
+        tsnet.Server.close(move server)
+    }
+}
+
+// --- accept loop ---
+
+priv struct ForwardActive {
+    priv thread: std.sys.Thread<()>
+    priv local_raw: i32
+}
+
+priv fn forward_reap(mut active: Vec<ForwardActive>) {
+    let keep: Vec<ForwardActive> = Vec.new<ForwardActive>()
+    loop {
+        match active.try_pop() {
+            .Some(slot) => {
+                if std.sys.Thread.is_finished(slot.thread) {
+                    let ForwardActive { thread, local_raw: _ } = move slot
+                    let _ = std.sys.Thread.join(move thread)
+                } else {
+                    keep.push(move slot)
+                }
+            }
+            .None => break
+        }
+    }
+    std.Vec.drain_with<ForwardActive>(move keep) { move slot =>
+        active.push(move slot)
+    }
+}
+
+priv fn forward_flag_get(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(s, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+}
+
+priv struct ForwardLoopArg<P, D> {
+    priv poller: std.sys.Poller
+    priv listeners: Vec<ForwardListener>
+    priv dialer: D
+    priv stop: std.sync.Shared<std.sync.Atomic<u64>>
+    priv chunk: u64
+    priv verbose: bool
+    priv phantom: ForwardPhantom<P>
+}
+
+priv fn forward_accept_entry<P: Peer + ?Discard + std.Portable, D: ForwardDial<P> + ?Discard + std.Portable>(move arg: ForwardLoopArg<P, D>) needs { std.sys.Net, std.sys.Poll, std.sys.Threads, std.sys.Stdio } {
+    let ForwardLoopArg { poller, listeners, dialer, stop, chunk, verbose, phantom: _ } = move arg
+    defer std.sync.Shared.release_atomic<u64>(move stop)
+    defer pipe_poller_close(mut poller)
+    let n: u64 = listeners.len()
+    for i in 0..n {
+        let lfd: std.os.Fd = std.os.from_raw(listeners[i].raw)
+        let rr: Result<(), std.sys.IoError> = try { std.sys.Poll.register_fd(mut poller, lfd.borrow(), std.sys.Token { raw: i + 1u64 }, std.sys.Interest.of(.Readable))? }
+        let _ = std.os.into_raw(move lfd)
+        let _ = rr
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
+    let active: Vec<ForwardActive> = Vec.new<ForwardActive>()
+    let running: bool = true
+    while running {
+        if forward_flag_get(stop) != 0u64 { break }
+        let waited: Result<u64, std.sys.IoError> = try { std.sys.Poll.wait(mut poller, mut ready, Option.None)? }
+        let got: u64 = match waited {
+            .Ok(v) => v
+            .Err(e) => {
+                if e.kind is .Other { code } && code == std.os.EINTR {
+                    continue
+                }
+                break
+            }
+        }
+        if got == 0u64 { continue }
+        for ei in 0..ready.len() {
+            let tok: u64 = ready[ei].token.raw
+            if tok == std.sys.WAKE_TOKEN.raw { continue }
+            if tok == 0u64 || tok > n { continue }
+            let idx: u64 = tok - 1u64
+            // Accept every queued connection on this listener.
+            let accepting: bool = true
+            while accepting {
+                if forward_flag_get(stop) != 0u64 { break }
+                let lfd: std.os.Fd = std.os.from_raw(listeners[idx].raw)
+                let ar: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(lfd)? }
+                let _ = std.os.into_raw(move lfd)
+                match ar {
+                    .Ok(cfd) => {
+                        let cfd_owned = cfd
+                        let nr: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(cfd_owned, false)? }
+                        match nr {
+                            .Ok(()) => {}
+                            .Err(_) => {
+                                std.sys.Net.close_quiet(move cfd_owned)
+                                continue
+                            }
+                        }
+                        let raw: i32 = std.os.into_raw(move cfd_owned)
+                        let rport: u16 = listeners[idx].remote_port
+                        let hast: bool = listeners[idx].has_target_addr
+                        let label: str = forward_remote_target(rport, listeners[idx].target_addr, hast)
+                        let dialed: Option<P> = dialer.dial_forward(rport, listeners[idx].target_addr, hast)
+                        match dialed {
+                            .Some(peer) => {
+                                match relay_peer_fd_spawn(peer, raw, chunk) {
+                                    .Some(thread) => {
+                                        active.push(ForwardActive { thread, local_raw: raw })
+                                    }
+                                    .None => {
+                                        if verbose { std.sys.Stdio.eprintln("dial remote target ${label}: relay thread failed") }
+                                    }
+                                }
+                            }
+                            .None => {
+                                fd_close(raw)
+                                if verbose { std.sys.Stdio.eprintln("dial remote target ${label}: failed") }
+                            }
+                        }
+                        forward_reap(mut active)
+                    }
+                    .Err(e) => {
+                        if e.kind is .WouldBlock {
+                            accepting = false
+                        } else {
+                            accepting = false
+                        }
+                    }
+                }
+            }
+        }
+        forward_reap(mut active)
+    }
+    // Shutdown: stop accepting, half-close each active local connection (the client sees EOF and
+    // closes, which ends both relay directions), close the remote side via the dialer, then join.
+    forward_close_listeners(move listeners)
+    for i in 0..active.len() {
+        fd_shutdown_write(active[i].local_raw)
+    }
+    dialer.close_forward()
+    std.Vec.drain_with<ForwardActive>(move active) { move slot =>
+        let ForwardActive { thread, local_raw: _ } = move slot
+        let _ = std.sys.Thread.join(move thread)
+    }
+}
+
+/// Running forward accept loop and its stop controls.
+priv struct ForwardLoop {
+    priv thread: std.sys.Thread<()>
+    priv waker: std.sys.Waker
+    priv stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// Starts the accept loop for already-bound `listeners` on one dedicated thread. On spawn
+/// failure, closes the listeners and dialer (including shutting down a `ServerDialer`'s server).
+priv fn forward_loop_start<P: Peer + ?Discard + std.Portable, D: ForwardDial<P> + ?Discard + std.Portable>(
+    move listeners: Vec<ForwardListener>,
+    move dialer: D,
+    chunk: u64,
+    verbose: bool,
+) -> Option<ForwardLoop> needs { std.sys.Net, std.sys.Poll, std.sys.Threads, std.sys.Stdio } {
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
+    let poller = match poll_res {
+        .Ok(p) => p
+        .Err(_) => {
+            forward_close_listeners(move listeners)
+            dialer.close_forward()
+            return Option.None
+        }
+    }
+    let waker_res: Result<std.sys.Waker, std.sys.IoError> = try { std.sys.Poller.waker(mut poller, std.sys.WAKE_TOKEN)? }
+    let waker = match waker_res {
+        .Ok(w) => w
+        .Err(_) => {
+            let mut_p = poller
+            pipe_poller_close(mut mut_p)
+            forward_close_listeners(move listeners)
+            dialer.close_forward()
+            return Option.None
+        }
+    }
+    let stop = std.sync.Shared.new_atomic<u64>(0u64)
+    let arg = ForwardLoopArg {
+        poller: move poller
+        listeners: move listeners
+        dialer: move dialer
+        stop: stop.share()
+        chunk
+        verbose
+        phantom: ForwardPhantom<P> { _x: 0u64 }
+    }
+    let spawned = std.sys.Thread.spawn<ForwardLoopArg<P, D>, ()>(move arg, relay_thread_options(), { move a => forward_accept_entry(move a) })
+    match spawned {
+        .Ok(thread) => Option.Some(ForwardLoop { thread, waker, stop })
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: bad, error: _ } = move err
+            let ForwardLoopArg { poller: p0, listeners: ls0, dialer: d0, stop: st0, chunk: _, verbose: _, phantom: _ } = move bad
+            let mut_p = p0
+            pipe_poller_close(mut mut_p)
+            forward_close_listeners(move ls0)
+            d0.close_forward()
+            std.sync.Shared.release_atomic<u64>(move st0)
+            waker.release()
+            std.sync.Shared.release_atomic<u64>(move stop)
+            Option.None
+        }
+    }
+}
+
+/// Stops accepting, half-closes active relays and waits for them, then releases the controls.
+priv fn forward_loop_stop_and_join(move fl: ForwardLoop) {
+    let ForwardLoop { thread, waker, stop } = move fl
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(stop, |a: std.sync.Atomic<u64>| { a.store(1u64, std.sync.Ordering.Release) })
+    waker.wake()
+    let _ = std.sys.Thread.join(move thread)
+    waker.release()
+    std.sync.Shared.release_atomic<u64>(move stop)
+}
+
+// --- command driver ---
+
+/// Runs `forward`: binds every local listener, prints `# forwarding ...` to stderr, serves until
+/// SIGINT/SIGTERM/SIGHUP, then stops and cleans up. Consumes `server` and closes it on return
+/// (like Go's `runForward` calling `cl.Close()`); the caller still joins the engine thread.
+/// Listener setup errors return the `listen on ...` message the Go CLI reports.
+priv fn forward_run(
+    move server: tsnet.Server,
+    server_ip: str,
+    specs: Vec<ForwardSpec>,
+    verbose: bool,
+    chunk: u64,
+) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Threads, std.sys.Signals, std.sys.Stdio } fails { CliError } {
+    let listeners: Vec<ForwardListener> = Vec.with_capacity<ForwardListener>(specs.len())
+    for i in 0..specs.len() {
+        let lr: Result<ForwardListener, CliError> = try { forward_listen(specs[i])? }
+        match lr {
+            .Ok(l) => listeners.push(move l)
+            .Err(e) => {
+                forward_close_listeners(move listeners)
+                tsnet.Server.close(move server)
+                fail e
+            }
+        }
+    }
+    for i in 0..listeners.len() {
+        let target: str = forward_remote_target(listeners[i].remote_port, listeners[i].target_addr.clone(), listeners[i].has_target_addr)
+        std.sys.Stdio.eprintln("# forwarding ${listeners[i].local_text} -> remote ${target}")
+    }
+    let dialer = server_dialer_new(move server, server_ip.clone(), FORWARD_DIAL_TIMEOUT_NS)
+    let watch_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+    }
+    let watcher: std.sys.SignalWatcher = match watch_res {
+        .Ok(w) => w
+        .Err(e) => {
+            forward_close_listeners(move listeners)
+            dialer.close_forward()
+            fail CliError.Failed { message: "forward: ${std.text.show(e)}" }
+        }
+    }
+    let started = forward_loop_start(move listeners, move dialer, chunk, verbose)
+    let fl = match started {
+        .Some(l) => l
+        .None => {
+            pipe_watcher_close(move watcher)
+            fail CliError.Failed { message: "forward: could not start accept thread" }
+        }
+    }
+    // Wait for a signal or for the accept loop to exit on its own.
+    let waiting: bool = true
+    while waiting {
+        if std.sys.Thread.is_finished(fl.thread) { break }
+        let wr: Result<Option<std.sys.Signal>, std.sys.IoError> = try { std.sys.Signals.wait(watcher, Option.Some(200_000_000u64))? }
+        match wr {
+            .Ok(sig) => {
+                match sig {
+                    .Some(_) => break
+                    .None => {}
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    forward_loop_stop_and_join(move fl)
+    pipe_watcher_close(move watcher)
+    0u8
+}
