@@ -672,3 +672,87 @@ test "data plane: inbound source check uses longest-prefix match on AllowedIPs" 
         c.wipe()
     }
 }
+
+test "data plane: MagicDNS resolves short name and FQDN from the netmap" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let ska = tskey.NodePrivate.new()?
+        let skb = tskey.NodePrivate.new()?
+        let pka = ska.public()?
+        let pkb = skb.public()?
+        let a: DataPlane = DataPlane.new(ska)?
+        let na = mk_node(1i64, [100, 64, 0, 1], pka, "a")
+        na.name = "a.tail-scale.ts.net."
+        let nb = mk_node(2i64, [100, 64, 0, 2], pkb, "go-peer")
+        nb.name = "go-peer.tail-scale.ts.net."
+        nb.computed_name = "go-peer"
+        let st = mk_state(na, [nb], [])
+        let _ = a.apply_netmap(st, now)?
+        let ip_peer: Option<std.sys.IpAddr> = a.resolve_name("go-peer", "tcp")
+        let ip_fqdn: Option<std.sys.IpAddr> = a.resolve_name("go-peer.tail-scale.ts.net", "tcp")
+        let ip_dot: Option<std.sys.IpAddr> = a.resolve_name("GO-PEER.tail-scale.ts.net.", "udp")
+        let ip_none: Option<std.sys.IpAddr> = a.resolve_name("missing", "tcp")
+        assert ip_peer == ip_fqdn && ip_fqdn == ip_dot
+        match ip_peer {
+            .Some(ip) => assert ip.text() == "100.64.0.2"
+            .None => assert false
+        }
+        assert ip_none is .None
+        a.wipe()
+    }
+}
+
+test "data plane: one peer delta with 10000 peers does not copy the netmap" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let ska = tskey.NodePrivate.new()?
+        let pka = ska.public()?
+        let dp: DataPlane = DataPlane.new(ska)?
+        let na = mk_node(1i64, [100, 64, 0, 1], pka, "a")
+        let st0 = mk_state(na, [], [])
+        let _ = dp.apply_netmap(st0, now)?
+        // 10,000 active peers.
+        let t_setup = std.time.Timer.start()
+        let i: u64 = 0u64
+        while i < 10000u64 {
+            let id = 100i64 + i.to_i64()
+            let a1: u8 = (1u64 + i / 256u64).to_u8()
+            let a2: u8 = (i % 256u64).to_u8()
+            let kb: [u8; 32] = [0u8; 32]
+            kb[0] = 0x42u8
+            kb[1] = i.to_u8()
+            kb[2] = (i >> 8u64).to_u8()
+            kb[3] = 0xA5u8
+            kb[31] = (i & 0x7Fu64).to_u8() + 1u8
+            let key = tskey.NodePublic.from_raw32(kb)
+            let node = mk_node(id, [100, 64, a1, a2], key, "peer")
+            let r: Result<Vec<DataEvent>, Error> = try { dp.apply_peer_delta(id, Option.Some(node), now)? }
+            match move r {
+                .Ok(_) => {}
+                .Err(_) => assert false
+            }
+            i += 1u64
+        }
+        let setup_ms = std.time.Timer.elapsed_ms(t_setup)
+        assert dp.active_peer_count() == 10000u64
+        // One single-peer delta after the 10,000 peers are active.
+        let kb2: [u8; 32] = [0u8; 32]
+        kb2[0] = 0x42u8
+        kb2[1] = 5000u16.to_u8()
+        kb2[2] = (5000u16 >> 8u16).to_u8()
+        kb2[3] = 0xA5u8
+        kb2[31] = ((5000u64 & 0x7Fu64).to_u8()) + 1u8
+        let changed = mk_node(100i64 + 5000i64, [100, 64, 20, 136], tskey.NodePublic.from_raw32(kb2), "peer-renamed")
+        let t_delta = std.time.Timer.start()
+        let r2: Result<Vec<DataEvent>, Error> = try { dp.apply_peer_delta(5100i64, Option.Some(changed), now)? }
+        let delta_ms = std.time.Timer.elapsed_ms(t_delta)
+        match move r2 {
+            .Ok(evs) => assert evs.len() == 0u64
+            .Err(_) => assert false
+        }
+        assert dp.active_peer_count() == 10000u64
+        assert delta_ms <= 5u64
+        assert setup_ms < 60000u64
+        dp.wipe()
+    }
+}

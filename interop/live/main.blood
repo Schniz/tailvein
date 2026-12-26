@@ -113,6 +113,9 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         run_listen_echo(server, args)
     } else if mode == "ping" {
         run_ping1(server, args)
+    } else if mode == "whois-name" {
+        run_whois_name(server, args)
+
     } else {
         std.sys.Stdio.eprintln("ERR unknown mode")
         2u8
@@ -458,6 +461,44 @@ priv fn run_ping1(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sys.St
             out.push(show_err(e))
             out.push(" elapsed_ms=")
             std.text.push_u64(mut out, ms)
+            std.sys.Stdio.write_out(out) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            1u8
+        }
+    }
+}
+
+priv fn run_whois_name(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 7u64 {
+        std.sys.Stdio.write_out("WHOIS err=usage\n") ?? ()
+        return 2u8
+    }
+    let name = args[6].clone()
+    let r: Result<Option<tsnet.PeerIdentity>, tsnet.Error> = try { tsnet.Server.whois_name(server, name)? }
+    match move r {
+        .Ok(maybe) => match maybe {
+            .Some(id) => {
+                let out: str = "WHOIS ok user="
+                out.push(clean(id.user_login))
+                out.push(" name=")
+                out.push(clean(id.node_name))
+                out.push(" ips=")
+                for ip in id.tailscale_ips {
+                    out.push(ip.text())
+                    out.push(" ")
+                }
+                std.sys.Stdio.write_out(out) ?? ()
+                std.sys.Stdio.write_out("\n") ?? ()
+                0u8
+            }
+            .None => {
+                std.sys.Stdio.write_out("WHOIS none\n") ?? ()
+                1u8
+            }
+        },
+        .Err(e) => {
+            let out: str = "WHOIS err="
+            out.push(show_err(e))
             std.sys.Stdio.write_out(out) ?? ()
             std.sys.Stdio.write_out("\n") ?? ()
             1u8

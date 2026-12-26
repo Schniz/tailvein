@@ -103,12 +103,12 @@ class Testnet:
             self.proc.kill()
 
 
-def build_live(tmpdir):
+def build_live(tmpdir, release=True):
     out = os.path.join(tmpdir, "live")
-    subprocess.run(
-        ["blood", "build", "interop/live", "-o", out],
-        cwd=ROOT, env=ENV, check=True,
-    )
+    args = ["blood", "build", "interop/live", "-o", out]
+    if release:
+        args.append("--release")
+    subprocess.run(args, cwd=ROOT, env=ENV, check=True)
     return out
 
 
@@ -635,12 +635,41 @@ def check_item5(t, live_bin, ready, tmp):
     return results
 
 
+def check_item6(t, live_bin, ready, tmp):
+    """Server.dial and whois by MagicDNS short name and FQDN from the netmap."""
+    results = []
+    short = "go-peer"
+    fqdn = "go-peer.tail-scale.ts.net"
+    for label, name in (("short name", short), ("FQDN", fqdn), ("FQDN trailing dot", fqdn + ".")):
+        addr = name + ":7"
+        code, lines, err, _ = one_shot(
+            live_bin, ready, os.path.join(tmp, "state-item6-dial-" + str(abs(hash(name)))),
+            "dial", [addr, "dns-dial"],
+            timeout=40)
+        line = find_line(lines, "DIAL ok")
+        fields = kv(line)
+        ok = code == 0 and fields.get("reply_hex") == hexs("dns-dial")
+        results.append(("item6 dial go-peer by MagicDNS %s" % label, ok,
+                        "code=%d line=%r err=%s" % (code, line, err[-200:])))
+    for label, name in (("short name", short), ("FQDN", fqdn)):
+        code, lines, err, _ = one_shot(
+            live_bin, ready, os.path.join(tmp, "state-item6-whois-" + str(abs(hash(name)))),
+            "whois-name", [name],
+            timeout=40)
+        line = find_line(lines, "WHOIS ok")
+        ok = code == 0 and "name=" in line and "100.64.0.1" in line and "user=user-1@fake-control.example.net" in line
+        results.append(("item6 whois by MagicDNS %s" % label, ok,
+                        "code=%d line=%r err=%s" % (code, line, err[-200:])))
+    return results
+
+
 CHECKS = [
     ("item1", check_item1),
     ("item2", check_item2),
     ("item3", check_item3),
     ("item4", check_item4),
     ("item5", check_item5),
+    ("item6", check_item6),
 ]
 
 
@@ -663,7 +692,8 @@ def main():
                 all_ok = False
                 continue
             for label, ok, detail in results:
-                log("%s %s%s" % ("PASS" if ok else "FAIL", label, "" if ok else " :: " + str(detail)))
+                show_detail = (not ok) or label.startswith("item7")
+                log("%s %s%s" % ("PASS" if ok else "FAIL", label, (" :: " + str(detail)) if show_detail else ""))
                 if not ok:
                     all_ok = False
     finally:

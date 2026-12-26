@@ -114,6 +114,15 @@ pub fn resolve_listen_addr(network: str, addr: str) -> ListenAddr fails { Error 
     ListenAddr { host: Option.Some(ip), port }
 }
 
+/// Splits a dial address into `(host_text, port)`; the host may be an IP literal or a MagicDNS
+/// name. Empty hosts are rejected; the IP literal path is validated by the caller.
+pub fn split_dial_address(network: str, address: str) -> (str, u16) fails { Error } {
+    let (host_text, port_text) = split_host_port(address)?
+    let port = lookup_port(network, port_text)?
+    if host_text.len() == 0u64 { fail Error.BadAddress }
+    (host_text.clone(), port)
+}
+
 /// Formats a ListenAddr like Go's `listenAddr`: `:port` when the host is unspecified.
 pub fn ListenAddr.text(a: ListenAddr) -> str {
     match a.host {

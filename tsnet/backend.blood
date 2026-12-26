@@ -184,6 +184,8 @@ pub trait Backend {
     fn up_now(b: Self) -> bool;
     /// Starts one TSMP ping to `ip`. The backend reports the reply with a PingReply event.
     fn ping(b: Self, ip: std.sys.IpAddr) -> bool;
+    /// Resolves a MagicDNS name (short name or FQDN from the netmap) to an IP address.
+    fn resolve_name(b: Self, host: str, network: str) -> Option<std.sys.IpAddr>;
     /// Consumes the backend when the engine thread exits.
     fn shutdown(move b: Self);
 }
@@ -313,6 +315,12 @@ impl Backend for NoBackend {
         let _ = b
         let _ = ip
         false
+    }
+    fn resolve_name(b: NoBackend, host: str, network: str) -> Option<std.sys.IpAddr> {
+        let _ = b
+        let _ = host
+        let _ = network
+        Option.None
     }
     fn shutdown(move b: NoBackend) {
         let _ = b
@@ -461,6 +469,13 @@ pub fn EngineBackend.ping<F: Backend + ?Discard + std.Portable>(b: EngineBackend
     match b {
         .Real(n) => Node.ping(n, ip),
         .Fake(f) => f.ping(ip),
+    }
+}
+
+pub fn EngineBackend.resolve_name<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, host: str, network: str) -> Option<std.sys.IpAddr> {
+    match b {
+        .Real(n) => Node.resolve_name(n, host, network),
+        .Fake(f) => f.resolve_name(host, network),
     }
 }
 

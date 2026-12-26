@@ -141,29 +141,19 @@ priv fn derp_first_region(dm: magicsock.DerpMap) -> u32 {
     best
 }
 
-priv fn peer_inputs(nm: tailcfg.NetmapState) -> Vec<magicsock.PeerInput> {
-    let out: Vec<magicsock.PeerInput> = []
-    let ids: Vec<i64> = nm.sorted_peer_ids()
-    for id in ids {
-        match nm.peer(id) {
-            .Some(node) => {
-                let eps: Vec<std.sys.SocketAddr> = []
-                for ep in node.endpoints {
-                    eps.push(std.sys.SocketAddr.from_ip(ep.addr, ep.port))
-                }
-                let hd: u32 = if node.home_derp > 0i64 { node.home_derp.to_u32() } else { 0u32 }
-                out.push(magicsock.PeerInput {
-                    node_key: node.key
-                    disco_key: node.disco_key
-                    home_derp: hd
-                    endpoints: eps
-                    expired: node.expired
-                })
-            }
-            .None => {}
-        }
+priv fn peer_input_from_node(node: tailcfg.Node) -> magicsock.PeerInput {
+    let eps: Vec<std.sys.SocketAddr> = []
+    for ep in node.endpoints {
+        eps.push(std.sys.SocketAddr.from_ip(ep.addr, ep.port))
     }
-    out
+    let hd: u32 = if node.home_derp > 0i64 { node.home_derp.to_u32() } else { 0u32 }
+    magicsock.PeerInput {
+        node_key: node.key
+        disco_key: node.disco_key
+        home_derp: hd
+        endpoints: eps
+        expired: node.expired
+    }
 }
 
 priv fn peer_endpoints_summary(nm: tailcfg.NetmapState) -> Vec<std.sys.SocketAddr> {
@@ -231,7 +221,7 @@ priv struct NodeRuntime {
     next_listener_id: u64
     dials: Map<u64, u64>
     events: Vec<BackendEvent>
-    pending_nm: Option<tailcfg.NetmapState>
+    pending_rebuild: bool
     pending_udp: Vec<(std.sys.SocketAddr, Vec<u8>)>
     up_now: bool
     up_event_sent: bool
@@ -279,7 +269,7 @@ priv fn empty_runtime(
         next_listener_id: 1u64
         dials: Map.new<u64, u64>()
         events: []
-        pending_nm: Option.None
+        pending_rebuild: false
         pending_udp: []
         up_now: false
         up_event_sent: false
@@ -1020,9 +1010,8 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
                 rt.auth_url = Option.Some(url.clone())
                 log_auth_url(rt, url)
             }
-            .Netmap { changes: _ } => {
-                let nm: tailcfg.NetmapState = live.control.netmap().to_owned()
-                rt.pending_nm = Option.Some(nm)
+            .Netmap { changes } => {
+                on_netmap_event(mut rt, mut live, changes, now_ms, wall_ms)
             }
             .Error { error: _, retry_at_ms: _ } => {}
             .PingRequest { kind: _, url: _, ip: _, payload: _, log: _ } => {}
@@ -1191,7 +1180,7 @@ priv fn rebuild_derp(
     (live2, true)
 }
 
-priv fn rotate_key_transport(
+priv fn rebuild_transport(
     move live: NodeLive,
     mut rt: NodeRuntime,
     mut poller: std.sys.Poller,
@@ -1200,16 +1189,18 @@ priv fn rotate_key_transport(
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio } {
     let pk_opt = std.mem.replace(mut rt.pending_key, Option.None)
     let new_key = match move pk_opt {
-        .Some(k) => k
-        .None => return live
-    }
-    rt.node_key = new_key
-    let wr: Result<(), Error> = try { live.dp.rotate_node_key(new_key)? }
-    match move wr {
-        .Ok(()) => {}
-        .Err(_) => {
-            std.sys.Stdio.eprintln("tsnet: wg key rotation failed")
+        .Some(k) => {
+            rt.node_key = k
+            let wr: Result<(), Error> = try { live.dp.rotate_node_key(k)? }
+            match move wr {
+                .Ok(()) => {}
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("tsnet: wg key rotation failed")
+                }
+            }
+            k
         }
+        .None => rt.node_key
     }
     let mc_map = match rt.current_derp {
         .Some(dm_tc) => to_mc_derp_map(dm_tc)
@@ -1262,45 +1253,114 @@ priv fn rotate_key_transport(
     live2
 }
 
-priv fn sync_netmap(
-    move live: NodeLive,
-    mut rt: NodeRuntime,
-    mut poller: std.sys.Poller,
-    now_ms: u64,
-    wall_ms: u64,
-) -> NodeLive
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
-    let nm_opt = std.mem.replace(mut rt.pending_nm, Option.None)
-    let nm = match move nm_opt {
-        .Some(v) => v
-        .None => return live
-    }
-    let derp_opt: Option<tailcfg.DERPMap> = nm.derp_map.clone()
-    match derp_opt {
-        .Some(dm_tc) => {
-            let changed = match rt.current_derp {
-                .Some(old) => !(old == dm_tc)
-                .None => true
+priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, changes: Vec<tailcfg.Change>, now_ms: u64, wall_ms: u64) {
+    let _ = now_ms
+    let self_changed = false
+    let filter_changed = false
+    let derp_changed = false
+    let users_changed = false
+    let domain_changed = false
+    let peer_ids: Vec<i64> = []
+    for i in 0..changes.len() {
+        match changes[i] {
+            .SelfNode => self_changed = true
+            .PacketFilter => filter_changed = true
+            .DERPMap => derp_changed = true
+            .UserProfiles => users_changed = true
+            .Domain => domain_changed = true
+            .PeerAdded(id) => {
+                if !peer_ids.contains(id) { peer_ids.push(id) }
             }
-            if changed {
-                rt.current_derp = Option.Some(dm_tc.clone())
-                let r = rebuild_derp(move live, mut rt, mut poller, dm_tc, now_ms)
-                live = r.0
+            .PeerChanged(id) => {
+                if !peer_ids.contains(id) { peer_ids.push(id) }
+            }
+            .PeerRemoved(id) => {
+                if !peer_ids.contains(id) { peer_ids.push(id) }
+            }
+            _ => {}
+        }
+    }
+    let nm = live.control.netmap()
+    if self_changed || filter_changed {
+        let _evs = live.dp.apply_self_delta(nm, wall_ms.to_i64())
+    }
+    if users_changed {
+        live.dp.replace_users(nm)
+    }
+    if domain_changed {
+        rt.tailnet = nm.domain.clone()
+    }
+    if derp_changed {
+        match nm.derp_map {
+            .Some(dm_tc) => {
+                let changed = match rt.current_derp {
+                    .Some(old) => !(old == dm_tc)
+                    .None => true
+                }
+                if changed {
+                    rt.current_derp = Option.Some(dm_tc.clone())
+                    rt.pending_rebuild = true
+                }
+            }
+            .None => {}
+        }
+    }
+    let rebuild = rt.pending_rebuild
+    for id in peer_ids {
+        let old_key = live.dp.peer_key(id)
+        let pair: Option<(magicsock.PeerInput, tailcfg.Node)> = match nm.peer(id) {
+            .Some(node) => Option.Some((peer_input_from_node(node), node))
+            .None => Option.None
+        }
+        let node_to_apply: Option<tailcfg.Node> = Option.None
+        let input_opt: Option<magicsock.PeerInput> = Option.None
+        match move pair {
+            .Some(p) => {
+                node_to_apply = Option.Some(p.1)
+                input_opt = Option.Some(p.0)
+            }
+            .None => {}
+        }
+        let r: Result<Vec<DataEvent>, Error> = try { live.dp.apply_peer_delta(id, move node_to_apply, wall_ms.to_i64())? }
+        match move r {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        let new_key = live.dp.peer_key(id)
+        if !rebuild {
+            match old_key {
+                .Some(ok) => match new_key {
+                    .Some(nk) => {
+                        if ok != nk { live.mc.remove_peer(ok) }
+                    }
+                    .None => live.mc.remove_peer(ok)
+                }
+                .None => {}
+            }
+            if new_key is .Some(_) {
+                match move input_opt {
+                    .Some(inp) => live.mc.upsert_peer(now_ms, inp)
+                    .None => {}
+                }
             }
         }
-        .None => {}
     }
-    let r: Result<Vec<DataEvent>, Error> = try { live.dp.apply_netmap(nm, wall_ms.to_i64())? }
-    let applied = match move r {
-        .Ok(_) => true
-        .Err(_) => false
+    if self_changed {
+        let addrs = live.dp.self_addresses()
+        match addrs.0 {
+            .Some(ip) => live.stack.add_addr(ip)
+            .None => {}
+        }
+        match addrs.1 {
+            .Some(ip) => live.stack.add_addr(ip)
+            .None => {}
+        }
     }
-    if !applied { return live }
-    rt.tailnet = nm.domain.clone()
-    let addrs = live.dp.self_addresses()
-    match addrs.0 { .Some(ip) => live.stack.add_addr(ip), .None => {} }
-    match addrs.1 { .Some(ip) => live.stack.add_addr(ip), .None => {} }
-    live.mc.set_peers(now_ms, peer_inputs(nm))
+    live.dp.refresh_caps()
+}
+
+priv fn report_control(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) needs { std.sys.Net, std.sys.Random } {
+    let _ = rt
     let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
     let eps_sas = live.mc.endpoints()
     let eps2 = if eps_sas.len() > 0u64 { eps_sas } else { rt.local_endpoints.clone() }
@@ -1309,7 +1369,6 @@ priv fn sync_netmap(
     let ni: tailcfg.NetInfo = std.Default.default()
     ni.preferred_derp = live.dermgr.home_region().to_i64()
     let _ = live.control.set_netinfo(ni, now_ms, wall)
-    live
 }
 
 priv fn send_udp_buf(mut rt: NodeRuntime, mut live: NodeLive, to: std.sys.SocketAddr) -> bool
@@ -1676,12 +1735,16 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
         round += 1u64
         let did = false
         if pump_control(mut rt, mut live, mut poller, now_ms, wall_ms) { did = true }
-        if rt.pending_key is .Some(_) {
-            live = rotate_key_transport(move live, mut rt, mut poller, now_ms)
-            did = true
-        }
-        if rt.pending_nm is .Some(_) {
-            live = sync_netmap(move live, mut rt, mut poller, now_ms, wall_ms)
+        if rt.pending_key is .Some(_) || rt.pending_rebuild {
+            live = rebuild_transport(move live, mut rt, mut poller, now_ms)
+            rt.pending_rebuild = false
+            let nodes = live.dp.active_nodes()
+            let inputs: Vec<magicsock.PeerInput> = []
+            for n in nodes {
+                inputs.push(peer_input_from_node(n))
+            }
+            live.mc.set_peers(now_ms, inputs)
+            report_control(mut rt, mut live, now_ms, wall_ms)
             did = true
         }
         if pump_dns(mut rt, mut live, mut poller, now_ms, wall_ms) { did = true }
@@ -2421,6 +2484,18 @@ pub fn Node.ping(n: Node, ip: std.sys.IpAddr) -> bool
             .None => {}
         }
         out
+    })
+}
+
+pub fn Node.resolve_name(n: Node, host: str, network: str) -> Option<std.sys.IpAddr> {
+    Shared.with_mutex<NodeState, Option<std.sys.IpAddr>>(n.inner, |mut st: NodeState| -> Option<std.sys.IpAddr> {
+        match st.rt {
+            .Some(rt) => match rt.live {
+                .Some(live) => live.dp.resolve_name(host, network)
+                .None => Option.None
+            }
+            .None => Option.None
+        }
     })
 }
 

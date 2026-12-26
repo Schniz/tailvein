@@ -50,6 +50,7 @@ priv enum Cmd {
     ListenPacket { network: str, ip: std.sys.IpAddr, port: u16, reply: std.sync.Sink<Reply> }
     Accept { listener: u64, timeout_ns: u64, reply: std.sync.Sink<Reply> }
     Dial { kind: NetKind, ip: std.sys.IpAddr, port: u16, timeout_ns: u64, reply: std.sync.Sink<Reply> }
+    DialName { network: str, host: str, port: u16, timeout_ns: u64, reply: std.sync.Sink<Reply> }
     Read { conn: u64, max: u64, timeout_ns: u64, reply: std.sync.Sink<Reply> }
     Write { conn: u64, data: Vec<u8>, reply: std.sync.Sink<Reply> }
     CloseWrite { conn: u64, reply: std.sync.Sink<Reply> }
@@ -62,6 +63,7 @@ priv enum Cmd {
     Up { timeout_ns: u64, reply: std.sync.Sink<Reply> }
     TailscaleIPs { reply: std.sync.Sink<Reply> }
     WhoIs { ip: std.sys.IpAddr, reply: std.sync.Sink<Reply> }
+    WhoIsName { name: str, reply: std.sync.Sink<Reply> }
     Ping { ip: std.sys.IpAddr, timeout_ns: u64, reply: std.sync.Sink<Reply> }
     Shutdown { reply: std.sync.Sink<Reply> }
 }
@@ -89,6 +91,7 @@ priv fn reject_cmd(move cmd: Cmd) {
         .ListenPacket { network: _, ip: _, port: _, reply } => reply_err(move reply, Error.Closed)
         .Accept { listener: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
         .Dial { kind: _, ip: _, port: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
+        .DialName { network: _, host: _, port: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
         .Read { conn: _, max: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
         .Write { conn: _, data: _, reply } => reply_err(move reply, Error.Closed)
         .CloseWrite { conn: _, reply } => reply_err(move reply, Error.Closed)
@@ -101,6 +104,7 @@ priv fn reject_cmd(move cmd: Cmd) {
         .Up { timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
         .TailscaleIPs { reply } => reply_err(move reply, Error.Closed)
         .WhoIs { ip: _, reply } => reply_err(move reply, Error.Closed)
+        .WhoIsName { name: _, reply } => reply_err(move reply, Error.Closed)
         .Ping { ip: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
         .Shutdown { reply } => reply_err(move reply, Error.Closed)
     }
@@ -881,6 +885,19 @@ priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
             handle_dial(mut st, backend, resolved, kind, ip, port, timeout_ns, move reply)
             Option.None
         }
+        .DialName { network, host, port, timeout_ns, reply } => {
+            match backend.resolve_name(host, network) {
+                .Some(ip) => {
+                    let kind_res: Result<NetKind, Error> = try { dial_kind(network)? }
+                    match move kind_res {
+                        .Ok(kind) => handle_dial(mut st, backend, resolved, kind, ip, port, timeout_ns, move reply)
+                        .Err(e) => reply_err(move reply, e)
+                    }
+                }
+                .None => reply_err(move reply, Error.BadAddress)
+            }
+            Option.None
+        }
         .Read { conn, max, timeout_ns, reply } => {
             handle_read(mut st, backend, conn, max, timeout_ns, move reply)
             Option.None
@@ -928,6 +945,14 @@ priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
         }
         .WhoIs { ip, reply } => {
             reply_msg(move reply, Reply.WhoIs(backend.whois(ip)))
+            Option.None
+        }
+        .WhoIsName { name, reply } => {
+            let found: Option<PeerIdentity> = match backend.resolve_name(name, "") {
+                .Some(ip) => backend.whois(ip)
+                .None => Option.None
+            }
+            reply_msg(move reply, Reply.WhoIs(found))
             Option.None
         }
         .Ping { ip, timeout_ns, reply } => {
@@ -2165,10 +2190,28 @@ priv fn resolve_dial_addr(network: str, address: str) -> (NetKind, std.sys.Socke
 }
 
 pub fn Server.dial(server: Server, network: str, address: str, timeout_ns: u64) -> Conn fails { Error } {
-    let (kind, dst) = resolve_dial_addr(network, address)?
+    let kind = dial_kind(network)?
+    let (host_text, port) = split_dial_address(network, address)?
+    let ip_res: Result<std.sys.IpAddr, std.Malformed> = try { std.sys.IpAddr.parse(host_text)? }
+    let ip_opt: Option<std.sys.IpAddr> = match move ip_res {
+        .Ok(ip) => {
+            let want_family: u8 = if network.len() >= 1u64 && network.byte(network.len() - 1u64) == '4' { 4u8 } else if network.len() >= 1u64 && network.byte(network.len() - 1u64) == '6' { 6u8 } else { 0u8 }
+            let is4 = ip is .V4(_)
+            if (want_family == 4u8 && !is4) || (want_family == 6u8 && is4) { fail Error.BadAddress }
+            match ip {
+                .V4(v) => if v.bits() == 0u32 { fail Error.BadAddress }
+                .V6(v) => if v.octets() == [0u8; 16] { fail Error.BadAddress }
+            }
+            Option.Some(ip)
+        }
+        .Err(_) => Option.None
+    }
     let ch = std.sync.Channel.unbounded<Reply>()
     let reply = ch.sink()
-    let rep = submit(server.sink, server.waker, Cmd.Dial { kind, ip: dst.ip(), port: dst.port(), timeout_ns, reply }, move ch)?
+    let rep = match ip_opt {
+        .Some(ip) => submit(server.sink, server.waker, Cmd.Dial { kind, ip, port, timeout_ns, reply }, move ch)?,
+        .None => submit(server.sink, server.waker, Cmd.DialName { network: network.clone(), host: host_text.clone(), port, timeout_ns, reply }, move ch)?
+    }
     match rep {
         .Conn { id, local, remote, chunk } => Conn {
             id,
@@ -2220,6 +2263,17 @@ pub fn Server.whois(server: Server, ip: std.sys.IpAddr) -> Option<PeerIdentity> 
     let ch = std.sync.Channel.unbounded<Reply>()
     let reply = ch.sink()
     let rep = submit(server.sink, server.waker, Cmd.WhoIs { ip, reply }, move ch)?
+    match rep {
+        .WhoIs(id) => id
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn Server.whois_name(server: Server, name: str) -> Option<PeerIdentity> fails { Error } {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(server.sink, server.waker, Cmd.WhoIsName { name: name.clone(), reply }, move ch)?
     match rep {
         .WhoIs(id) => id
         .Err(err) => fail err

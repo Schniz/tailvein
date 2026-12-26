@@ -39,6 +39,7 @@ pub struct DataPlane {
     priv peers: Map<i64, ActivePeer>
     priv routes: wg.AllowedIps
     priv caps: pktfilter.CapIndex
+    priv caps_dirty: bool
     priv users: Map<i64, tailcfg.UserProfile>
 }
 
@@ -67,6 +68,7 @@ pub fn DataPlane.new(node_key: tskey.NodePrivate) -> DataPlane needs { std.sys.R
         peers: Map.new<i64, ActivePeer>(),
         routes: wg.AllowedIps.new(),
         caps: pktfilter.CapIndex.new(),
+        caps_dirty: false,
         users: Map.new<i64, tailcfg.UserProfile>(),
     }
 }
@@ -243,6 +245,313 @@ pub fn DataPlane.apply_netmap(mut dp: DataPlane, state: tailcfg.NetmapState, now
     let peer_events = sync_peers(mut dp, now_wall_ms)?
     for e in peer_events { events.push(e) }
     events
+}
+
+priv fn node_caps_equal(a: tailcfg.Node, b: tailcfg.Node) -> bool {
+    if a.addresses.len() != b.addresses.len() { return false }
+    for i in 0..a.addresses.len() {
+        if !(a.addresses[i] == b.addresses[i]) { return false }
+    }
+    if a.capabilities.len() != b.capabilities.len() { return false }
+    for i in 0..a.capabilities.len() {
+        if a.capabilities[i] != b.capabilities[i] { return false }
+    }
+    true
+}
+
+priv fn allowed_equal(a: Vec<wg.Prefix>, b: Vec<wg.Prefix>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !(a[i] == b[i]) { return false }
+    }
+    true
+}
+
+pub fn DataPlane.caps_dirty(dp: DataPlane) -> bool { dp.caps_dirty }
+
+/// Rebuilds the filter capability index from active self/peer nodes when capabilities or
+/// addresses changed since the last rebuild.
+pub fn DataPlane.refresh_caps(mut dp: DataPlane) {
+    if !dp.caps_dirty { return }
+    let caps: pktfilter.CapIndex = pktfilter.CapIndex.new()
+    match dp.self_node {
+        .Some(n) => add_node_caps(mut caps, n)
+        .None => {}
+    }
+    let ids: Vec<i64> = dp.peers.keys()
+    for id in ids {
+        match dp.peers.get_view(id) {
+            .Some(p) => add_node_caps(mut caps, p.node)
+            .None => {}
+        }
+    }
+    dp.caps = move caps
+    dp.caps_dirty = false
+}
+
+pub fn DataPlane.peer_key(dp: DataPlane, id: i64) -> Option<tskey.NodePublic> {
+    match dp.peers.get_view(id) {
+        .Some(p) => Option.Some(p.key)
+        .None => Option.None
+    }
+}
+
+/// Active peer nodes (for a full magicsock re-sync after a transport rebuild).
+pub fn DataPlane.active_nodes(dp: DataPlane) -> Vec<tailcfg.Node> {
+    let out: Vec<tailcfg.Node> = []
+    let ids: Vec<i64> = dp.peers.keys()
+    for id in ids {
+        match dp.peers.lookup(id) {
+            .Some(p) => out.push(p.node.clone())
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn DataPlane.replace_users(mut dp: DataPlane, state: view tailcfg.NetmapState) {
+    let users: Map<i64, tailcfg.UserProfile> = Map.new<i64, tailcfg.UserProfile>()
+    for uid in state.user_profiles.keys() {
+        if state.user_profiles.lookup(uid) is .Some(u) { users.insert(uid, u.clone()) }
+    }
+    dp.users = move users
+}
+
+/// Incremental self/filter update from a borrowed netmap snapshot.
+pub fn DataPlane.apply_self_delta(mut dp: DataPlane, state: view tailcfg.NetmapState, now_wall_ms: i64) -> Vec<DataEvent> {
+    dp.wall_now_ms = now_wall_ms
+    let events: Vec<DataEvent> = []
+    let self_opt: Option<tailcfg.Node> = state.self_node.clone()
+    match move self_opt {
+        .None => {
+            if dp.ready || dp.self_node is .Some(_) { dp.caps_dirty = true }
+            dp.self_node = Option.None
+            dp.self_v4 = Option.None
+            dp.self_v6 = Option.None
+            dp.self_expired = false
+            dp.ready = false
+        }
+        .Some(n) => {
+            let node = n
+            let old_caps = dp.self_node
+            let changed_caps = match old_caps {
+                .Some(old) => !node_caps_equal(old, node)
+                .None => true
+            }
+            if changed_caps { dp.caps_dirty = true }
+            dp.ready = true
+            dp.self_expired = node_expired(node, now_wall_ms)
+            let addrs = self_addrs(node)
+            dp.self_v4 = addrs.0
+            dp.self_v6 = addrs.1
+            let local: Vec<tailcfg.Prefix> = node.addresses.clone()
+            let new_rules: Vec<tailcfg.FilterRule> = state.packet_filter_rules.clone()
+            let filter_changed = !tc_rules_eq(dp.rules, new_rules) || !tc_prefixes_eq(dp.local_prefixes, local)
+            if filter_changed {
+                let flow = pktfilter.Filter.state_copy(dp.filter)
+                let mr = pktfilter.matches_from_filter_rules(new_rules)
+                match mr.error {
+                    .Some(err) => events.push(DataEvent.FilterError(err))
+                    .None => {}
+                }
+                let next_filter: pktfilter.Filter = pktfilter.Filter.with_state(mr.matches, local, flow)
+                dp.filter = move next_filter
+                dp.rules = move new_rules
+                dp.local_prefixes = move local
+            }
+            dp.self_node = Option.Some(node)
+        }
+    }
+    events
+}
+
+/// Incremental peer update. Only the named peer is touched; other peers and their WireGuard
+/// sessions stay as they are.
+pub fn DataPlane.apply_peer_delta(mut dp: DataPlane, id: i64, move node_opt: Option<tailcfg.Node>, now_wall_ms: i64) -> Vec<DataEvent> fails { Error } {
+    let events: Vec<DataEvent> = []
+    dp.wall_now_ms = now_wall_ms
+    let old_node_opt: Option<tailcfg.Node> = dp.all_peers.lookup(id)
+    let new_node: Option<tailcfg.Node> = match move node_opt {
+        .Some(n) => if node_expired(n, now_wall_ms) { Option.None } else { Option.Some(n) }
+        .None => Option.None
+    }
+    // Capability index invalidation only when addresses or capabilities changed.
+    match old_node_opt {
+        .Some(old) => match new_node {
+            .Some(new) => if !node_caps_equal(old, new) { dp.caps_dirty = true }
+            .None => if old.capabilities.len() > 0u64 { dp.caps_dirty = true }
+        }
+        .None => match new_node {
+            .Some(new) => if new.capabilities.len() > 0u64 { dp.caps_dirty = true }
+            .None => {}
+        }
+    }
+    match move new_node {
+        .None => {
+            let old_id = dp.peers.lookup(id)
+            match old_id {
+                .Some(old) => {
+                    dp.dev.remove_peer(old.key)
+                    dp.routes.remove_by_peer(id.to_u64())
+                    let _ = dp.peers.remove(id)
+                    events.push(DataEvent.PeerRemoved(id))
+                }
+                .None => {}
+            }
+            let _ = dp.all_peers.remove(id)
+        }
+        .Some(node) => {
+            let allowed = peer_allowed(node)
+            let prev_key_opt = dp.peer_key(id)
+            let same_allowed = match dp.peers.get_view(id) {
+                .Some(p) => allowed_equal(p.allowed, allowed)
+                .None => false
+            }
+            let key_changed = match prev_key_opt {
+                .Some(k) => k != node.key
+                .None => true
+            }
+            if prev_key_opt is .Some(_) && key_changed {
+                let old_id = dp.peers.lookup(id)
+                match old_id {
+                    .Some(old) => {
+                        dp.dev.remove_peer(old.key)
+                        dp.routes.remove_by_peer(id.to_u64())
+                        let _ = dp.peers.remove(id)
+                        events.push(DataEvent.PeerRemoved(id))
+                    }
+                    .None => {}
+                }
+            }
+            dp.all_peers.insert(id, node.clone())
+            match dp.peers.get_view(id) {
+                .None => {
+                    let conf = wg.PeerConfig {
+                        public_key: node.key
+                        allowed_ips: allowed.clone()
+                        preshared_key: Option.None
+                        persistent_keepalive: 0u16
+                    }
+                    dp.dev.upsert_peer(conf) catch {
+                        wg.Error.NoPrivateKey => fail Error.BadConfig,
+                        wg.Error.BadKey => fail Error.BadConfig,
+                        wg.Error.TooManyPeers => fail Error.BadConfig,
+                        wg.Error.UnknownPeer => fail Error.BadConfig
+                    }
+                    for pref in allowed {
+                        dp.routes.insert(pref, id.to_u64())
+                    }
+                    dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                    events.push(DataEvent.PeerAdded(id))
+                }
+                .Some(_) => {
+                    if !same_allowed {
+                        dp.routes.remove_by_peer(id.to_u64())
+                        let conf = wg.PeerConfig {
+                            public_key: node.key
+                            allowed_ips: allowed.clone()
+                            preshared_key: Option.None
+                            persistent_keepalive: 0u16
+                        }
+                        dp.dev.upsert_peer(conf) catch {
+                            wg.Error.NoPrivateKey => fail Error.BadConfig,
+                            wg.Error.BadKey => fail Error.BadConfig,
+                            wg.Error.TooManyPeers => fail Error.BadConfig,
+                            wg.Error.UnknownPeer => fail Error.BadConfig
+                        }
+                        for pref in allowed {
+                            dp.routes.insert(pref, id.to_u64())
+                        }
+                        dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                        events.push(DataEvent.PeerChanged(id))
+                    } else {
+                        dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                    }
+                }
+            }
+        }
+    }
+    events
+}
+
+priv fn norm_host(s: str) -> str {
+    let end = s.len
+    while end > 0u64 && s.byte(end - 1u64) == 46u8 { end -= 1u64 }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < end {
+        let c = s.byte(i)
+        let lower: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lower < 128u8 { out.push_byte(lower) }
+        i += 1u64
+    }
+    out
+}
+
+priv fn node_name_matches(node: tailcfg.Node, query: str) -> bool {
+    let full = norm_host(node.name)
+    if full == query { return true }
+    if full.len() > 0u64 {
+        let dot_opt = std.text.find_sub_in(full, 0u64, full.len, ".")
+        match dot_opt {
+            .Some(d) => {
+                if d > 0u64 {
+                    let short: str = full[..d].clone()
+                    if short == query { return true }
+                }
+            }
+            .None => {}
+        }
+    }
+    if node.computed_name.len() > 0u64 && norm_host(node.computed_name) == query { return true }
+    if node.computed_name_with_host.len() > 0u64 && norm_host(node.computed_name_with_host) == query { return true }
+    match node.hostinfo {
+        .Some(hi) => {
+            if hi.hostname.len() > 0u64 && norm_host(hi.hostname) == query { return true }
+        }
+        .None => {}
+    }
+    false
+}
+
+priv fn pick_node_addr(node: tailcfg.Node, network: str) -> Option<std.sys.IpAddr> {
+    let want4 = network.len() > 0u64 && network.byte(network.len() - 1u64) == 52u8
+    let want6 = network.len() > 0u64 && network.byte(network.len() - 1u64) == 54u8
+    if want6 {
+        for p in node.addresses {
+            if p.addr is .V6(_) { return Option.Some(p.addr) }
+        }
+        return Option.None
+    }
+    if want4 {
+        for p in node.addresses {
+            if p.addr is .V4(_) { return Option.Some(p.addr) }
+        }
+        return Option.None
+    }
+    for p in node.addresses { return Option.Some(p.addr) }
+    Option.None
+}
+
+/// Resolves a MagicDNS name (short name or FQDN) from the active peer table.
+pub fn DataPlane.resolve_name(dp: DataPlane, host: str, network: str) -> Option<std.sys.IpAddr> {
+    let query = norm_host(host)
+    if query.len() == 0u64 { return Option.None }
+    let ids: Vec<i64> = dp.peers.keys()
+    for id in ids {
+        match dp.peers.get_view(id) {
+            .Some(p) => {
+                if node_name_matches(p.node, query) {
+                    match pick_node_addr(p.node, network) {
+                        .Some(ip) => return Option.Some(ip)
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    Option.None
 }
 
 /// Re-evaluates peer and self expiry at a later wall-clock time without a new netmap.
