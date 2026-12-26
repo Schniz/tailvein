@@ -2070,6 +2070,7 @@ priv fn udp_outbox_flush_offload(mut o: UdpOutbox, raw4: Option<i32>, raw6: Opti
                 .Sent => {
                     did = true
                     o.datagrams_sent += 1u64
+                    o.gso_singles += 1u64
                     if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
                     if was_urgent { o.urgent -= 1u64 }
                 }
@@ -2145,6 +2146,7 @@ priv fn udp_outbox_flush_offload(mut o: UdpOutbox, raw4: Option<i32>, raw6: Opti
                 .None => 0i64 - 38i64,
             },
         }
+        o.gso_buf.clear()
         if sent_bytes == total.to_i64() {
             did = true
             o.gso_batches += 1u64
