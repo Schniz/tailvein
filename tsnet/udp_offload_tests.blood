@@ -1,0 +1,382 @@
+namespace tsnet
+
+@derive(Copy)
+priv struct FakeOffloadCfg {
+    priv v4_err: i64
+    priv v6_err: i64
+    priv eagain_first: bool
+    priv check_order: bool
+    priv fail_once_after: u64
+}
+
+priv fn fake_count_call(calls: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(calls, |a: std.sync.Atomic<u64>| -> u64 {
+        let old = a.load(std.sync.Ordering.Acquire)
+        a.store(old + 1u64, std.sync.Ordering.Release)
+        old
+    })
+}
+
+priv fn fake_begin_send(cfg: FakeOffloadCfg, calls: std.sync.Shared<std.sync.Atomic<u64>>) -> i64 {
+    let n = fake_count_call(calls)
+    if cfg.eagain_first && n == 0u64 { return 0i64 - std.os.EAGAIN.to_i64() }
+    if cfg.fail_once_after > 0u64 && n == cfg.fail_once_after { return 0i64 - std.os.ENOBUFS.to_i64() }
+    0i64
+}
+
+/// Validate that a GSO batch has at most 32 segments and 60000 bytes, every segment is uniform,
+/// and segment fill bytes continue from the previous batch. Updates the expected fill sequence.
+priv fn fake_validate_batch(cfg: FakeOffloadCfg, next_fill: std.sync.Shared<std.sync.Atomic<u64>>, data: [u8], seg_size: u16) -> bool {
+    if !cfg.check_order { return true }
+    let seg: u64 = seg_size.to_u64()
+    if seg == 0u64 || data.len() < seg * 2u64 { return false }
+    if data.len() > 60000u64 || data.len() > seg * 32u64 { return false }
+    if data.len() % seg != 0u64 { return false }
+    let n: u64 = data.len() / seg
+    let base = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(next_fill, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Acquire)
+    })
+    let i = 0u64
+    while i < n {
+        let expected = (base + i).to_u8()
+        let j = 0u64
+        while j < seg {
+            if data[i * seg + j] != expected { return false }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(next_fill, |a: std.sync.Atomic<u64>| {
+        a.store(base + n, std.sync.Ordering.Release)
+    })
+    true
+}
+
+priv layer FakeOffload(cfg: FakeOffloadCfg): UdpOffload {
+    let calls: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let next_fill: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1u64)
+    fn available() -> bool { true }
+    fn enable_gro(fd: i32) -> bool { let _ = fd; false }
+    fn send_gso_v4(fd: i32, addr_bits: u32, port_host: u16, data: [u8], seg_size: u16) -> i64 {
+        let _ = fd
+        let _ = addr_bits
+        let _ = port_host
+        let early = fake_begin_send(cfg, calls)
+        if early != 0i64 { return early }
+        if cfg.v4_err != 0i64 { return 0i64 - cfg.v4_err }
+        if !fake_validate_batch(cfg, next_fill, data, seg_size) { return 0i64 - 22i64 }
+        data.len().to_i64()
+    }
+    fn send_gso_v6(fd: i32, addr_hi: u64, addr_lo: u64, port_host: u16, scope_id: u32, data: [u8], seg_size: u16) -> i64 {
+        let _ = fd
+        let _ = addr_hi
+        let _ = addr_lo
+        let _ = port_host
+        let _ = scope_id
+        let early = fake_begin_send(cfg, calls)
+        if early != 0i64 { return early }
+        if cfg.v6_err != 0i64 { return 0i64 - cfg.v6_err }
+        if !fake_validate_batch(cfg, next_fill, data, seg_size) { return 0i64 - 22i64 }
+        data.len().to_i64()
+    }
+    fn recv_gro_v4(fd: i32, mut buf: [u8], mut out: GroOut) -> i64 {
+        let _ = fd
+        let _ = buf
+        let _ = out
+        0i64 - 38i64
+    }
+    fn recv_gro_v6(fd: i32, mut buf: [u8], mut out: GroOutV6) -> i64 {
+        let _ = fd
+        let _ = buf
+        let _ = out
+        0i64 - 38i64
+    }
+}
+
+priv fn offload_cfg(v4_err: i64, v6_err: i64, eagain_first: bool, check_order: bool, fail_once_after: u64) -> FakeOffloadCfg {
+    FakeOffloadCfg { v4_err, v6_err, eagain_first, check_order, fail_once_after }
+}
+
+test "UDP offload batches IPv4 and IPv6, caps batch size, and keeps scratch bounded" {
+    provide { std.sys.Host, FakeOffload(offload_cfg(0i64, 0i64, false, true, 0u64)) } {
+        let outbox: UdpOutbox = udp_outbox_new()
+        let dst4 = std.sys.SocketAddr.localhost(18080u16)
+        for i in 0..40u64 {
+            let fill: u8 = (i + 1u64).to_u8()
+            let pkt: [u8; 64] = [fill; 64]
+            assert udp_outbox_push(mut outbox, dst4, pkt, false)
+        }
+        assert udp_outbox_flush_offload(mut outbox, Option.Some(1i32), Option.Some(2i32))
+        assert outbox.queue.len() == 0u64
+        assert outbox.count4 == 0u64
+        assert !outbox.gso_disabled
+        assert !outbox.resource_blocked
+        assert outbox.gso_buf.len() == 0u64
+        assert outbox.gso_buf.cap() >= 2048u64
+        assert outbox.gso_buf.cap() <= 65536u64
+
+        let dst6 = std.sys.SocketAddr.localhost_v6(18080u16)
+        for i in 41..44u64 {
+            let fill: u8 = i.to_u8()
+            let pkt: [u8; 64] = [fill; 64]
+            assert udp_outbox_push(mut outbox, dst6, pkt, false)
+        }
+        assert udp_outbox_flush_offload(mut outbox, Option.Some(1i32), Option.Some(2i32))
+        assert outbox.queue.len() == 0u64
+        assert outbox.count6 == 0u64
+        assert !outbox.gso_disabled
+        assert !outbox.resource_blocked
+        assert outbox.gso_buf.len() == 0u64
+        assert outbox.gso_buf.cap() <= 65536u64
+    }
+}
+
+test "UDP offload EAGAIN preserves FIFO for IPv4" {
+    provide { std.sys.Host, FakeOffload(offload_cfg(0i64, 0i64, true, true, 0u64)) } {
+        let outbox: UdpOutbox = udp_outbox_new()
+        let dst = std.sys.SocketAddr.localhost(18081u16)
+        for i in 0..3u64 {
+            let pkt: [u8; 64] = [(i + 1u64).to_u8(); 64]
+            assert udp_outbox_push(mut outbox, dst, pkt, false)
+        }
+        assert !udp_outbox_flush_offload(mut outbox, Option.Some(1i32), Option.None)
+        assert outbox.queue.len() == 3u64
+        assert outbox.count4 == 3u64
+        assert !outbox.gso_disabled
+        assert !outbox.resource_blocked
+        match outbox.queue.front() {
+            .Some(v) => assert v.data[0] == 1u8,
+            .None => assert false
+        }
+        assert udp_outbox_flush_offload(mut outbox, Option.Some(1i32), Option.None)
+        assert outbox.queue.len() == 0u64
+        assert outbox.count4 == 0u64
+        assert !outbox.gso_disabled
+        assert !outbox.resource_blocked
+    }
+}
+
+test "UDP offload EAGAIN preserves FIFO for IPv6 and does not lose the other family" {
+    provide { std.sys.Host, FakeOffload(offload_cfg(0i64, 0i64, true, true, 0u64)) } {
+        let outbox: UdpOutbox = udp_outbox_new()
+        let dst6 = std.sys.SocketAddr.localhost_v6(18082u16)
+        let dst4 = std.sys.SocketAddr.localhost(18082u16)
+        for i in 0..2u64 {
+            let pkt: [u8; 64] = [(i + 1u64).to_u8(); 64]
+            assert udp_outbox_push(mut outbox, dst6, pkt, false)
+        }
+        for i in 2..4u64 {
+            let pkt: [u8; 64] = [(i + 1u64).to_u8(); 64]
+            assert udp_outbox_push(mut outbox, dst4, pkt, false)
+        }
+        assert !udp_outbox_flush_offload(mut outbox, Option.Some(1i32), Option.Some(2i32))
+        assert outbox.queue.len() == 4u64
+        assert outbox.count4 == 2u64 && outbox.count6 == 2u64
+        assert !outbox.resource_blocked
+        match outbox.queue.front() {
+            .Some(v) => assert v.data[0] == 1u8,
+            .None => assert false
+        }
+        assert udp_outbox_flush_offload(mut outbox, Option.Some(1i32), Option.Some(2i32))
+        assert outbox.queue.len() == 0u64
+        assert outbox.count4 == 0u64 && outbox.count6 == 0u64
+        assert !outbox.gso_disabled
+        assert !outbox.resource_blocked
+    }
+}
+
+test "UDP offload GSO error disables batching and falls back to single sends for IPv4 and IPv6" {
+    provide { std.sys.Host, FakeOffload(offload_cfg(22i64, 22i64, false, false, 0u64)) } {
+        let fd4 = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        let raw4: i32 = std.os.into_raw(move fd4)
+        let fd6 = std.sys.bind_udp(std.sys.SocketAddr.localhost_v6(0u16))?
+        let raw6: i32 = std.os.into_raw(move fd6)
+        let outbox: UdpOutbox = udp_outbox_new()
+        let dst4 = std.sys.SocketAddr.localhost(9u16)
+        let dst6 = std.sys.SocketAddr.localhost_v6(9u16)
+        for i in 0..4u64 {
+            let pkt: [u8; 64] = [(i + 1u64).to_u8(); 64]
+            assert udp_outbox_push(mut outbox, dst4, pkt, false)
+        }
+        assert udp_outbox_flush_offload(mut outbox, Option.Some(raw4), Option.Some(raw6))
+        assert outbox.queue.len() == 0u64
+        assert outbox.count4 == 0u64
+        assert outbox.gso_disabled
+        assert !outbox.resource_blocked
+        let out2: UdpOutbox = udp_outbox_new()
+        for i in 0..3u64 {
+            let pkt: [u8; 64] = [(i + 1u64).to_u8(); 64]
+            assert udp_outbox_push(mut out2, dst6, pkt, false)
+        }
+        assert udp_outbox_flush_offload(mut out2, Option.Some(raw4), Option.Some(raw6))
+        assert out2.queue.len() == 0u64
+        assert out2.count6 == 0u64
+        assert out2.gso_disabled
+        assert !out2.resource_blocked
+        std.sys.Net.close_quiet(std.os.from_raw(raw4))
+        std.sys.Net.close_quiet(std.os.from_raw(raw6))
+    }
+}
+
+test "UDP offload fallback preserves already-queued mixed-size and urgent FIFO" {
+    provide { std.sys.Host, FakeOffload(offload_cfg(22i64, 22i64, false, false, 0u64)) } {
+        let fd4 = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        let raw4: i32 = std.os.into_raw(move fd4)
+        let outbox: UdpOutbox = udp_outbox_new()
+        let dst = std.sys.SocketAddr.localhost(9u16)
+        let a: [u8; 64] = [1u8; 64]
+        let b: [u8; 64] = [2u8; 64]
+        let c: [u8; 64] = [3u8; 64]
+        let u: [u8; 8] = [0x44u8; 8]
+        assert udp_outbox_push(mut outbox, dst, a, false)
+        assert udp_outbox_push(mut outbox, dst, b, false)
+        assert udp_outbox_push(mut outbox, dst, u, true)
+        assert udp_outbox_push(mut outbox, dst, c, false)
+        assert udp_outbox_flush_offload(mut outbox, Option.Some(raw4), Option.None)
+        assert outbox.queue.len() == 0u64
+        assert outbox.count4 == 0u64
+        assert outbox.urgent == 0u64
+        assert outbox.gso_disabled
+        std.sys.Net.close_quiet(std.os.from_raw(raw4))
+    }
+}
+
+test "UDP offload persistent ENOBUFS restores queue once and marks resource blocked" {
+    provide { std.sys.Host, FakeOffload(offload_cfg(std.os.ENOBUFS.to_i64(), std.os.ENOBUFS.to_i64(), false, false, 0u64)) } {
+        let outbox: UdpOutbox = udp_outbox_new()
+        let dst4 = std.sys.SocketAddr.localhost(18083u16)
+        let dst6 = std.sys.SocketAddr.localhost_v6(18083u16)
+        for i in 0..3u64 {
+            let pkt: [u8; 64] = [(i + 1u64).to_u8(); 64]
+            assert udp_outbox_push(mut outbox, dst4, pkt, false)
+        }
+        for i in 0..2u64 {
+            let pkt: [u8; 64] = [(i + 1u64).to_u8(); 64]
+            assert udp_outbox_push(mut outbox, dst6, pkt, false)
+        }
+        for _ in 0..4u64 {
+            assert !udp_outbox_flush_offload(mut outbox, Option.Some(1i32), Option.Some(2i32))
+            assert outbox.queue.len() == 5u64
+            assert outbox.count4 == 3u64 && outbox.count6 == 2u64
+            assert !outbox.gso_disabled
+            assert outbox.resource_blocked
+            assert outbox.gso_buf.len() == 0u64
+            match outbox.queue.front() {
+                .Some(v) => assert v.data[0] == 1u8,
+                .None => assert false
+            }
+        }
+    }
+}
+
+test "UDP offload partial-progress ENOBUFS restores trailing batch once and resumes in FIFO order" {
+    provide { std.sys.Host, FakeOffload(offload_cfg(0i64, 0i64, false, true, 1u64)) } {
+        let outbox: UdpOutbox = udp_outbox_new()
+        let dst4 = std.sys.SocketAddr.localhost(18084u16)
+        for i in 0..40u64 {
+            let pkt: [u8; 64] = [(i + 1u64).to_u8(); 64]
+            assert udp_outbox_push(mut outbox, dst4, pkt, false)
+        }
+        // First batch of 32 succeeds; trailing batch of 8 hits ENOBUFS and must restore once.
+        assert udp_outbox_flush_offload(mut outbox, Option.Some(1i32), Option.None)
+        assert outbox.queue.len() == 8u64
+        assert outbox.count4 == 8u64
+        assert outbox.resource_blocked
+        assert !outbox.gso_disabled
+        assert outbox.gso_buf.len() == 0u64
+        match outbox.queue.front() {
+            .Some(v) => assert v.data[0] == 33u8,
+            .None => assert false
+        }
+        // Next attempt sends the restored batch in original order.
+        outbox.resource_blocked = false
+        assert udp_outbox_flush_offload(mut outbox, Option.Some(1i32), Option.None)
+        assert outbox.queue.len() == 0u64
+        assert outbox.count4 == 0u64
+        assert !outbox.resource_blocked
+        assert !outbox.gso_disabled
+    }
+}
+
+test "UDP offload partial-progress ENOBUFS restores trailing IPv6 batch once and resumes" {
+    provide { std.sys.Host, FakeOffload(offload_cfg(0i64, 0i64, false, true, 1u64)) } {
+        let outbox: UdpOutbox = udp_outbox_new()
+        let dst6 = std.sys.SocketAddr.localhost_v6(18085u16)
+        for i in 0..40u64 {
+            let pkt: [u8; 64] = [(i + 1u64).to_u8(); 64]
+            assert udp_outbox_push(mut outbox, dst6, pkt, false)
+        }
+        assert udp_outbox_flush_offload(mut outbox, Option.Some(1i32), Option.Some(2i32))
+        assert outbox.queue.len() == 8u64
+        assert outbox.count6 == 8u64
+        assert outbox.resource_blocked
+        assert !outbox.gso_disabled
+        match outbox.queue.front() {
+            .Some(v) => assert v.data[0] == 33u8,
+            .None => assert false
+        }
+        outbox.resource_blocked = false
+        assert udp_outbox_flush_offload(mut outbox, Option.Some(1i32), Option.Some(2i32))
+        assert outbox.queue.len() == 0u64
+        assert outbox.count6 == 0u64
+        assert !outbox.resource_blocked
+        assert !outbox.gso_disabled
+    }
+}
+
+test "UDP offload single-send ENOBUFS marks resource blocked while EAGAIN stays a plain wait" {
+    assert udp_send_outcome_from_kind(std.sys.IoKind.Other { code: std.os.ENOBUFS }) == UdpSendOutcome.ResourceBlocked
+    assert udp_send_outcome_from_kind(std.sys.IoKind.Other { code: std.os.ENOMEM }) == UdpSendOutcome.ResourceBlocked
+    assert udp_send_outcome_from_kind(std.sys.IoKind.WouldBlock) == UdpSendOutcome.Full
+    assert udp_send_outcome_from_kind(std.sys.IoKind.NotFound) == UdpSendOutcome.Discarded
+    assert udp_send_outcome_from_kind(std.sys.IoKind.Other { code: 22 }) == UdpSendOutcome.Discarded
+
+    let a: UdpOutbox = udp_outbox_new()
+    assert udp_single_retry_needed(mut a, UdpSendOutcome.ResourceBlocked)
+    assert a.resource_blocked
+    let b: UdpOutbox = udp_outbox_new()
+    assert udp_single_retry_needed(mut b, UdpSendOutcome.Full)
+    assert !b.resource_blocked
+    let c: UdpOutbox = udp_outbox_new()
+    assert !udp_single_retry_needed(mut c, UdpSendOutcome.Sent)
+    assert !udp_single_retry_needed(mut c, UdpSendOutcome.Discarded)
+    assert !c.resource_blocked
+
+    // The non-GSO outbox path keeps a resource-blocked packet at the front and drains it later.
+    let d: UdpOutbox = udp_outbox_new()
+    let dst = std.sys.SocketAddr.localhost(18086u16)
+    let p1: [u8; 64] = [1u8; 64]
+    let p2: [u8; 64] = [2u8; 64]
+    assert udp_outbox_push(mut d, dst, p1, false)
+    assert udp_outbox_push(mut d, dst, p2, false)
+    assert !udp_outbox_flush(mut d, { _to, _data => UdpSendOutcome.ResourceBlocked })
+    assert d.queue.len() == 2u64
+    match d.queue.front() {
+        .Some(v) => assert v.data[0] == 1u8,
+        .None => assert false
+    }
+    assert udp_outbox_flush(mut d, { _to, _data => UdpSendOutcome.Sent })
+    assert d.queue.len() == 0u64
+}
+
+test "UDP offload retry backoff and deadline are bounded" {
+    assert next_offload_backoff(0u64) == 1u64
+    assert next_offload_backoff(1u64) == 2u64
+    assert next_offload_backoff(2u64) == 4u64
+    assert next_offload_backoff(16u64) == 32u64
+    assert next_offload_backoff(32u64) == 50u64
+    assert next_offload_backoff(50u64) == 50u64
+    assert next_offload_backoff(1000u64) == 50u64
+
+    let (a0, t0, b0) = next_offload_retry(false, 100u64, 0u64)
+    assert !a0 && t0 == 0u64 && b0 == 0u64
+    let (a1, t1, b1) = next_offload_retry(true, 100u64, 0u64)
+    assert a1 && t1 == 101u64 && b1 == 1u64
+    let (a2, t2, b2) = next_offload_retry(true, 101u64, 1u64)
+    assert a2 && t2 == 103u64 && b2 == 2u64
+    let (a3, t3, b3) = next_offload_retry(true, 500u64, 50u64)
+    assert a3 && t3 == 550u64 && b3 == 50u64
+
+    assert offload_retry_deadline(true, 123u64) is .Some(123u64)
+    assert offload_retry_deadline(false, 123u64) is .None
+}

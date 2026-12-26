@@ -372,7 +372,7 @@ pub fn EngineBackend.set_identity<F: Backend + ?Discard + std.Portable>(b: Engin
 }
 
 pub fn EngineBackend.start<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, mut poller: std.sys.Poller) -> Result<(), Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, UdpOffload } {
     match b {
         .Real(n) => Node.start(n, mut poller),
         .Fake(f) => {
@@ -383,7 +383,7 @@ pub fn EngineBackend.start<F: Backend + ?Discard + std.Portable>(b: EngineBacken
 }
 
 pub fn EngineBackend.on_ready<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, mut poller: std.sys.Poller, events: Vec<std.sys.PollEvent>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, UdpOffload } {
     match b {
         .Real(n) => Node.on_ready(n, mut poller, events),
         .Fake(f) => f.on_ready(events),
@@ -391,7 +391,7 @@ pub fn EngineBackend.on_ready<F: Backend + ?Discard + std.Portable>(b: EngineBac
 }
 
 pub fn EngineBackend.on_timer<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, UdpOffload } {
     match b {
         .Real(n) => Node.on_timer(n, mut poller, now_ms, wall_ms),
         .Fake(f) => f.on_timer(now_ms, wall_ms),

@@ -372,6 +372,12 @@ priv struct NodeRuntime {
     pending_raw_derp: Vec<PendingRawDerp>
     netmap_peer_keys: Set<tskey.NodePublic>
     derp_only: bool
+    udp_gso: bool
+    udp_gro: bool
+    udp_retry_armed: bool
+    udp_retry_at_ms: u64
+    udp_retry_backoff_ms: u64
+    gro_buf: Vec<u8>
 }
 
 priv fn empty_runtime(
@@ -430,6 +436,12 @@ priv fn empty_runtime(
         pending_raw_derp: []
         netmap_peer_keys: Set.new<tskey.NodePublic>()
         derp_only: false
+        udp_gso: false
+        udp_gro: false
+        udp_retry_armed: false
+        udp_retry_at_ms: 0u64
+        udp_retry_backoff_ms: 0u64
+        gro_buf: if resolved.udp_gro { Vec.zeroed_u8(65536u64) } else { Vec.new<u8>() }
     }
 }
 
@@ -668,7 +680,7 @@ priv fn put_node_live_box(mut rt: NodeRuntime, move live: Vec<NodeLive>, mut pol
 }
 
 pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, UdpOffload } {
     let keys: Option<(tskey.MachinePrivate, tskey.NodePrivate)> = Shared.with_mutex<NodeState, Option<(tskey.MachinePrivate, tskey.NodePrivate)>>(n.inner, |mut st: NodeState| -> Option<(tskey.MachinePrivate, tskey.NodePrivate)> {
         match (st.machine_key, st.node_key) {
             (.Some(m), .Some(nd)) => Option.Some((m, nd))
@@ -733,7 +745,7 @@ priv fn build_runtime(
     persisted_node_key: tskey.NodePrivate,
     static_identity: Option<StaticIdentity>,
 ) -> Result<NodeRuntime, Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, UdpOffload } {
     let is_static: bool = static_identity is .Some(_)
     let node_key: tskey.NodePrivate = match static_identity {
         .Some(si) => si.node_key,
@@ -760,6 +772,8 @@ priv fn build_runtime(
             return Result.Err(e)
         }
     }
+    let gso_requested: bool = resolved.udp_gso
+    let gro_requested: bool = resolved.udp_gro
     let port_res: Result<u16, std.sys.IoError> = try { std.sys.Net.local_port(fd4)? }
     let port4 = match move port_res {
         .Ok(p) => p
@@ -774,6 +788,28 @@ priv fn build_runtime(
     let fd6: Option<std.os.Fd> = match move fd6_res {
         .Ok(f) => Option.Some(f)
         .Err(_) => Option.None
+    }
+    let raw4_offload: i32 = std.os.into_raw(move fd4)
+    let raw6_offload: Option<i32> = match move fd6 {
+        .Some(f) => Option.Some(std.os.into_raw(move f)),
+        .None => Option.None,
+    }
+    let offload_live: bool = if gso_requested || gro_requested { UdpOffload.available() } else { false }
+    let gro_active: bool = if gro_requested && offload_live {
+        let ok4: bool = UdpOffload.enable_gro(raw4_offload)
+        let ok6: bool = match raw6_offload {
+            .Some(r6) => UdpOffload.enable_gro(r6),
+            .None => true,
+        }
+        ok4 && ok6
+    } else {
+        false
+    }
+    let gso_active: bool = gso_requested && offload_live
+    let fd4: std.os.Fd = std.os.from_raw(raw4_offload)
+    let fd6: Option<std.os.Fd> = match raw6_offload {
+        .Some(r6) => Option.Some(std.os.from_raw(r6)),
+        .None => Option.None,
     }
     let la_res: Result<Vec<std.sys.Ipv4Addr>, std.sys.IoError> = try { std.sys.Net.local_addrs()? }
     let leps: Vec<std.sys.SocketAddr> = []
@@ -968,6 +1004,8 @@ priv fn build_runtime(
     }
     let rt = empty_runtime(resolved, machine_key, node_key, disco_priv, port4, leps)
     rt.derp_only = derp_only
+    rt.udp_gso = gso_active
+    rt.udp_gro = gro_active
     if is_static {
         rt.control_state = .Running
         rt.backend_state = "Running"
@@ -1774,6 +1812,7 @@ priv struct PendingUdp {
 priv enum UdpSendOutcome {
     Sent
     Full
+    ResourceBlocked
     Discarded
 }
 
@@ -1792,6 +1831,9 @@ priv struct UdpOutbox {
     watch6: bool
     urgent: u64
     dropped: u64
+    gso_buf: std.bytes.Bytes
+    gso_disabled: bool
+    resource_blocked: bool
 }
 
 priv fn udp_outbox_new() -> UdpOutbox {
@@ -1803,6 +1845,9 @@ priv fn udp_outbox_new() -> UdpOutbox {
         watch6: false,
         urgent: 0u64,
         dropped: 0u64,
+        gso_buf: std.bytes.Bytes.with_capacity(0u64),
+        gso_disabled: false,
+        resource_blocked: false,
     }
 }
 
@@ -1860,7 +1905,7 @@ priv fn udp_outbox_flush(mut o: UdpOutbox, send: (std.sys.SocketAddr, [u8]) -> U
                 if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
                 if was_urgent { o.urgent -= 1u64 }
             }
-            .Full => {
+            .Full | .ResourceBlocked => {
                 o.queue.push_front(move pkt)
                 retry = false
             }
@@ -1897,13 +1942,30 @@ priv fn rt_udp_send_raw(raw4: Option<i32>, raw6: Option<i32>, to: std.sys.Socket
     let _ = std.os.into_raw(move fd)
     match move res {
         .Ok(_) => UdpSendOutcome.Sent,
-        .Err(err) => {
-            let is_sendbuf_full: bool = err.kind is .Other { code } && (code == std.os.ENOBUFS || code == std.os.ENOMEM)
-            if err.kind is .WouldBlock || is_sendbuf_full {
-                UdpSendOutcome.Full
-            } else {
-                UdpSendOutcome.Discarded
-            }
+        .Err(err) => udp_send_outcome_from_kind(err.kind),
+    }
+}
+
+/// Classifies one failed UDP send. EAGAIN waits for poll writability; ENOBUFS/ENOMEM are
+/// resource blocks that use the bounded offload retry deadline. Other errors discard the packet.
+priv fn udp_send_outcome_from_kind(kind: std.sys.IoKind) -> UdpSendOutcome {
+    if kind is .Other { code } && (code == std.os.ENOBUFS || code == std.os.ENOMEM) {
+        return UdpSendOutcome.ResourceBlocked
+    }
+    if kind is .WouldBlock { return UdpSendOutcome.Full }
+    UdpSendOutcome.Discarded
+}
+
+/// Returns whether a single-datagram send failure keeps the packet at the queue front. Only
+/// ENOBUFS/ENOMEM mark the offload outbox resource-blocked; EAGAIN stays on poll writability.
+priv fn udp_single_retry_needed(mut o: UdpOutbox, outcome: UdpSendOutcome) -> bool {
+    match outcome {
+        .Sent => false
+        .Discarded => false
+        .Full => true
+        .ResourceBlocked => {
+            o.resource_blocked = true
+            true
         }
     }
 }
@@ -1928,9 +1990,9 @@ priv fn udp_modify_interest(mut poller: std.sys.Poller, raw: i32, token: u64, wa
 /// Mirrors the outbox state into the UDP sockets' poll interest: ask for writability only while
 /// packets are waiting, so the poller does not spin when the queue is empty. A failed modify
 /// leaves the remembered state unchanged so the next pump retries.
-priv fn udp_outbox_sync_interest(mut o: UdpOutbox, mut poller: std.sys.Poller, raw4: Option<i32>, raw6: Option<i32>)
+priv fn udp_outbox_sync_interest(mut o: UdpOutbox, mut poller: std.sys.Poller, allow_write: bool, raw4: Option<i32>, raw6: Option<i32>)
     needs { std.sys.Poll } {
-    let want4: bool = o.count4 > 0u64
+    let want4: bool = allow_write && o.count4 > 0u64
     if want4 != o.watch4 {
         match raw4 {
             .Some(raw) => {
@@ -1939,7 +2001,7 @@ priv fn udp_outbox_sync_interest(mut o: UdpOutbox, mut poller: std.sys.Poller, r
             .None => { o.watch4 = false }
         }
     }
-    let want6: bool = o.count6 > 0u64
+    let want6: bool = allow_write && o.count6 > 0u64
     if want6 != o.watch6 {
         match raw6 {
             .Some(raw) => {
@@ -1950,7 +2012,23 @@ priv fn udp_outbox_sync_interest(mut o: UdpOutbox, mut poller: std.sys.Poller, r
     }
 }
 
-priv fn rt_update_udp_write_interest(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller)
+/// Offload retry gate: a level-triggered writable UDP socket under persistent ENOBUFS must not
+/// spin the poller. EAGAIN waits for writable normally; ENOBUFS/ENOMEM stop watching writable
+/// and wake on a bounded backoff deadline instead. Progress does not clear a resource block.
+priv fn rt_flush_udp(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64) -> bool
+    needs { std.sys.Net, UdpOffload } {
+    if rt.udp_retry_armed && now_ms < rt.udp_retry_at_ms { return false }
+    let did: bool = flush_udp_queue(mut rt, mut live)
+    let pending: bool = rt.udp_outbox.count4 > 0u64 || rt.udp_outbox.count6 > 0u64
+    let blocked: bool = rt.udp_gso && rt.udp_outbox.resource_blocked && pending
+    let (armed, at_ms, backoff) = next_offload_retry(blocked, now_ms, rt.udp_retry_backoff_ms)
+    rt.udp_retry_armed = armed
+    rt.udp_retry_at_ms = at_ms
+    rt.udp_retry_backoff_ms = backoff
+    did
+}
+
+priv fn rt_update_udp_write_interest(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64)
     needs { std.sys.Poll, std.sys.Net } {
     let f4 = take_fd(mut live, true)
     let raw4: Option<i32> = match f4 {
@@ -1962,7 +2040,8 @@ priv fn rt_update_udp_write_interest(mut rt: NodeRuntime, mut live: NodeLive, mu
         .Some(fd) => Option.Some(std.os.into_raw(move fd)),
         .None => Option.None,
     }
-    udp_outbox_sync_interest(mut rt.udp_outbox, mut poller, raw4, raw6)
+    let allow_write: bool = !rt.udp_retry_armed || now_ms >= rt.udp_retry_at_ms
+    udp_outbox_sync_interest(mut rt.udp_outbox, mut poller, allow_write, raw4, raw6)
     match raw4 {
         .Some(raw) => put_fd(mut live, true, Option.Some(std.os.from_raw(raw))),
         .None => {}
@@ -1973,10 +2052,164 @@ priv fn rt_update_udp_write_interest(mut rt: NodeRuntime, mut live: NodeLive, mu
     }
 }
 
+priv const GSO_MAX_SEGMENTS: u64 = 32u64
+priv const GSO_MAX_BYTES: u64 = 60000u64
+priv const UDP_RETRY_BACKOFF_MAX_MS: u64 = 50u64
+
+/// Retry delay after a would-block GSO send: 1, 2, 4, 8, 16, 32, 50 ms.
+priv fn next_offload_backoff(ms: u64) -> u64 {
+    if ms == 0u64 { return 1u64 }
+    if ms >= UDP_RETRY_BACKOFF_MAX_MS { return UDP_RETRY_BACKOFF_MAX_MS }
+    let d = ms * 2u64
+    if d > UDP_RETRY_BACKOFF_MAX_MS { UDP_RETRY_BACKOFF_MAX_MS } else { d }
+}
+
+/// Next retry state: keep the deadline armed while a resource block has queued packets.
+/// Any other result clears the retry state so poll writability handles EAGAIN.
+priv fn next_offload_retry(blocked: bool, now_ms: u64, backoff_ms: u64) -> (bool, u64, u64) {
+    if !blocked { return (false, 0u64, 0u64) }
+    let next = next_offload_backoff(backoff_ms)
+    (true, now_ms + next, next)
+}
+
+/// Deadline for the poller wake while an offload retry is armed.
+priv fn offload_retry_deadline(armed: bool, at_ms: u64) -> Option<u64> {
+    if armed { Option.Some(at_ms) } else { Option.None }
+}
+
+/// Opt-in send path: batches consecutive equal-size IPv4 datagrams to the same destination into
+/// one UDP_SEGMENT sendmsg. FIFO is preserved; EAGAIN/ENOBUFS/ENOMEM restores the whole batch;
+/// EAGAIN waits for writability and ENOBUFS/ENOMEM use the bounded retry deadline; any other error
+/// falls back to single-datagram sends for the rest of the run.
+priv fn udp_outbox_flush_offload(mut o: UdpOutbox, raw4: Option<i32>, raw6: Option<i32>) -> bool
+    needs { std.sys.Net, UdpOffload } {
+    let did = false
+    let retry = true
+    while retry {
+        let item_opt = o.queue.pop_front()
+        let pkt: PendingUdp = match move item_opt {
+            .Some(v) => v,
+            .None => {
+                retry = false
+                break
+            }
+        }
+        let v4: bool = std.sys.SocketAddr.family(pkt.to) is .V4
+        let has_fd: bool = if v4 { raw4 is .Some(_) } else { raw6 is .Some(_) }
+        let was_urgent: bool = pkt.urgent
+        let eligible: bool = !o.gso_disabled && has_fd && !was_urgent && pkt.data.len() > 0u64 && pkt.data.len() <= 65507u64
+        if !eligible {
+            let outcome: UdpSendOutcome = rt_udp_send_raw(raw4, raw6, pkt.to, pkt.data.view_of())
+            if udp_single_retry_needed(mut o, outcome) {
+                o.queue.push_front(move pkt)
+                retry = false
+                continue
+            }
+            match outcome {
+                .Sent => {
+                    did = true
+                    if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
+                    if was_urgent { o.urgent -= 1u64 }
+                }
+                .Discarded => {
+                    did = true
+                    if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
+                    if was_urgent { o.urgent -= 1u64 }
+                }
+                .Full => {}
+                .ResourceBlocked => {}
+            }
+            continue
+        }
+        let seg: u64 = pkt.data.len()
+        let batch: Vec<PendingUdp> = Vec.with_capacity<PendingUdp>(GSO_MAX_SEGMENTS)
+        batch.push(move pkt)
+        let total: u64 = seg
+        while batch.len() < GSO_MAX_SEGMENTS && total + seg <= GSO_MAX_BYTES {
+            let mut_more: bool = false
+            match o.queue.front() {
+                .Some(v) => {
+                    if !v.urgent && v.data.len() == seg && v.to == batch[0].to {
+                        mut_more = true
+                    }
+                }
+                .None => {}
+            }
+            if !mut_more { break }
+            match o.queue.pop_front() {
+                .Some(v) => batch.push(move v),
+                .None => break,
+            }
+            total += seg
+        }
+        if batch.len() < 2u64 {
+            let item = batch.pop() catch { NotFound => continue }
+            let urgent: bool = item.urgent
+            let outcome: UdpSendOutcome = rt_udp_send_raw(raw4, raw6, item.to, item.data.view_of())
+            if udp_single_retry_needed(mut o, outcome) {
+                o.queue.push_front(move item)
+                retry = false
+                continue
+            }
+            match outcome {
+                .Sent => {
+                    did = true
+                    if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
+                    if urgent { o.urgent -= 1u64 }
+                }
+                .Discarded => {
+                    did = true
+                    if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
+                    if urgent { o.urgent -= 1u64 }
+                }
+                .Full => {}
+                .ResourceBlocked => {}
+            }
+            continue
+        }
+        o.gso_buf.clear()
+        for i in 0..batch.len() {
+            o.gso_buf.push_bytes(batch[i].data.view_of())
+        }
+        let dst = batch[0].to
+        let sent_bytes: i64 = match dst {
+            .V4 { ip, port } => match raw4 {
+                .Some(r4) => UdpOffload.send_gso_v4(r4, ip.bits(), port, o.gso_buf.view_of(), seg.to_u16()),
+                .None => 0i64 - 38i64,
+            },
+            .V6 { ip, port, scope_id } => match raw6 {
+                .Some(r6) => UdpOffload.send_gso_v6(r6, ip.hi, ip.lo, port, scope_id, o.gso_buf.view_of(), seg.to_u16()),
+                .None => 0i64 - 38i64,
+            },
+        }
+        o.gso_buf.clear()
+        if sent_bytes == total.to_i64() {
+            did = true
+            if v4 { o.count4 -= batch.len() } else { o.count6 -= batch.len() }
+            continue
+        }
+        let code: i64 = 0i64 - sent_bytes
+        let resource_blocked: bool = code == std.os.ENOBUFS.to_i64() || code == std.os.ENOMEM.to_i64()
+        if resource_blocked { o.resource_blocked = true }
+        let wouldblock: bool = code == std.os.EAGAIN.to_i64() || resource_blocked
+        let restore: Vec<PendingUdp> = move batch
+        while restore.len() > 0u64 {
+            let item = restore.pop() catch { NotFound => break }
+            o.queue.push_front(move item)
+        }
+        if wouldblock {
+            retry = false
+        } else {
+            o.gso_disabled = true
+        }
+    }
+    did
+}
+
 /// Sends queued UDP datagrams in order. A full kernel send buffer keeps the current packet at the
 /// front and returns; the engine waits for the UDP socket to become writable.
 priv fn flush_udp_queue(mut rt: NodeRuntime, mut live: NodeLive) -> bool
-    needs { std.sys.Net } {
+    needs { std.sys.Net, UdpOffload } {
     let f4 = take_fd(mut live, true)
     let raw4: Option<i32> = match f4 {
         .Some(fd) => Option.Some(std.os.into_raw(move fd)),
@@ -1987,7 +2220,12 @@ priv fn flush_udp_queue(mut rt: NodeRuntime, mut live: NodeLive) -> bool
         .Some(fd) => Option.Some(std.os.into_raw(move fd)),
         .None => Option.None,
     }
-    let did: bool = udp_outbox_flush(mut rt.udp_outbox, { to, data => rt_udp_send_raw(raw4, raw6, to, data) })
+    rt.udp_outbox.resource_blocked = false
+    let did: bool = if rt.udp_gso {
+        udp_outbox_flush_offload(mut rt.udp_outbox, raw4, raw6)
+    } else {
+        udp_outbox_flush(mut rt.udp_outbox, { to, data => rt_udp_send_raw(raw4, raw6, to, data) })
+    }
     match raw4 {
         .Some(raw) => put_fd(mut live, true, Option.Some(std.os.from_raw(raw))),
         .None => {}
@@ -2251,28 +2489,74 @@ priv fn update_up_state(mut rt: NodeRuntime, live: NodeLive) {
 }
 
 priv fn read_udp_fd(mut rt: NodeRuntime, mut live: NodeLive, is_v4: bool, now_ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Random, UdpOffload } {
     let fop = take_fd(mut live, is_v4)
     let any = false
     match fop {
         .Some(fd) => {
-            let count = 0u64
-            while count < 64u64 {
-                rt.udp_rx.clear()
-                let res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { std.sys.Net.recv_from(fd, mut rt.udp_rx, 65535u64)? }
-                match move res {
-                    .Ok(info) => {
-                        count += 1u64
-                        any = true
-                        rt.scratch.clear()
-                        let b = rt.udp_rx.view_range(0, info.len)
-                        rt.scratch.push_bytes(b)
-                        live.mc.on_udp(now_ms, info.addr, rt.scratch.view_of(), mut rt.mc_out)
+            if rt.udp_gro {
+                let raw: i32 = std.os.into_raw(move fd)
+                let count = 0u64
+                let reading = true
+                while reading && count < 64u64 {
+                    let n: i64 = 0i64
+                    let src: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_bits(0u32), port: 0u16 }
+                    let seg: u64 = 0u64
+                    if is_v4 {
+                        let out = GroOut { src_bits: 0u32, port: 0u16, seg_size: 0u16 }
+                        n = UdpOffload.recv_gro_v4(raw, mut rt.gro_buf.slice_mut(0u64, 65536u64), mut out)
+                        if n <= 0i64 { break }
+                        src = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_bits(out.src_bits), port: out.port }
+                        seg = out.seg_size.to_u64()
+                    } else {
+                        let out6 = GroOutV6 { src_hi: 0u64, src_lo: 0u64, port: 0u16, seg_size: 0u16, scope_id: 0u32 }
+                        n = UdpOffload.recv_gro_v6(raw, mut rt.gro_buf.slice_mut(0u64, 65536u64), mut out6)
+                        if n <= 0i64 { break }
+                        let ip6 = std.sys.Ipv6Addr { hi: out6.src_hi, lo: out6.src_lo }
+                        src = std.sys.SocketAddr.V6 { ip: ip6, port: out6.port, scope_id: out6.scope_id }
+                        seg = out6.seg_size.to_u64()
                     }
-                    .Err(_) => break
+                    let got: u64 = n.to_u64()
+                    count += 1u64
+                    any = true
+                    if seg > 0u64 && seg < got {
+                        let off = 0u64
+                        while off < got {
+                            let rem: u64 = got - off
+                            let len: u64 = if rem < seg { rem } else { seg }
+                            rt.scratch.clear()
+                            let b = rt.gro_buf.view_range(off, off + len)
+                            rt.scratch.push_bytes(b)
+                            live.mc.on_udp(now_ms, src, rt.scratch.view_of(), mut rt.mc_out)
+                            off += len
+                        }
+                    } else {
+                        rt.scratch.clear()
+                        let b = rt.gro_buf.view_range(0u64, got)
+                        rt.scratch.push_bytes(b)
+                        live.mc.on_udp(now_ms, src, rt.scratch.view_of(), mut rt.mc_out)
+                    }
                 }
+                put_fd(mut live, is_v4, Option.Some(std.os.from_raw(raw)))
+            } else {
+                let count = 0u64
+                while count < 64u64 {
+                    rt.udp_rx.clear()
+                    let res: Result<std.sys.DatagramInfo, std.sys.IoError> = try { std.sys.Net.recv_from(fd, mut rt.udp_rx, 65535u64)? }
+                    match move res {
+                        .Ok(info) => {
+                            count += 1u64
+                            any = true
+                            rt.scratch.clear()
+                            let b = rt.udp_rx.view_range(0, info.len)
+                            rt.scratch.push_bytes(b)
+                            live.mc.on_udp(now_ms, info.addr, rt.scratch.view_of(), mut rt.mc_out)
+                        }
+                        .Err(_) => break
+                    }
+                }
+                put_fd(mut live, is_v4, Option.Some(fd))
             }
-            put_fd(mut live, is_v4, Option.Some(fd))
         }
         .None => {}
     }
@@ -2280,16 +2564,16 @@ priv fn read_udp_fd(mut rt: NodeRuntime, mut live: NodeLive, is_v4: bool, now_ms
 }
 
 priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, events: Vec<std.sys.PollEvent>, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, UdpOffload } {
     let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
     for i in 0..events.len() {
         let ev = events[i]
         if ev.token.raw == UDP4_TOKEN {
             if ev.readable { let _ = read_udp_fd(mut rt, mut live, true, now_ms) }
-            if ev.writable { let _ = flush_udp_queue(mut rt, mut live) }
+            if ev.writable { let _ = rt_flush_udp(mut rt, mut live, now_ms) }
         } else if ev.token.raw == UDP6_TOKEN {
             if ev.readable { let _ = read_udp_fd(mut rt, mut live, false, now_ms) }
-            if ev.writable { let _ = flush_udp_queue(mut rt, mut live) }
+            if ev.writable { let _ = rt_flush_udp(mut rt, mut live, now_ms) }
         } else {
             match magicsock.DerpManager.region_for_token(live.dermgr, ev.token) {
                 .Some(r) => {
@@ -2313,7 +2597,7 @@ priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std
 }
 
 priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, UdpOffload } {
     let round = 0u64
     let more = true
     while more && round < 16u64 {
@@ -2344,10 +2628,10 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
         if route_mc_out(mut rt, mut live, mut poller, now_ms) { did = true }
         if pump_stack_out(mut rt, mut live, now_ms, wall_ms) { did = true }
         if pump_stack_events(mut rt, mut live, now_ms) { did = true }
-        if flush_udp_queue(mut rt, mut live) { did = true }
+        if rt_flush_udp(mut rt, mut live, now_ms) { did = true }
         more = did
     }
-    rt_update_udp_write_interest(mut rt, mut live, mut poller)
+    rt_update_udp_write_interest(mut rt, mut live, mut poller, now_ms)
     match auth_prompt_take_due(mut rt.auth_prompt, now_ms) {
         .Some(url) => log_auth_prompt(rt, url)
         .None => {}
@@ -2447,7 +2731,7 @@ pub fn Node.release(move n: Node, mut poller: std.sys.Poller)
 }
 
 pub fn Node.on_ready(n: Node, mut poller: std.sys.Poller, events: Vec<std.sys.PollEvent>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, UdpOffload } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -2472,7 +2756,7 @@ pub fn Node.on_ready(n: Node, mut poller: std.sys.Poller, events: Vec<std.sys.Po
 }
 
 pub fn Node.on_timer(n: Node, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, UdpOffload } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -2523,6 +2807,7 @@ pub fn Node.next_deadline(n: Node, now_ms: u64) -> Option<u64> {
         match st.rt {
             .Some(rt) => {
                 let best: Option<u64> = auth_prompt_next(rt[0].auth_prompt)
+                best = min_opt(best, offload_retry_deadline(rt[0].udp_retry_armed, rt[0].udp_retry_at_ms))
                 match rt[0].live {
                     .Some(live) => {
                         match live[0].control {

@@ -47,6 +47,20 @@ Options:
 
 The default output is generated. Never edit `RESULTS.md` by hand.
 
+## UDP GSO/GRO offload (Linux, opt-in)
+
+Plain `tsnet` keeps UDP offload disabled and does not link the adapter FFI. Linux programs can
+provide the `pkg/udpoffload` layer and call `tsnet.Server.start_with_udp_offload`, then select
+the mode with `TS_EXPERIMENTAL_UDP_OFFLOAD` (`gso`, `gro`, `both`, or unset/`off`).
+The benchmark binary uses this seam. Example:
+
+```sh
+TS_EXPERIMENTAL_UDP_OFFLOAD=both python3 benchmark/run.py \
+  --size 256MB --only tsnet/up/direct --out DIR
+```
+
+Leave the variable unset for the default off path. Go benchmark binaries ignore it.
+
 ## Method
 
 - One Go program and one Blood program share the same CLI, protocol, 64 KiB buffer size and

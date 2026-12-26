@@ -1,0 +1,29 @@
+namespace udpoffload
+
+/// Isolated Linux UDP_SEGMENT / UDP_GRO adapter (udpoffload.c). On other hosts every call fails
+/// with -ENOSYS; the engine then uses the normal socket path.
+pub shareable extern service Sys {
+    fn enable_gro(fd: i32) -> i32 = "udpoffload_enable_gro";
+    fn send_gso_v4(fd: i32, addr_bits: u32, port_host: u16, data: [u8], seg_size: u16) -> i64 = "udpoffload_send_gso_v4";
+    fn send_gso_v6(fd: i32, addr_hi: u64, addr_lo: u64, port_host: u16, scope_id: u32, data: [u8], seg_size: u16) -> i64 = "udpoffload_send_gso_v6";
+    fn recv_gro_v4(fd: i32, mut buf: [u8], mut out: tsnet.GroOut) -> i64 = "udpoffload_recv_gro_v4";
+    fn recv_gro_v6(fd: i32, mut buf: [u8], mut out: tsnet.GroOutV6) -> i64 = "udpoffload_recv_gro_v6";
+}
+
+/// Opt-in live layer. A program root that opts in provides [[Sys]] and [[Live]].
+pub layer Live: tsnet.UdpOffload needs { Sys } {
+    fn available() -> bool { true }
+    fn enable_gro(fd: i32) -> bool { Sys.enable_gro(fd) == 0 }
+    fn send_gso_v4(fd: i32, addr_bits: u32, port_host: u16, data: [u8], seg_size: u16) -> i64 {
+        Sys.send_gso_v4(fd, addr_bits, port_host, data, seg_size)
+    }
+    fn send_gso_v6(fd: i32, addr_hi: u64, addr_lo: u64, port_host: u16, scope_id: u32, data: [u8], seg_size: u16) -> i64 {
+        Sys.send_gso_v6(fd, addr_hi, addr_lo, port_host, scope_id, data, seg_size)
+    }
+    fn recv_gro_v4(fd: i32, mut buf: [u8], mut out: tsnet.GroOut) -> i64 {
+        Sys.recv_gro_v4(fd, mut buf, mut out)
+    }
+    fn recv_gro_v6(fd: i32, mut buf: [u8], mut out: tsnet.GroOutV6) -> i64 {
+        Sys.recv_gro_v6(fd, mut buf, mut out)
+    }
+}
