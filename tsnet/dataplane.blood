@@ -814,7 +814,7 @@ pub fn DataPlane.finish_inbound(mut dp: DataPlane, peer: tskey.NodePublic, kid: 
             .None => false
         }
         if !peer_ok { continue }
-        let verdict = pktfilter.Filter.run_in_with_caps(mut dp.filter, p, dp.caps)
+        let verdict = pktfilter.Filter.run_in_parsed(mut dp.filter, parsed, dp.caps)
         if verdict.is_drop() { continue }
         let off = accepted.bytes.len()
         accepted.bytes.push_bytes(p)
@@ -851,7 +851,7 @@ pub fn DataPlane.inbound(mut dp: DataPlane, datagram: [u8], src: std.sys.SocketA
             .None => false
         }
         if !peer_ok { continue }
-        let verdict = pktfilter.Filter.run_in_with_caps(mut dp.filter, plain, dp.caps)
+        let verdict = pktfilter.Filter.run_in_parsed(mut dp.filter, parsed, dp.caps)
         if verdict.is_drop() { continue }
         let off = accepted.bytes.len()
         accepted.bytes.push_bytes(plain)

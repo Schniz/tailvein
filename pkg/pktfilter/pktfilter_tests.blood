@@ -382,6 +382,35 @@ test "TestRunInIPv6FirstFragment" {
     assert got == Response.Accept
 }
 
+test "pre-parsed inbound path matches raw run_in for rules, caps and malformed packets" {
+    let f: Filter = new_filter()
+    let caps: CapIndex = CapIndex.new()
+    caps.add_one(ip_of("10.0.0.1"), "cap-hit-1234-ssh")
+    let cases: Vec<Vec<u8>> = [
+        raw4(IPPROTO_TCP, "8.1.1.1", "1.2.3.4", 999u16, 22u16, 0u64),
+        raw4(IPPROTO_TCP, "8.1.1.1", "1.2.3.4", 999u16, 23u16, 0u64),
+        raw4(IPPROTO_UDP, "8.1.1.1", "5.6.7.8", 1234u16, 23u16, 0u64),
+        raw4(IPPROTO_ICMPV4, "8.1.1.1", "1.2.3.4", 0u16, 0u16, 0u64),
+        raw4(IPPROTO_TCP, "10.0.0.1", "1.2.3.4", 30000u16, 22u16, 0u64),
+        raw4(IPPROTO_TCP, "8.1.1.1", "1.2.3.4", 999u16, 22u16, 10u64),
+        hex_bytes(UDP6_FIRST_FRAGMENT_HEX),
+        hex_bytes(UDP6_NON_FIRST_FRAGMENT_HEX),
+        [],
+    ]
+    for pkt in cases {
+        let p: Parsed = parse_packet(pkt)
+        let raw_plain: Response = f.run_in(pkt)
+        let raw_caps: Response = f.run_in_with_caps(pkt, caps)
+        let parsed_plain: Response = f.run_in_parsed(p, CapIndex.new())
+        let parsed_caps: Response = f.run_in_parsed(p, caps)
+        assert raw_plain == parsed_plain
+        assert raw_caps == parsed_caps
+    }
+    let cap_pkt: Vec<u8> = raw4(IPPROTO_TCP, "10.0.0.1", "1.2.3.4", 30000u16, 22u16, 0u64)
+    assert f.run_in_parsed(parse_packet(cap_pkt), CapIndex.new()) == Response.Drop
+    assert f.run_in_parsed(parse_packet(cap_pkt), caps) == Response.Accept
+}
+
 test "first fragment port matching and rejection of overlapping fragments" {
     let f: Filter = new_filter()
     let nonfirst: Parsed = parse_packet(hex_bytes(UDP6_NON_FIRST_FRAGMENT_HEX))
