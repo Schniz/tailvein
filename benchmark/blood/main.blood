@@ -157,11 +157,36 @@ priv fn print_ready(ip: str, port: u16) needs { std.sys.Stdio } {
     out_line(s)
 }
 
-priv fn print_result(op: str, role: str, n: u64, secs: f64, exact: bool, cpu_ns: u64) needs { std.sys.Stdio } {
+priv fn peer_via_ip(server: tsnet.Server, ip_text: str) -> str {
+    let ip_res: Result<std.sys.IpAddr, std.Malformed> = try { std.sys.IpAddr.parse(ip_text)? }
+    let ip = match ip_res {
+        .Ok(v) => v,
+        .Err(_) => return "unknown",
+    }
+    let who_res: Result<Option<tsnet.PeerIdentity>, tsnet.Error> = try { tsnet.Server.whois(server, ip)? }
+    let id = match who_res {
+        .Ok(v) => v,
+        .Err(_) => return "unknown",
+    }
+    match id {
+        .Some(peer) => {
+            let via_res: Result<str, tsnet.Error> = try { tsnet.Server.peer_via(server, peer.node_key)? }
+            match via_res {
+                .Ok(v) => v,
+                .Err(_) => "unknown",
+            }
+        }
+        .None => "unknown",
+    }
+}
+
+priv fn print_result(op: str, role: str, n: u64, secs: f64, exact: bool, cpu_ns: u64, via: str) needs { std.sys.Stdio } {
     let s: str = "{\"event\":\"result\",\"op\":\""
     s.push(op)
     s.push("\",\"role\":\"")
     s.push(role)
+    s.push("\",\"via\":\"")
+    s.push(via)
     s.push("\",\"bytes\":")
     std.text.push_u64(mut s, n)
     s.push(",\"seconds\":")
@@ -208,8 +233,10 @@ priv fn thread_opts() -> std.sys.Thread.Options {
     std.sys.Thread.Options { name: Option.None, stack_bytes: Option.Some(524_288u64) }
 }
 
-priv fn print_latency(p50: f64, p99: f64, max_us: f64) needs { std.sys.Stdio } {
-    let s: str = "{\"event\":\"result\",\"op\":\"latency\",\"role\":\"client\",\"p50_us\":"
+priv fn print_latency(p50: f64, p99: f64, max_us: f64, via: str) needs { std.sys.Stdio } {
+    let s: str = "{\"event\":\"result\",\"op\":\"latency\",\"role\":\"client\",\"via\":\""
+    s.push(via)
+    s.push("\",\"p50_us\":")
     std.text.push_f64(mut s, p50, 3u8)
     s.push(",\"p99_us\":")
     std.text.push_f64(mut s, p99, 3u8)
@@ -341,7 +368,8 @@ priv fn do_serve(server: tsnet.Server, ip: str, port: u16, op: str, load: bool) 
         tsnet.Conn.write(conn, [ack])?
         let done = std.bytes.Bytes.with_capacity(1u64)
         if !read_exact(conn, mut done, 1u64)? { fail tsnet.Error.Closed }
-        print_result("up", "receiver", n, secs, exact, cpu)
+        let via = peer_via_ip(server, tsnet.Conn.remote_addr(conn).ip().text())
+        print_result("up", "receiver", n, secs, exact, cpu, via)
         if !exact { return 1u8 }
     } else if opcode == 'D' {
         let cpu0 = cpu_ns()
@@ -349,7 +377,8 @@ priv fn do_serve(server: tsnet.Server, ip: str, port: u16, op: str, load: bool) 
         let ack = std.bytes.Bytes.with_capacity(1u64)
         if !read_exact(conn, mut ack, 1u64)? { fail tsnet.Error.Closed }
         let exact = ack.byte(0u64) == 'K'
-        print_result("down", "sender", n, secs, exact, cpu_ns() - cpu0)
+        let via = peer_via_ip(server, tsnet.Conn.remote_addr(conn).ip().text())
+        print_result("down", "sender", n, secs, exact, cpu_ns() - cpu0, via)
         if !exact { return 1u8 }
     } else {
         fail tsnet.Error.BadConfig
@@ -408,7 +437,8 @@ priv fn do_latency_client(conn: tsnet.Conn, server: tsnet.Server, target: str, p
                     .Err(e) => fail e,
                 }
                 tsnet.Conn.write(conn, ['A'])?
-                print_latency(percentile_us(samples, 50u64), percentile_us(samples, 99u64), samples[samples.len() - 1u64].to_f64() / 1000.0)
+                let via = peer_via_ip(server, target)
+                print_latency(percentile_us(samples, 50u64), percentile_us(samples, 99u64), samples[samples.len() - 1u64].to_f64() / 1000.0, via)
                 return 0u8
             },
             .Err(err) => {
@@ -423,7 +453,8 @@ priv fn do_latency_client(conn: tsnet.Conn, server: tsnet.Server, target: str, p
     }
     let samples = run_latency_rounds(conn)?
     tsnet.Conn.write(conn, ['A'])?
-    print_latency(percentile_us(samples, 50u64), percentile_us(samples, 99u64), samples[samples.len() - 1u64].to_f64() / 1000.0)
+    let via = peer_via_ip(server, target)
+    print_latency(percentile_us(samples, 50u64), percentile_us(samples, 99u64), samples[samples.len() - 1u64].to_f64() / 1000.0, via)
     0u8
 }
 
@@ -462,13 +493,15 @@ priv fn do_client(server: tsnet.Server, target: str, port: u16, op: str, n: u64,
         let exact = ack.byte(0u64) == 'K'
         let cpu = cpu_ns() - cpu0
         tsnet.Conn.write(conn, ['A'])?
-        print_result("up", "sender", n, 0.0, exact, cpu)
+        let via = peer_via_ip(server, target)
+        print_result("up", "sender", n, 0.0, exact, cpu, via)
         if !exact { return 1u8 }
     } else {
         let (secs, exact, cpu) = recv_payload(conn, pattern(DN_A, DN_B), n)?
         let ack: u8 = if exact { 'K' } else { 'E' }
         tsnet.Conn.write(conn, [ack])?
-        print_result("down", "receiver", n, secs, exact, cpu)
+        let via = peer_via_ip(server, target)
+        print_result("down", "receiver", n, secs, exact, cpu, via)
         if !exact { return 1u8 }
     }
     // Keep this node alive until the runner has seen the server finish. Exiting right after

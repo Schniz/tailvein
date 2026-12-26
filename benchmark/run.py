@@ -157,6 +157,39 @@ def stop_proc(p):
             if f: f.close()
         except Exception:
             pass
+def derp_bytes(info):
+    p = info["testnet"]
+    p.stdin.write("derp-bytes\n")
+    p.stdin.flush()
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        line = p.stdout.readline()
+        if not line:
+            raise BenchError("testnet closed while reading derp bytes")
+        try:
+            o = json.loads(line.strip())
+        except Exception:
+            continue
+        if "bytes_received" in o:
+            if not o.get("ok"):
+                raise BenchError("derp-bytes failed: %s" % o.get("error"))
+            return int(o["bytes_received"])
+    raise BenchError("derp-bytes timed out")
+
+
+def relayed_problem(path, relayed_bytes, payload):
+    if path == "relay":
+        if relayed_bytes < payload:
+            return "want relay path, DERP carried %d of %d bytes" % (relayed_bytes, payload)
+        return None
+    if path == "direct":
+        limit = int(payload * 0.05)
+        if relayed_bytes > limit:
+            return "want direct path, DERP carried %d of %d bytes (>5%%)" % (relayed_bytes, payload)
+        return None
+    return "unknown path %r" % (path,)
+
+
 def parse_result_line(text, tag):
     for line in text.splitlines():
         try:
@@ -199,6 +232,7 @@ def run_once(bins, env, work, info, pairing, path, op, size, timeout):
         time.sleep(2.0)
         srv_idle = resources.ps_rss_bytes(srv.pid)
         cli_idle = resources.ps_rss_bytes(cli.pid)
+        relayed_before = derp_bytes(info)
         cli.stdin.write("g\n")
         cli.stdin.flush()
         try:
@@ -224,11 +258,21 @@ def run_once(bins, env, work, info, pairing, path, op, size, timeout):
         receiver = sr if sr.get("role") == "receiver" else cr
         if sender.get("role") != "sender" or receiver.get("role") != "receiver" or "cpu_ns" not in sender or "cpu_ns" not in receiver:
             raise BenchError("%s: missing sender/receiver result fields" % tag)
+        relayed = max(0, derp_bytes(info) - relayed_before)
+        problem = relayed_problem(path, relayed, size)
+        if problem is not None:
+            raise BenchError("%s: %s (server via %r, client via %r)" % (
+                tag, problem, sr.get("via"), cr.get("via")))
         secs = float(receiver["seconds"])
         if secs <= 0:
             raise BenchError("%s: non-positive seconds" % tag)
+        via = redact(receiver.get("via")) if isinstance(receiver.get("via"), str) else receiver.get("via")
+        server_via = redact(sr.get("via")) if isinstance(sr.get("via"), str) else sr.get("via")
+        client_via = redact(cr.get("via")) if isinstance(cr.get("via"), str) else cr.get("via")
         return {"kind": "tsnet", "path": path, "op": op, "server": server_kind,
                 "client": client_kind, "pair": PAIR_TAG[pairing], "bytes": size,
+                "relayed_bytes": relayed,
+                "via": via, "server_via": server_via, "client_via": client_via,
                 "seconds": secs, "mbps": (size / 1e6) / secs, "exact": True, "load1": os.getloadavg()[0],
                 "sender_cpu_s_per_gb": float(sender["cpu_ns"]) / size,
                 "receiver_cpu_s_per_gb": float(receiver["cpu_ns"]) / size,
@@ -314,7 +358,7 @@ def prepare(tmp, home, blood):
             except Exception:
                 continue
             if o.get("event") == "ready":
-                info = {"control_url": o["control_url"], "ca": o["ca_pem_path"]}; break
+                info = {"control_url": o["control_url"], "ca": o["ca_pem_path"], "testnet": testnet}; break
     except Exception:
         stop_proc(testnet)
         raise

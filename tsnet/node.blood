@@ -745,7 +745,7 @@ priv fn build_runtime(
     }
     let derp_only: bool = match static_identity {
         .Some(si) => si.derp_only,
-        .None => false,
+        .None => resolved.relay_only,
     }
     let waker_res: Result<std.sys.Waker, std.sys.IoError> = try { poller.waker(std.sys.WAKE_TOKEN)? }
     let waker = match move waker_res {
@@ -1491,6 +1491,22 @@ priv fn rebuild_derp(
     (live2, true)
 }
 
+priv fn transport_mc_config(
+    rt: NodeRuntime,
+    node_key: tskey.NodePrivate,
+    derp_map: magicsock.DerpMap,
+    has_ipv6: bool,
+) -> magicsock.Config {
+    magicsock.Config {
+        node_private: node_key
+        disco_private: rt.disco_key
+        derp_map: derp_map.clone()
+        local_endpoints: rt.local_endpoints.clone()
+        os_has_ipv6: has_ipv6
+        derp_only: rt.derp_only
+    }
+}
+
 priv fn rebuild_transport(
     move live: NodeLive,
     mut rt: NodeRuntime,
@@ -1517,13 +1533,7 @@ priv fn rebuild_transport(
         .Some(dm_tc) => to_mc_derp_map(dm_tc)
         .None => magicsock.DerpMap.new()
     }
-    let mc_cfg = magicsock.Config {
-        node_private: new_key
-        disco_private: rt.disco_key
-        derp_map: mc_map.clone()
-        local_endpoints: rt.local_endpoints.clone()
-        os_has_ipv6: live.udp6 is .Some(_)
-    }
+    let mc_cfg = transport_mc_config(rt, new_key, mc_map.clone(), live.udp6 is .Some(_))
     let new_mc_res: Result<magicsock.Magicsock, magicsock.Error> = try { magicsock.Magicsock.new(mc_cfg)? }
     let new_mc = match move new_mc_res {
         .Ok(m) => m

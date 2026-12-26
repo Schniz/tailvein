@@ -681,7 +681,7 @@ impl Backend for FakeBackend {
             let _ = s
             if ip.text() == "100.64.0.2" {
                 let ips: Vec<std.sys.IpAddr> = [ip]
-                return Option.Some(PeerIdentity { user_login: "peer@example.com", node_name: "peer-node", tailscale_ips: ips })
+                return Option.Some(PeerIdentity { user_login: "peer@example.com", node_name: "peer-node", tailscale_ips: ips, node_key: tskey.NodePublic.from_raw32([0u8; 32]) })
             }
             Option.None
         })

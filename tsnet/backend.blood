@@ -99,6 +99,8 @@ pub struct PeerIdentity {
     pub node_name: str
     /// Tailnet addresses assigned to the peer node.
     pub tailscale_ips: Vec<std.sys.IpAddr>
+    /// WireGuard public key of the peer node (for [[Server.peer_via]]).
+    pub node_key: tskey.NodePublic
 }
 
 /// The peer's name without the trailing dot, for display. Go `tailcfg.Node.Name` has a trailing

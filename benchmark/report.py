@@ -80,13 +80,16 @@ def delay_table(records):
         v99 = winner(_vals(go, "p99_us"), _vals(bl, "p99_us"), False)
         vl = winner(_vals(go, "load_mbps"), _vals(bl, "load_mbps"), True) if mode == "loaded" else "n/a"
         verdict = "p50: %s; p99: %s" % (v50, v99) + ("; load: %s" % vl if mode == "loaded" else "")
+        first = True
         for tag in ("go/go", "go/blood", "blood/go", "blood/blood"):
             recs = groups.get((case, tag), [])
             if not recs:
                 continue
             load_txt = fmt(_vals(recs, "load_mbps"), 1) if mode == "loaded" else "-"
             lines.append("| delay/%s | %s | %s | %s | %s | %s |" % (
-                case, tag, fmt(_vals(recs, "p50_us"), 1), fmt(_vals(recs, "p99_us"), 1), load_txt, verdict))
+                case, tag, fmt(_vals(recs, "p50_us"), 1), fmt(_vals(recs, "p99_us"), 1), load_txt,
+                verdict if first else ""))
+            first = False
     if len(lines) == 2:
         lines.append("| none | - | - | - | - | - |")
     return "\n".join(lines)
@@ -102,26 +105,24 @@ def build_markdown(meta, raw, delay_raw=None, failures=None):
              "- High load warning: %s" % ("yes" if meta["high_load_warning"] else "no"), "",
              "Throughput is measured at the receiver from first to last payload byte. Every transfer verifies the payload byte-exact. MB/s is decimal (1,000,000 bytes). A winner is named only when the Go/Go and Blood/Blood min..max ranges do not overlap; otherwise \"no clear difference\".", "",
              "## Throughput", "", "| Workload | Pair | MB/s median [min..max] | Go/Go vs Blood/Blood |", "|---|---|---|---|"]
-    counts = {}
     for path, op in (("direct", "up"), ("direct", "down"), ("relay", "up"), ("relay", "down")):
         go_vals = [r["mbps"] for r in groups.get((path, op, "go/go"), [])]
         bl_vals = [r["mbps"] for r in groups.get((path, op, "blood/blood"), [])]
         if not go_vals and not bl_vals:
             continue
         v = winner(go_vals, bl_vals)
-        counts[v] = counts.get(v, 0) + 1
+        first = True
         for tag in ("go/go", "go/blood", "blood/go", "blood/blood"):
             vals = [r["mbps"] for r in groups.get((path, op, tag), [])]
             if vals:
-                lines.append("| tsnet %s %s | %s | %s | %s |" % (op, path, tag, fmt(vals), v))
+                lines.append("| tsnet %s %s | %s | %s | %s |" % (op, path, tag, fmt(vals), v if first else ""))
+                first = False
     resources.add_markdown(lines, meta, groups, fmt, winner)
     lines += ["", "## Delay", "", delay_table(delay_raw or [])]
     if failures:
         lines += ["", "## Failed runs", "", "| Case | Pair | Error |", "|---|---|---|"]
         for f in failures:
             lines.append("| %s | %s | %s |" % (f.get("case", ""), f.get("pair", ""), str(f.get("error", "")).replace("|", "\\|")))
-    lines += ["", "## Verdict summary", ""]
-    lines.append(", ".join("%s: %d" % (k, counts[k]) for k in ("Blood wins", "Go wins", "no clear difference", "n/a") if k in counts))
     lines.append("")
     return "\n".join(lines)
 HISTORY_HEADER = "date,commit,note,blood_bl_up_mbps,blood_bl_down_mbps,go_blood_up_mbps,blood_go_up_mbps,sender_cpu_s_per_gb,receiver_cpu_s_per_gb,idle_rss_mib,idle_p50_us,idle_p99_us"

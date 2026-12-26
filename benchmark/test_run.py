@@ -69,10 +69,17 @@ class BenchTests(unittest.TestCase):
                                        "load_mbps": 50.0 + rnd if mode == "loaded" else None})
         md = run.build_markdown(meta, rows, delay_rows)
         self.assertLessEqual(len(run.report.summary_lines(meta, rows, delay_rows)), 12)
-        for heading in ("## Throughput", "## Binary size", "## CPU seconds per GB", "## Memory", "## Delay", "## Verdict summary"):
+        for heading in ("## Throughput", "## Binary size", "## CPU seconds per GB", "## Memory", "## Delay"):
             self.assertIn(heading, md)
+        self.assertNotIn("## Verdict summary", md)
         self.assertIn("Go/Go vs Blood/Blood", md)
         self.assertIn("no clear difference", md)
+        # The Go/Go vs Blood/Blood verdict appears once per workload, not on every pair row.
+        throughput = md.split("## Throughput", 1)[1].split("## Binary size", 1)[0]
+        self.assertEqual(throughput.count("Go wins"), 4)
+        for tag in ("go/blood", "blood/go", "blood/blood"):
+            row = next(l for l in throughput.splitlines() if "| %s |" % tag in l)
+            self.assertEqual(row.split("|")[-2].strip(), "", row)
         self.assertIn("delay/idle/direct", md)
         self.assertIn("Idle p50", md)
         self.assertIn("Loaded p50", md)
@@ -108,6 +115,15 @@ class BenchTests(unittest.TestCase):
             self.assertEqual(len(lines), 3)
             self.assertTrue(lines[1].startswith("2026-01-01 00:00:00 UTC,abc123,"))
 
+
+    def test_relayed_bytes_proof(self):
+        self.assertIsNone(run.relayed_problem("relay", 50_000_000, 50_000_000))
+        self.assertIsNone(run.relayed_problem("relay", 60_000_000, 50_000_000))
+        self.assertIn("DERP carried", run.relayed_problem("relay", 49_999_999, 50_000_000))
+        self.assertIsNone(run.relayed_problem("direct", 0, 50_000_000))
+        self.assertIsNone(run.relayed_problem("direct", 2_500_000, 50_000_000))
+        self.assertIn(">5%", run.relayed_problem("direct", 2_500_001, 50_000_000))
+        self.assertIn(">5%", run.relayed_problem("direct", 50_000_000, 50_000_000))
 
     def test_failed_run_keeps_case_name(self):
         failures = []; ticks = []

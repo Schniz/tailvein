@@ -325,24 +325,6 @@ priv fn rt_expand_client(addr: tailcat.Addr, derpmap_url: str) -> (tailcat.ConnI
 // Environment, time and logging helpers
 // ---------------------------------------------------------------------------
 
-priv fn rt_env_truthy(v: Option<str>) -> bool {
-    match v {
-        .Some(s) => {
-            s == "1" || s == "t" || s == "T" || s == "true" || s == "True" || s == "TRUE"
-                || s == "y" || s == "Y" || s == "yes" || s == "Yes" || s == "YES"
-                || s == "on" || s == "On" || s == "ON"
-        }
-        .None => false,
-    }
-}
-
-/// Tailscale's TS_DEBUG_ALWAYS_USE_DERP and TS_DEBUG_NEVER_DIRECT_UDP knobs: either one
-/// forces every path over DERP with no direct UDP.
-priv fn rt_derp_only() -> bool needs { std.sys.Env } {
-    rt_env_truthy(std.sys.Env.var_non_empty("TS_DEBUG_ALWAYS_USE_DERP"))
-        || rt_env_truthy(std.sys.Env.var_non_empty("TS_DEBUG_NEVER_DIRECT_UDP"))
-}
-
 priv fn rt_max_connections() -> u64 needs { std.sys.Env } {
     match std.sys.Env.var_non_empty("TAILCAT_MAX_CONNECTIONS") {
         .Some(v) => {
@@ -943,7 +925,7 @@ priv fn run_serve(
         .Err(e) => return fail_cli(e),
     }
     let one_shot: bool = spec.len() == 0u64
-    let derp_only: bool = rt_derp_only()
+    let derp_only: bool = tsnet.relay_only_from_env()
     let allow_parsed = rt_parse_allow(allow)
     let has_allow: bool = allow_parsed.0
     let allow_set: Set<tskey.NodePublic> = allow_parsed.1
@@ -1212,7 +1194,7 @@ priv fn rt_client_start(parsed: Parsed, addr: tailcat.Addr, watcher: std.sys.Sig
     if ci.hybrid {
         fail CliError.Failed { message: "tailcat: not supported: hybrid post-quantum WireGuard handshake" }
     }
-    let derp_only: bool = rt_derp_only()
+    let derp_only: bool = tsnet.relay_only_from_env()
     let node_key: tskey.NodePrivate = client_node_key(parsed.key) catch { e => fail e }
     let node_pub = node_key.public() catch {
         tskey.Error.ZeroKey => fail CliError.Failed { message: "invalid client key" },

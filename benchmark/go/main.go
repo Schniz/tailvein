@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"tailscale.com/envknob"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
 )
 
@@ -143,8 +144,66 @@ func printReady(ip string, port int) {
 	fmt.Printf("{\"event\":\"ready\",\"ip\":\"%s\",\"port\":%d}\n", ip, port)
 }
 
-func printResult(op, role string, n uint64, secs float64, exact bool, cpuNs int64) {
-	fmt.Printf("{\"event\":\"result\",\"op\":\"%s\",\"role\":\"%s\",\"bytes\":%d,\"seconds\":%.6f,\"exact\":%t,\"cpu_ns\":%d,\"crosscheck_rss_bytes\":null,\"crosscheck_peak_rss_bytes\":null}\n", op, role, n, secs, exact, cpuNs)
+func printResult(op, role, via string, n uint64, secs float64, exact bool, cpuNs int64) {
+	fmt.Printf("{\"event\":\"result\",\"op\":\"%s\",\"role\":\"%s\",\"via\":\"%s\",\"bytes\":%d,\"seconds\":%.6f,\"exact\":%t,\"cpu_ns\":%d,\"crosscheck_rss_bytes\":null,\"crosscheck_peak_rss_bytes\":null}\n", op, role, via, n, secs, exact, cpuNs)
+}
+
+func remoteIP(addr net.Addr) string {
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return ""
+	}
+	return host
+}
+
+func viaFrom(ps *ipnstate.PeerStatus) string {
+	if ps == nil {
+		return ""
+	}
+	if ps.CurAddr != "" {
+		return "direct:" + ps.CurAddr
+	}
+	if ps.Relay != "" {
+		return "derp:" + ps.Relay
+	}
+	return ""
+}
+
+func peerVia(s *tsnet.Server, ip, hostname string) string {
+	lc, err := s.LocalClient()
+	if err != nil {
+		return "unknown"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := lc.Status(ctx)
+	if err != nil {
+		return "unknown"
+	}
+	for _, ps := range st.Peer {
+		for _, a := range ps.TailscaleIPs {
+			if a.String() == ip {
+				if v := viaFrom(ps); v != "" {
+					return v
+				}
+			}
+		}
+	}
+	for _, ps := range st.Peer {
+		if ps.HostName == hostname {
+			if v := viaFrom(ps); v != "" {
+				return v
+			}
+		}
+	}
+	if len(st.Peer) == 1 {
+		for _, ps := range st.Peer {
+			if v := viaFrom(ps); v != "" {
+				return v
+			}
+		}
+	}
+	return "unknown"
 }
 
 func cpuNs() int64 {
@@ -190,8 +249,8 @@ func startNode(c cfg) (*tsnet.Server, string) {
 	return s, ip
 }
 
-func printLatency(p50, p99, max float64) {
-	fmt.Printf("{\"event\":\"result\",\"op\":\"latency\",\"role\":\"client\",\"p50_us\":%.3f,\"p99_us\":%.3f,\"max_us\":%.3f}\n", p50, p99, max)
+func printLatency(p50, p99, max float64, via string) {
+	fmt.Printf("{\"event\":\"result\",\"op\":\"latency\",\"role\":\"client\",\"via\":\"%s\",\"p50_us\":%.3f,\"p99_us\":%.3f,\"max_us\":%.3f}\n", via, p50, p99, max)
 }
 
 func printLoad(n uint64, secs float64) {
@@ -317,7 +376,7 @@ func clientLatency(c cfg, server *tsnet.Server, conn net.Conn) {
 	if err := writeAll(conn, []byte{'A'}); err != nil {
 		die("latency done: %v", err)
 	}
-	printLatency(percentile(samples, 50), percentile(samples, 99), float64(samples[len(samples)-1])/1000.0)
+	printLatency(percentile(samples, 50), percentile(samples, 99), float64(samples[len(samples)-1])/1000.0, peerVia(server, c.target, "bench-srv"))
 }
 
 func serve(c cfg) {
@@ -360,7 +419,7 @@ func serve(c cfg) {
 		if err := readFull(conn, done[:]); err != nil {
 			die("wait done: %v", err)
 		}
-		printResult("up", "receiver", n, secs, exact, cpu)
+		printResult("up", "receiver", peerVia(s, remoteIP(conn.RemoteAddr()), "bench-cli"), n, secs, exact, cpu)
 		if !exact {
 			os.Exit(1)
 		}
@@ -375,7 +434,7 @@ func serve(c cfg) {
 			die("wait ack: %v", err)
 		}
 		exact := ack[0] == 'K'
-		printResult("down", "sender", n, secs, exact, cpuNs()-cpu0)
+		printResult("down", "sender", peerVia(s, remoteIP(conn.RemoteAddr()), "bench-cli"), n, secs, exact, cpuNs()-cpu0)
 		if !exact {
 			os.Exit(1)
 		}
@@ -426,7 +485,7 @@ func client(c cfg) {
 		if err := writeAll(conn, []byte{'A'}); err != nil {
 			die("write done: %v", err)
 		}
-		printResult("up", "sender", c.n, 0, exact, cpu)
+		printResult("up", "sender", peerVia(s, c.target, "bench-srv"), c.n, 0, exact, cpu)
 		if !exact {
 			os.Exit(1)
 		}
@@ -442,7 +501,7 @@ func client(c cfg) {
 		if err := writeAll(conn, []byte{ack}); err != nil {
 			die("write ack: %v", err)
 		}
-		printResult("down", "receiver", c.n, secs, exact, cpu)
+		printResult("down", "receiver", peerVia(s, c.target, "bench-srv"), c.n, secs, exact, cpu)
 		if !exact {
 			os.Exit(1)
 		}

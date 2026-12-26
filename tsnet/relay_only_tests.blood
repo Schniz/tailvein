@@ -1,0 +1,22 @@
+namespace tsnet
+
+test "relay-only path survives a transport rebuild with a new node key" {
+    provide { std.sys.Host } {
+        let rr: Result<Resolved, Error> = try { Config.resolve(Config { dir: "/tmp/relay-test", hostname: "n" }, EnvValues { prog: "p" }) ? }
+        let resolved = match rr {
+            .Ok(v) => v,
+            .Err(e) => {
+                let _ = e
+                assert false
+                return
+            }
+        }
+        let rt = empty_runtime(resolved, tskey.MachinePrivate.from_raw32([1u8; 32]), tskey.NodePrivate.from_raw32([2u8; 32]), tskey.DiscoPrivate.from_raw32([3u8; 32]), 0u16, [])
+        rt.derp_only = true
+        let old_key = tskey.NodePrivate.from_raw32([2u8; 32])
+        let new_key = tskey.NodePrivate.from_raw32([4u8; 32])
+        assert transport_mc_config(rt, old_key, magicsock.DerpMap.new(), false).derp_only
+        assert transport_mc_config(rt, new_key, magicsock.DerpMap.new(), true).derp_only
+        consume_rt(move rt, mut std.sys.test_poller(), false)
+    }
+}

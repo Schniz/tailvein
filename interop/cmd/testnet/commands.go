@@ -689,6 +689,25 @@ func (h *cmdHandler) cmdDerpDrops() any {
 	return derpDropsResp{baseResp: baseResp{OK: true}, Metrics: sb.String()}
 }
 
+type derpBytesResp struct {
+	baseResp
+	BytesReceived int64 `json:"bytes_received"`
+	BytesSent     int64 `json:"bytes_sent"`
+}
+
+func (h *cmdHandler) cmdDerpBytes() any {
+	getter, ok := h.ln.derp.ExpVar(false).(interface{ Get(string) expvar.Var })
+	if !ok {
+		return derpBytesResp{baseResp: failResp(errors.New("derp expvar unavailable"))}
+	}
+	recv, _ := getter.Get("bytes_received").(*expvar.Int)
+	sent, _ := getter.Get("bytes_sent").(*expvar.Int)
+	if recv == nil || sent == nil {
+		return derpBytesResp{baseResp: failResp(errors.New("derp byte counters unavailable"))}
+	}
+	return derpBytesResp{baseResp: baseResp{OK: true}, BytesReceived: recv.Value(), BytesSent: sent.Value()}
+}
+
 type expireResp struct {
 	baseResp
 	Expired bool `json:"expired"`
@@ -828,6 +847,8 @@ func (h *cmdHandler) runLine(line string) (answer any, quit bool) {
 		return h.cmdGoBaseline(parts[1:]), false
 	case "derp-drops":
 		return h.cmdDerpDrops(), false
+	case "derp-bytes":
+		return h.cmdDerpBytes(), false
 	case "go-stats":
 		return h.cmdGoStats(), false
 	case "quit":

@@ -79,6 +79,8 @@ pub struct EnvValues {
     pub config_dir: str = ""
     /// Program name (binary basename without directory or `.exe`) for default hostname/dir.
     pub prog: str = "tsnet"
+    /// Tailscale debug knobs: `TS_DEBUG_ALWAYS_USE_DERP` or `TS_DEBUG_NEVER_DIRECT_UDP`.
+    pub relay_only: bool = false
 }
 
 /// Resolved configuration handed to the engine.
@@ -100,6 +102,7 @@ pub struct Resolved {
     pub write_buffer_bytes: u64
     pub udp_buffer_bytes: u64
     pub accept_backlog: u64
+    pub relay_only: bool
 }
 
 priv fn get_opt(opt: Option<str>) -> str {
@@ -138,6 +141,7 @@ pub fn EnvValues.from_env() -> EnvValues needs { std.sys.Env } {
         audience: get_opt(std.sys.Env.var("TS_AUDIENCE")),
         config_dir: cfg_dir,
         prog,
+        relay_only: relay_only_from_env(),
     }
 }
 
@@ -177,6 +181,21 @@ priv fn ascii_eq_lower(a: str, b: str) -> bool {
 pub fn parse_go_bool(v: str) -> bool {
     if v == "1" || v == "t" || v == "T" || v == "TRUE" || v == "true" || v == "True" { return true }
     false
+}
+
+/// Tailscale's `TS_DEBUG_ALWAYS_USE_DERP` and `TS_DEBUG_NEVER_DIRECT_UDP` knobs, as Go's
+/// `envknob.Bool` reads them: either true value forces every path over DERP.
+pub fn relay_only_from_env() -> bool needs { std.sys.Env } {
+    let a = std.sys.Env.var_non_empty("TS_DEBUG_ALWAYS_USE_DERP")
+    match a {
+        .Some(v) => if parse_go_bool(v) { return true },
+        .None => {}
+    }
+    let b = std.sys.Env.var_non_empty("TS_DEBUG_NEVER_DIRECT_UDP")
+    match b {
+        .Some(v) => parse_go_bool(v),
+        .None => false
+    }
 }
 
 /// Ordered auth key lookup: `Config.auth_key`, `TS_AUTHKEY`, `TS_AUTH_KEY`.
@@ -248,6 +267,7 @@ pub fn Config.resolve(config: Config, env: EnvValues) -> Resolved fails { Error 
         write_buffer_bytes: config.write_buffer_bytes,
         udp_buffer_bytes: config.udp_buffer_bytes,
         accept_backlog: config.accept_backlog,
+        relay_only: env.relay_only,
     }
 }
 

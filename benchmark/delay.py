@@ -42,6 +42,7 @@ def run_case(bins, env, info, work, mode, path, pairing):
         cr = cli.stdout.readline()
         if not cr:
             raise run.BenchError("%s: client not ready: %s" % (tag, cli.stderr.read()[-500:]))
+        relayed_before = run.derp_bytes(info)
         cli.stdin.write("g\n"); cli.stdin.flush()
         srv.wait(timeout=120)
         srv_out = srv.stdout.read(); srv_err = srv.stderr.read()
@@ -52,7 +53,7 @@ def run_case(bins, env, info, work, mode, path, pairing):
             raise run.BenchError("%s: server exit %s: %s" % (tag, srv.returncode, srv_err[-500:]))
         if cli.returncode != 0:
             raise run.BenchError("%s: client exit %s: %s" % (tag, cli.returncode, cli_err[-500:]))
-        lat = None; load_mbps = None
+        lat = None; load_mbps = None; load_bytes = 0
         for line in cli_out.splitlines():
             try:
                 o = json.loads(line.strip())
@@ -67,13 +68,21 @@ def run_case(bins, env, info, work, mode, path, pairing):
                 continue
             if o.get("event") == "load":
                 load_mbps = float(o["mbps"])
+                load_bytes = int(o.get("bytes", 0))
         if lat is None:
             raise run.BenchError("%s: missing latency result" % tag)
         if mode == "loaded" and load_mbps is None:
             raise run.BenchError("%s: missing load result" % tag)
+        relayed = max(0, run.derp_bytes(info) - relayed_before)
+        payload = 2 * (200 + 5000) * 64 + load_bytes
+        problem = run.relayed_problem(path, relayed, payload)
+        if problem is not None:
+            raise run.BenchError("%s: %s (via %r)" % (tag, problem, lat.get("via")))
+        via = run.redact(lat.get("via")) if isinstance(lat.get("via"), str) else lat.get("via")
         return {"kind": "delay", "case": "%s/%s" % (mode, path), "path": path, "mode": mode,
-                "pair": run.PAIR_TAG[pairing], "p50_us": float(lat["p50_us"]),
-                "p99_us": float(lat["p99_us"]), "max_us": float(lat["max_us"]), "load_mbps": load_mbps}
+                "pair": run.PAIR_TAG[pairing], "via": via, "relayed_bytes": relayed,
+                "p50_us": float(lat["p50_us"]), "p99_us": float(lat["p99_us"]),
+                "max_us": float(lat["max_us"]), "load_mbps": load_mbps}
     finally:
         run.stop_proc(cli); run.stop_proc(srv)
         shutil.rmtree(sdir, ignore_errors=True); shutil.rmtree(cdir, ignore_errors=True)

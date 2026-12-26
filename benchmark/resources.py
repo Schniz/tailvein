@@ -101,13 +101,15 @@ def add_markdown(lines, meta, groups, fmt, winner):
         go_r = [r["receiver_cpu_s_per_gb"] for r in groups.get((path, op, "go/go"), [])]
         bl_r = [r["receiver_cpu_s_per_gb"] for r in groups.get((path, op, "blood/blood"), [])]
         vs = "sender: %s; receiver: %s" % (winner(go_s, bl_s, False), winner(go_r, bl_r, False))
+        first = True
         for tag in ("go/go", "go/blood", "blood/go", "blood/blood"):
             recs = groups.get((path, op, tag), [])
             if not recs:
                 continue
             lines.append("| %s | %s | %s | %s | %s |" % (
                 name, tag, fmt([r["sender_cpu_s_per_gb"] for r in recs], 3),
-                fmt([r["receiver_cpu_s_per_gb"] for r in recs], 3), vs))
+                fmt([r["receiver_cpu_s_per_gb"] for r in recs], 3), vs if first else ""))
+            first = False
     lines += ["", "## Memory", "",
               "| Workload | Pair | Server idle MiB | Client idle MiB | Server peak MiB | Client peak MiB | Go/Go vs Blood/Blood |",
               "|---|---|---|---|---|---|---|"]
@@ -118,6 +120,7 @@ def add_markdown(lines, meta, groups, fmt, winner):
         go_cp = [r["client_peak_rss_bytes"] / 1048576.0 for r in groups.get((path, op, "go/go"), [])]
         bl_cp = [r["client_peak_rss_bytes"] / 1048576.0 for r in groups.get((path, op, "blood/blood"), [])]
         vs = "server: %s; client: %s" % (winner(go_pk, bl_pk, False), winner(go_cp, bl_cp, False))
+        first = True
         for tag in ("go/go", "go/blood", "blood/go", "blood/blood"):
             recs = groups.get((path, op, tag), [])
             if not recs:
@@ -126,4 +129,5 @@ def add_markdown(lines, meta, groups, fmt, winner):
                 return [r[key] / 1048576.0 for r in recs]
             lines.append("| %s | %s | %s | %s | %s | %s | %s |" % (
                 name, tag, fmt(vals("server_idle_rss_bytes"), 1), fmt(vals("client_idle_rss_bytes"), 1),
-                fmt(vals("server_peak_rss_bytes"), 1), fmt(vals("client_peak_rss_bytes"), 1), vs))
+                fmt(vals("server_peak_rss_bytes"), 1), fmt(vals("client_peak_rss_bytes"), 1), vs if first else ""))
+            first = False
