@@ -8,6 +8,7 @@ pub const VERSION: str = "0.1.0"
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
         provide { std.sys.Threads.Live, std.tasks.PoolTasks } {
             provide { http.DnsLookup } {
                 let cfg: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
@@ -298,6 +299,13 @@ priv fn run_genkey(
     0u8
 }
 
+priv fn client_guard_open() -> Result<std.sys.SignalWatcher, std.sys.IoError> needs { std.sys.Signals } {
+    let r: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+    }
+    r
+}
+
 priv fn run() -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
@@ -311,6 +319,7 @@ priv fn run() -> u8 needs {
     std.sys.Threads,
     std.sys.Net,
     std.sys.Unix,
+    std.sys.Process,
     http.Client,
 } {
     let args: Vec<str> = std.os.args()
@@ -412,7 +421,19 @@ priv fn run() -> u8 needs {
         .Connect { addr_arg, dest } => {
             let classified = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
             match classified {
-                .Addr { addr } => run_connect(parsed, addr, dest),
+                .Addr { addr } => {
+                    let guard_res = client_guard_open()
+                    let guard: std.sys.SignalWatcher = match guard_res {
+                        .Ok(w) => w,
+                        .Err(e) => {
+                            eprint_line("tailcat: signals: ${std.text.show(e)}")
+                            return 1u8
+                        }
+                    }
+                    let code: u8 = run_connect(parsed, addr, dest)
+                    pipe_watcher_close(move guard)
+                    code
+                }
                 .DnsName { name: _ } => {
                     eprint_line("DNS TXT address lookup is not supported")
                     1u8
@@ -422,7 +443,19 @@ priv fn run() -> u8 needs {
         .Serve { spec, allow, full_address, hybrid, log, psk } => {
             run_serve(parsed, spec, allow, full_address, hybrid, psk, log)
         }
-        .Forward { bind, addr_arg, specs } => run_forward(parsed, bind, addr_arg, specs),
+        .Forward { bind, addr_arg, specs } => {
+            let guard_res = client_guard_open()
+            let guard: std.sys.SignalWatcher = match guard_res {
+                .Ok(w) => w,
+                .Err(e) => {
+                    eprint_line("tailcat: signals: ${std.text.show(e)}")
+                    return 1u8
+                }
+            }
+            let code: u8 = run_forward(parsed, bind, addr_arg, specs)
+            pipe_watcher_close(move guard)
+            code
+        }
         .Ping { until_direct, timeout_ms, addr_arg } => {
             let classified = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
             match classified {

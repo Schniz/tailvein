@@ -1348,6 +1348,7 @@ pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str) -> u8 needs {
     std.sys.Threads,
     std.sys.Net,
     std.sys.Signals,
+    std.sys.Process,
     http.Client,
 } {
     let cr: Result<ClientCtx, CliError> = try { rt_client_start(parsed, addr)? }

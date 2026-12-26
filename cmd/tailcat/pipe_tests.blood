@@ -301,6 +301,25 @@ test "pipe: SIGINT closes the connection, drains and exits 1" {
         let (in_r, in_w) = p_pair()
         let (out_w, out_r) = p_pair()
         let (reader, writer, obs) = fake_pair_new(Vec.new<u8>(), true, true)
+        // Block the watched signals on this thread before spawning the sender: on
+        // Linux the mask is per-thread and inherited, so an unblocked sender would
+        // take the process-directed SIGINT and die by default action.
+        let gres: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+            std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+        }
+        let guard: std.sys.SignalWatcher = match gres {
+            .Ok(w) => w,
+            .Err(e) => {
+                eprint_line("tailcat: signals: ${std.text.show(e)}")
+                fd_close(in_r)
+                fd_close(in_w)
+                fd_close(out_w)
+                fd_close(out_r)
+                fake_release(move obs)
+                assert false
+                return
+            }
+        }
         let pid: u64 = std.sys.Process.pid().to_u64()
         let sig = std.sys.Thread.spawn<(u64, u64), ()>((pid, 300u64), r_test_opts(), { move a =>
             let (p, ms) = move a
@@ -311,6 +330,7 @@ test "pipe: SIGINT closes the connection, drains and exits 1" {
             .Err(e) => {
                 let std.sys.Thread.SpawnError { arg, error: _ } = move e
                 let _ = arg
+                pipe_watcher_close(move guard)
                 fd_close(in_r)
                 fd_close(in_w)
                 fd_close(out_w)
@@ -325,6 +345,7 @@ test "pipe: SIGINT closes the connection, drains and exits 1" {
             std.sync.Shared.with<std.sync.Atomic<u64>, ()>(drains, |a: std.sync.Atomic<u64>| { a.store(1u64, std.sync.Ordering.Release) })
         } })
         std.sys.Thread.join(move sth)
+        pipe_watcher_close(move guard)
         assert code == 1u8
         let drain_v = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(drains, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
         assert drain_v == 1u64

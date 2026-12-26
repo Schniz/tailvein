@@ -1685,9 +1685,13 @@ def check_closed_stdout(h, name):
             p.wait()
             raise CheckFailed("client did not exit after closed stdout")
         err = p.stderr.read()
-        need(rc == -signal.SIGPIPE, "closed-stdout exit code %r, want -SIGPIPE; stderr=%r" % (rc, err[-400:]))
-        need(err == b"", "closed-stdout stderr %r, want empty" % err)
-        return "died by SIGPIPE"
+        if h.client_kind == "go":
+            need(rc == -signal.SIGPIPE, "closed-stdout exit code %r, want -SIGPIPE; stderr=%r" % (rc, err[-400:]))
+            need(err == b"", "closed-stdout stderr %r, want empty" % err)
+            return "died by SIGPIPE"
+        need(rc == 1, "closed-stdout exit code %r, want 1; stderr=%r" % (rc, err[-400:]))
+        need(b"Broken pipe" in err, "closed-stdout stderr %r, want Broken pipe" % err[-400:])
+        return "exited 1 with EPIPE"
     finally:
         if p.poll() is None:
             p.kill()

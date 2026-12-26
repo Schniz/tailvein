@@ -6,9 +6,8 @@
 /// stdin EOF half-closes the connection write side (`close_write`) and keeps reading the
 /// connection. A remote EOF stops the stdin side and exits 0. Errors exit 1. SIGINT, SIGTERM and
 /// SIGHUP close the connection, drain and exit 1 (the first signal; the watcher stays installed
-/// during the short exit sequence). Closing stdout (a broken pipe) kills the process with
-/// `SIGPIPE`, as Go's command does for fd 1; writes to sockets still fail with `EPIPE` because
-/// sockets carry `SO_NOSIGPIPE` / `MSG_NOSIGNAL`.
+/// during the short exit sequence). `SIGPIPE` is ignored: a closed stdout pipe or socket fails
+/// the write, prints the error on stderr, and exits 1 instead of killing the process.
 ///
 /// The connection side is the [[Peer]] trait (scripted fake peers in tests, `tsnet.Conn` in
 /// production); stdin/stdout are raw descriptors (`0` and `1` in production, socket pairs in
@@ -141,7 +140,8 @@ priv fn pipe_peer<R: Peer + ?Discard + std.Portable, W: Peer + ?Discard + std.Po
     stdout_raw: i32,
     chunk: u64,
     drain: () -> (),
-) -> u8 needs { std.sys.Fs, std.sys.Poll, std.sys.Threads, std.sys.Signals } {
+) -> u8 needs { std.sys.Fs, std.sys.Poll, std.sys.Threads, std.sys.Signals, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
     let size: u64 = if chunk == 0u64 { RELAY_CHUNK } else { chunk }
     let stop = std.sync.Shared.new_atomic<u64>(0u64)
     let failed = std.sync.Shared.new_atomic<u64>(0u64)
@@ -224,7 +224,8 @@ priv fn pipe_peer<R: Peer + ?Discard + std.Portable, W: Peer + ?Discard + std.Po
                                         let r: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(out_fd, data.view_of())? }
                                         match r {
                                             .Ok(()) => {}
-                                            .Err(_) => {
+                                            .Err(e) => {
+                                                std.sys.Stdio.eprintln("tailcat: write stdout: ${std.text.show(e)}")
                                                 mut_copy_failed = true
                                                 break
                                             }
@@ -271,7 +272,7 @@ priv fn pipe_peer<R: Peer + ?Discard + std.Portable, W: Peer + ?Discard + std.Po
 }
 
 /// Production pipe: connection keys, process stdin (0) and stdout (1).
-priv fn pipe_conn(move conn: tsnet.Conn, chunk: u64, drain: () -> ()) -> u8 needs { std.sys.Fs, std.sys.Poll, std.sys.Threads, std.sys.Signals } {
+priv fn pipe_conn(move conn: tsnet.Conn, chunk: u64, drain: () -> ()) -> u8 needs { std.sys.Fs, std.sys.Poll, std.sys.Threads, std.sys.Signals, std.sys.Process, std.sys.Stdio } {
     let writer_conn = tsnet.Conn.share(conn)
     pipe_peer(conn_peer_new(move conn), conn_peer_new(move writer_conn), 0i32, 1i32, chunk, drain)
 }

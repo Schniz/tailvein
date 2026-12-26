@@ -233,8 +233,9 @@ priv fn dial_serve_target(target: ServeTarget) -> Option<i32> needs { std.sys.Ne
 /// accepted connection, as Go `c.Close()` does). `Stdout` copies the whole stream to `stdout_raw`
 /// (the one-shot server mode).
 /// One-shot stdout copy. Standard output is usually a pipe, not a socket, so writes go through
-/// `std.sys.Fs.write_all` rather than the socket descriptor helpers.
-priv fn serve_copy_peer_to_stdout<P: Peer + ?Discard>(move peer: P, out_raw: i32, chunk: u64) -> bool needs { std.sys.Fs } {
+/// `std.sys.Fs.write_all` rather than the socket descriptor helpers. A write failure (closed
+/// stdout) prints the error and returns false for exit code 1.
+priv fn serve_copy_peer_to_stdout<P: Peer + ?Discard>(move peer: P, out_raw: i32, chunk: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let size: u64 = if chunk == 0u64 { RELAY_CHUNK } else { chunk }
     let fd: std.os.Fd = std.os.from_raw(out_raw)
     let ok: bool = true
@@ -244,7 +245,8 @@ priv fn serve_copy_peer_to_stdout<P: Peer + ?Discard>(move peer: P, out_raw: i32
                 let r: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, data.view_of())? }
                 match r {
                     .Ok(()) => {}
-                    .Err(_) => {
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("tailcat: write stdout: ${std.text.show(e)}")
                         ok = false
                         break
                     }
