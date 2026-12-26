@@ -9,6 +9,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("bench_run", os.path.join(HERE, "run.py"))
 run = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(run)
+rspec = importlib.util.spec_from_file_location("bench_resources", os.path.join(HERE, "resources.py"))
+res = importlib.util.module_from_spec(rspec)
+rspec.loader.exec_module(res)
 
 
 class BenchTests(unittest.TestCase):
@@ -40,7 +43,10 @@ class BenchTests(unittest.TestCase):
                 "go_version": "go1.27.5", "tailscale_version": "v1.2.3", "os": "Linux test",
                 "cpu_model": "Test CPU", "cpu_cores": 4, "ram_gib": 8.0,
                 "load_before": "0.10 0.20 0.30", "load_after": "0.10 0.20 0.30",
-                "size": 1000, "runs": 2, "only": [], "high_load_warning": False}
+                "size": 1000, "runs": 2, "only": [], "high_load_warning": False,
+                "binary_sizes": {
+                    "go": {"bytes": 100, "release_bytes": 100, "flags": "go build", "stripped": "yes"},
+                    "blood": {"bytes": 50, "release_bytes": 60, "flags": "blood build", "stripped": "yes (strip)"}}}
         rows = []
         for path in ("direct", "relay"):
             for op in ("up", "down"):
@@ -49,9 +55,12 @@ class BenchTests(unittest.TestCase):
                         rows.append({"kind": "tsnet", "op": op, "path": path,
                                      "server": tag.split("/")[0], "client": tag.split("/")[1],
                                      "pair": tag, "warmup": False, "run": rnd,
-                                     "mbps": 20.0 + rnd if tag == "go/go" else 10.0 + rnd})
+                                     "mbps": 20.0 + rnd if tag == "go/go" else 10.0 + rnd,
+                                     "sender_cpu_s_per_gb": 1.0 + rnd, "receiver_cpu_s_per_gb": 2.0 + rnd,
+                                     "server_idle_rss_bytes": 1000, "client_idle_rss_bytes": 1100,
+                                     "server_peak_rss_bytes": 2000 + rnd, "client_peak_rss_bytes": 2100 + rnd})
         md = run.build_markdown(meta, rows)
-        for heading in ("## Throughput", "## Verdict summary"):
+        for heading in ("## Throughput", "## Binary size", "## CPU seconds per GB", "## Memory", "## Verdict summary"):
             self.assertIn(heading, md)
         self.assertIn("Go/Go vs Blood/Blood", md)
         self.assertIn("no clear difference", md)

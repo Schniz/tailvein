@@ -56,8 +56,10 @@ The default output is generated. Never edit `RESULTS.md` by hand.
 - The host is shared. Load averages before and after are in the header; each raw sample records
   `load1`. `run.py` warns when load is high. Repeat comparisons on a quiet host.
 - The testnet and DERP run on loopback on one machine. This does not measure WAN latency, loss,
-  public relays, CPU, RSS, latency, connection setup or node startup time; earlier versions of
-  this benchmark measured those and were cut back to throughput only.
+  public relays, round-trip latency, connection setup or node startup time. CPU seconds per GB
+  are measured inside each program only during the transfer; memory idle is sampled by the
+  runner with `ps` 2 s after the client connects, and peak RSS comes from `wait4` rusage.
+  Binary size uses stripped release builds; both flags and any strip difference are in RESULTS.md.
 - `direct` may start on DERP and upgrade on loopback; `relay` is DERP-only.
 - `run.py` uses temporary directories for state and build output and removes them on exit or
   Ctrl-C. No output depends on `.tmp.dontcommit`.

@@ -22,7 +22,7 @@ priv struct Opts {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.sys.HostTelemetry.Live } {
         run()
     }
 }
@@ -118,14 +118,18 @@ priv fn send_payload(conn: tsnet.Conn, pat: Vec<u8>, n: u64) -> f64 needs { std.
     (std.sys.Clock.now() - t0).to_f64() / 1_000_000_000.0
 }
 
-priv fn recv_payload(conn: tsnet.Conn, pat: Vec<u8>, n: u64) -> (f64, bool) needs { std.sys.Clock } fails { tsnet.Error } {
+priv fn recv_payload(conn: tsnet.Conn, pat: Vec<u8>, n: u64) -> (f64, bool, u64) needs { std.sys.Clock, std.sys.HostTelemetry } fails { tsnet.Error } {
     let buf = std.bytes.Bytes.with_capacity(CHUNK)
     let t0: u64 = 0u64
+    let cpu0: u64 = 0u64
     let exact: bool = true
     let rem = n
     while rem > 0u64 {
         let want: u64 = if rem < CHUNK { rem } else { CHUNK }
-        if t0 == 0u64 { t0 = std.sys.Clock.now() }
+        if t0 == 0u64 {
+            t0 = std.sys.Clock.now()
+            cpu0 = cpu_ns()
+        }
         buf.clear()
         let got = read_exact(conn, mut buf, want)?
         if !got { fail tsnet.Error.Closed }
@@ -133,7 +137,8 @@ priv fn recv_payload(conn: tsnet.Conn, pat: Vec<u8>, n: u64) -> (f64, bool) need
         rem -= want
     }
     let secs: f64 = if t0 == 0u64 { 0.0 } else { (std.sys.Clock.now() - t0).to_f64() / 1_000_000_000.0 }
-    (secs, exact)
+    let cpu: u64 = if t0 == 0u64 { 0u64 } else { cpu_ns() - cpu0 }
+    (secs, exact, cpu)
 }
 
 priv fn print_ready(ip: str, port: u16) needs { std.sys.Stdio } {
@@ -145,7 +150,7 @@ priv fn print_ready(ip: str, port: u16) needs { std.sys.Stdio } {
     out_line(s)
 }
 
-priv fn print_result(op: str, role: str, n: u64, secs: f64, exact: bool) needs { std.sys.Stdio } {
+priv fn print_result(op: str, role: str, n: u64, secs: f64, exact: bool, cpu_ns: u64) needs { std.sys.Stdio } {
     let s: str = "{\"event\":\"result\",\"op\":\""
     s.push(op)
     s.push("\",\"role\":\"")
@@ -156,11 +161,43 @@ priv fn print_result(op: str, role: str, n: u64, secs: f64, exact: bool) needs {
     std.text.push_f64(mut s, secs, 6u8)
     s.push(",\"exact\":")
     std.text.push_bool(mut s, exact)
+    s.push(",\"cpu_ns\":")
+    std.text.push_u64(mut s, cpu_ns)
+    s.push(",\"crosscheck_rss_bytes\":")
+    match std.perf.rss_bytes() {
+        .Some(v) => std.text.push_u64(mut s, v),
+        .None => s.push("null"),
+    }
+    s.push(",\"crosscheck_peak_rss_bytes\":")
+    match std.perf.peak_rss_bytes() {
+        .Some(v) => std.text.push_u64(mut s, v),
+        .None => s.push("null"),
+    }
     s.push("}")
     out_line(s)
 }
 
-priv fn do_serve(server: tsnet.Server, ip: str, port: u16) -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { tsnet.Error } {
+priv fn cpu_ns() -> u64 needs { std.sys.HostTelemetry } {
+    std.sys.HostTelemetry.sample().proc_cpu_ns
+}
+
+priv fn print_ready_client() needs { std.sys.Stdio } {
+    out_line("{\"event\":\"ready\",\"role\":\"client\"}")
+}
+
+priv fn wait_start() -> bool needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(1u64)
+    loop {
+        b.clear()
+        let r: Result<u64, std.sys.IoError> = try { std.sys.Stdio.read_in_max(mut b, 1u64)? }
+        match move r {
+            .Ok(v) => if v > 0u64 { return true },
+            .Err(_) => return false,
+        }
+    }
+}
+
+priv fn do_serve(server: tsnet.Server, ip: str, port: u16) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.HostTelemetry } fails { tsnet.Error } {
     let addr: str = ":"
     std.text.push_u64(mut addr, port.to_u64())
     let listener = tsnet.Server.listen(server, "tcp", addr)?
@@ -173,19 +210,20 @@ priv fn do_serve(server: tsnet.Server, ip: str, port: u16) -> u8 needs { std.sys
     let op = hdr.byte(0u64)
     let n: u64 = std.bytes.load_u64_be(hdr.view_of(), 1u64)
     if op == 'U' {
-        let (secs, exact) = recv_payload(conn, pattern(UP_A, UP_B), n)?
+        let (secs, exact, cpu) = recv_payload(conn, pattern(UP_A, UP_B), n)?
         let ack: u8 = if exact { 'K' } else { 'E' }
         tsnet.Conn.write(conn, [ack])?
         let done = std.bytes.Bytes.with_capacity(1u64)
         if !read_exact(conn, mut done, 1u64)? { fail tsnet.Error.Closed }
-        print_result("up", "receiver", n, secs, exact)
+        print_result("up", "receiver", n, secs, exact, cpu)
         if !exact { return 1u8 }
     } else if op == 'D' {
+        let cpu0 = cpu_ns()
         let secs = send_payload(conn, pattern(DN_A, DN_B), n)?
         let ack = std.bytes.Bytes.with_capacity(1u64)
         if !read_exact(conn, mut ack, 1u64)? { fail tsnet.Error.Closed }
         let exact = ack.byte(0u64) == 'K'
-        print_result("down", "sender", n, secs, exact)
+        print_result("down", "sender", n, secs, exact, cpu_ns() - cpu0)
         if !exact { return 1u8 }
     } else {
         fail tsnet.Error.BadConfig
@@ -205,12 +243,14 @@ priv fn wait_stdin_eof() needs { std.sys.Stdio } {
     }
 }
 
-priv fn do_client(server: tsnet.Server, target: str, port: u16, op: str, n: u64) -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { tsnet.Error } {
+priv fn do_client(server: tsnet.Server, target: str, port: u16, op: str, n: u64) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.HostTelemetry } fails { tsnet.Error } {
     let addr: str = target.clone()
     addr.push(":")
     std.text.push_u64(mut addr, port.to_u64())
     let conn = tsnet.Server.dial(server, "tcp", addr, 60_000_000_000u64)?
     defer tsnet.Conn.close(move conn)
+    print_ready_client()
+    if !wait_start() { fail tsnet.Error.Closed }
     let hdr = std.bytes.Bytes.with_capacity(9u64)
     if op == "up" {
         hdr.push_byte('U')
@@ -222,18 +262,20 @@ priv fn do_client(server: tsnet.Server, target: str, port: u16, op: str, n: u64)
     hdr.push_u64_be(n)
     tsnet.Conn.write(conn, hdr.view_of())?
     if op == "up" {
+        let cpu0 = cpu_ns()
         let _ = send_payload(conn, pattern(UP_A, UP_B), n)?
         let ack = std.bytes.Bytes.with_capacity(1u64)
         if !read_exact(conn, mut ack, 1u64)? { fail tsnet.Error.Closed }
         let exact = ack.byte(0u64) == 'K'
+        let cpu = cpu_ns() - cpu0
         tsnet.Conn.write(conn, ['A'])?
-        print_result("up", "sender", n, 0.0, exact)
+        print_result("up", "sender", n, 0.0, exact, cpu)
         if !exact { return 1u8 }
     } else {
-        let (secs, exact) = recv_payload(conn, pattern(DN_A, DN_B), n)?
+        let (secs, exact, cpu) = recv_payload(conn, pattern(DN_A, DN_B), n)?
         let ack: u8 = if exact { 'K' } else { 'E' }
         tsnet.Conn.write(conn, [ack])?
-        print_result("down", "receiver", n, secs, exact)
+        print_result("down", "receiver", n, secs, exact, cpu)
         if !exact { return 1u8 }
     }
     // Keep this node alive until the runner has seen the server finish. Exiting right after
@@ -242,7 +284,7 @@ priv fn do_client(server: tsnet.Server, target: str, port: u16, op: str, n: u64)
     0u8
 }
 
-priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.os.Libc } {
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.os.Libc, std.sys.HostTelemetry } {
     let args = std.os.args()
     let opts_opt = parse_opts(args)
     let .Some(opts) = opts_opt else {

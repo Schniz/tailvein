@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import resources
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -90,12 +91,13 @@ def build_all(tmp, blood):
     with open(lock_path, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         run_build([blood, "build", "benchmark/blood", "--release", "-o", bblood], ROOT, benv, "Blood benchmark build")
-    return {"go": bgo, "blood": bblood}, testnet
+    sizes = resources.binary_sizes(tmp, bgo, bblood)
+    return {"go": bgo, "blood": bblood}, testnet, sizes
 
 
 def go_mod_version(mod):
     text = open(os.path.join(BENCH_GO, "go.mod"), encoding="utf-8").read()
-    m = re.search(r"^\s*%s\s+(\S+)" % re.escape(mod), text, re.M)
+    m = re.search(r"^\s*(?:require\s+)?%s\s+(\S+)" % re.escape(mod), text, re.M)
     return m.group(1) if m else "unknown"
 
 
@@ -208,31 +210,52 @@ def run_once(bins, env, work, info, pairing, path, op, size, timeout):
                                 "--target=" + ready["ip"], "--op=" + op, "--bytes=%d" % size] + common,
                                env=e, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True, bufsize=1)
+        cli_ready_line = cli.stdout.readline()
+        if not cli_ready_line:
+            raise BenchError("%s: client not ready: %s" % (tag, cli.stderr.read()[-500:]))
+        cli_ready = json.loads(cli_ready_line.strip())
+        if cli_ready.get("event") != "ready" or cli_ready.get("role") != "client":
+            raise BenchError("%s: bad client ready %r" % (tag, cli_ready))
+        time.sleep(2.0)
+        srv_idle = resources.ps_rss_bytes(srv.pid)
+        cli_idle = resources.ps_rss_bytes(cli.pid)
+        cli.stdin.write("g\n")
+        cli.stdin.flush()
         try:
-            srv.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            raise BenchError("%s: server timed out waiting for client ack" % tag)
-        if srv.returncode != 0:
-            raise BenchError("%s: server exit %s: %s" % (tag, srv.returncode, srv.stderr.read()[-1000:]))
+            src, s_peak = resources.wait_rusage(srv, timeout)
+        except RuntimeError as err:
+            raise BenchError("%s: server timed out waiting for client ack (%s)" % (tag, err))
+        if src != 0:
+            raise BenchError("%s: server exit %s: %s" % (tag, src, srv.stderr.read()[-1000:]))
         srv_out = srv.stdout.read()
         cli.stdin.close()
         try:
-            cli.wait(timeout=10)
-        except subprocess.TimeoutExpired:
+            crc, c_peak = resources.wait_rusage(cli, 10)
+        except RuntimeError:
             raise BenchError("%s: client did not exit after stdin EOF" % tag)
         cli_out, cli_err = cli.stdout.read(), cli.stderr.read()
-        if cli.returncode != 0:
-            raise BenchError("%s: client exit %s: %s" % (tag, cli.returncode, cli_err[-1000:]))
+        if crc != 0:
+            raise BenchError("%s: client exit %s: %s" % (tag, crc, cli_err[-1000:]))
         sr = parse_result_line(srv_out, tag + " server")
         cr = parse_result_line(cli_out, tag + " client")
         if not sr.get("exact") or not cr.get("exact"):
             raise BenchError("%s: payload verification failed (server=%r client=%r)" % (tag, sr, cr))
-        secs = float((sr if op == "up" else cr)["seconds"])
+        sender = sr if sr.get("role") == "sender" else cr
+        receiver = sr if sr.get("role") == "receiver" else cr
+        if sender.get("role") != "sender" or receiver.get("role") != "receiver" or "cpu_ns" not in sender or "cpu_ns" not in receiver:
+            raise BenchError("%s: missing sender/receiver result fields" % tag)
+        secs = float(receiver["seconds"])
         if secs <= 0:
             raise BenchError("%s: non-positive seconds" % tag)
         return {"kind": "tsnet", "path": path, "op": op, "server": server_kind,
                 "client": client_kind, "pair": PAIR_TAG[pairing], "bytes": size,
-                "seconds": secs, "mbps": (size / 1e6) / secs, "exact": True, "load1": os.getloadavg()[0]}
+                "seconds": secs, "mbps": (size / 1e6) / secs, "exact": True, "load1": os.getloadavg()[0],
+                "sender_cpu_s_per_gb": float(sender["cpu_ns"]) / size,
+                "receiver_cpu_s_per_gb": float(receiver["cpu_ns"]) / size,
+                "server_idle_rss_bytes": srv_idle, "client_idle_rss_bytes": cli_idle,
+                "server_peak_rss_bytes": s_peak, "client_peak_rss_bytes": c_peak,
+                "server_crosscheck_peak_rss_bytes": sr.get("crosscheck_peak_rss_bytes"),
+                "client_crosscheck_peak_rss_bytes": cr.get("crosscheck_peak_rss_bytes")}
     finally:
         stop_proc(cli); stop_proc(srv)
         shutil.rmtree(sdir, ignore_errors=True); shutil.rmtree(cdir, ignore_errors=True)
@@ -270,13 +293,17 @@ def fmt(vals, digits=2):
     return "n/a" if st is None else "%.*f [%.*f..%.*f]" % (digits, st[0], digits, st[1], digits, st[2])
 
 
-def winner(go_vals, blood_vals):
+def winner(go_vals, blood_vals, higher_better=True):
     g, b = stats(go_vals), stats(blood_vals)
     if g is None or b is None:
         return "n/a"
-    if b[1] > g[2]:
+    if higher_better:
+        if b[1] > g[2]:
+            return "Blood wins"
+        return "Go wins" if g[1] > b[2] else "no clear difference"
+    if b[2] < g[1]:
         return "Blood wins"
-    return "Go wins" if g[1] > b[2] else "no clear difference"
+    return "Go wins" if g[2] < b[1] else "no clear difference"
 
 
 def build_markdown(meta, raw):
@@ -306,6 +333,7 @@ def build_markdown(meta, raw):
             vals = [r["mbps"] for r in groups.get((path, op, tag), [])]
             if vals:
                 lines.append("| tsnet %s %s | %s | %s | %s |" % (op, path, tag, fmt(vals), v))
+    resources.add_markdown(lines, meta, groups, fmt, winner)
     lines += ["", "## Verdict summary", ""]
     lines.append(", ".join("%s: %d" % (k, counts[k]) for k in ("Blood wins", "Go wins", "no clear difference", "n/a") if k in counts))
     lines.append("")
@@ -342,7 +370,7 @@ def main(argv=None):
     testnet = None
     raw = []
     try:
-        bins, testnet_bin = build_all(tmp, blood)
+        bins, testnet_bin, sizes = build_all(tmp, blood)
         env = base_env(home)
         print("starting local testnet (control/DERP/STUN)...", flush=True)
         testnet = subprocess.Popen([testnet_bin, "--require-auth-key=" + AUTH_KEY], cwd=INTEROP, env=env,
@@ -372,7 +400,7 @@ def main(argv=None):
                 "load_before": " ".join("%.2f" % x for x in load_before),
                 "load_after": " ".join("%.2f" % x for x in load_after),
                 "size": size, "runs": runs, "only": list(args.only),
-                "high_load_warning": high}
+                "high_load_warning": high, "binary_sizes": sizes}
         md = build_markdown(meta, raw)
         js = json.dumps({"meta": meta, "raw": raw}, indent=2, sort_keys=True) + "\n"
         sanitize(md, "RESULTS.md"); sanitize(js, "results.json")

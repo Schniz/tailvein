@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"syscall"
 	"time"
 
 	"tailscale.com/envknob"
@@ -100,11 +101,12 @@ func sendPayload(c net.Conn, pat []byte, n uint64) (float64, error) {
 	return time.Since(t0).Seconds(), nil
 }
 
-// recvPayload reads and verifies n pattern bytes in 64 KiB chunks. Returns seconds, exact.
-func recvPayload(c net.Conn, pat []byte, n uint64) (float64, bool, error) {
+// recvPayload reads and verifies n pattern bytes in 64 KiB chunks. Returns seconds, exact, CPU ns.
+func recvPayload(c net.Conn, pat []byte, n uint64) (float64, bool, int64, error) {
 	buf := make([]byte, chunkSize)
 	exact := true
 	var t0 time.Time
+	var cpu0 int64
 	for rem := n; rem > 0; {
 		want := uint64(chunkSize)
 		if rem < want {
@@ -112,9 +114,10 @@ func recvPayload(c net.Conn, pat []byte, n uint64) (float64, bool, error) {
 		}
 		if t0.IsZero() {
 			t0 = time.Now()
+			cpu0 = cpuNs()
 		}
 		if err := readFull(c, buf[:want]); err != nil {
-			return 0, false, err
+			return 0, false, 0, err
 		}
 		if !bytes.Equal(buf[:want], pat[:want]) {
 			exact = false
@@ -122,18 +125,39 @@ func recvPayload(c net.Conn, pat []byte, n uint64) (float64, bool, error) {
 		rem -= want
 	}
 	secs := 0.0
+	cpu := int64(0)
 	if !t0.IsZero() {
 		secs = time.Since(t0).Seconds()
+		cpu = cpuNs() - cpu0
 	}
-	return secs, exact, nil
+	return secs, exact, cpu, nil
 }
 
 func printReady(ip string, port int) {
 	fmt.Printf("{\"event\":\"ready\",\"ip\":\"%s\",\"port\":%d}\n", ip, port)
 }
 
-func printResult(op, role string, n uint64, secs float64, exact bool) {
-	fmt.Printf("{\"event\":\"result\",\"op\":\"%s\",\"role\":\"%s\",\"bytes\":%d,\"seconds\":%.6f,\"exact\":%t}\n", op, role, n, secs, exact)
+func printResult(op, role string, n uint64, secs float64, exact bool, cpuNs int64) {
+	fmt.Printf("{\"event\":\"result\",\"op\":\"%s\",\"role\":\"%s\",\"bytes\":%d,\"seconds\":%.6f,\"exact\":%t,\"cpu_ns\":%d,\"crosscheck_rss_bytes\":null,\"crosscheck_peak_rss_bytes\":null}\n", op, role, n, secs, exact, cpuNs)
+}
+
+func cpuNs() int64 {
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		die("getrusage: %v", err)
+	}
+	return ru.Utime.Sec*1_000_000_000 + int64(ru.Utime.Usec)*1_000 + ru.Stime.Sec*1_000_000_000 + int64(ru.Stime.Usec)*1_000
+}
+
+func printReadyClient() {
+	fmt.Printf("{\"event\":\"ready\",\"role\":\"client\"}\n")
+}
+
+func waitForStart() {
+	var b [1]byte
+	if _, err := io.ReadFull(os.Stdin, b[:]); err != nil {
+		die("read start: %v", err)
+	}
 }
 
 func startNode(c cfg) (*tsnet.Server, string) {
@@ -181,7 +205,7 @@ func serve(c cfg) {
 	n := binary.BigEndian.Uint64(hdr[1:])
 	switch hdr[0] {
 	case 'U':
-		secs, exact, err := recvPayload(conn, pattern(upA, upB), n)
+		secs, exact, cpu, err := recvPayload(conn, pattern(upA, upB), n)
 		if err != nil {
 			die("read payload: %v", err)
 		}
@@ -196,11 +220,12 @@ func serve(c cfg) {
 		if err := readFull(conn, done[:]); err != nil {
 			die("wait done: %v", err)
 		}
-		printResult("up", "receiver", n, secs, exact)
+		printResult("up", "receiver", n, secs, exact, cpu)
 		if !exact {
 			os.Exit(1)
 		}
 	case 'D':
+		cpu0 := cpuNs()
 		secs, err := sendPayload(conn, pattern(dnA, dnB), n)
 		if err != nil {
 			die("write payload: %v", err)
@@ -210,7 +235,7 @@ func serve(c cfg) {
 			die("wait ack: %v", err)
 		}
 		exact := ack[0] == 'K'
-		printResult("down", "sender", n, secs, exact)
+		printResult("down", "sender", n, secs, exact, cpuNs()-cpu0)
 		if !exact {
 			os.Exit(1)
 		}
@@ -227,6 +252,8 @@ func client(c cfg) {
 		die("dial: %v", err)
 	}
 	defer conn.Close()
+	printReadyClient()
+	waitForStart()
 	var hdr [9]byte
 	switch c.op {
 	case "up":
@@ -241,6 +268,7 @@ func client(c cfg) {
 		die("write header: %v", err)
 	}
 	if c.op == "up" {
+		cpu0 := cpuNs()
 		if _, err := sendPayload(conn, pattern(upA, upB), c.n); err != nil {
 			die("write payload: %v", err)
 		}
@@ -249,15 +277,16 @@ func client(c cfg) {
 			die("read ack: %v", err)
 		}
 		exact := ack[0] == 'K'
+		cpu := cpuNs() - cpu0
 		if err := writeAll(conn, []byte{'A'}); err != nil {
 			die("write done: %v", err)
 		}
-		printResult("up", "sender", c.n, 0, exact)
+		printResult("up", "sender", c.n, 0, exact, cpu)
 		if !exact {
 			os.Exit(1)
 		}
 	} else {
-		secs, exact, err := recvPayload(conn, pattern(dnA, dnB), c.n)
+		secs, exact, cpu, err := recvPayload(conn, pattern(dnA, dnB), c.n)
 		if err != nil {
 			die("read payload: %v", err)
 		}
@@ -268,7 +297,7 @@ func client(c cfg) {
 		if err := writeAll(conn, []byte{ack}); err != nil {
 			die("write ack: %v", err)
 		}
-		printResult("down", "receiver", c.n, secs, exact)
+		printResult("down", "receiver", c.n, secs, exact, cpu)
 		if !exact {
 			os.Exit(1)
 		}
