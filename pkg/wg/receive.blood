@@ -211,3 +211,125 @@ pub fn Device.decrypt(
         return
     }
 }
+
+/// Prepares one received datagram for stateless off-thread transport decryption.
+/// Transport packets (type 4) passing index/keypair/age/peer lookup return `Option.Some(PreparedRx)`.
+/// Non-transport packets (handshakes, cookie replies) run inline and return `Option.None`.
+pub fn Device.prepare_decrypt_transport(
+    mut dev: Device,
+    datagram: [u8],
+    src: std.sys.SocketAddr,
+    now_ms: u64,
+    wall_ms: u64,
+    mut packets: PacketArena,
+    mut out: DatagramArena,
+    mut events: Vec<Event>,
+) -> Option<PreparedRx> needs { std.sys.Random } fails { std.os.Errno } {
+    if datagram.len < 4 { return .None }
+    let raw_type = std.bytes.load_u32_le(datagram, 0)
+    let msg_type = raw_type & 0x7fffffff
+
+    if msg_type == 4 {
+        if datagram.len < MESSAGE_TRANSPORT_SIZE { return .None }
+        let receiver = std.bytes.load_u32_le(datagram, MESSAGE_TRANSPORT_OFFSET_RECEIVER)
+        let entry_opt = index_lookup(dev.index, receiver)
+        let .Some(entry) = entry_opt else { return .None }
+        if entry.kind != INDEX_KEYPAIR { return .None }
+        let kid = entry.keypair_id
+        if kid >= dev.keypairs.len() || !dev.keypairs[kid].valid { return .None }
+        if keypair_age(dev.keypairs[kid], now_ms, wall_ms) > REJECT_AFTER_TIME_MS { return .None }
+        let peer_opt = find_peer(dev, entry.peer)
+        let .Some(_) = peer_opt else { return .None }
+        let counter = std.bytes.load_u64_le(datagram, MESSAGE_TRANSPORT_OFFSET_COUNTER)
+        let content_len = datagram.len - MESSAGE_TRANSPORT_OFFSET_CONTENT
+        if content_len < 16 { return .None }
+        let key = dev.keypairs[kid].recv_key
+        let local_index = dev.keypairs[kid].local_index
+        return .Some(PreparedRx {
+            peer: entry.peer,
+            key,
+            kid,
+            local_index,
+            counter,
+            content_off: MESSAGE_TRANSPORT_OFFSET_CONTENT,
+            content_len,
+        })
+    }
+
+    dev.decrypt(datagram, src, now_ms, wall_ms, mut packets, mut out, mut events)?
+    .None
+}
+
+/// Pure stateless WireGuard transport opening for a [[PreparedRx]].
+/// Appends plaintext to `out` on success; always zeroes `rx.key`.
+pub fn open_prepared_rx(mut rx: PreparedRx, content: [u8], mut out: std.bytes.Bytes) -> bool {
+    if content.len < 16 {
+        std.mem.volatile_zero(mut rx.key)
+        return false
+    }
+    let plain_len = content.len - 16
+    let off = out.len()
+    out.reserve(plain_len)
+    let n12 = counter_nonce(rx.counter)
+    let ok = try {
+        std.crypto.chacha20_poly1305_open(rx.key, n12, b"", content, mut out)?
+        true
+    } catch {
+        std.crypto.AeadOpenError.BadTag => {
+            out.truncate(off)
+            false
+        },
+        std.crypto.AeadOpenError.InputTooLong => {
+            out.truncate(off)
+            false
+        },
+    }
+    std.mem.volatile_zero(mut rx.key)
+    ok
+}
+
+/// Finishes an off-thread decrypted transport packet on the engine thread.
+/// Re-checks keypair validity, `local_index` (rejecting stale slots after rotation/deletion),
+/// keypair age, peer lookup and replay counter, then validates the IP packet and updates timers.
+pub fn Device.finish_decrypt_transport(
+    mut dev: Device,
+    peer: tskey.NodePublic,
+    kid: u64,
+    local_index: u32,
+    counter: u64,
+    plain: [u8],
+    now_ms: u64,
+    wall_ms: u64,
+    mut packets: PacketArena,
+    mut out: DatagramArena,
+) -> bool needs { std.sys.Random } fails { std.os.Errno } {
+    if kid >= dev.keypairs.len() || !dev.keypairs[kid].valid { return false }
+    if dev.keypairs[kid].local_index != local_index { return false }
+    if keypair_age(dev.keypairs[kid], now_ms, wall_ms) > REJECT_AFTER_TIME_MS { return false }
+    let peer_opt = find_peer(dev, peer)
+    let .Some(pid) = peer_opt else { return false }
+
+    if !dev.keypairs[kid].replay.validate_counter(counter, REJECT_AFTER_MESSAGES) {
+        return false
+    }
+
+    let data_received = plain.len != 0
+    if data_received {
+        let off = packets.bytes.len()
+        packets.bytes.push_bytes(plain)
+        let _ = validate_decrypted_packet(mut dev, pid, mut packets, off, plain.len, peer)
+    }
+
+    let rotated = received_with_keypair(mut dev, pid, kid)
+    if rotated {
+        timers_handshake_complete(mut dev, pid, now_ms)
+        flush_staged(mut dev, pid, now_ms, wall_ms, mut out)?
+    }
+    keep_key_fresh_receiving(mut dev, pid, now_ms, wall_ms, mut out)?
+    timers_any_authenticated_packet_traversal(mut dev, pid, now_ms)
+    timers_any_authenticated_packet_received(mut dev, pid)
+    if data_received {
+        timers_data_received(mut dev, pid, now_ms)
+    }
+    true
+}

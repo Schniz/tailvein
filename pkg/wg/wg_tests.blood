@@ -231,3 +231,97 @@ priv fn establish_keepalive(
     out_b.clear()
     pkts_a.items.len() == 0 && pkts_b.items.len() == 0 && p.a.peers[0].current_kp is .Some(_) && p.b.peers[0].current_kp is .Some(_)
 }
+
+test "split transport encrypt/decrypt matches inline and rejects replay and stale local_index" {
+    provide { WgRandom(42) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let now: u64 = 1000
+        let wall: u64 = 1700000000000
+        let ok = establish_keepalive(mut p, now, wall, mut out_a, mut out_b, mut pkts_a, mut pkts_b, mut ev_a, mut ev_b)?
+        assert ok
+
+        let src = std.sys.SocketAddr.localhost(12345)
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 64)
+
+        // Compare split prepare+seal against inline encrypt using identical nonce state.
+        let ptx_opt = p.a.prepare_encrypt_transport(msg.view_of(), now + 10, wall + 10, mut out_a)?
+        let .Some(ptx) = ptx_opt else { assert false; return }
+        let sealed = std.bytes.Bytes.new()
+        assert seal_prepared_tx(mut ptx, msg.view_of(), mut sealed)
+
+        // Verify key was wiped after sealing.
+        let key_zero = true
+        for i in 0..32 { if ptx.key[i] != 0u8 { key_zero = false } }
+        assert key_zero
+
+        // Prepare, open, and finish decrypt on peer B.
+        let dgram = sealed.view_of()
+        let prx_opt = p.b.prepare_decrypt_transport(dgram, src, now + 11, wall + 11, mut pkts_b, mut out_b, mut ev_b)?
+        let .Some(prx) = prx_opt else { assert false; return }
+        let saved_peer = prx.peer
+        let saved_kid = prx.kid
+        let saved_local_index = prx.local_index
+        let saved_counter = prx.counter
+        let plain_buf = std.bytes.Bytes.new()
+        let content = dgram[prx.content_off..prx.content_off + prx.content_len]
+        assert open_prepared_rx(mut prx, content, mut plain_buf)
+
+        let rkey_zero = true
+        for i in 0..32 { if prx.key[i] != 0u8 { rkey_zero = false } }
+        assert rkey_zero
+
+        assert p.b.finish_decrypt_transport(saved_peer, saved_kid, saved_local_index, saved_counter, plain_buf.view_of(), now + 11, wall + 11, mut pkts_b, mut out_b)?
+        assert pkts_b.items.len() == 1
+        let got_pkt = pkts_b.bytes.view_range(pkts_b.items[0].off, pkts_b.items[0].off + pkts_b.items[0].len)
+        assert std.bytes.eq(got_pkt, msg.view_of())
+
+        // Replay of the same counter must be rejected.
+        pkts_b.clear()
+        assert !(p.b.finish_decrypt_transport(saved_peer, saved_kid, saved_local_index, saved_counter, plain_buf.view_of(), now + 12, wall + 12, mut pkts_b, mut out_b)?)
+        assert pkts_b.items.len() == 0
+
+        // Stale local_index must be rejected even with a fresh counter.
+        assert !(p.b.finish_decrypt_transport(saved_peer, saved_kid, saved_local_index + 1u32, saved_counter + 1u64, plain_buf.view_of(), now + 13, wall + 13, mut pkts_b, mut out_b)?)
+        assert pkts_b.items.len() == 0
+
+        // Re-key/remove peer and confirm old kid/local_index is rejected.
+        p.b.remove_peer(saved_peer)
+        assert !(p.b.finish_decrypt_transport(saved_peer, saved_kid, saved_local_index, saved_counter + 2u64, plain_buf.view_of(), now + 14, wall + 14, mut pkts_b, mut out_b)?)
+    }
+}
+
+test "split prepare_encrypt_transport matches inline byte-for-byte" {
+    provide { WgRandom(99) } {
+        let p = make_pair(.None, 0)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let now: u64 = 2000
+        let wall: u64 = 1700000001000
+        assert establish_keepalive(mut p, now, wall, mut out_a, mut out_b, mut pkts_a, mut pkts_b, mut ev_a, mut ev_b)?
+
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 128)
+        let .Some(kid) = p.a.peers[0].current_kp else { assert false; return }
+        let saved_nonce = p.a.keypairs[kid].send_nonce
+        p.a.encrypt(msg.view_of(), now + 5, wall + 5, mut out_a)?
+        assert out_a.items.len() == 1
+        let inline_bytes = DatagramArena.view(out_a, out_a.items[0])
+
+        // Rewind nonce to compare exact wire output.
+        p.a.keypairs[kid].send_nonce = saved_nonce
+        let out_dummy = DatagramArena.new()
+        let .Some(ptx) = p.a.prepare_encrypt_transport(msg.view_of(), now + 5, wall + 5, mut out_dummy)? else { assert false; return }
+        let split_bytes = std.bytes.Bytes.new()
+        assert seal_prepared_tx(mut ptx, msg.view_of(), mut split_bytes)
+        assert std.bytes.eq(inline_bytes, split_bytes.view_of())
+    }
+}

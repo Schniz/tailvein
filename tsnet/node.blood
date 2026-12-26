@@ -320,6 +320,7 @@ priv struct NodeLive {
     dns_requests: std.sync.Sink<DnsRequest>
     dns_results: std.sync.Channel<DnsReply>
     dns_thread: std.sys.Thread<()>
+    crypto_pool: Option<CryptoPool>
 }
 
 priv struct NodeRuntime {
@@ -616,7 +617,11 @@ priv fn release_live(move live: NodeLive, mut poller: std.sys.Poller, ephemeral:
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let now = now_ms_now()
     let wall = wall_ts_now()
-    let NodeLive { waker, udp4, udp6, control, mc, dermgr, dp, stack, dns_requests, dns_results, dns_thread } = move live
+    let NodeLive { waker, udp4, udp6, control, mc, dermgr, dp, stack, dns_requests, dns_results, dns_thread, crypto_pool } = move live
+    match move crypto_pool {
+        .Some(pool) => CryptoPool.shutdown(move pool),
+        .None => {},
+    }
     std.sync.Sink.release<DnsRequest>(move dns_requests)
     let _ = std.sys.Thread.join(move dns_thread)
     std.sync.Channel.close_drain<DnsReply>(move dns_results, |move r: DnsReply| { let _ = r })
@@ -989,6 +994,11 @@ priv fn build_runtime(
         Option.Some(one(ctl))
     }
     let stack = ipstack.Stack.with_config(seed, ipstack.Config.default())
+    let crypto_pool: Option<CryptoPool> = if resolved.crypto_workers > 0u64 {
+        CryptoPool.new(resolved.crypto_workers, waker.share())
+    } else {
+        Option.None
+    }
     let live = NodeLive {
         waker
         udp4: Option.Some(fd4)
@@ -1001,6 +1011,7 @@ priv fn build_runtime(
         dns_requests: req_sink
         dns_results: res_ch
         dns_thread
+        crypto_pool
     }
     let rt = empty_runtime(resolved, machine_key, node_key, disco_priv, port4, leps)
     rt.derp_only = derp_only
@@ -1524,14 +1535,14 @@ priv fn rebuild_derp(
             return (live, false)
         }
     }
-    let NodeLive { waker, udp4, udp6, control, mc, dermgr, dp, stack, dns_requests, dns_results, dns_thread } = move live
+    let NodeLive { waker, udp4, udp6, control, mc, dermgr, dp, stack, dns_requests, dns_results, dns_thread, crypto_pool } = move live
     let dout = magicsock.DerpOutput.new()
     dermgr.close(now_ms, mut poller, mut dout)
     dout.clear()
     let _ = mc
     new_mc.re_stun(now_ms, mut rt.mc_out)
     new_dm.set_home(now_ms, derp_first_region(mc_map), mut poller, mut rt.derp_out)
-    let live2 = NodeLive { waker, udp4, udp6, control, mc: new_mc, dermgr: new_dm, dp, stack, dns_requests, dns_results, dns_thread }
+    let live2 = NodeLive { waker, udp4, udp6, control, mc: new_mc, dermgr: new_dm, dp, stack, dns_requests, dns_results, dns_thread, crypto_pool }
     (live2, true)
 }
 
@@ -1607,14 +1618,14 @@ priv fn rebuild_transport(
             return live
         }
     }
-    let NodeLive { waker, udp4, udp6, control, mc, dermgr, dp, stack, dns_requests, dns_results, dns_thread } = move live
+    let NodeLive { waker, udp4, udp6, control, mc, dermgr, dp, stack, dns_requests, dns_results, dns_thread, crypto_pool } = move live
     let dout = magicsock.DerpOutput.new()
     dermgr.close(now_ms, mut poller, mut dout)
     dout.clear()
     let _ = mc
     new_mc.re_stun(now_ms, mut rt.mc_out)
     new_dm.set_home(now_ms, derp_first_region(mc_map), mut poller, mut rt.derp_out)
-    let live2 = NodeLive { waker, udp4, udp6, control, mc: new_mc, dermgr: new_dm, dp, stack, dns_requests, dns_results, dns_thread }
+    let live2 = NodeLive { waker, udp4, udp6, control, mc: new_mc, dermgr: new_dm, dp, stack, dns_requests, dns_results, dns_thread, crypto_pool }
     live2
 }
 
@@ -2262,11 +2273,203 @@ priv fn route_mc_out(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
     did
 }
 
+priv fn take_crypto_pool(mut live: NodeLive) -> Option<CryptoPool> {
+    std.mem.replace(mut live.crypto_pool, Option.None)
+}
+
+priv fn put_crypto_pool(mut live: NodeLive, move pool: Option<CryptoPool>) {
+    let old = std.mem.replace(mut live.crypto_pool, pool)
+    match move old {
+        .Some(p) => CryptoPool.shutdown(move p),
+        .None => {},
+    }
+}
+
+priv fn live_tx_in_flight(live: NodeLive) -> u64 {
+    match live.crypto_pool {
+        .Some(p) => p.tx_in_flight_packets,
+        .None => 0u64,
+    }
+}
+
+priv fn live_rx_can_submit(live: NodeLive) -> bool {
+    match live.crypto_pool {
+        .Some(p) => CryptoPool.rx_can_submit(p),
+        .None => true,
+    }
+}
+
+priv fn live_use_rx_pool(live: NodeLive, items_len: u64) -> bool {
+    match live.crypto_pool {
+        .Some(p) => p.rx_in_flight_batches > 0u64 || items_len > CRYPTO_INLINE_THRESHOLD,
+        .None => false,
+    }
+}
+
+priv fn live_use_tx_pool(live: NodeLive, avail: u64) -> bool {
+    match live.crypto_pool {
+        .Some(p) => p.tx_in_flight_batches > 0u64 || avail > CRYPTO_INLINE_THRESHOLD,
+        .None => false,
+    }
+}
+
+priv fn route_wg_out_item(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, via_derp: bool, derp_region: u32, from: Option<tskey.NodePublic>, src: Option<std.sys.SocketAddr>)
+    needs { std.sys.Random } {
+    let nw = rt.wg_out.items.len()
+    for wi in 0..nw {
+        let it = rt.wg_out.items[wi]
+        rt.scratch2.clear()
+        let wb = rt.wg_out.view(it)
+        rt.scratch2.push_bytes(wb)
+        if it.is_reply_to_source() {
+            if via_derp {
+                match from {
+                    .Some(peer) => live.mc.send_raw_derp(derp_region, peer, rt.scratch2.view_of(), mut rt.mc_out)
+                    .None => {}
+                }
+            } else {
+                match src {
+                    .Some(s) => {
+                        let _ = queue_udp_packet(mut rt, s, rt.scratch2.view_of())
+                    }
+                    .None => {}
+                }
+            }
+        } else {
+            live.mc.send(now_ms, it.peer, rt.scratch2.view_of(), mut rt.mc_out)
+        }
+    }
+    rt.wg_out.clear()
+}
+
+priv fn deliver_wg_accepted(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64)
+    needs { std.sys.Random } {
+    let na = rt.wg_acc.items.len()
+    for ai in 0..na {
+        let it = rt.wg_acc.items[ai]
+        let pb = wg.PacketArena.view(rt.wg_acc, it)
+        rt.scratch.clear()
+        rt.scratch.push_bytes(pb)
+        if tsmp_payload(rt.scratch.view_of()) is .Some(_) {
+            handle_tsmp_inbound(mut rt, mut live, now_ms, wall_ms)
+        } else {
+            live.stack.on_packet(now_ms, rt.scratch.view_of())
+        }
+    }
+    rt.wg_pkts.clear()
+    rt.wg_acc.clear()
+}
+
+priv fn pump_crypto_done(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) -> bool
+    needs { std.sys.Random } {
+    let pool_opt = take_crypto_pool(mut live)
+    let pool = match move pool_opt {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let _ = CryptoPool.drain_done(mut pool)
+    let did = false
+    loop {
+        let tx_opt = CryptoPool.pop_next_tx(mut pool)
+        let batch = match move tx_opt {
+            .Some(b) => b,
+            .None => break,
+        }
+        did = true
+        for i in 0..batch.items.len() {
+            let it = batch.items[i]
+            let b = batch.bytes.view_range(it.off, it.off + it.len)
+            live.mc.send(now_ms, it.peer, b, mut rt.mc_out)
+        }
+    }
+    loop {
+        let rx_opt = CryptoPool.pop_next_rx(mut pool)
+        let batch = match move rx_opt {
+            .Some(b) => b,
+            .None => break,
+        }
+        did = true
+        for it in batch.items {
+            if !it.ok { continue }
+            let plain = batch.plain.view_range(it.off, it.off + it.len)
+            rt.wg_pkts.clear()
+            rt.wg_acc.clear()
+            rt.wg_out.clear()
+            let r: Result<u64, Error> = try {
+                live.dp.finish_inbound(it.peer, it.kid, it.local_index, it.counter, plain, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out, mut rt.wg_acc)?
+            }
+            let _ = match move r { .Ok(n) => n, .Err(_) => 0u64 }
+            route_wg_out_item(mut rt, mut live, now_ms, it.via_derp, it.derp_region, Option.Some(it.peer), it.src)
+            deliver_wg_accepted(mut rt, mut live, now_ms, wall_ms)
+        }
+    }
+    put_crypto_pool(mut live, Option.Some(pool))
+    did
+}
+
 priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) -> bool
     needs { std.sys.Random } {
     if rt.mc_out.recv.len() == 0u64 { return false }
     let items: Vec<magicsock.RecvPacket> = std.mem.replace(mut rt.mc_out.recv, [])
+    let use_pool: bool = live_use_rx_pool(live, items.len())
     let did = false
+    if use_pool {
+        let pool_opt = take_crypto_pool(mut live)
+        let pool = match move pool_opt {
+            .Some(p) => p,
+            .None => return false,
+        }
+        let batch_jobs: Vec<RxJob> = Vec.with_capacity<RxJob>(CRYPTO_BATCH_SIZE)
+        let batch_cipher = std.bytes.Bytes.with_capacity(CRYPTO_BATCH_SIZE * 1500u64)
+        for rv in move items {
+            did = true
+            rt.scratch.clear()
+            let b = rt.mc_out.recv_bytes(rv)
+            rt.scratch.push_bytes(b)
+            let src: std.sys.SocketAddr = match rv.src {
+                .Some(s) => s
+                .None => std.sys.SocketAddr.from_ip(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 3u8, 3u8, 40u8])), 0u16)
+            }
+            rt.wg_pkts.clear()
+            rt.wg_acc.clear()
+            rt.wg_out.clear()
+            rt.wg_events.clear()
+            let prx_res: Result<Option<wg.PreparedRx>, Error> = try {
+                live.dp.prepare_inbound(rt.scratch.view_of(), src, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out, mut rt.wg_events)?
+            }
+            let prx_opt: Option<wg.PreparedRx> = match move prx_res { .Ok(v) => v, .Err(_) => Option.None }
+            route_wg_out_item(mut rt, mut live, now_ms, rv.via_derp, rv.derp_region, rv.from, rv.src)
+            match move prx_opt {
+                .Some(prx) => {
+                    let c_off = batch_cipher.len()
+                    let c_len = prx.content_len
+                    let c_slice = rt.scratch.view_range(prx.content_off, prx.content_off + c_len)
+                    batch_cipher.push_bytes(c_slice)
+                    batch_jobs.push(RxJob {
+                        rx: prx,
+                        content_off: c_off,
+                        content_len: c_len,
+                        via_derp: rv.via_derp,
+                        derp_region: rv.derp_region,
+                        src: rv.src,
+                    })
+                    if batch_jobs.len() >= CRYPTO_BATCH_SIZE {
+                        let jobs_send = std.mem.replace(mut batch_jobs, Vec.with_capacity<RxJob>(CRYPTO_BATCH_SIZE))
+                        let cipher_send = std.mem.replace(mut batch_cipher, std.bytes.Bytes.with_capacity(CRYPTO_BATCH_SIZE * 1500u64))
+                        CryptoPool.submit_rx(mut pool, move jobs_send, move cipher_send)
+                    }
+                }
+                .None => {}
+            }
+            rt.wg_pkts.clear()
+            rt.wg_acc.clear()
+        }
+        if batch_jobs.len() > 0u64 {
+            CryptoPool.submit_rx(mut pool, move batch_jobs, move batch_cipher)
+        }
+        put_crypto_pool(mut live, Option.Some(pool))
+        return did
+    }
     for rv in move items {
         did = true
         rt.scratch.clear()
@@ -2282,45 +2485,8 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
         rt.wg_events.clear()
         let r: Result<u64, Error> = try { live.dp.inbound(rt.scratch.view_of(), src, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out, mut rt.wg_events, mut rt.wg_acc)? }
         let _ = match move r { .Ok(n) => n, .Err(_) => 0u64 }
-        let nw = rt.wg_out.items.len()
-        for wi in 0..nw {
-            let it = rt.wg_out.items[wi]
-            rt.scratch2.clear()
-            let wb = rt.wg_out.view(it)
-            rt.scratch2.push_bytes(wb)
-            if it.is_reply_to_source() {
-                if rv.via_derp {
-                    match rv.from {
-                        .Some(peer) => live.mc.send_raw_derp(rv.derp_region, peer, rt.scratch2.view_of(), mut rt.mc_out)
-                        .None => {}
-                    }
-                } else {
-                    match rv.src {
-                        .Some(s) => {
-                            let _ = queue_udp_packet(mut rt, s, rt.scratch2.view_of())
-                        }
-                        .None => {}
-                    }
-                }
-            } else {
-                live.mc.send(now_ms, it.peer, rt.scratch2.view_of(), mut rt.mc_out)
-            }
-        }
-        rt.wg_out.clear()
-        let na = rt.wg_acc.items.len()
-        for ai in 0..na {
-            let it = rt.wg_acc.items[ai]
-            let pb = wg.PacketArena.view(rt.wg_acc, it)
-            rt.scratch.clear()
-            rt.scratch.push_bytes(pb)
-            if tsmp_payload(rt.scratch.view_of()) is .Some(_) {
-                handle_tsmp_inbound(mut rt, mut live, now_ms, wall_ms)
-            } else {
-                live.stack.on_packet(now_ms, rt.scratch.view_of())
-            }
-        }
-        rt.wg_pkts.clear()
-        rt.wg_acc.clear()
+        route_wg_out_item(mut rt, mut live, now_ms, rv.via_derp, rv.derp_region, rv.from, rv.src)
+        deliver_wg_accepted(mut rt, mut live, now_ms, wall_ms)
     }
     did
 }
@@ -2328,14 +2494,84 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
 priv fn pump_stack_out(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) -> bool
     needs { std.sys.Random } {
     let did = false
+    let in_flight = live_tx_in_flight(live)
     if rt.stack_out_next >= rt.stack_out.packets.len() {
         rt.stack_out.clear()
         rt.stack_out_next = 0u64
-        if !udp_outbox_stack_room(rt.udp_outbox, rt.mc_out.udp.len()) { return false }
+        if !udp_outbox_stack_room(rt.udp_outbox, rt.mc_out.udp.len() + in_flight) { return false }
         let _ = live.stack.poll(now_ms, mut rt.stack_out)
     }
     let np = rt.stack_out.packets.len()
     let idx = rt.stack_out_next
+    let avail = if np > idx { np - idx } else { 0u64 }
+    let use_pool: bool = live_use_tx_pool(live, avail)
+    if use_pool {
+        let pool_opt = take_crypto_pool(mut live)
+        let pool = match move pool_opt {
+            .Some(p) => p,
+            .None => return false,
+        }
+        let batch_jobs: Vec<TxJob> = Vec.with_capacity<TxJob>(CRYPTO_BATCH_SIZE)
+        let batch_plain = std.bytes.Bytes.with_capacity(CRYPTO_BATCH_SIZE * 1500u64)
+        while idx < np && udp_outbox_stack_room(rt.udp_outbox, rt.mc_out.udp.len() + pool.tx_in_flight_packets + batch_jobs.len()) && CryptoPool.tx_can_submit(pool) {
+            let sp = rt.stack_out.packets[idx]
+            let pb = rt.stack_out.buf.view_range(sp.off, sp.off + sp.len)
+            rt.scratch.clear()
+            rt.scratch.push_bytes(pb)
+            rt.wg_out.clear()
+            let pr: Result<(pktfilter.Response, Option<wg.PreparedTx>), Error> = try {
+                live.dp.prepare_outbound(rt.scratch.view_of(), now_ms, wall_ms, mut rt.wg_out)?
+            }
+            let (keep, ptx_opt): (bool, Option<wg.PreparedTx>) = match move pr {
+                .Ok(pair) => (!pair.0.is_drop(), pair.1),
+                .Err(_) => (false, Option.None),
+            }
+            if keep {
+                let nw = rt.wg_out.items.len()
+                for wi in 0..nw {
+                    let it = rt.wg_out.items[wi]
+                    rt.scratch2.clear()
+                    let wb = rt.wg_out.view(it)
+                    rt.scratch2.push_bytes(wb)
+                    if !it.is_reply_to_source() {
+                        live.mc.send(now_ms, it.peer, rt.scratch2.view_of(), mut rt.mc_out)
+                    }
+                }
+                match move ptx_opt {
+                    .Some(ptx) => {
+                        let p_off = batch_plain.len()
+                        let p_len = rt.scratch.len()
+                        batch_plain.push_bytes(rt.scratch.view_of())
+                        batch_jobs.push(TxJob { tx: ptx, plain_off: p_off, plain_len: p_len })
+                        if batch_jobs.len() >= CRYPTO_BATCH_SIZE {
+                            let jobs_send = std.mem.replace(mut batch_jobs, Vec.with_capacity<TxJob>(CRYPTO_BATCH_SIZE))
+                            let plain_send = std.mem.replace(mut batch_plain, std.bytes.Bytes.with_capacity(CRYPTO_BATCH_SIZE * 1500u64))
+                            CryptoPool.submit_tx(mut pool, move jobs_send, move plain_send)
+                        }
+                    }
+                    .None => {}
+                }
+            } else {
+                match move ptx_opt {
+                    .Some(ptx) => wg.PreparedTx.wipe(mut ptx),
+                    .None => {}
+                }
+            }
+            rt.wg_out.clear()
+            idx += 1u64
+            did = true
+        }
+        if batch_jobs.len() > 0u64 {
+            CryptoPool.submit_tx(mut pool, move batch_jobs, move batch_plain)
+        }
+        put_crypto_pool(mut live, Option.Some(pool))
+        rt.stack_out_next = idx
+        if rt.stack_out_next >= np {
+            rt.stack_out.clear()
+            rt.stack_out_next = 0u64
+        }
+        return did
+    }
     while idx < np && udp_outbox_stack_room(rt.udp_outbox, rt.mc_out.udp.len()) {
         let sp = rt.stack_out.packets[idx]
         let pb = rt.stack_out.buf.view_range(sp.off, sp.off + sp.len)
@@ -2490,6 +2726,7 @@ priv fn update_up_state(mut rt: NodeRuntime, live: NodeLive) {
 
 priv fn read_udp_fd(mut rt: NodeRuntime, mut live: NodeLive, is_v4: bool, now_ms: u64) -> bool
     needs { std.sys.Net, std.sys.Random, UdpOffload } {
+    if !live_rx_can_submit(live) { return false }
     let fop = take_fd(mut live, is_v4)
     let any = false
     match fop {
@@ -2621,6 +2858,7 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
             did = true
         }
         if pump_dns(mut rt, mut live, mut poller, now_ms, wall_ms) { did = true }
+        if pump_crypto_done(mut rt, mut live, now_ms, wall_ms) { did = true }
         if pump_derp_events(mut rt, mut live, now_ms) { did = true }
         if pump_mc_events(mut rt, mut live, now_ms, wall_ms) { did = true }
         if pump_mc_recv(mut rt, mut live, now_ms, wall_ms) { did = true }
@@ -2817,7 +3055,7 @@ pub fn Node.next_deadline(n: Node, now_ms: u64) -> Option<u64> {
                         best = min_opt(best, magicsock.Magicsock.next_deadline(live[0].mc, now_ms))
                         best = min_opt(best, magicsock.DerpManager.next_deadline(live[0].dermgr, now_ms))
                         best = min_opt(best, live[0].dp.next_deadline(now_ms))
-                        if udp_outbox_stack_room(rt[0].udp_outbox, rt[0].mc_out.udp.len()) {
+                        if udp_outbox_stack_room(rt[0].udp_outbox, rt[0].mc_out.udp.len() + live_tx_in_flight(live[0])) {
                             best = min_opt(best, live[0].stack.next_deadline())
                         }
                     }

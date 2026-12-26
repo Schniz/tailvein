@@ -1,0 +1,142 @@
+namespace tsnet
+
+test "parse_crypto_workers clamps and rejects invalid values" {
+    assert parse_crypto_workers("") == 0u64
+    assert parse_crypto_workers("0") == 0u64
+    assert parse_crypto_workers("1") == 1u64
+    assert parse_crypto_workers("2") == 2u64
+    assert parse_crypto_workers("4") == 4u64
+    assert parse_crypto_workers("8") == 8u64
+    assert parse_crypto_workers("16") == 8u64
+    assert parse_crypto_workers("9999999999999999999999999999") == 0u64
+    assert parse_crypto_workers("abc") == 0u64
+    assert parse_crypto_workers("-1") == 0u64
+}
+
+test "crypto pool startup, reorder FIFO and clean shutdown" {
+    provide { std.sys.Poll.Live, std.sys.Threads.Live } {
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(std.sys.WAKE_TOKEN)?
+        let pool_opt = CryptoPool.new(2u64, move waker)
+        let .Some(pool) = pool_opt else {
+            close_poll_quiet(mut poller)
+            assert false
+            return
+        }
+        assert CryptoPool.worker_count(pool) == 2u64
+        assert CryptoPool.tx_can_submit(pool)
+        assert CryptoPool.rx_can_submit(pool)
+
+        // Inject out-of-order completed TX batches (seq 1 before seq 0) and confirm FIFO emit.
+        let b1 = TxDoneBatch { seq: 1u64, submitted: 2u64, items: [], bytes: std.bytes.Bytes.new() }
+        let b0 = TxDoneBatch { seq: 0u64, submitted: 3u64, items: [], bytes: std.bytes.Bytes.new() }
+        pool.tx_in_flight_batches = 2u64
+        pool.tx_in_flight_packets = 5u64
+        pool.tx_done_buf.insert(1u64, move b1)
+        assert CryptoPool.pop_next_tx(mut pool) is .None
+        pool.tx_done_buf.insert(0u64, move b0)
+        let p0 = CryptoPool.pop_next_tx(mut pool)
+        let .Some(g0) = p0 else { CryptoPool.shutdown(move pool); close_poll_quiet(mut poller); assert false; return }
+        assert g0.seq == 0u64
+        assert pool.tx_in_flight_packets == 2u64
+        assert pool.tx_in_flight_batches == 1u64
+        let p1 = CryptoPool.pop_next_tx(mut pool)
+        let .Some(g1) = p1 else { CryptoPool.shutdown(move pool); close_poll_quiet(mut poller); assert false; return }
+        assert g1.seq == 1u64
+        assert pool.tx_in_flight_packets == 0u64
+        assert pool.tx_in_flight_batches == 0u64
+        assert CryptoPool.pop_next_tx(mut pool) is .None
+
+        // Bounded backpressure gate.
+        pool.tx_in_flight_batches = CRYPTO_MAX_TX_IN_FLIGHT
+        assert !CryptoPool.tx_can_submit(pool)
+        pool.rx_in_flight_batches = CRYPTO_MAX_RX_IN_FLIGHT
+        assert !CryptoPool.rx_can_submit(pool)
+
+        CryptoPool.shutdown(move pool)
+        close_poll_quiet(mut poller)
+    }
+}
+
+test "crypto pool executes batched tx seal and rx open roundtrip" {
+    provide { std.sys.Poll.Live, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let poller = std.sys.Poll.open()?
+        let waker = poller.waker(std.sys.WAKE_TOKEN)?
+        let pool_opt = CryptoPool.new(2u64, move waker)
+        let .Some(pool) = pool_opt else {
+            close_poll_quiet(mut poller)
+            assert false
+            return
+        }
+        let key: [u8; 32] = [7u8; 32]
+        let peer = tskey.NodePublic.from_raw32([1u8; 32])
+        let p0 = b"hello world 0123456789"
+        let p1 = b"second packet payload!"
+        let plain = std.bytes.Bytes.new()
+        let off0 = plain.len()
+        plain.push_bytes(p0)
+        let off1 = plain.len()
+        plain.push_bytes(p1)
+        let jobs: Vec<TxJob> = [
+            TxJob { tx: wg.PreparedTx { peer, key, remote_index: 9u32, nonce: 1u64, pad: 10u64 }, plain_off: off0, plain_len: p0.len() },
+            TxJob { tx: wg.PreparedTx { peer, key, remote_index: 9u32, nonce: 2u64, pad: 10u64 }, plain_off: off1, plain_len: p1.len() },
+        ]
+        CryptoPool.submit_tx(mut pool, move jobs, move plain)
+
+        let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+        let tx_done: Option<TxDoneBatch> = Option.None
+        let spins = 0u64
+        while spins < 200u64 {
+            spins += 1u64
+            let _ = CryptoPool.drain_done(mut pool)
+            tx_done = CryptoPool.pop_next_tx(mut pool)
+            if tx_done is .Some(_) { break }
+            ready.clear()
+            let _ = try { std.sys.Poll.wait(mut poller, mut ready, Option.Some(5_000_000u64))?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let .Some(tb) = tx_done else { CryptoPool.shutdown(move pool); close_poll_quiet(mut poller); assert false; return }
+        assert tb.items.len() == 2u64
+
+        // Open both sealed datagrams via the pool.
+        let cipher = std.bytes.Bytes.new()
+        let rx_jobs: Vec<RxJob> = []
+        for i in 0..2u64 {
+            let it = tb.items[i]
+            let dg = tb.bytes.view_range(it.off, it.off + it.len)
+            let c_slice = dg[wg.MESSAGE_TRANSPORT_OFFSET_CONTENT..]
+            let c_off = cipher.len()
+            cipher.push_bytes(c_slice)
+            let counter = std.bytes.load_u64_le(dg, wg.MESSAGE_TRANSPORT_OFFSET_COUNTER)
+            rx_jobs.push(RxJob {
+                rx: wg.PreparedRx { peer, key, kid: 0u64, local_index: 9u32, counter, content_off: 0u64, content_len: c_slice.len() },
+                content_off: c_off,
+                content_len: c_slice.len(),
+                via_derp: false,
+                derp_region: 0u32,
+                src: Option.None,
+            })
+        }
+        CryptoPool.submit_rx(mut pool, move rx_jobs, move cipher)
+
+        let rx_done: Option<RxDoneBatch> = Option.None
+        spins = 0u64
+        while spins < 200u64 {
+            spins += 1u64
+            let _ = CryptoPool.drain_done(mut pool)
+            rx_done = CryptoPool.pop_next_rx(mut pool)
+            if rx_done is .Some(_) { break }
+            ready.clear()
+            let _ = try { std.sys.Poll.wait(mut poller, mut ready, Option.Some(5_000_000u64))?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let .Some(rb) = rx_done else { CryptoPool.shutdown(move pool); close_poll_quiet(mut poller); assert false; return }
+        assert rb.items.len() == 2u64
+        assert rb.items[0].ok && rb.items[1].ok
+        let out0 = rb.plain.view_range(rb.items[0].off, rb.items[0].off + p0.len())
+        let out1 = rb.plain.view_range(rb.items[1].off, rb.items[1].off + p1.len())
+        assert std.bytes.eq(out0, p0)
+        assert std.bytes.eq(out1, p1)
+
+        CryptoPool.shutdown(move pool)
+        close_poll_quiet(mut poller)
+    }
+}

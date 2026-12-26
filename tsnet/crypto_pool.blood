@@ -1,0 +1,405 @@
+/// Opt-in bounded worker pool for stateless WireGuard transport AEAD sealing and opening.
+/// The engine thread remains the sole owner of sockets, WireGuard keypairs, nonces, replay
+/// filters, timers, packet filters, and ordering. Workers only execute `wg.seal_prepared_tx` and
+/// `wg.open_prepared_rx` on batched payloads and wake the engine once per completed batch.
+namespace tsnet
+
+pub const CRYPTO_BATCH_SIZE: u64 = 16u64
+pub const CRYPTO_INLINE_THRESHOLD: u64 = 2u64
+pub const CRYPTO_MAX_TX_IN_FLIGHT: u64 = 32u64
+pub const CRYPTO_MAX_RX_IN_FLIGHT: u64 = 32u64
+pub const CRYPTO_WORKER_QUEUE_CAP: u64 = 64u64
+pub const CRYPTO_DONE_QUEUE_CAP: u64 = 64u64
+
+pub struct TxJob {
+    pub tx: wg.PreparedTx
+    pub plain_off: u64
+    pub plain_len: u64
+}
+
+pub struct TxBatchReq {
+    pub seq: u64
+    pub jobs: Vec<TxJob>
+    pub plain: std.bytes.Bytes
+}
+
+@derive(Copy)
+pub struct TxDoneItem {
+    pub peer: tskey.NodePublic
+    pub off: u64
+    pub len: u64
+}
+
+pub struct TxDoneBatch {
+    pub seq: u64
+    pub submitted: u64
+    pub items: Vec<TxDoneItem>
+    pub bytes: std.bytes.Bytes
+}
+
+pub struct RxJob {
+    pub rx: wg.PreparedRx
+    pub content_off: u64
+    pub content_len: u64
+    pub via_derp: bool
+    pub derp_region: u32
+    pub src: Option<std.sys.SocketAddr>
+}
+
+pub struct RxBatchReq {
+    pub seq: u64
+    pub jobs: Vec<RxJob>
+    pub cipher: std.bytes.Bytes
+}
+
+pub struct RxDoneItem {
+    pub peer: tskey.NodePublic
+    pub kid: u64
+    pub local_index: u32
+    pub counter: u64
+    pub off: u64
+    pub len: u64
+    pub ok: bool
+    pub via_derp: bool
+    pub derp_region: u32
+    pub src: Option<std.sys.SocketAddr>
+}
+
+pub struct RxDoneBatch {
+    pub seq: u64
+    pub items: Vec<RxDoneItem>
+    pub plain: std.bytes.Bytes
+}
+
+pub enum CryptoWork {
+    Tx(TxBatchReq)
+    Rx(RxBatchReq)
+}
+
+pub enum CryptoDone {
+    Tx(TxDoneBatch)
+    Rx(RxDoneBatch)
+}
+
+priv struct CryptoWorkerArgs {
+    work_rx: std.sync.Channel<CryptoWork>
+    done_tx: std.sync.Sink<CryptoDone>
+    waker: std.sys.Waker
+}
+
+priv fn wipe_tx_req(move req: TxBatchReq) {
+    let TxBatchReq { seq: _, jobs, plain: _ } = move req
+    for job in mut jobs {
+        wg.PreparedTx.wipe(mut job.tx)
+    }
+}
+
+priv fn wipe_rx_req(move req: RxBatchReq) {
+    let RxBatchReq { seq: _, jobs, cipher: _ } = move req
+    for job in mut jobs {
+        wg.PreparedRx.wipe(mut job.rx)
+    }
+}
+
+priv fn wipe_work(move work: CryptoWork) {
+    match move work {
+        .Tx(req) => wipe_tx_req(move req),
+        .Rx(req) => wipe_rx_req(move req),
+    }
+}
+
+priv fn exec_tx_batch(move req: TxBatchReq) -> TxDoneBatch {
+    let TxBatchReq { seq, jobs, plain } = move req
+    let submitted = jobs.len()
+    let out_bytes = std.bytes.Bytes.with_capacity(plain.len() + submitted * 48u64)
+    let items: Vec<TxDoneItem> = Vec.with_capacity<TxDoneItem>(submitted)
+    for i in 0..submitted {
+        let off = out_bytes.len()
+        let peer = jobs[i].tx.peer
+        let p_slice = plain.view_range(jobs[i].plain_off, jobs[i].plain_off + jobs[i].plain_len)
+        if wg.seal_prepared_tx(mut jobs[i].tx, p_slice, mut out_bytes) {
+            let len = out_bytes.len() - off
+            items.push(TxDoneItem { peer, off, len })
+        }
+    }
+    TxDoneBatch { seq, submitted, items, bytes: out_bytes }
+}
+
+priv fn exec_rx_batch(move req: RxBatchReq) -> RxDoneBatch {
+    let RxBatchReq { seq, jobs, cipher } = move req
+    let out_plain = std.bytes.Bytes.with_capacity(cipher.len())
+    let items: Vec<RxDoneItem> = Vec.with_capacity<RxDoneItem>(jobs.len())
+    for job in mut jobs {
+        let peer = job.rx.peer
+        let kid = job.rx.kid
+        let local_index = job.rx.local_index
+        let counter = job.rx.counter
+        let via_derp = job.via_derp
+        let derp_region = job.derp_region
+        let src = job.src
+        let off = out_plain.len()
+        let c_slice = cipher.view_range(job.content_off, job.content_off + job.content_len)
+        let ok = wg.open_prepared_rx(mut job.rx, c_slice, mut out_plain)
+        let len = if ok { out_plain.len() - off } else { 0u64 }
+        items.push(RxDoneItem { peer, kid, local_index, counter, off, len, ok, via_derp, derp_region, src })
+    }
+    RxDoneBatch { seq, items, plain: out_plain }
+}
+
+priv fn crypto_worker_loop(move args: CryptoWorkerArgs) {
+    let CryptoWorkerArgs { work_rx, done_tx, waker } = move args
+    loop {
+        let got: Result<CryptoWork, std.sync.ChannelClosed> = try { work_rx.recv()? }
+        let work = match move got {
+            .Ok(w) => w,
+            .Err(_) => break,
+        }
+        let done: CryptoDone = match move work {
+            .Tx(req) => CryptoDone.Tx(exec_tx_batch(move req)),
+            .Rx(req) => CryptoDone.Rx(exec_rx_batch(move req)),
+        }
+        let sent = std.sync.Sink.send<CryptoDone>(done_tx, move done)
+        match move sent {
+            .Ok(()) => waker.wake(),
+            .Err(.Closed { item }) => {
+                let _ = item
+                break
+            }
+            .Err(.Full { item }) => {
+                let _ = item
+                break
+            }
+        }
+    }
+    std.sync.Sink.release<CryptoDone>(move done_tx)
+    waker.release()
+    std.sync.Channel.close_drain<CryptoWork>(move work_rx, |move w: CryptoWork| wipe_work(move w))
+}
+
+pub struct CryptoPool {
+    priv work_sinks: Vec<std.sync.Sink<CryptoWork>>
+    priv threads: Vec<std.sys.Thread<()>>
+    priv done_rx: std.sync.Channel<CryptoDone>
+    priv num_workers: u64
+    pub tx_next_seq: u64
+    pub tx_emit_seq: u64
+    pub tx_in_flight_batches: u64
+    pub tx_in_flight_packets: u64
+    pub tx_done_buf: Map<u64, TxDoneBatch>
+    pub rx_next_seq: u64
+    pub rx_emit_seq: u64
+    pub rx_in_flight_batches: u64
+    pub rx_done_buf: Map<u64, RxDoneBatch>
+}
+
+pub fn CryptoPool.new(workers: u64, move waker: std.sys.Waker) -> Option<CryptoPool>
+    needs { std.sys.Threads } {
+    if workers == 0u64 {
+        waker.release()
+        return Option.None
+    }
+    let count: u64 = if workers > 8u64 { 8u64 } else { workers }
+    let done_rx = std.sync.Channel.new<CryptoDone>(CRYPTO_DONE_QUEUE_CAP)
+    let work_sinks: Vec<std.sync.Sink<CryptoWork>> = Vec.new_linear<std.sync.Sink<CryptoWork>>()
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+
+    for _ in 0..count {
+        let work_ch = std.sync.Channel.new<CryptoWork>(CRYPTO_WORKER_QUEUE_CAP)
+        let work_sink = work_ch.sink()
+        let done_sink = done_rx.sink()
+        let wk = waker.share()
+        let args = CryptoWorkerArgs { work_rx: work_ch, done_tx: done_sink, waker: wk }
+        let spawned = std.sys.Thread.spawn<CryptoWorkerArgs, ()>(move args, std.sys.Thread.Options {}, { move a => crypto_worker_loop(move a) })
+        match move spawned {
+            .Ok(t) => {
+                work_sinks.push_linear(work_sink)
+                threads.push_linear(t)
+            }
+            .Err(e) => {
+                let CryptoWorkerArgs { work_rx, done_tx, waker: ew } = move e.arg
+                ew.release()
+                std.sync.Sink.release<CryptoDone>(move done_tx)
+                std.sync.Channel.close_drain<CryptoWork>(move work_rx, |move w: CryptoWork| wipe_work(move w))
+                std.sync.Sink.release<CryptoWork>(move work_sink)
+                break
+            }
+        }
+    }
+
+    let started = threads.len()
+    waker.release()
+    if started == 0u64 {
+        std.Vec.drain_with(move work_sinks, |move s: std.sync.Sink<CryptoWork>| std.sync.Sink.release<CryptoWork>(move s))
+        std.Vec.drain_with(move threads, |move t: std.sys.Thread<()>| { let _ = std.sys.Thread.join(move t) })
+        std.sync.Channel.close_drain<CryptoDone>(move done_rx, |move d: CryptoDone| { let _ = d })
+        return Option.None
+    }
+
+    Option.Some(CryptoPool {
+        work_sinks,
+        threads,
+        done_rx,
+        num_workers: started,
+        tx_next_seq: 0u64,
+        tx_emit_seq: 0u64,
+        tx_in_flight_batches: 0u64,
+        tx_in_flight_packets: 0u64,
+        tx_done_buf: Map.new<u64, TxDoneBatch>(),
+        rx_next_seq: 0u64,
+        rx_emit_seq: 0u64,
+        rx_in_flight_batches: 0u64,
+        rx_done_buf: Map.new<u64, RxDoneBatch>(),
+    })
+}
+
+pub fn CryptoPool.worker_count(pool: CryptoPool) -> u64 {
+    pool.num_workers
+}
+
+pub fn CryptoPool.tx_can_submit(pool: CryptoPool) -> bool {
+    pool.tx_in_flight_batches < CRYPTO_MAX_TX_IN_FLIGHT
+}
+
+pub fn CryptoPool.rx_can_submit(pool: CryptoPool) -> bool {
+    pool.rx_in_flight_batches < CRYPTO_MAX_RX_IN_FLIGHT
+}
+
+/// Submits one prepared TX batch strictly in sequence order.
+/// If a worker queue is full or closed, executes inline into `tx_done_buf` so FIFO order is
+/// preserved and no packet is dropped.
+pub fn CryptoPool.submit_tx(mut pool: CryptoPool, move jobs: Vec<TxJob>, move plain: std.bytes.Bytes) {
+    let n_pkts = jobs.len()
+    if n_pkts == 0u64 { return }
+    let seq = pool.tx_next_seq
+    pool.tx_next_seq += 1u64
+    pool.tx_in_flight_batches += 1u64
+    pool.tx_in_flight_packets += n_pkts
+    let idx = seq % pool.num_workers
+    let req = TxBatchReq { seq, jobs, plain }
+    let sent = std.sync.Sink.try_send<CryptoWork>(pool.work_sinks[idx], CryptoWork.Tx(move req))
+    match move sent {
+        .Ok(()) => {}
+        .Err(.Full { item }) => {
+            match move item {
+                .Tx(r) => {
+                    let done = exec_tx_batch(move r)
+                    pool.tx_done_buf.insert(done.seq, move done)
+                }
+                .Rx(r) => wipe_rx_req(move r),
+            }
+        }
+        .Err(.Closed { item }) => {
+            match move item {
+                .Tx(r) => {
+                    let done = exec_tx_batch(move r)
+                    pool.tx_done_buf.insert(done.seq, move done)
+                }
+                .Rx(r) => wipe_rx_req(move r),
+            }
+        }
+    }
+}
+
+/// Submits one prepared RX batch strictly in sequence order.
+pub fn CryptoPool.submit_rx(mut pool: CryptoPool, move jobs: Vec<RxJob>, move cipher: std.bytes.Bytes) {
+    let n_pkts = jobs.len()
+    if n_pkts == 0u64 { return }
+    let seq = pool.rx_next_seq
+    pool.rx_next_seq += 1u64
+    pool.rx_in_flight_batches += 1u64
+    let idx = seq % pool.num_workers
+    let req = RxBatchReq { seq, jobs, cipher }
+    let sent = std.sync.Sink.try_send<CryptoWork>(pool.work_sinks[idx], CryptoWork.Rx(move req))
+    match move sent {
+        .Ok(()) => {}
+        .Err(.Full { item }) => {
+            match move item {
+                .Rx(r) => {
+                    let done = exec_rx_batch(move r)
+                    pool.rx_done_buf.insert(done.seq, move done)
+                }
+                .Tx(r) => wipe_tx_req(move r),
+            }
+        }
+        .Err(.Closed { item }) => {
+            match move item {
+                .Rx(r) => {
+                    let done = exec_rx_batch(move r)
+                    pool.rx_done_buf.insert(done.seq, move done)
+                }
+                .Tx(r) => wipe_tx_req(move r),
+            }
+        }
+    }
+}
+
+/// Drains all currently completed worker batches into the per-direction reorder buffers.
+pub fn CryptoPool.drain_done(mut pool: CryptoPool) -> bool {
+    let any = false
+    loop {
+        let got: Result<CryptoDone, std.sync.TryRecvError> = try { pool.done_rx.try_recv()? }
+        match move got {
+            .Ok(done) => {
+                any = true
+                match move done {
+                    .Tx(b) => { pool.tx_done_buf.insert(b.seq, move b) },
+                    .Rx(b) => { pool.rx_done_buf.insert(b.seq, move b) },
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+    any
+}
+
+/// Pops the next in-order completed TX batch, if available.
+pub fn CryptoPool.pop_next_tx(mut pool: CryptoPool) -> Option<TxDoneBatch> {
+    let got = pool.tx_done_buf.remove(pool.tx_emit_seq)
+    match move got {
+        .Some(b) => {
+            pool.tx_emit_seq += 1u64
+            if pool.tx_in_flight_batches > 0u64 { pool.tx_in_flight_batches -= 1u64 }
+            let n = b.submitted
+            if pool.tx_in_flight_packets >= n { pool.tx_in_flight_packets -= n } else { pool.tx_in_flight_packets = 0u64 }
+            Option.Some(b)
+        }
+        .None => Option.None,
+    }
+}
+
+/// Pops the next in-order completed RX batch, if available.
+pub fn CryptoPool.pop_next_rx(mut pool: CryptoPool) -> Option<RxDoneBatch> {
+    let got = pool.rx_done_buf.remove(pool.rx_emit_seq)
+    match move got {
+        .Some(b) => {
+            pool.rx_emit_seq += 1u64
+            if pool.rx_in_flight_batches > 0u64 { pool.rx_in_flight_batches -= 1u64 }
+            Option.Some(b)
+        }
+        .None => Option.None,
+    }
+}
+
+/// Releases all worker input sinks, closes the completion channel so no worker can block on send,
+/// joins every worker thread, and drains remaining completions.
+pub fn CryptoPool.shutdown(move pool: CryptoPool) {
+    let CryptoPool {
+        work_sinks,
+        threads,
+        done_rx,
+        num_workers: _,
+        tx_next_seq: _,
+        tx_emit_seq: _,
+        tx_in_flight_batches: _,
+        tx_in_flight_packets: _,
+        tx_done_buf: _,
+        rx_next_seq: _,
+        rx_emit_seq: _,
+        rx_in_flight_batches: _,
+        rx_done_buf: _,
+    } = move pool
+    std.Vec.drain_with(move work_sinks, |move s: std.sync.Sink<CryptoWork>| std.sync.Sink.release<CryptoWork>(move s))
+    std.sync.Channel.close(done_rx)
+    std.Vec.drain_with(move threads, |move t: std.sys.Thread<()>| { let _ = std.sys.Thread.join(move t) })
+    std.sync.Channel.close_drain<CryptoDone>(move done_rx, |move d: CryptoDone| { let _ = d })
+}
