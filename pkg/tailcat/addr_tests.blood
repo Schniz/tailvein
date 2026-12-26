@@ -1,0 +1,362 @@
+// Ported from github.com/tailscale/tailcat wire_test.go, tailcat_test.go and disco_test.go
+// Golden vectors generated from the real Go implementation by .tmp.dontcommit/tailcat-live/gen.
+namespace tailcat
+
+priv const V_SERVER_PRIV: str = "7864814ff226ae6a7b27ee4cfd9ebde323fe2a38ea361251fab7542ca1263964"
+priv const V_SERVER_PUB: str = "93f67543be327e9c0aa0fe34ed2286b8b08ac65c8ba45edda7c3cd9b2757023c"
+priv const V_DISCO_PUB: str = "1a920b90c18001648e91fba61d9db1b951afab01b60cbda45341db1d196e4735"
+priv const V_DISCO_PRIV_RAW: str = "f08328e5088fc2de218f51908efe4a2719479952bfb83ce2596db10e28fbc85f"
+priv const V_PSK: str = "29063d0a6349648cf8d20fb342150dcd6e2d28af14588aa63f9600c9c97957f1"
+
+priv const A_SIMPLE: str = "tcpGFwWCCT9nVDvjJ-nAqg_jTtIoa4sIrGXIukXt2nw82bJ1cCPGFrWCAakguQwYABZI6R-6YdnbG5Ua-rAbYMvaRTQdsdGW5HNWFxWCApBj0KY0lkjPjSD7NCFQ3Nbi0orxRYiqY_lgDJyXlX8WFpGQEu"
+priv const A_MIN: str = "tcomFwWCCT9nVDvjJ-nAqg_jTtIoa4sIrGXIukXt2nw82bJ1cCPGFrWCAakguQwYABZI6R-6YdnbG5Ua-rAbYMvaRTQdsdGW5HNQ"
+priv const A_PSK_ONLY: str = "tco2FwWCCT9nVDvjJ-nAqg_jTtIoa4sIrGXIukXt2nw82bJ1cCPGFrWCAakguQwYABZI6R-6YdnbG5Ua-rAbYMvaRTQdsdGW5HNWFxWCApBj0KY0lkjPjSD7NCFQ3Nbi0orxRYiqY_lgDJyXlX8Q"
+priv const A_HYBRID: str = "tcpWFwWCCT9nVDvjJ-nAqg_jTtIoa4sIrGXIukXt2nw82bJ1cCPGFrWCAakguQwYABZI6R-6YdnbG5Ua-rAbYMvaRTQdsdGW5HNWFxUCkGPQpjSWSM-NIPs0IVDc1hefVhaQE"
+priv const A_EMBED: str = "tcpGFwWCCT9nVDvjJ-nAqg_jTtIoa4sIrGXIukXt2nw82bJ1cCPGFrWCAakguQwYABZI6R-6YdnbG5Ua-rAbYMvaRTQdsdGW5HNWFxWCApBj0KY0lkjPjSD7NCFQ3Nbi0orxRYiqY_lgDJyXlX8WFygaFhToKmYWh1ZGVycDEwYi50YWlsc2NhbGUuY29tYXRwY2VydC5leGFtcGxlLmNvbWE0bjE5Mi43My4yNDAuMTYxYTZwMjYwNzpmNzQwOmY6OmEwMWFzGQ2WYWQZIPukYWhzbXktZGVycC5leGFtcGxlLmNvbWE2ZG5vbmVhcyBhePU"
+priv const A_MULTI: str = "tco2FwWCCT9nVDvjJ-nAqg_jTtIoa4sIrGXIukXt2nw82bJ1cCPGFygqFhToKmYWh1ZGVycDEwYi50YWlsc2NhbGUuY29tYXRwY2VydC5leGFtcGxlLmNvbWE0bjE5Mi43My4yNDAuMTYxYTZwMjYwNzpmNzQwOmY6OmEwMWFzGQ2WYWQZIPukYWhzbXktZGVycC5leGFtcGxlLmNvbWE2ZG5vbmVhcyBhePWhYU6BoWFoaWEuZXhhbXBsZWFpAw"
+priv const A_RESOLVED: str = "tcpGFwWCCT9nVDvjJ-nAqg_jTtIoa4sIrGXIukXt2nw82bJ1cCPGFrWCAakguQwYABZI6R-6YdnbG5Ua-rAbYMvaRTQdsdGW5HNWFxWCApBj0KY0lkjPjSD7NCFQ3Nbi0orxRYiqY_lgDJyXlX8WFygaFhToKhYWhqaDEuZXhhbXBsZaFhaGpoMi5leGFtcGxl"
+
+priv fn h32(s: str) -> [u8; 32] {
+    let v: Vec<u8> = std.enc.hex_decode_vec(s) ?? []
+    let a: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { a[i] = v[i] }
+    a
+}
+
+priv fn pub_of(k: tskey.NodePrivate) -> tskey.NodePublic {
+    try { k.public()? } catch {
+        tskey.Error.ZeroKey => tskey.NodePublic.from_raw32([0u8; 32]),
+        tskey.Error.LowOrderPoint => tskey.NodePublic.from_raw32([0u8; 32]),
+        tskey.Error.TooShort => tskey.NodePublic.from_raw32([0u8; 32]),
+        tskey.Error.BadTag => tskey.NodePublic.from_raw32([0u8; 32]),
+        tskey.Error.BadPrefix => tskey.NodePublic.from_raw32([0u8; 32]),
+        tskey.Error.BadLength => tskey.NodePublic.from_raw32([0u8; 32]),
+        tskey.Error.BadHex => tskey.NodePublic.from_raw32([0u8; 32]),
+    }
+}
+
+priv fn disco_pub_of(k: tskey.NodePrivate) -> tskey.DiscoPublic {
+    try { disco_public_for_node(k)? } catch {
+        tskey.Error.ZeroKey => tskey.DiscoPublic.from_raw32([0u8; 32]),
+        tskey.Error.LowOrderPoint => tskey.DiscoPublic.from_raw32([0u8; 32]),
+        tskey.Error.TooShort => tskey.DiscoPublic.from_raw32([0u8; 32]),
+        tskey.Error.BadTag => tskey.DiscoPublic.from_raw32([0u8; 32]),
+        tskey.Error.BadPrefix => tskey.DiscoPublic.from_raw32([0u8; 32]),
+        tskey.Error.BadLength => tskey.DiscoPublic.from_raw32([0u8; 32]),
+        tskey.Error.BadHex => tskey.DiscoPublic.from_raw32([0u8; 32]),
+    }
+}
+
+priv fn v_priv() -> tskey.NodePrivate {
+    tskey.NodePrivate.from_raw32(h32(V_SERVER_PRIV))
+}
+
+priv fn v_pub() -> tskey.NodePublic {
+    tskey.NodePublic.from_raw32(h32(V_SERVER_PUB))
+}
+
+priv fn v_disco_priv() -> tskey.DiscoPrivate {
+    tskey.DiscoPrivate.from_raw32(h32(V_DISCO_PRIV_RAW))
+}
+
+priv fn v_disco() -> tskey.DiscoPublic {
+    tskey.DiscoPublic.from_raw32(h32(V_DISCO_PUB))
+}
+
+priv fn v_psk() -> PresharedKey {
+    PresharedKey.from_raw32(h32(V_PSK))
+}
+
+priv fn v_region() -> tailcfg.DERPRegion {
+    let reg: tailcfg.DERPRegion = std.Default.default()
+    reg.region_id = 10i64
+    reg.region_code = "sea"
+    reg.region_name = "Seattle"
+    let n1: tailcfg.DERPNode = std.Default.default()
+    n1.name = "10b"
+    n1.region_id = 10i64
+    n1.host_name = "derp10b.tailscale.com"
+    n1.cert_name = "cert.example.com"
+    n1.ipv4 = "192.73.240.161"
+    n1.ipv6 = "2607:f740:f::a01"
+    n1.stun_port = 3478i64
+    n1.derp_port = 8443i64
+    n1.can_port_80 = true
+    reg.nodes.push(move n1)
+    let n2: tailcfg.DERPNode = std.Default.default()
+    n2.name = "10s"
+    n2.region_id = 10i64
+    n2.host_name = "stun-only.tailscale.com"
+    n2.stun_only = true
+    reg.nodes.push(move n2)
+    let n3: tailcfg.DERPNode = std.Default.default()
+    n3.name = "custom"
+    n3.host_name = "my-derp.example.com"
+    n3.ipv6 = "none"
+    n3.stun_port = -1i64
+    n3.insecure_for_tests = true
+    reg.nodes.push(move n3)
+    reg
+}
+
+priv fn addr_of(s: str) -> Addr {
+    Addr.new(s)
+}
+
+test "tailcat golden keys, disco derivation and tunnel address" {
+    let sk = v_priv()
+    let pub = pub_of(sk)
+    assert pub == v_pub()
+    assert pub.to_text() == "nodekey:${V_SERVER_PUB}"
+    let disco_priv: tskey.DiscoPrivate = tskey.DiscoPrivate.from_raw32(h32(V_DISCO_PRIV_RAW))
+    let expected_pub = disco_priv.public() catch { tskey.Error.ZeroKey => tskey.DiscoPublic.from_raw32([0u8; 32]), tskey.Error.LowOrderPoint => tskey.DiscoPublic.from_raw32([0u8; 32]), tskey.Error.TooShort => tskey.DiscoPublic.from_raw32([0u8; 32]), tskey.Error.BadTag => tskey.DiscoPublic.from_raw32([0u8; 32]), tskey.Error.BadPrefix => tskey.DiscoPublic.from_raw32([0u8; 32]), tskey.Error.BadLength => tskey.DiscoPublic.from_raw32([0u8; 32]), tskey.Error.BadHex => tskey.DiscoPublic.from_raw32([0u8; 32]) }
+    let disco_pub = disco_pub_of(sk)
+    assert disco_pub == expected_pub
+    assert disco_pub == v_disco()
+    assert disco_pub.to_text() == "discokey:${V_DISCO_PUB}"
+    let ip = tc_addr_for_key(pub)
+    match ip {
+        .V4(_) => assert false
+        .V6(v6) => assert std.enc.hex_str(v6.octets()) == "fd7a115ca1e093f67543be327e9c0aa0"
+    }
+    assert v_psk().to_text() == "psk:${V_PSK}"
+    let parsed_psk = PresharedKey.from_text("psk:${V_PSK}") ?? PresharedKey.zero()
+    assert parsed_psk.equal(v_psk())
+}
+
+test "tailcat address golden encode and decode round trips" {
+    let pub = v_pub()
+    let disco = v_disco()
+    let psk = v_psk()
+
+    let ci_min = ConnInfo.new()
+    ci_min.server_public = pub
+    ci_min.server_disco_public = disco
+    assert ci_min.addr().text() == A_MIN
+    let p_min = parse_addr(addr_of(A_MIN)) catch { e => { dbg(Error.message(e)); assert false; ConnInfo.new() } }
+    assert p_min.server_public == pub
+    assert p_min.server_disco_public == disco
+    assert p_min.preshared_key.is_zero()
+    assert p_min.region_id == 0i64
+
+    let ci_simple = ConnInfo.new()
+    ci_simple.server_public = pub
+    ci_simple.server_disco_public = disco
+    ci_simple.preshared_key = psk
+    ci_simple.region_id = 302i64
+    assert ci_simple.addr().text() == A_SIMPLE
+    let p_simple = parse_addr(addr_of(A_SIMPLE)) catch { _ => { assert false; ConnInfo.new() } }
+    assert p_simple.server_public == pub
+    assert p_simple.server_disco_public == disco
+    assert p_simple.preshared_key.equal(psk)
+    assert p_simple.region_id == 302i64
+    assert p_simple.regions.len() == 0u64
+
+    let ci_psk = ConnInfo.new()
+    ci_psk.server_public = pub
+    ci_psk.server_disco_public = disco
+    ci_psk.preshared_key = psk
+    assert ci_psk.addr().text() == A_PSK_ONLY
+    let p_psk = parse_addr(addr_of(A_PSK_ONLY)) catch { _ => { assert false; ConnInfo.new() } }
+    assert p_psk.preshared_key.equal(psk)
+
+    let ci_hyb = ConnInfo.new()
+    ci_hyb.server_public = pub
+    ci_hyb.server_disco_public = disco
+    ci_hyb.preshared_key = psk.for_hybrid()
+    ci_hyb.hybrid = true
+    ci_hyb.region_id = 1i64
+    assert ci_hyb.addr().text() == A_HYBRID
+    let p_hyb = parse_addr(addr_of(A_HYBRID)) catch { _ => { assert false; ConnInfo.new() } }
+    assert p_hyb.hybrid
+    assert p_hyb.preshared_key.equal(psk.for_hybrid())
+    assert p_hyb.region_id == 1i64
+
+    let ci_embed = ConnInfo.new()
+    ci_embed.server_public = pub
+    ci_embed.server_disco_public = disco
+    ci_embed.preshared_key = psk
+    ci_embed.regions.push(v_region())
+    assert ci_embed.addr().text() == A_EMBED
+    let p_embed = parse_addr(addr_of(A_EMBED)) catch { _ => { assert false; ConnInfo.new() } }
+    assert p_embed.regions.len() == 1u64
+    let r = p_embed.regions[0]
+    assert r.region_id == 1i64
+    assert r.region_code == "1"
+    assert r.region_name == ""
+    assert r.nodes.len() == 2u64
+    assert r.nodes[0].name == "derp10b.tailscale.com"
+    assert r.nodes[0].host_name == "derp10b.tailscale.com"
+    assert r.nodes[0].region_id == 1i64
+    assert r.nodes[0].cert_name == "cert.example.com"
+    assert r.nodes[0].ipv4 == "192.73.240.161"
+    assert r.nodes[0].ipv6 == "2607:f740:f::a01"
+    assert r.nodes[0].stun_port == 3478i64
+    assert r.nodes[0].derp_port == 8443i64
+    assert !r.nodes[0].stun_only
+    assert !r.nodes[0].can_port_80
+    assert r.nodes[1].name == "my-derp.example.com"
+    assert r.nodes[1].host_name == "my-derp.example.com"
+    assert r.nodes[1].ipv6 == "none"
+    assert r.nodes[1].stun_port == -1i64
+    assert r.nodes[1].insecure_for_tests
+    assert p_embed.region_id == 0i64
+
+    let ci_multi = ConnInfo.new()
+    ci_multi.server_public = pub
+    ci_multi.regions.push(v_region())
+    let r2: tailcfg.DERPRegion = std.Default.default()
+    let n: tailcfg.DERPNode = std.Default.default()
+    n.host_name = "a.example"
+    r2.nodes.push(move n)
+    ci_multi.regions.push(r2)
+    ci_multi.region_id = 3i64
+    assert ci_multi.addr().text() == A_MULTI
+    let p_multi = parse_addr(addr_of(A_MULTI)) catch { _ => { assert false; ConnInfo.new() } }
+    assert p_multi.regions.len() == 2u64
+    assert p_multi.regions[0].region_id == 1i64
+    assert p_multi.regions[1].region_id == 2i64
+    assert p_multi.regions[1].region_code == "2"
+    assert p_multi.regions[1].nodes[0].name == "a.example"
+
+    // Resolved-style address: first two usable nodes, no region ID.
+    let ci_res = ConnInfo.new()
+    ci_res.server_public = pub
+    ci_res.server_disco_public = disco
+    ci_res.preshared_key = psk
+    let rr: tailcfg.DERPRegion = std.Default.default()
+    rr.region_id = 10i64
+    let n1: tailcfg.DERPNode = std.Default.default()
+    n1.name = "n1"
+    n1.region_id = 10i64
+    n1.host_name = "h1.example"
+    rr.nodes.push(move n1)
+    let n2: tailcfg.DERPNode = std.Default.default()
+    n2.name = "n2"
+    n2.region_id = 10i64
+    n2.host_name = "h2.example"
+    rr.nodes.push(move n2)
+    ci_res.regions.push(move rr)
+    assert ci_res.addr().text() == A_RESOLVED
+}
+
+test "tailcat ParseAddrRaw JSON matches Go" {
+    let raw = parse_addr_raw(addr_of(A_SIMPLE)) catch { _ => { assert false; raw_zero() } }
+    let want: str = "{\n    \"ServerPublic\": \"nodekey:${V_SERVER_PUB}\",\n    \"ServerDiscoPublic\": \"discokey:${V_DISCO_PUB}\",\n    \"PresharedKey\": \"psk:${V_PSK}\",\n    \"RegionID\": 302\n}"
+    assert wire_conn_info_json(raw) == want
+}
+
+priv fn raw_zero() -> WireConnInfo {
+    WireConnInfo {
+        server_public: tskey.NodePublic.from_raw32([0u8; 32])
+        server_disco_public: Option.None
+        preshared_key: Option.None
+        hybrid: false
+        regions: Vec.new<WireRegion>()
+        region_id: 0i64
+    }
+}
+
+@overflow(wrap)
+priv fn lcg(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+priv fn parse_fails(a: Addr) -> bool {
+    try { let _ = parse_addr(a)?; false } catch {
+        Error.BadAddressPrefix => true,
+        Error.BadBase64 => true,
+        Error.CborEmpty => true,
+        Error.CborEof => true,
+        Error.CborSyntax => true,
+        Error.CborUnexpectedBreak => true,
+        Error.CborTrailing { at: _, n: _ } => true,
+        Error.CborNodeKeyLength { got: _, want: _ } => true,
+        Error.CborDiscoKeyLength { got: _, want: _ } => true,
+        Error.PskLength { got: _, want: _ } => true,
+        Error.NullRegion { index: _ } => true,
+        Error.NullNode { region_index: _, node: _ } => true,
+        Error.NoDerpRegions => true,
+        Error.RegionNotFound { region_id: _ } => true,
+        Error.BadPrivateKey => true,
+        Error.BadPresharedKey => true,
+        Error.BadPrivateKeyJson => true,
+        Error.BadDerpMapJson => true,
+        Error.PeerLimit => true,
+        Error.RandomFailed => true,
+    }
+}
+
+priv fn expect_parse_err(s: str, want: Error) -> bool {
+    let a = Addr.new(s)
+    let got: Option<Error> = try { let _ = parse_addr(a)?; Option.None } catch { e => Option.Some(e) }
+    match got {
+        .None => false,
+        .Some(e) => e == want,
+    }
+}
+
+test "tailcat malformed addresses return typed errors and never trap" {
+    let badp: str = "xx"; badp.push(A_SIMPLE[2..]); assert expect_parse_err(badp, Error.BadAddressPrefix)
+    assert expect_parse_err("tc", Error.CborEmpty)
+    assert expect_parse_err("tc!!!", Error.BadBase64)
+    let pad: str = A_SIMPLE.clone(); pad.push("="); assert expect_parse_err(pad, Error.BadBase64)
+    assert expect_parse_err("tc_wA", Error.CborUnexpectedBreak)
+    assert expect_parse_err("tcgA", Error.CborSyntax)
+    assert expect_parse_err("tcoWFw", Error.CborEof)
+    assert expect_parse_err("tcoWFwAQ", Error.CborSyntax)
+    assert expect_parse_err("tcoWFwRAECAwQ", Error.CborNodeKeyLength { got: 4u64, want: 32u64 })
+    assert expect_parse_err(
+        "tcomFwWCCT9nVDvjJ-nAqg_jTtIoa4sIrGXIukXt2nw82bJ1cCPGFygfY",
+        Error.NullRegion { index: 0u64 },
+    )
+    assert expect_parse_err(
+        "tcomFwWCCT9nVDvjJ-nAqg_jTtIoa4sIrGXIukXt2nw82bJ1cCPGFygaFhToH2",
+        Error.NullNode { region_index: 0u64, node: 0u64 },
+    )
+    assert expect_parse_err(
+        "tcomFwWCCT9nVDvjJ-nAqg_jTtIoa4sIrGXIukXt2nw82bJ1cCPGFxUAAAAAAAAAAAAAAAAAAAAAA",
+        Error.PskLength { got: 16u64, want: 32u64 },
+    )
+    assert expect_parse_err(
+        "tco2FwWCCT9nVDvjJ-nAqg_jTtIoa4sIrGXIukXt2nw82bJ1cCPGFxWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGF59Q",
+        Error.PskLength { got: 32u64, want: 16u64 },
+    )
+    let trail: str = A_SIMPLE.clone(); trail.push("AA"); assert expect_parse_err(trail, Error.CborTrailing { at: 114u64, n: 1u64 })
+
+    // Accepted by Go: unknown fields are ignored, duplicate known keys keep the first value,
+    // nested nulls of optional fields are absent, and indefinite maps decode.
+    let unknown = parse_addr(addr_of("tcomF6GCphcFggk_Z1Q74yfpwKoP407SKGuLCKxlyLpF7dp8PNmydXAjw")) catch { _ => { assert false; ConnInfo.new() } }
+    assert unknown.server_public == v_pub()
+    let dup = parse_addr(addr_of("tcomFwWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGFwRAECAwQ")) catch { _ => { assert false; ConnInfo.new() } }
+    assert dup.server_public.is_zero()
+    let zero_disco = parse_addr(addr_of("tcomFwWCCT9nVDvjJ-nAqg_jTtIoa4sIrGXIukXt2nw82bJ1cCPGFrWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")) catch { _ => { assert false; ConnInfo.new() } }
+    assert zero_disco.server_disco_public.is_zero()
+    let indef = parse_addr(addr_of("tcv2FwWCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAP8")) catch { e => { dbg(Error.message(e)); assert false; ConnInfo.new() } }
+    assert indef.server_public.is_zero()
+    let empty_map = parse_addr(addr_of("tcoA")) catch { _ => { assert false; ConnInfo.new() } }
+    assert empty_map.server_public.is_zero()
+
+    // Every prefix of a valid address is rejected without trapping.
+    for n in 0..A_SIMPLE.len() {
+        let prefix = Addr.new(A_SIMPLE[0..n].clone())
+        assert parse_fails(prefix)
+    }
+    // Deterministic pseudo-random garbage never traps.
+    let seed: u64 = 0x9e3779b97f4a7c15u64
+    let mut_state: u64 = seed
+    for i in 0..400u64 {
+        mut_state = lcg(mut_state)
+        let bytes = std.bytes.Bytes.new()
+        let n: u64 = mut_state % 40u64
+        let st: u64 = mut_state
+        for _ in 0..n {
+            st = lcg(st)
+            bytes.push_byte((st >> 24u64).to_u8())
+        }
+        let s: str = "tc"
+        s.push(std.enc.base64_str(bytes.view_of(), .UrlNoPad))
+        let a = Addr.new(s)
+        let _ = parse_fails(a)
+    }
+}

@@ -1,0 +1,297 @@
+// Ported from github.com/tailscale/tailcat tailcat.go (DERP map loading, Expand, Resolve) and
+// pickregion.go (BSD-3-Clause)
+/// DERP map decoding, cache freshness, DERP region expansion and latency-based region choice.
+namespace tailcat
+
+/// Default URL of the JSON DERP map, Go `DefaultDERPMapURL`.
+pub const DEFAULT_DERPMAP_URL: str = "https://tailcat.dev/derpmap.json"
+
+/// How old a cached DERP map may be and still be used without revalidating; Go
+/// `derpMapCacheMaxAge`.
+pub const DERPMAP_CACHE_MAX_AGE_MS: u64 = 3_600_000u64
+
+/// One cached DERP map response, as Go `DERPMapCache` stores.
+pub struct DerpMapCacheEntry {
+    pub data: Vec<u8>
+    pub etag: str
+    pub stored_at_ms: u64
+}
+
+/// Whether a cached entry is younger than [[DERPMAP_CACHE_MAX_AGE_MS]] at `now_ms`.
+pub fn derp_map_cache_fresh(e: DerpMapCacheEntry, now_ms: u64) -> bool {
+    if now_ms < e.stored_at_ms { return true }
+    now_ms - e.stored_at_ms < DERPMAP_CACHE_MAX_AGE_MS
+}
+
+/// Decodes a JSON DERP map, returning `None` if empty or invalid, as Go `decodeDERPMap`.
+/// JSON null regions and nodes are dropped, so a map with only `{"Regions":{"1":null}}` has no
+/// region 1 instead of a nil pointer.
+pub fn decode_derp_map(data: [u8]) -> Option<tailcfg.DERPMap> {
+    if data.len() == 0u64 { return Option.None }
+    let dm: tailcfg.DERPMap = try { std.json.decode_bytes<tailcfg.DERPMap>(data)? } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    Option.Some(dm)
+}
+
+/// Options for [[ConnInfo.expand]]. `report` is the netcheck report used when
+/// `ci.region_id == -1`; when `None`, region selection falls back like netcheck failure.
+pub struct ExpandOptions {
+    pub derp_map: Option<tailcfg.DERPMap>
+    pub report: Option<netcheck.Report>
+}
+
+/// Default expand options with a provided DERP map and no netcheck report.
+pub fn ExpandOptions.with_map(dm: tailcfg.DERPMap) -> ExpandOptions {
+    ExpandOptions { derp_map: Option.Some(dm.clone()), report: Option.None }
+}
+
+priv fn region_ids_sorted(dm: tailcfg.DERPMap) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    match dm.regions {
+        .Some(m) => {
+            for k in m.keys() { ids.push(k) }
+        }
+        .None => {}
+    }
+    ids.sort()
+    ids
+}
+
+/// Sorts the region IDs of `dm` ascending (Go `slices.Sorted(maps.Keys(dm.Regions))`).
+pub fn derp_map_region_ids(dm: tailcfg.DERPMap) -> Vec<i64> {
+    region_ids_sorted(dm)
+}
+
+/// Looks up one region in a DERP map.
+pub fn derp_map_region(dm: tailcfg.DERPMap, region_id: i64) -> Option<tailcfg.DERPRegion> {
+    match dm.regions {
+        .Some(m) => match m.lookup(region_id) {
+            .Some(r) => Option.Some(r.clone()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+/// Chooses the region with the lowest latency in `report`, restricted to regions in `dm`, as Go
+/// `PickBestRegion`'s loop. Returns 0 when no usable latency exists.
+pub fn pick_best_region(dm: tailcfg.DERPMap, report: netcheck.Report) -> i64 {
+    let best_latency: u64 = 3_600_000u64
+    let best: i64 = 0i64
+    for (rid, d) in report.region_latency.entries() {
+        let id: i64 = rid.to_i64()
+        match derp_map_region(dm, id) {
+            .None => {}
+            .Some(_) => {
+                if d < best_latency {
+                    best_latency = d
+                    best = id
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn rand_below(n: u64) -> u64 needs { std.sys.Random } fails { Error } {
+    if n <= 1u64 { return 0u64 }
+    let b = std.sys.Random.bytes(8u64) catch {
+        std.os.Errno { .. } => fail Error.RandomFailed,
+    }
+    if b.len() != 8u64 { fail Error.RandomFailed }
+    let v: u64 = std.bytes.load_u64_le(b.view_of(), 0u64)
+    v % n
+}
+
+priv fn shuffle_region_nodes(mut r: tailcfg.DERPRegion) needs { std.sys.Random } fails { Error } {
+    let n: u64 = r.nodes.len()
+    if n > 1u64 {
+        let i: u64 = n - 1u64
+        while i > 0u64 {
+            let j: u64 = rand_below(i + 1u64)?
+            let tmp: tailcfg.DERPNode = r.nodes[i].clone()
+            let other: tailcfg.DERPNode = r.nodes[j].clone()
+            r.nodes[i] = other
+            r.nodes[j] = tmp
+            i -= 1u64
+        }
+    }
+}
+
+priv fn shuffle_regions(mut dm: tailcfg.DERPMap) needs { std.sys.Random } fails { Error } {
+    let out: Map<i64, tailcfg.DERPRegion> = Map.new<i64, tailcfg.DERPRegion>()
+    match dm.regions {
+        .Some(m) => {
+            for rid in m.keys() {
+                match m.get_cloned(rid) {
+                    .Some(r) => {
+                        shuffle_region_nodes(mut r)?
+                        out.insert(rid, move r)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    dm.regions = Option.Some(out)
+}
+
+/// Populates `ci.regions` from a DERP map when only `ci.region_id` is set, as Go
+/// `ConnInfo.Expand`. When `region_id == -1`, selects the best region from `opts.report` or a
+/// random region if no latency is usable. `opts.derp_map` must be provided.
+pub fn ConnInfo.expand(mut ci: ConnInfo, options: ExpandOptions) needs { std.sys.Random } fails { Error } {
+    for i in 0..ci.regions.len() {
+        if ci.regions[i].region_id == 0i64 { ci.regions[i].region_id = 1i64 }
+        let rid: i64 = ci.regions[i].region_id
+        for j in 0..ci.regions[i].nodes.len() {
+            if ci.regions[i].nodes[j].region_id == 0i64 {
+                ci.regions[i].nodes[j].region_id = rid
+            }
+        }
+    }
+    if ci.regions.len() > 0u64 || ci.region_id == 0i64 { return }
+    let dm_opt: Option<tailcfg.DERPMap> = options.derp_map
+    let dm: tailcfg.DERPMap = match dm_opt {
+        .Some(d) => d,
+        .None => fail Error.BadDerpMapJson,
+    }
+    if ci.region_id == -1i64 {
+        // Shuffle each region's nodes (operate on a copy of the map, leaving caller's map
+        // untouched).
+        let dm_copy: tailcfg.DERPMap = dm.clone()
+        shuffle_regions(mut dm_copy)?
+        let best: i64 = match options.report {
+            .Some(rep) => pick_best_region(dm_copy, rep),
+            .None => 0i64,
+        }
+        if best != 0i64 {
+            match derp_map_region(dm_copy, best) {
+                .Some(r) => {
+                    ci.region_id = 0i64
+                    ci.regions.push(move r)
+                    return
+                }
+                .None => {}
+            }
+        }
+        let ids: Vec<i64> = region_ids_sorted(dm_copy)
+        if ids.len() == 0u64 { fail Error.NoDerpRegions }
+        let idx: u64 = rand_below(ids.len())?
+        let chosen: i64 = ids[idx]
+        match derp_map_region(dm_copy, chosen) {
+            .Some(r) => {
+                ci.region_id = 0i64
+                ci.regions.push(move r)
+                return
+            }
+            .None => fail Error.NoDerpRegions,
+        }
+    }
+    match derp_map_region(dm, ci.region_id) {
+        .Some(r) => ci.regions.push(move r),
+        .None => fail Error.RegionNotFound { region_id: ci.region_id },
+    }
+}
+
+/// Self-contained address resolution with a provided map and report, as Go `Addr.Resolve`.
+/// An address that already embeds its region is returned unchanged.
+pub fn Addr.resolve_with_map(a: Addr, options: ExpandOptions) -> Addr needs { std.sys.Random } fails { Error } {
+    let ci: ConnInfo = parse_addr(a)?
+    if ci.regions.len() > 0u64 {
+        return Addr { raw: a.raw.clone() }
+    }
+    ci.expand(options)?
+    // Keep the address short: two usable relay nodes suffice.
+    for reg in mut ci.regions {
+        let nodes: Vec<tailcfg.DERPNode> = []
+        for ni in 0..reg.nodes.len() {
+            if !reg.nodes[ni].stun_only {
+                nodes.push(reg.nodes[ni].clone())
+                if nodes.len() == 2u64 { break }
+            }
+        }
+        reg.nodes = nodes
+    }
+    ci.region_id = 0i64
+    ci.addr()
+}
+
+/// Clears display-only fields from a region before printing or embedding, as Go
+/// `clearUnnecessaryRegionFields`.
+pub fn clear_unnecessary_region_fields(mut r: tailcfg.DERPRegion) {
+    r.latitude = 0.0f64
+    r.longitude = 0.0f64
+    r.region_code = ""
+    if r.nodes.len() > 1u64 {
+        let only: Vec<tailcfg.DERPNode> = []
+        only.push(r.nodes[0].clone())
+        r.nodes = only
+    }
+    for node in mut r.nodes {
+        node.can_port_80 = false
+        node.region_id = 0i64
+    }
+}
+
+priv fn tc_parse_v4(s: str) -> Option<std.sys.Ipv4Addr> {
+    if s.len() == 0u64 || s == "none" { return Option.None }
+    try { Option.Some(std.sys.Ipv4Addr.parse(s)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+priv fn tc_parse_v6(s: str) -> Option<std.sys.Ipv6Addr> {
+    if s.len() == 0u64 || s == "none" { return Option.None }
+    try { Option.Some(std.sys.Ipv6Addr.parse(s)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+priv fn tc_parse_ip(s: str) -> Option<std.sys.IpAddr> {
+    if s.len() == 0u64 || s == "none" { return Option.None }
+    try { Option.Some(std.sys.IpAddr.parse(s)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+priv fn tc_clamp_i32(v: i64) -> i32 {
+    if v > 2147483647i64 { return 2147483647i32 }
+    if v < -2147483648i64 { return -2147483648i32 }
+    v.to_i32()
+}
+
+priv fn tc_clamp_u32(v: i64) -> u32 {
+    if v < 0i64 { return 0u32 }
+    if v > 4294967295i64 { return 4294967295u32 }
+    v.to_u32()
+}
+
+/// Converts a tailcfg DERP map to the netcheck input shape (resolved node fields parsed from
+/// their text forms). This lets the tsnet runtime drive netcheck and feed a report to
+/// [[pick_best_region]].
+pub fn derp_map_to_netcheck(dm: tailcfg.DERPMap) -> netcheck.DerpMap {
+    let out: netcheck.DerpMap = netcheck.DerpMap.new()
+    let ids: Vec<i64> = region_ids_sorted(dm)
+    for id in ids {
+        match derp_map_region(dm, id) {
+            .Some(reg) => {
+                let nr: netcheck.Region = netcheck.Region.new(tc_clamp_u32(reg.region_id))
+                nr.region_code = reg.region_code.clone()
+                nr.region_name = reg.region_name.clone()
+                nr.avoid = reg.avoid
+                nr.no_measure_no_home = reg.no_measure_no_home
+                for ni in 0..reg.nodes.len() {
+                    let n = reg.nodes[ni]
+                    let node: netcheck.Node = netcheck.Node.new(tc_clamp_u32(n.region_id), n.name)
+                    node.host_name = n.host_name.clone()
+                    node.ipv4 = tc_parse_v4(n.ipv4)
+                    node.ipv6 = tc_parse_v6(n.ipv6)
+                    node.stun_port = tc_clamp_i32(n.stun_port)
+                    node.stun_only = n.stun_only
+                    node.stun_test_ip = tc_parse_ip(n.stun_test_ip)
+                    node.derp_port = tc_clamp_u32(n.derp_port)
+                    nr.nodes.push(move node)
+                }
+                out.regions.push(move nr)
+            }
+            .None => {}
+        }
+    }
+    out
+}

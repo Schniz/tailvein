@@ -1,0 +1,280 @@
+// Ported from github.com/tailscale/tailcat keyset.go and tailcat.go PrivateKey (BSD-3-Clause)
+/// Persistent server/client keys, their JSON file format, and the allow list set.
+namespace tailcat
+
+/// A set of node public keys, as Go `KeySet`. Its zero value is empty and allows no clients.
+pub struct KeySet {
+    priv s: Set<tskey.NodePublic>
+}
+
+/// An empty key set.
+pub fn KeySet.new() -> KeySet {
+    KeySet { s: Set.new<tskey.NodePublic>() }
+}
+
+/// Adds `k` to the set.
+pub fn KeySet.add(mut k: KeySet, node: tskey.NodePublic) {
+    let _ = k.s.insert(node)
+}
+
+/// Removes `k` from the set, if present.
+pub fn KeySet.remove(mut k: KeySet, node: tskey.NodePublic) {
+    let _ = k.s.remove(node)
+}
+
+/// Reports whether `node` is in the set.
+pub fn KeySet.contains(k: KeySet, node: tskey.NodePublic) -> bool {
+    k.s.contains(node)
+}
+
+/// Number of keys in the set.
+pub fn KeySet.len(k: KeySet) -> u64 {
+    k.s.len()
+}
+
+/// A node identity paired with the connection info needed to reach it. Despite the historical
+/// name, `public` contains the secret pre-shared key and must stay private.
+pub struct PrivateKey {
+    pub private: tskey.NodePrivate
+    pub public: ConnInfo
+}
+
+/// Creates a new key identity without a DERP region, as Go `NewPrivateKey`.
+pub fn PrivateKey.new() -> PrivateKey needs { std.sys.Random } fails { std.os.Errno } {
+    let sk = tskey.NodePrivate.new()?
+    let pub = try { sk.public()? } catch {
+        tskey.Error.ZeroKey => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.LowOrderPoint => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.TooShort => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.BadTag => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.BadPrefix => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.BadLength => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.BadHex => fail std.os.Errno { code: std.os.EIO },
+    }
+    let disco = try { disco_public_for_node(sk)? } catch {
+        tskey.Error.ZeroKey => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.LowOrderPoint => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.TooShort => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.BadTag => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.BadPrefix => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.BadLength => fail std.os.Errno { code: std.os.EIO },
+        tskey.Error.BadHex => fail std.os.Errno { code: std.os.EIO },
+    }
+    let psk = PresharedKey.new()?
+    let pk = PrivateKey { private: sk, public: ConnInfo.new() }
+    pk.public.server_public = pub
+    pk.public.server_disco_public = disco
+    pk.public.preshared_key = psk
+    pk
+}
+
+priv fn json_quote(s: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+priv fn json_region_compact(r: tailcfg.DERPRegion) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.value(r)
+    w.finish()
+}
+
+/// Serializes a [[PrivateKey]] in the Go saved-key JSON shape (`json.MarshalIndent` with tabs).
+pub fn private_key_to_json(pk: PrivateKey) -> str {
+    let s: str = "{\n\t\"Private\": "
+    s.push(json_quote(pk.private.to_text()))
+    s.push(",\n\t\"Public\": {\n")
+    s.push("\t\t\"ServerPublic\": ")
+    s.push(json_quote(pk.public.server_public.to_text()))
+    s.push(",\n\t\t\"ServerDiscoPublic\": ")
+    s.push(json_quote(pk.public.server_disco_public.to_text()))
+    s.push(",\n\t\t\"PresharedKey\": ")
+    s.push(json_quote(pk.public.preshared_key.to_text()))
+    if pk.public.hybrid {
+        s.push(",\n\t\t\"Hybrid\": true")
+    }
+    if pk.public.regions.len() > 0u64 {
+        s.push(",\n\t\t\"Region\": [\n")
+        for i in 0..pk.public.regions.len() {
+            if i > 0u64 { s.push(",\n") } else { s.push("\n") }
+            s.push("\t\t\t")
+            s.push(json_region_compact(pk.public.regions[i]))
+        }
+        s.push("\n\t\t]")
+    }
+    if pk.public.region_id != 0i64 {
+        s.push(",\n\t\t\"RegionID\": ")
+        std.text.push_i64(mut s, pk.public.region_id)
+    }
+    s.push("\n\t}\n}")
+    s
+}
+
+priv fn pk_json_err() -> Error {
+    Error.BadPrivateKeyJson
+}
+
+priv fn pj_bad(e: std.json.Bad) -> Error {
+    Error.BadPrivateKeyJson
+}
+
+priv fn pull_peek_null(mut p: std.json.Pull) -> bool {
+    let k: std.json.Kind = p.peek_kind() ?? .Null
+    match k {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn pull_read_str_or_null(mut p: std.json.Pull) -> str fails { Error } {
+    if pull_peek_null(mut p) {
+        let _ = try { p.read_null()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+        return ""
+    }
+    try { p.read_str()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+}
+
+priv fn pull_read_i64_or_null(mut p: std.json.Pull) -> i64 fails { Error } {
+    if pull_peek_null(mut p) {
+        let _ = try { p.read_null()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+        return 0i64
+    }
+    try { p.read_i64()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+}
+
+priv fn pull_read_bool_or_null(mut p: std.json.Pull) -> bool fails { Error } {
+    if pull_peek_null(mut p) {
+        let _ = try { p.read_null()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+        return false
+    }
+    try { p.read_bool()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+}
+
+priv fn parse_public_json(mut p: std.json.Pull, mut ci: ConnInfo) fails { Error } {
+    try { p.enter_object()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+    loop {
+        let raw: Option<[u8]> = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+        match raw {
+            .None => break,
+            .Some(k) => {
+                if std.json.key_eq(k, "ServerPublic") {
+                    let s: str = pull_read_str_or_null(mut p)?
+                    if s.len() > 0u64 {
+                        let pk = try { tskey.NodePublic.from_text(s)? } catch {
+                            tskey.Error.ZeroKey => fail Error.BadPrivateKey,
+                            tskey.Error.LowOrderPoint => fail Error.BadPrivateKey,
+                            tskey.Error.TooShort => fail Error.BadPrivateKey,
+                            tskey.Error.BadTag => fail Error.BadPrivateKey,
+                            tskey.Error.BadPrefix => fail Error.BadPrivateKey,
+                            tskey.Error.BadLength => fail Error.BadPrivateKey,
+                            tskey.Error.BadHex => fail Error.BadPrivateKey,
+                        }
+                        ci.server_public = pk
+                    }
+                } else if std.json.key_eq(k, "ServerDiscoPublic") {
+                    let s: str = pull_read_str_or_null(mut p)?
+                    if s.len() > 0u64 {
+                        let key = try { tskey.DiscoPublic.from_text(s)? } catch {
+                            tskey.Error.ZeroKey => fail Error.BadPrivateKey,
+                            tskey.Error.LowOrderPoint => fail Error.BadPrivateKey,
+                            tskey.Error.TooShort => fail Error.BadPrivateKey,
+                            tskey.Error.BadTag => fail Error.BadPrivateKey,
+                            tskey.Error.BadPrefix => fail Error.BadPrivateKey,
+                            tskey.Error.BadLength => fail Error.BadPrivateKey,
+                            tskey.Error.BadHex => fail Error.BadPrivateKey,
+                        }
+                        ci.server_disco_public = key
+                    }
+                } else if std.json.key_eq(k, "PresharedKey") {
+                    let s: str = pull_read_str_or_null(mut p)?
+                    if s.len() > 0u64 {
+                        ci.preshared_key = preshared_key_from_text(s)?
+                    }
+                } else if std.json.key_eq(k, "Hybrid") {
+                    ci.hybrid = pull_read_bool_or_null(mut p)?
+                } else if std.json.key_eq(k, "RegionID") {
+                    ci.region_id = pull_read_i64_or_null(mut p)?
+                } else if std.json.key_eq(k, "Region") {
+                    if pull_peek_null(mut p) {
+                        let _ = try { p.read_null()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+                    } else {
+                        try { p.enter_array()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+                        loop {
+                            let nk: Option<std.json.Kind> = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+                            match nk {
+                                .None => break,
+                                .Some(kind) => {
+                                    match kind {
+                                        .Null => {
+                                            let _ = try { p.read_null()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+                                        }
+                                        _ => {
+                                            let r: tailcfg.DERPRegion = try { p.decode<tailcfg.DERPRegion>()? } catch {
+                                                std.json.Bad { .. } => fail Error.BadPrivateKeyJson,
+                                            }
+                                            ci.regions.push(move r)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    try { p.skip_value()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+                }
+            }
+        }
+    }
+}
+
+/// Parses a saved key JSON document, as Go `json.Unmarshal` into `tailcat.PrivateKey`.
+pub fn private_key_from_json(text: str) -> PrivateKey fails { Error } {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let p: std.json.Pull = std.json.Pull.new(raw.view_of())
+    let k: Option<std.json.Kind> = try { p.next_doc()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+    match k {
+        .None => fail Error.BadPrivateKeyJson,
+        .Some(kind) => {
+            match kind {
+                .Object => {}
+                _ => fail Error.BadPrivateKeyJson,
+            }
+        }
+    }
+    let pk = PrivateKey { private: tskey.NodePrivate.from_raw32([0u8; 32]), public: ConnInfo.new() }
+    try { p.enter_object()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+    loop {
+        let raw_key: Option<[u8]> = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+        match raw_key {
+            .None => break,
+            .Some(k) => {
+                if std.json.key_eq(k, "Private") {
+                    let s: str = pull_read_str_or_null(mut p)?
+                    if s.len() > 0u64 {
+                        let sk = try { tskey.NodePrivate.from_text(s)? } catch {
+                            tskey.Error.ZeroKey => fail Error.BadPrivateKey,
+                            tskey.Error.LowOrderPoint => fail Error.BadPrivateKey,
+                            tskey.Error.TooShort => fail Error.BadPrivateKey,
+                            tskey.Error.BadTag => fail Error.BadPrivateKey,
+                            tskey.Error.BadPrefix => fail Error.BadPrivateKey,
+                            tskey.Error.BadLength => fail Error.BadPrivateKey,
+                            tskey.Error.BadHex => fail Error.BadPrivateKey,
+                        }
+                        pk.private = sk
+                    }
+                } else if std.json.key_eq(k, "Public") {
+                    parse_public_json(mut p, mut pk.public)?
+                } else {
+                    try { p.skip_value()? } catch { std.json.Bad { .. } => fail Error.BadPrivateKeyJson }
+                }
+            }
+        }
+    }
+    if !p.at_end() { fail Error.BadPrivateKeyJson }
+    pk
+}
+
+priv fn preshared_key_from_text(s: str) -> PresharedKey fails { Error } {
+    PresharedKey.from_text(s)?
+}

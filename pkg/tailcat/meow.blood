@@ -1,0 +1,633 @@
+// Ported from github.com/tailscale/tailcat disco.go and the meow handling in tailcat.go
+// (onDERPRecv, onMeow, sweepIdleClients, Client.ping, initLocked) (BSD-3-Clause)
+/// The Meow discovery handshake as sans-I/O state machines.
+///
+/// Meow packets are raw DERP packets: `"meow"` magic, a one-byte type, and for a ping the
+/// sender's node and disco public keys plus an optional 8-byte instance ID. The client pings
+/// every second until the server answers `meowed`, within a timeout. The server learns the
+/// client's node key from the authenticated DERP source, its disco key from the ping, and adds
+/// it as a peer after the optional allow hook approves. All maps are bounded.
+namespace tailcat
+
+pub const MEOW_TYPE_PING: u8 = 1u8
+pub const MEOW_TYPE_PONG: u8 = 2u8
+pub const MEOW_INSTANCE_LEN: u64 = 8u64
+pub const MEOW_RETRY_MS: u64 = 1_000u64
+pub const MEOW_TIMEOUT_MS: u64 = 10_000u64
+/// Server bound: at most this many connected clients.
+pub const MAX_MEOW_CLIENTS: u64 = 4_096u64
+/// Server bound: at most this many idle clients kept aside.
+pub const MAX_MEOW_DORMANT: u64 = 4_096u64
+/// Server bound: at most this many allow-hook decisions in flight.
+pub const MAX_MEOW_PENDING_ALLOW: u64 = 256u64
+/// Default server idle timeout before a quiet client is set aside (15 minutes).
+pub const CLIENT_IDLE_TIMEOUT_MS: u64 = 900_000u64
+
+priv const MEOW_MAGIC_0: u8 = 109u8 // 'm'
+priv const MEOW_MAGIC_1: u8 = 101u8 // 'e'
+priv const MEOW_MAGIC_2: u8 = 111u8 // 'o'
+priv const MEOW_MAGIC_3: u8 = 119u8 // 'w'
+priv const PING_KEYS_OFFSET: u64 = 5u64
+priv const PING_INSTANCE_OFFSET: u64 = 5u64 + 32u64 + 32u64
+priv const PING_MIN_LEN: u64 = 5u64 + 32u64 + 32u64
+
+@derive(Eq)
+pub struct MeowPing {
+    pub node_key: tskey.NodePublic
+    pub disco_key: tskey.DiscoPublic
+    /// The instance ID after the keys, or zero when absent or truncated (old clients).
+    pub instance: [u8; 8]
+}
+
+/// Whether `pkt` starts with the 4-byte `meow` magic.
+pub fn is_meow_packet(pkt: [u8]) -> bool {
+    pkt.len() >= 4u64 && pkt[0] == MEOW_MAGIC_0 && pkt[1] == MEOW_MAGIC_1
+        && pkt[2] == MEOW_MAGIC_2 && pkt[3] == MEOW_MAGIC_3
+}
+
+/// Whether `pkt` is a `meowed` acknowledgment (magic plus type 2).
+pub fn is_meowed_packet(pkt: [u8]) -> bool {
+    pkt.len() >= 5u64 && pkt[0] == MEOW_MAGIC_0 && pkt[1] == MEOW_MAGIC_1
+        && pkt[2] == MEOW_MAGIC_2 && pkt[3] == MEOW_MAGIC_3 && pkt[4] == MEOW_TYPE_PONG
+}
+
+priv fn copy32(slice: [u8]) -> [u8; 32] {
+    let a: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { a[i] = slice[i] }
+    a
+}
+
+/// Parses a meow ping. Trailing bytes are ignored; a missing or truncated instance ID reads as
+/// zero. A zero disco key rejects the packet, as Go `ParseMeowPing`.
+pub fn parse_meow_ping(pkt: [u8]) -> Option<MeowPing> {
+    if !is_meow_packet(pkt) || pkt.len() < PING_MIN_LEN { return Option.None }
+    if pkt[4] != MEOW_TYPE_PING { return Option.None }
+    let node_raw: [u8; 32] = copy32(pkt[PING_KEYS_OFFSET..PING_KEYS_OFFSET + 32u64])
+    let disco_raw: [u8; 32] = copy32(pkt[PING_KEYS_OFFSET + 32u64..PING_KEYS_OFFSET + 64u64])
+    let disco = tskey.DiscoPublic.from_raw32(disco_raw)
+    if disco.is_zero() { return Option.None }
+    let inst: [u8; 8] = [0u8; 8]
+    if pkt.len() >= PING_INSTANCE_OFFSET + MEOW_INSTANCE_LEN {
+        for i in 0..MEOW_INSTANCE_LEN { inst[i] = pkt[PING_INSTANCE_OFFSET + i] }
+    }
+    Option.Some(MeowPing {
+        node_key: tskey.NodePublic.from_raw32(node_raw)
+        disco_key: disco
+        instance: inst
+    })
+}
+
+/// Appends the magic and type prefix for a ping to `out`.
+pub fn encode_meow_ping_into(
+    node_key: tskey.NodePublic,
+    disco_key: tskey.DiscoPublic,
+    instance: Option<[u8; 8]>,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_byte(MEOW_MAGIC_0)
+    out.push_byte(MEOW_MAGIC_1)
+    out.push_byte(MEOW_MAGIC_2)
+    out.push_byte(MEOW_MAGIC_3)
+    out.push_byte(MEOW_TYPE_PING)
+    let n: [u8; 32] = node_key.raw32()
+    out.push_bytes(n)
+    let d: [u8; 32] = disco_key.raw32()
+    out.push_bytes(d)
+    match instance {
+        .Some(id) => out.push_bytes(id),
+        .None => {}
+    }
+}
+
+/// Encodes a meow ping.
+pub fn encode_meow_ping(
+    node_key: tskey.NodePublic,
+    disco_key: tskey.DiscoPublic,
+    instance: Option<[u8; 8]>,
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_meow_ping_into(node_key, disco_key, instance, mut out)
+    out.into_vec()
+}
+
+/// Appends a `meowed` packet to `out`.
+pub fn encode_meowed_into(mut out: std.bytes.Bytes) {
+    out.push_byte(MEOW_MAGIC_0)
+    out.push_byte(MEOW_MAGIC_1)
+    out.push_byte(MEOW_MAGIC_2)
+    out.push_byte(MEOW_MAGIC_3)
+    out.push_byte(MEOW_TYPE_PONG)
+}
+
+/// Encodes a `meowed` acknowledgment.
+pub fn encode_meowed() -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_meowed_into(mut out)
+    out.into_vec()
+}
+
+/// A fresh random 8-byte meow instance ID.
+pub fn meow_instance_new() -> [u8; 8] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(8u64)?
+    if raw.len() != 8u64 { fail std.os.Errno { code: std.os.EIO } }
+    let id: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 { id[i] = raw[i] }
+    id
+}
+
+// --- server ---
+
+@derive(Eq)
+priv struct ClientRecord {
+    node_key: tskey.NodePublic
+    disco_key: tskey.DiscoPublic
+    instance: [u8; 8]
+    last_busy_ms: u64
+    node_id: i64
+}
+
+@derive(Copy, Eq)
+priv struct DormantClient {
+    disco_key: tskey.DiscoPublic
+    instance: [u8; 8]
+}
+
+@derive(Eq)
+priv struct PendingAllow {
+    node_key: tskey.NodePublic
+    disco_key: tskey.DiscoPublic
+    instance: [u8; 8]
+    has_pong: bool
+    derp_region: u32
+}
+
+/// Events for the server owner. `PeerAdded` and `PeerRestarted` mean add/update the peer in the
+/// network map and advertise endpoints; `PeerRemoved` means remove it. `SendMeowed` means send
+/// [[encode_meowed]] to `to` at `derp_region`. `AllowRequest` waits for [[MeowServer.decide_allow]].
+@derive(Copy, Eq)
+pub enum MeowServerEvent {
+    AllowRequest { node_key: tskey.NodePublic }
+    PeerAdded { node_key: tskey.NodePublic, disco_key: tskey.DiscoPublic, node_id: i64 }
+    PeerRestarted { node_key: tskey.NodePublic, disco_key: tskey.DiscoPublic }
+    PeerRefused { node_key: tskey.NodePublic }
+    PeerRemoved { node_key: tskey.NodePublic }
+    SendMeowed { to: tskey.NodePublic, derp_region: u32 }
+}
+
+/// Server handshake configuration.
+@derive(Copy, Eq)
+pub struct MeowServerConfig {
+    /// Whether an allow hook is configured (Go `Server.AllowClient != nil`). A client admitted
+    /// from a non-meow packet for a dormant client is also asked again, as Go does.
+    pub has_allow_hook: bool
+    pub max_clients: u64
+    pub max_dormant: u64
+    pub max_pending_allow: u64
+    pub idle_timeout_ms: u64
+}
+
+/// Default server config: no allow hook, bounds at the package constants.
+pub fn MeowServerConfig.new() -> MeowServerConfig {
+    MeowServerConfig {
+        has_allow_hook: false
+        max_clients: MAX_MEOW_CLIENTS
+        max_dormant: MAX_MEOW_DORMANT
+        max_pending_allow: MAX_MEOW_PENDING_ALLOW
+        idle_timeout_ms: CLIENT_IDLE_TIMEOUT_MS
+    }
+}
+
+/// The server side of the Meow handshake.
+pub struct MeowServer {
+    priv config: MeowServerConfig
+    priv clients: Map<tskey.NodePublic, ClientRecord>
+    priv dormant: Map<tskey.NodePublic, DormantClient>
+    priv pending: Map<tskey.NodePublic, PendingAllow>
+    priv next_client_id: i64
+}
+
+/// Creates an empty server state machine.
+pub fn MeowServer.new(config: MeowServerConfig) -> MeowServer {
+    MeowServer {
+        config: MeowServerConfig {
+            has_allow_hook: config.has_allow_hook
+            max_clients: config.max_clients
+            max_dormant: config.max_dormant
+            max_pending_allow: config.max_pending_allow
+            idle_timeout_ms: config.idle_timeout_ms
+        }
+        clients: Map.new<tskey.NodePublic, ClientRecord>()
+        dormant: Map.new<tskey.NodePublic, DormantClient>()
+        pending: Map.new<tskey.NodePublic, PendingAllow>()
+        next_client_id: 2i64
+    }
+}
+
+/// Number of connected clients.
+pub fn MeowServer.peer_count(s: MeowServer) -> u64 { s.clients.len() }
+
+/// Number of idle clients set aside.
+pub fn MeowServer.dormant_count(s: MeowServer) -> u64 { s.dormant.len() }
+
+/// Number of allow-hook decisions in flight.
+pub fn MeowServer.pending_count(s: MeowServer) -> u64 { s.pending.len() }
+
+/// Whether `node_key` is a connected client.
+pub fn MeowServer.has_peer(s: MeowServer, node_key: tskey.NodePublic) -> bool {
+    s.clients.contains(node_key)
+}
+
+/// The disco key the server recorded for a connected client.
+pub fn MeowServer.peer_disco_key(s: MeowServer, node_key: tskey.NodePublic) -> Option<tskey.DiscoPublic> {
+    match s.clients.lookup(node_key) {
+        .Some(rec) => Option.Some(rec.disco_key),
+        .None => Option.None,
+    }
+}
+
+/// The instance ID the server last saw for a connected client.
+pub fn MeowServer.peer_instance(s: MeowServer, node_key: tskey.NodePublic) -> Option<[u8; 8]> {
+    match s.clients.lookup(node_key) {
+        .Some(rec) => Option.Some(rec.instance),
+        .None => Option.None,
+    }
+}
+
+priv fn add_client(
+    mut s: MeowServer,
+    now_ms: u64,
+    src: tskey.NodePublic,
+    disco_pub: tskey.DiscoPublic,
+    inst: [u8; 8],
+    has_pong: bool,
+    derp_region: u32,
+    mut events: Vec<MeowServerEvent>,
+) -> bool {
+    if s.clients.len() >= s.config.max_clients { return false }
+    let id: i64 = s.next_client_id
+    if id < 2i64 { id = 2i64 }
+    s.next_client_id = id + 1i64
+    let rec = ClientRecord {
+        node_key: src
+        disco_key: disco_pub
+        instance: inst
+        last_busy_ms: now_ms
+        node_id: id
+    }
+    s.clients.insert(src, rec)
+    let _ = s.dormant.remove(src)
+    events.push(.PeerAdded { node_key: src, disco_key: disco_pub, node_id: id })
+    if has_pong { events.push(.SendMeowed { to: src, derp_region }) }
+    true
+}
+
+priv fn accept_client(
+    mut s: MeowServer,
+    now_ms: u64,
+    src: tskey.NodePublic,
+    disco_pub: tskey.DiscoPublic,
+    inst: [u8; 8],
+    has_pong: bool,
+    derp_region: u32,
+    mut events: Vec<MeowServerEvent>,
+) -> bool {
+    match s.clients.lookup(src) {
+        .Some(old) => {
+            let rec: ClientRecord = old
+            if rec.instance != inst {
+                let updated = ClientRecord {
+                    node_key: rec.node_key
+                    disco_key: rec.disco_key
+                    instance: inst
+                    last_busy_ms: rec.last_busy_ms
+                    node_id: rec.node_id
+                }
+                s.clients.insert(src, updated)
+                events.push(.PeerRestarted { node_key: src, disco_key: rec.disco_key })
+            }
+            if has_pong { events.push(.SendMeowed { to: src, derp_region }) }
+            return true
+        }
+        .None => {}
+    }
+    if s.config.has_allow_hook {
+        if s.pending.contains(src) { return false }
+        if s.pending.len() >= s.config.max_pending_allow { return false }
+        s.pending.insert(src, PendingAllow {
+            node_key: src
+            disco_key: disco_pub
+            instance: inst
+            has_pong
+            derp_region
+        })
+        events.push(.AllowRequest { node_key: src })
+        return false
+    }
+    add_client(mut s, now_ms, src, disco_pub, inst, has_pong, derp_region, mut events)
+}
+
+/// Feeds one raw DERP packet. Returns true when the packet is consumed by the handshake (the Go
+/// `onDERPRecv` return value). A valid meow ping is consumed whether or not the client is
+/// admitted; a non-meow packet is consumed only when it wakes a dormant client, in which case
+/// the packet is dropped (WireGuard retransmits).
+pub fn MeowServer.on_derp_packet(
+    mut s: MeowServer,
+    now_ms: u64,
+    derp_region: u32,
+    from: tskey.NodePublic,
+    pkt: [u8],
+    mut events: Vec<MeowServerEvent>,
+) -> bool {
+    if is_meow_packet(pkt) {
+        if is_meowed_packet(pkt) { return true } // server ignores meowed
+        match parse_meow_ping(pkt) {
+            .Some(ping) => {
+                // Go uses src (the DERP sender key) as the client node key and ignores the
+                // node key embedded in the ping.
+                let _ = accept_client(mut s, now_ms, from, ping.disco_key, ping.instance, true, derp_region, mut events)
+                return true
+            }
+            .None => return false,
+        }
+    }
+    match s.dormant.get_cloned(from) {
+        .Some(dc) => {
+            let _ = s.dormant.remove(from)
+            let _ = accept_client(mut s, now_ms, from, dc.disco_key, dc.instance, false, 0u32, mut events)
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Resolves a pending [[MeowServerEvent.AllowRequest]]. When allowed, adds the peer and emits
+/// `PeerAdded` (and `SendMeowed` if the request came from a meow ping). Returns whether the
+/// client was added.
+pub fn MeowServer.decide_allow(
+    mut s: MeowServer,
+    now_ms: u64,
+    node_key: tskey.NodePublic,
+    allowed: bool,
+    mut events: Vec<MeowServerEvent>,
+) -> bool {
+    match s.pending.get_cloned(node_key) {
+        .None => false,
+        .Some(p) => {
+            let _ = s.pending.remove(node_key)
+            if !allowed {
+                events.push(.PeerRefused { node_key })
+                return false
+            }
+            add_client(mut s, now_ms, p.node_key, p.disco_key, p.instance, p.has_pong, p.derp_region, mut events)
+        }
+    }
+}
+
+/// Sets aside every client that has had no busy connection for `idle_timeout_ms`, as Go
+/// `sweepIdleClients`. `busy_addrs` are the tunnel IP addresses with active netstack endpoints.
+pub fn MeowServer.sweep_idle(
+    mut s: MeowServer,
+    now_ms: u64,
+    busy_addrs: [std.sys.IpAddr],
+    mut events: Vec<MeowServerEvent>,
+) -> u64 {
+    let n: u64 = 0u64
+    let keys: Vec<tskey.NodePublic> = s.clients.keys()
+    for k in keys {
+        match s.clients.get_cloned(k) {
+            .None => {}
+            .Some(rec) => {
+                let addr: std.sys.IpAddr = tc_addr_for_key(rec.node_key)
+                let busy: bool = false
+                for i in 0..busy_addrs.len() {
+                    if busy_addrs[i] == addr { busy = true }
+                }
+                if busy {
+                    let busy_rec = ClientRecord {
+                        node_key: rec.node_key
+                        disco_key: rec.disco_key
+                        instance: rec.instance
+                        last_busy_ms: now_ms
+                        node_id: rec.node_id
+                    }
+                    s.clients.insert(k, busy_rec)
+                    continue
+                }
+                if now_ms >= rec.last_busy_ms && now_ms - rec.last_busy_ms < s.config.idle_timeout_ms {
+                    continue
+                }
+                if s.dormant.len() < s.config.max_dormant {
+                    s.dormant.insert(k, DormantClient { disco_key: rec.disco_key, instance: rec.instance })
+                }
+                let _ = s.clients.remove(k)
+                events.push(.PeerRemoved { node_key: k })
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+/// Drops a connected (or dormant) client, as Go `Server.DisconnectClient`. Emits `PeerRemoved`
+/// only for a connected client.
+pub fn MeowServer.disconnect_client(
+    mut s: MeowServer,
+    node_key: tskey.NodePublic,
+    mut events: Vec<MeowServerEvent>,
+) -> bool {
+    let was_connected: bool = s.clients.contains(node_key)
+    let was_dormant: bool = s.dormant.contains(node_key)
+    if !was_connected && !was_dormant { return false }
+    let _ = s.clients.remove(node_key)
+    let _ = s.dormant.remove(node_key)
+    let _ = s.pending.remove(node_key)
+    if was_connected { events.push(.PeerRemoved { node_key }) }
+    true
+}
+
+// --- client ---
+
+@derive(Copy, Eq, std.Show)
+pub enum MeowClientState {
+    Idle
+    Pinging
+    Acked
+    TimedOut
+}
+
+/// Events for the client owner. `SendPing` sends [[MeowClient.encode_current_ping]] to `to` at
+/// `derp_region`; `Acked` means the server added us (advertise endpoints); `TimedOut` ends a
+/// ping attempt.
+@derive(Copy, Eq)
+pub enum MeowClientEvent {
+    SendPing { to: tskey.NodePublic, derp_region: u32 }
+    Acked { latency_ms: u64 }
+    TimedOut { last_send_failed: bool }
+}
+
+/// Client handshake configuration.
+pub struct MeowClientConfig {
+    pub server_public: tskey.NodePublic
+    pub node_public: tskey.NodePublic
+    pub disco_public: tskey.DiscoPublic
+    pub instance: [u8; 8]
+    pub region_id: u32
+    pub retry_ms: u64
+    pub timeout_ms: u64
+}
+
+/// Default 1 s retransmit and 10 s timeout, as Go `Client.ping`.
+pub fn MeowClientConfig.new(
+    server_public: tskey.NodePublic,
+    node_public: tskey.NodePublic,
+    disco_public: tskey.DiscoPublic,
+    instance: [u8; 8],
+    region_id: u32,
+) -> MeowClientConfig {
+    MeowClientConfig {
+        server_public
+        node_public
+        disco_public
+        instance
+        region_id
+        retry_ms: MEOW_RETRY_MS
+        timeout_ms: MEOW_TIMEOUT_MS
+    }
+}
+
+/// The client side of the Meow handshake.
+pub struct MeowClient {
+    priv config: MeowClientConfig
+    priv state: MeowClientState
+    priv started_ms: u64
+    priv next_send_ms: u64
+    priv deadline_ms: u64
+    priv latency_ms: u64
+    priv last_send_failed: bool
+}
+
+/// Creates an idle client state machine.
+pub fn MeowClient.new(config: MeowClientConfig) -> MeowClient {
+    MeowClient {
+        config: MeowClientConfig {
+            server_public: config.server_public
+            node_public: config.node_public
+            disco_public: config.disco_public
+            instance: config.instance
+            region_id: config.region_id
+            retry_ms: config.retry_ms
+            timeout_ms: config.timeout_ms
+        }
+        state: .Idle
+        started_ms: 0u64
+        next_send_ms: 0u64
+        deadline_ms: 0u64
+        latency_ms: 0u64
+        last_send_failed: false
+    }
+}
+
+/// Current handshake state.
+pub fn MeowClient.state(c: MeowClient) -> MeowClientState { c.state }
+
+/// Whether the server acknowledged the handshake.
+pub fn MeowClient.is_acked(c: MeowClient) -> bool { c.state is .Acked }
+
+/// The measured ping round trip, once acknowledged.
+pub fn MeowClient.latency_ms(c: MeowClient) -> Option<u64> {
+    match c.state {
+        .Acked => Option.Some(c.latency_ms),
+        _ => Option.None,
+    }
+}
+
+/// The ping packet for this client's keys and instance ID.
+pub fn MeowClient.encode_current_ping(c: MeowClient) -> Vec<u8> {
+    encode_meow_ping(c.config.node_public, c.config.disco_public, Option.Some(c.config.instance))
+}
+
+priv fn add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+/// Starts a ping attempt: sends the first ping and arms the retry and timeout deadlines. Returns
+/// false when already pinging or already acknowledged (Go's ack channel closes once).
+pub fn MeowClient.start_ping(mut c: MeowClient, now_ms: u64, mut events: Vec<MeowClientEvent>) -> bool {
+    match c.state {
+        .Acked => return false,
+        .Pinging => return false,
+        _ => {}
+    }
+    c.state = .Pinging
+    c.started_ms = now_ms
+    c.last_send_failed = false
+    let step: u64 = if c.config.retry_ms == 0u64 { 1u64 } else { c.config.retry_ms }
+    c.next_send_ms = add_u64(now_ms, step)
+    c.deadline_ms = add_u64(now_ms, c.config.timeout_ms)
+    events.push(.SendPing { to: c.config.server_public, derp_region: c.config.region_id })
+    true
+}
+
+/// Advances the client on a timer deadline. Resends every `retry_ms` and fails at `timeout_ms`.
+pub fn MeowClient.on_timer(mut c: MeowClient, now_ms: u64, mut events: Vec<MeowClientEvent>) {
+    if !(c.state is .Pinging) { return }
+    if now_ms >= c.deadline_ms {
+        c.state = .TimedOut
+        events.push(.TimedOut { last_send_failed: c.last_send_failed })
+        return
+    }
+    if now_ms >= c.next_send_ms {
+        events.push(.SendPing { to: c.config.server_public, derp_region: c.config.region_id })
+        let step: u64 = if c.config.retry_ms == 0u64 { 1u64 } else { c.config.retry_ms }
+        let next: u64 = c.next_send_ms
+        let guard: u64 = 0u64
+        while next <= now_ms && guard < 1_000_000u64 {
+            next = add_u64(next, step)
+            guard += 1u64
+        }
+        c.next_send_ms = next
+    }
+}
+
+/// Next timer deadline, or `None` when idle, acknowledged or timed out.
+pub fn MeowClient.next_deadline(c: MeowClient) -> Option<u64> {
+    if !(c.state is .Pinging) { return Option.None }
+    if c.next_send_ms < c.deadline_ms {
+        Option.Some(c.next_send_ms)
+    } else {
+        Option.Some(c.deadline_ms)
+    }
+}
+
+/// Records whether the most recent `SendPing` went out (false includes DERP queue failure; the
+/// client keeps retrying and notes it in the timeout event, as Go's `lastSendErr`).
+pub fn MeowClient.on_send_result(mut c: MeowClient, ok: bool) {
+    c.last_send_failed = !ok
+}
+
+/// Feeds one raw DERP packet from `from`. Returns true when the packet is consumed by the
+/// handshake. Unlike Go, a `meowed` from a key other than the configured server is ignored.
+pub fn MeowClient.on_derp_packet(
+    mut c: MeowClient,
+    now_ms: u64,
+    from: tskey.NodePublic,
+    pkt: [u8],
+    mut events: Vec<MeowClientEvent>,
+) -> bool {
+    if !is_meow_packet(pkt) { return false }
+    if from != c.config.server_public { return false }
+    if is_meowed_packet(pkt) {
+        if c.state is .Acked { return true }
+        let lat: u64 = if c.state is .Pinging {
+            if now_ms >= c.started_ms { now_ms - c.started_ms } else { 0u64 }
+        } else {
+            0u64
+        }
+        c.state = .Acked
+        c.latency_ms = lat
+        events.push(.Acked { latency_ms: lat })
+        return true
+    }
+    // Client ignores meow pings and unknown meow types.
+    true
+}

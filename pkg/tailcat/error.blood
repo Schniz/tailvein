@@ -1,0 +1,73 @@
+// Ported from github.com/tailscale/tailcat (BSD-3-Clause)
+/// Typed errors for the tailcat library. No variant carries secret bytes.
+namespace tailcat
+
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    /// An address string does not start with the `tc` prefix.
+    BadAddressPrefix
+    /// The base64url payload of an address is not valid strict unpadded base64.
+    BadBase64
+    /// An address payload is empty.
+    CborEmpty
+    /// CBOR input ended before a complete value.
+    CborEof
+    /// CBOR input is not valid for the expected type.
+    CborSyntax
+    /// A CBOR break code appeared outside an indefinite-length item.
+    CborUnexpectedBreak
+    /// Extra bytes follow the top-level CBOR value.
+    CborTrailing { at: u64, n: u64 }
+    /// A node public key in CBOR did not have 32 bytes.
+    CborNodeKeyLength { got: u64, want: u64 }
+    /// A disco public key in CBOR did not have 32 bytes.
+    CborDiscoKeyLength { got: u64, want: u64 }
+    /// A wire pre-shared key has the wrong length for the address handshake type.
+    PskLength { got: u64, want: u64 }
+    /// A region element in an address is CBOR null.
+    NullRegion { index: u64 }
+    /// A node element in an address region is CBOR null.
+    NullNode { region_index: u64, node: u64 }
+    /// Auto region selection found no regions.
+    NoDerpRegions
+    /// A DERP region ID is absent from the DERP map.
+    RegionNotFound { region_id: i64 }
+    /// A private key text or saved key file is invalid.
+    BadPrivateKey
+    /// A pre-shared key text or field is invalid.
+    BadPresharedKey
+    /// A saved key JSON document is invalid.
+    BadPrivateKeyJson
+    /// DERP map bytes are empty or not valid JSON for tailcfg.DERPMap.
+    BadDerpMapJson
+    /// A remote peer would exceed a fixed state bound.
+    PeerLimit
+    /// A randomness request failed.
+    RandomFailed
+}
+
+/// Human-readable message. It matches the Go library messages where Go does not echo secrets.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .BadAddressPrefix => "tailcat address doesn't start with \"tc\"",
+        .BadBase64 => "base64 decode: invalid base64",
+        .CborEmpty => "CBOR unmarshal: EOF",
+        .CborEof => "CBOR unmarshal: unexpected EOF",
+        .CborSyntax => "CBOR unmarshal: cbor: malformed input",
+        .CborUnexpectedBreak => "CBOR unmarshal: cbor: unexpected \"break\" code",
+        .CborTrailing { at, n } => "CBOR unmarshal: cbor: $n bytes of extraneous data starting at index $at",
+        .CborNodeKeyLength { got, want } => "CBOR unmarshal: invalid node public key length $got, want $want",
+        .CborDiscoKeyLength { got, want } => "CBOR unmarshal: invalid disco public key length $got, want $want",
+        .PskLength { got, want } => "invalid tailcat address: WireGuard pre-shared key length $got, want $want",
+        .NullRegion { index } => "invalid tailcat address: region $index is null",
+        .NullNode { region_index, node } => "invalid tailcat address: region $region_index node $node is null",
+        .NoDerpRegions => "failed to auto-detect any regions",
+        .RegionNotFound { region_id } => "tailcat address specified DERP RegionID $region_id but no such region exists",
+        .BadPrivateKey => "invalid private key",
+        .BadPresharedKey => "invalid WireGuard pre-shared key",
+        .BadPrivateKeyJson => "invalid saved key JSON",
+        .BadDerpMapJson => "invalid DERP map JSON",
+        .PeerLimit => "tailcat: too many peers",
+        .RandomFailed => "randomness failed",
+    }
+}

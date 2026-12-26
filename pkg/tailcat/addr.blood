@@ -1,0 +1,784 @@
+// Ported from github.com/tailscale/tailcat wire.go, tailcat.go (Addr, ConnInfo, ParseAddr) and
+// tailcat.go (discoPrivateForNode, tcAddrForKey) (BSD-3-Clause)
+/// Tailcat addresses: a `tc`-prefixed base64url CBOR encoding of [[ConnInfo]], the wire types,
+/// and the deterministic tunnel IPv6 address derivation.
+namespace tailcat
+
+/// A compact tailcat address string, as given to clients.
+@derive(Eq)
+pub struct Addr {
+    pub raw: str
+}
+
+/// Wraps a string as an [[Addr]].
+pub fn Addr.new(s: str) -> Addr {
+    Addr { raw: s.clone() }
+}
+
+/// The string form of an address.
+pub fn Addr.text(a: Addr) -> str {
+    a.raw.clone()
+}
+
+/// Wire pre-shared key length for the standard handshake.
+pub const PRESHARED_KEY_LEN: u64 = 32u64
+/// Wire pre-shared key length in an address with [[ConnInfo.hybrid]].
+pub const HYBRID_PRESHARED_KEY_LEN: u64 = 16u64
+
+/// Optional 256-bit WireGuard pre-shared key. Has no Show so it is not logged by accident.
+@derive(Copy)
+pub struct PresharedKey {
+    priv k: [u8; 32]
+}
+
+impl std.Eq for PresharedKey {
+    fn eq(a: PresharedKey, b: PresharedKey) -> bool {
+        PresharedKey.equal(a, b)
+    }
+}
+
+/// The zero key, which disables the pre-shared-key layer.
+pub fn PresharedKey.zero() -> PresharedKey {
+    PresharedKey { k: [0u8; 32] }
+}
+
+/// Creates a new random non-zero pre-shared key, as Go `NewPresharedKey`.
+pub fn PresharedKey.new() -> PresharedKey needs { std.sys.Random } fails { std.os.Errno } {
+    loop {
+        let raw = std.sys.Random.bytes(32u64)?
+        if raw.len() != 32u64 { fail std.os.Errno { code: std.os.EIO } }
+        let k: PresharedKey = PresharedKey.zero()
+        for i in 0..32u64 { k.k[i] = raw[i] }
+        if !k.is_zero() { return k }
+    }
+    PresharedKey.zero()
+}
+
+/// Truncates to the 128-bit hybrid key, zero-padded to 32 bytes, as Go `ForHybrid`.
+pub fn PresharedKey.for_hybrid(p: PresharedKey) -> PresharedKey {
+    let out: PresharedKey = PresharedKey.zero()
+    for i in 0..HYBRID_PRESHARED_KEY_LEN { out.k[i] = p.k[i] }
+    out
+}
+
+/// Whether `p` is the zero key, in constant time.
+pub fn PresharedKey.is_zero(p: PresharedKey) -> bool {
+    let zero: [u8; 32] = [0u8; 32]
+    std.crypto.ct_eq_fixed(p.k, zero)
+}
+
+/// Constant-time comparison.
+pub fn PresharedKey.equal(p: PresharedKey, q: PresharedKey) -> bool {
+    std.crypto.ct_eq_fixed(p.k, q.k)
+}
+
+/// Raw 32 bytes.
+pub fn PresharedKey.raw32(p: PresharedKey) -> [u8; 32] {
+    p.k
+}
+
+/// Builds a key from raw bytes.
+pub fn PresharedKey.from_raw32(raw: [u8; 32]) -> PresharedKey {
+    PresharedKey { k: raw }
+}
+
+/// Text form `psk:<64 lowercase hex>`, matching Go `PresharedKey.MarshalText`.
+pub fn PresharedKey.to_text(p: PresharedKey) -> str {
+    let s: str = "psk:"
+    std.enc.push_hex(mut s, p.k, 32u64)
+    s
+}
+
+/// Parses `psk:<64 hex>`. Errors never echo the input.
+pub fn PresharedKey.from_text(text: str) -> PresharedKey fails { Error } {
+    if !text.starts_with("psk:") { fail Error.BadPresharedKey }
+    let rest: view str = text[4..]
+    if rest.len() != 64u64 { fail Error.BadPresharedKey }
+    let out: [u8; 32] = [0u8; 32]
+    let _ = try { std.enc.hex_decode(rest, mut out)? } catch {
+        std.Malformed { .. } => fail Error.BadPresharedKey,
+    }
+    PresharedKey { k: out }
+}
+
+/// Connection information for a tailcat server, serialized into an [[Addr]].
+@derive(Eq)
+pub struct ConnInfo {
+    /// The server's WireGuard node public key.
+    pub server_public: tskey.NodePublic
+    /// The server's path-discovery public key. May be zero in old addresses.
+    pub server_disco_public: tskey.DiscoPublic
+    /// The WireGuard pre-shared key. Zero disables the layer.
+    pub preshared_key: PresharedKey
+    /// Whether the server uses the hybrid post-quantum WireGuard handshake.
+    pub hybrid: bool
+    /// Embedded DERP regions, or empty when only [[ConnInfo.region_id]] is set.
+    pub regions: Vec<tailcfg.DERPRegion>
+    /// DERP region ID, or -1 to pick the nearest region at startup.
+    pub region_id: i64
+}
+
+/// A ConnInfo with all fields zero.
+pub fn ConnInfo.new() -> ConnInfo {
+    ConnInfo {
+        server_public: tskey.NodePublic.from_raw32([0u8; 32])
+        server_disco_public: tskey.DiscoPublic.from_raw32([0u8; 32])
+        preshared_key: PresharedKey.zero()
+        hybrid: false
+        regions: Vec.new<tailcfg.DERPRegion>()
+        region_id: 0i64
+    }
+}
+
+/// A DERP node as encoded in an address (wireNode).
+@derive(Eq, std.Default)
+pub struct WireNode {
+    pub is_null: bool
+    pub name: str
+    pub region_id: i64
+    pub host_name: str
+    pub cert_name: str
+    pub ipv4: str
+    pub ipv6: str
+    pub stun_port: i64
+    pub derp_port: i64
+    pub insecure_for_tests: bool
+}
+
+/// A DERP region as encoded in an address (wireRegion).
+@derive(Eq, std.Default)
+pub struct WireRegion {
+    pub is_null: bool
+    pub region_id: i64
+    pub region_code: str
+    pub region_name: str
+    pub nodes: Vec<WireNode>
+}
+
+/// The decoded wire form of an address, without fields [[parse_addr]] restores.
+@derive(Eq)
+pub struct WireConnInfo {
+    pub server_public: tskey.NodePublic
+    pub server_disco_public: Option<tskey.DiscoPublic>
+    /// Raw pre-shared key bytes exactly as on the wire (16 or 32 normally).
+    pub preshared_key: Option<Vec<u8>>
+    pub hybrid: bool
+    pub regions: Vec<WireRegion>
+    pub region_id: i64
+}
+
+priv fn zero_wire_conn_info() -> WireConnInfo {
+    WireConnInfo {
+        server_public: tskey.NodePublic.from_raw32([0u8; 32])
+        server_disco_public: Option.None
+        preshared_key: Option.None
+        hybrid: false
+        regions: Vec.new<WireRegion>()
+        region_id: 0i64
+    }
+}
+
+/// Converts a tailcfg DERP region to its wire form, dropping STUN-only nodes, as Go
+/// `wireRegionOf`.
+pub fn wire_region_of(r: tailcfg.DERPRegion) -> WireRegion {
+    let w: WireRegion = std.Default.default()
+    w.region_id = r.region_id
+    w.region_code = r.region_code.clone()
+    w.region_name = r.region_name.clone()
+    for i in 0..r.nodes.len() {
+        let n = r.nodes[i]
+        if n.stun_only { continue }
+        let wn: WireNode = std.Default.default()
+        wn.name = n.name.clone()
+        wn.region_id = n.region_id
+        wn.host_name = n.host_name.clone()
+        wn.cert_name = n.cert_name.clone()
+        wn.ipv4 = n.ipv4.clone()
+        wn.ipv6 = n.ipv6.clone()
+        wn.stun_port = n.stun_port
+        wn.derp_port = n.derp_port
+        wn.insecure_for_tests = n.insecure_for_tests
+        w.nodes.push(move wn)
+    }
+    w
+}
+
+/// Converts a wire region back to a tailcfg DERP region.
+pub fn wire_region_to_derp(w: WireRegion) -> tailcfg.DERPRegion {
+    let r: tailcfg.DERPRegion = std.Default.default()
+    r.region_id = w.region_id
+    r.region_code = w.region_code.clone()
+    r.region_name = w.region_name.clone()
+    for i in 0..w.nodes.len() {
+        let n = w.nodes[i]
+        let dn: tailcfg.DERPNode = std.Default.default()
+        dn.name = n.name.clone()
+        dn.region_id = n.region_id
+        dn.host_name = n.host_name.clone()
+        dn.cert_name = n.cert_name.clone()
+        dn.ipv4 = n.ipv4.clone()
+        dn.ipv6 = n.ipv6.clone()
+        dn.stun_port = n.stun_port
+        dn.derp_port = n.derp_port
+        dn.insecure_for_tests = n.insecure_for_tests
+        r.nodes.push(move dn)
+    }
+    r
+}
+
+/// Serializes a [[ConnInfo]] to an [[Addr]], matching Go `ConnInfo.Addr`.
+pub fn ConnInfo.addr(ci: ConnInfo) -> Addr {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let region_count: u64 = if ci.regions.len() > 0u64 { 1u64 } else { 0u64 }
+    let n: u64 = 1u64
+    if !ci.server_disco_public.is_zero() { n += 1u64 }
+    if !ci.preshared_key.is_zero() { n += 1u64 }
+    if ci.hybrid { n += 1u64 }
+    if region_count > 0u64 { n += 1u64 }
+    if ci.region_id != 0i64 { n += 1u64 }
+    cbor_put_map(mut out, n)
+    cbor_put_text(mut out, "p")
+    let pub_raw: [u8; 32] = ci.server_public.raw32()
+    cbor_put_bytes(mut out, pub_raw)
+    if !ci.server_disco_public.is_zero() {
+        cbor_put_text(mut out, "k")
+        let d_raw: [u8; 32] = ci.server_disco_public.raw32()
+        cbor_put_bytes(mut out, d_raw)
+    }
+    if !ci.preshared_key.is_zero() {
+        cbor_put_text(mut out, "q")
+        let p_raw: [u8; 32] = ci.preshared_key.raw32()
+        if ci.hybrid {
+            cbor_put_bytes(mut out, p_raw[0..16u64])
+        } else {
+            cbor_put_bytes(mut out, p_raw[0..32u64])
+        }
+    }
+    if ci.hybrid {
+        cbor_put_text(mut out, "y")
+        cbor_put_bool(mut out, true)
+    }
+    if region_count > 0u64 {
+        cbor_put_text(mut out, "r")
+        cbor_put_array(mut out, ci.regions.len())
+        for ri in 0..ci.regions.len() {
+            let r = ci.regions[ri]
+            let wr: WireRegion = wire_region_of(r)
+            // Match Go: strip fields that ParseAddr restores.
+            wr.region_id = 0i64
+            wr.region_code = ""
+            wr.region_name = ""
+            for node in mut wr.nodes {
+                node.region_id = 0i64
+                if node.host_name.len() > 0u64 { node.name = "" }
+            }
+            encode_wire_region(mut out, wr)
+        }
+    }
+    if ci.region_id != 0i64 {
+        cbor_put_text(mut out, "i")
+        cbor_put_i64(mut out, ci.region_id)
+    }
+    let s: str = "tc"
+    let encoded: str = std.enc.base64_str(out.view_of(), .UrlNoPad)
+    s.push(encoded)
+    Addr { raw: s }
+}
+
+priv fn encode_wire_region(mut out: std.bytes.Bytes, wr: WireRegion) {
+    let nodes_len: u64 = wr.nodes.len()
+    let fields: u64 = 0u64
+    if wr.region_id != 0i64 { fields += 1u64 }
+    if wr.region_code.len() > 0u64 { fields += 1u64 }
+    if wr.region_name.len() > 0u64 { fields += 1u64 }
+    if wr.is_null { fields = 1u64 } // unreachable on encode; null is only decoded
+    if nodes_len > 0u64 { fields += 1u64 }
+    cbor_put_map(mut out, fields)
+    if wr.region_id != 0i64 {
+        cbor_put_text(mut out, "i")
+        cbor_put_i64(mut out, wr.region_id)
+    }
+    if wr.region_code.len() > 0u64 {
+        cbor_put_text(mut out, "c")
+        cbor_put_text(mut out, wr.region_code)
+    }
+    if wr.region_name.len() > 0u64 {
+        cbor_put_text(mut out, "m")
+        cbor_put_text(mut out, wr.region_name)
+    }
+    if nodes_len > 0u64 {
+        cbor_put_text(mut out, "N")
+        cbor_put_array(mut out, nodes_len)
+        for ni in 0..nodes_len {
+            encode_wire_node(mut out, wr.nodes[ni])
+        }
+    }
+}
+
+priv fn encode_wire_node(mut out: std.bytes.Bytes, wn: WireNode) {
+    let fields: u64 = 0u64
+    if wn.name.len() > 0u64 { fields += 1u64 }
+    if wn.region_id != 0i64 { fields += 1u64 }
+    if wn.host_name.len() > 0u64 { fields += 1u64 }
+    if wn.cert_name.len() > 0u64 { fields += 1u64 }
+    if wn.ipv4.len() > 0u64 { fields += 1u64 }
+    if wn.ipv6.len() > 0u64 { fields += 1u64 }
+    if wn.stun_port != 0i64 { fields += 1u64 }
+    if wn.derp_port != 0i64 { fields += 1u64 }
+    if wn.insecure_for_tests { fields += 1u64 }
+    cbor_put_map(mut out, fields)
+    if wn.name.len() > 0u64 {
+        cbor_put_text(mut out, "n")
+        cbor_put_text(mut out, wn.name)
+    }
+    if wn.region_id != 0i64 {
+        cbor_put_text(mut out, "i")
+        cbor_put_i64(mut out, wn.region_id)
+    }
+    if wn.host_name.len() > 0u64 {
+        cbor_put_text(mut out, "h")
+        cbor_put_text(mut out, wn.host_name)
+    }
+    if wn.cert_name.len() > 0u64 {
+        cbor_put_text(mut out, "t")
+        cbor_put_text(mut out, wn.cert_name)
+    }
+    if wn.ipv4.len() > 0u64 {
+        cbor_put_text(mut out, "4")
+        cbor_put_text(mut out, wn.ipv4)
+    }
+    if wn.ipv6.len() > 0u64 {
+        cbor_put_text(mut out, "6")
+        cbor_put_text(mut out, wn.ipv6)
+    }
+    if wn.stun_port != 0i64 {
+        cbor_put_text(mut out, "s")
+        cbor_put_i64(mut out, wn.stun_port)
+    }
+    if wn.derp_port != 0i64 {
+        cbor_put_text(mut out, "d")
+        cbor_put_i64(mut out, wn.derp_port)
+    }
+    if wn.insecure_for_tests {
+        cbor_put_text(mut out, "x")
+        cbor_put_bool(mut out, true)
+    }
+}
+
+priv fn read_key32(mut r: CborReader, disco: bool) -> [u8; 32] fails { Error } {
+    let raw = cbor_read_byte_string(mut r)?
+    if raw.len() != 32u64 {
+        if disco {
+            fail Error.CborDiscoKeyLength { got: raw.len(), want: 32u64 }
+        }
+        fail Error.CborNodeKeyLength { got: raw.len(), want: 32u64 }
+    }
+    let a: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { a[i] = raw[i] }
+    a
+}
+
+priv fn decode_wire_node(mut r: CborReader, depth: u64) -> WireNode fails { Error } {
+    if cbor_is_null(r) {
+        cbor_read_null(mut r)?
+        let wn: WireNode = std.Default.default()
+        wn.is_null = true
+        return wn
+    }
+    let h: CborHead = cbor_read_head(mut r)?
+    if h.major != 5u8 { fail Error.CborSyntax }
+    let wn: WireNode = std.Default.default()
+    let seen_n: bool = false
+    let seen_i: bool = false
+    let seen_h: bool = false
+    let seen_t: bool = false
+    let seen_4: bool = false
+    let seen_6: bool = false
+    let seen_s: bool = false
+    let seen_d: bool = false
+    let seen_x: bool = false
+    let cnt: u64 = 0u64
+    loop {
+        if h.indef {
+            if cbor_peek_is_break(r) { cbor_end_container(mut r)?; break }
+        } else {
+            if cnt >= h.arg { break }
+            cnt += 1u64
+        }
+        let key: str = cbor_read_text_string(mut r)?
+        if key == "n" {
+            if seen_n { cbor_skip_value(mut r, depth)? } else { wn.name = cbor_read_text_string(mut r)?; seen_n = true }
+        } else if key == "i" {
+            if seen_i { cbor_skip_value(mut r, depth)? } else { wn.region_id = cbor_read_i64(mut r)?; seen_i = true }
+        } else if key == "h" {
+            if seen_h { cbor_skip_value(mut r, depth)? } else { wn.host_name = cbor_read_text_string(mut r)?; seen_h = true }
+        } else if key == "t" {
+            if seen_t { cbor_skip_value(mut r, depth)? } else { wn.cert_name = cbor_read_text_string(mut r)?; seen_t = true }
+        } else if key == "4" {
+            if seen_4 { cbor_skip_value(mut r, depth)? } else { wn.ipv4 = cbor_read_text_string(mut r)?; seen_4 = true }
+        } else if key == "6" {
+            if seen_6 { cbor_skip_value(mut r, depth)? } else { wn.ipv6 = cbor_read_text_string(mut r)?; seen_6 = true }
+        } else if key == "s" {
+            if seen_s { cbor_skip_value(mut r, depth)? } else { wn.stun_port = cbor_read_i64(mut r)?; seen_s = true }
+        } else if key == "d" {
+            if seen_d { cbor_skip_value(mut r, depth)? } else { wn.derp_port = cbor_read_i64(mut r)?; seen_d = true }
+        } else if key == "x" {
+            if seen_x { cbor_skip_value(mut r, depth)? } else { wn.insecure_for_tests = cbor_read_bool(mut r)?; seen_x = true }
+        } else {
+            cbor_skip_value(mut r, depth)?
+        }
+    }
+    wn
+}
+
+priv fn decode_wire_region(mut r: CborReader, depth: u64) -> WireRegion fails { Error } {
+    if cbor_is_null(r) {
+        cbor_read_null(mut r)?
+        let wr: WireRegion = std.Default.default()
+        wr.is_null = true
+        return wr
+    }
+    let h: CborHead = cbor_read_head(mut r)?
+    if h.major != 5u8 { fail Error.CborSyntax }
+    let wr: WireRegion = std.Default.default()
+    let seen_i: bool = false
+    let seen_c: bool = false
+    let seen_m: bool = false
+    let seen_n: bool = false
+    let cnt: u64 = 0u64
+    loop {
+        if h.indef {
+            if cbor_peek_is_break(r) { cbor_end_container(mut r)?; break }
+        } else {
+            if cnt >= h.arg { break }
+            cnt += 1u64
+        }
+        let key: str = cbor_read_text_string(mut r)?
+        if key == "i" {
+            if seen_i { cbor_skip_value(mut r, depth)? } else { wr.region_id = cbor_read_i64(mut r)?; seen_i = true }
+        } else if key == "c" {
+            if seen_c { cbor_skip_value(mut r, depth)? } else { wr.region_code = cbor_read_text_string(mut r)?; seen_c = true }
+        } else if key == "m" {
+            if seen_m { cbor_skip_value(mut r, depth)? } else { wr.region_name = cbor_read_text_string(mut r)?; seen_m = true }
+        } else if key == "N" {
+            if seen_n {
+                cbor_skip_value(mut r, depth)?
+            } else {
+                seen_n = true
+                if cbor_is_null(r) {
+                    cbor_read_null(mut r)?
+                } else {
+                    let nh: CborHead = cbor_read_head(mut r)?
+                    if nh.major != 4u8 { fail Error.CborSyntax }
+                    let ni: u64 = 0u64
+                    loop {
+                        if nh.indef {
+                            if cbor_peek_is_break(r) { cbor_end_container(mut r)?; break }
+                        } else {
+                            if ni >= nh.arg { break }
+                            ni += 1u64
+                        }
+                        wr.nodes.push(decode_wire_node(mut r, depth + 1u64)?)
+                    }
+                }
+            }
+        } else {
+            cbor_skip_value(mut r, depth)?
+        }
+    }
+    wr
+}
+
+priv fn decode_wire_conn_info(x: [u8]) -> WireConnInfo fails { Error } {
+    if x.len() == 0u64 { fail Error.CborEmpty }
+    let r: CborReader = cbor_reader(x)
+    let h: CborHead = cbor_read_head(mut r)?
+    if h.major != 5u8 { fail Error.CborSyntax }
+    let w: WireConnInfo = zero_wire_conn_info()
+    let seen_p: bool = false
+    let seen_k: bool = false
+    let seen_q: bool = false
+    let seen_y: bool = false
+    let seen_r: bool = false
+    let seen_i: bool = false
+    let cnt: u64 = 0u64
+    loop {
+        if h.indef {
+            if cbor_peek_is_break(r) { cbor_end_container(mut r)?; break }
+        } else {
+            if cnt >= h.arg { break }
+            cnt += 1u64
+        }
+        let key: str = cbor_read_text_string(mut r)?
+        if key == "p" {
+            if seen_p {
+                cbor_skip_value(mut r, 1u64)?
+            } else {
+                let raw: [u8; 32] = read_key32(mut r, false)?
+                w.server_public = tskey.NodePublic.from_raw32(raw)
+                seen_p = true
+            }
+        } else if key == "k" {
+            if seen_k {
+                cbor_skip_value(mut r, 1u64)?
+            } else {
+                seen_k = true
+                if cbor_is_null(r) {
+                    cbor_read_null(mut r)?
+                } else {
+                    let raw: [u8; 32] = read_key32(mut r, true)?
+                    w.server_disco_public = Option.Some(tskey.DiscoPublic.from_raw32(raw))
+                }
+            }
+        } else if key == "q" {
+            if seen_q {
+                cbor_skip_value(mut r, 1u64)?
+            } else {
+                seen_q = true
+                if cbor_is_null(r) {
+                    cbor_read_null(mut r)?
+                } else {
+                    w.preshared_key = Option.Some(cbor_read_byte_string(mut r)?)
+                }
+            }
+        } else if key == "y" {
+            if seen_y { cbor_skip_value(mut r, 1u64)? } else { w.hybrid = cbor_read_bool(mut r)?; seen_y = true }
+        } else if key == "r" {
+            if seen_r {
+                cbor_skip_value(mut r, 1u64)?
+            } else {
+                seen_r = true
+                if cbor_is_null(r) {
+                    cbor_read_null(mut r)?
+                } else {
+                    let rh: CborHead = cbor_read_head(mut r)?
+                    if rh.major != 4u8 { fail Error.CborSyntax }
+                    let ri: u64 = 0u64
+                    loop {
+                        if rh.indef {
+                            if cbor_peek_is_break(r) { cbor_end_container(mut r)?; break }
+                        } else {
+                            if ri >= rh.arg { break }
+                            ri += 1u64
+                        }
+                        w.regions.push(decode_wire_region(mut r, 1u64)?)
+                    }
+                }
+            }
+        } else if key == "i" {
+            if seen_i { cbor_skip_value(mut r, 1u64)? } else { w.region_id = cbor_read_i64(mut r)?; seen_i = true }
+        } else {
+            cbor_skip_value(mut r, 1u64)?
+        }
+    }
+    if r.at < x.len {
+        let at: u64 = r.at
+        fail Error.CborTrailing { at, n: x.len - at }
+    }
+    w
+}
+
+/// Decodes an address into its wire form, without restoring fields [[parse_addr]] synthesizes.
+pub fn parse_addr_raw(addr: Addr) -> WireConnInfo fails { Error } {
+    if !addr.raw.starts_with("tc") { fail Error.BadAddressPrefix }
+    let rest: view str = addr.raw[2..]
+    let raw_str: Vec<u8> = std.bytes.of_str(rest)
+    let x: Vec<u8> = try { std.enc.base64_decode_vec_with(raw_str.view_of(), .UrlNoPad, .Strict)? } catch {
+        std.Malformed { .. } => fail Error.BadBase64,
+    }
+    decode_wire_conn_info(x.view_of())?
+}
+
+/// Decodes an [[Addr]] into a [[ConnInfo]], restoring elided fields, as Go `ParseAddr`.
+pub fn parse_addr(addr: Addr) -> ConnInfo fails { Error } {
+    let w: WireConnInfo = parse_addr_raw(addr)?
+    let want: u64 = if w.hybrid { HYBRID_PRESHARED_KEY_LEN } else { PRESHARED_KEY_LEN }
+    let psk: PresharedKey = PresharedKey.zero()
+    match w.preshared_key {
+        .Some(bytes) => {
+            if bytes.len() != want {
+                fail Error.PskLength { got: bytes.len(), want }
+            }
+            for i in 0..bytes.len() { psk.k[i] = bytes[i] }
+        }
+        .None => {}
+    }
+    let ci: ConnInfo = ConnInfo.new()
+    ci.server_public = w.server_public
+    match w.server_disco_public {
+        .Some(d) => ci.server_disco_public = d,
+        .None => {}
+    }
+    ci.preshared_key = psk
+    ci.hybrid = w.hybrid
+    ci.region_id = w.region_id
+    for i in 0..w.regions.len() {
+        let wr = w.regions[i]
+        if wr.is_null { fail Error.NullRegion { index: i } }
+        for j in 0..wr.nodes.len() {
+            if wr.nodes[j].is_null { fail Error.NullNode { region_index: i, node: j } }
+        }
+        let r: tailcfg.DERPRegion = std.Default.default()
+        r.region_id = wr.region_id
+        r.region_code = wr.region_code.clone()
+        r.region_name = wr.region_name.clone()
+        for j in 0..wr.nodes.len() {
+            let n = wr.nodes[j]
+            let dn: tailcfg.DERPNode = std.Default.default()
+            dn.name = n.name.clone()
+            dn.region_id = n.region_id
+            dn.host_name = n.host_name.clone()
+            dn.cert_name = n.cert_name.clone()
+            dn.ipv4 = n.ipv4.clone()
+            dn.ipv6 = n.ipv6.clone()
+            dn.stun_port = n.stun_port
+            dn.derp_port = n.derp_port
+            dn.insecure_for_tests = n.insecure_for_tests
+            r.nodes.push(move dn)
+        }
+        ci.regions.push(move r)
+    }
+    for ri in 0..ci.regions.len() {
+        let rid: i64 = ci.regions[ri].region_id
+        if rid == 0i64 { ci.regions[ri].region_id = (ri + 1u64).to_i64() }
+        if ci.regions[ri].region_code.len() == 0u64 {
+            ci.regions[ri].region_code = fmt_i64_local(ci.regions[ri].region_id)
+        }
+        let r_id: i64 = ci.regions[ri].region_id
+        for ni in 0..ci.regions[ri].nodes.len() {
+            if ci.regions[ri].nodes[ni].name.len() == 0u64 {
+                ci.regions[ri].nodes[ni].name = ci.regions[ri].nodes[ni].host_name.clone()
+            }
+            if ci.regions[ri].nodes[ni].region_id == 0i64 {
+                ci.regions[ri].nodes[ni].region_id = r_id
+            }
+        }
+    }
+    ci
+}
+
+priv fn fmt_i64_local(v: i64) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, v)
+    s
+}
+
+// --- Wire JSON for `tailcat parse` ---
+
+pub fn wire_conn_info_json(w: WireConnInfo) -> str {
+    let jw: std.json.Writer = std.json.Writer.new()
+    jw.begin_object()
+    jw.field_str("ServerPublic", w.server_public.to_text())
+    match w.server_disco_public {
+        .Some(d) => jw.field_str("ServerDiscoPublic", d.to_text()),
+        .None => {}
+    }
+    match w.preshared_key {
+        .Some(bytes) => {
+            if bytes.len() > 0u64 {
+                let psk_text: str = "psk:"
+                std.enc.push_hex(mut psk_text, bytes.view_of(), bytes.len())
+                jw.field_str("PresharedKey", psk_text)
+            }
+        }
+        .None => {}
+    }
+    if w.hybrid { jw.field_bool("Hybrid", true) }
+    if w.regions.len() > 0u64 {
+        jw.key("Region")
+        jw.begin_array()
+        for i in 0..w.regions.len() {
+            wire_region_json(mut jw, w.regions[i])
+        }
+        jw.end_array()
+    }
+    if w.region_id != 0i64 { jw.field_i64("RegionID", w.region_id) }
+    jw.end_object()
+    let compact: str = jw.finish()
+    let pretty: str = try { std.json.format_pretty_with(compact, std.json.PrettyOptions { indent: 4u64 })? } catch {
+        std.json.Bad { .. } => compact.clone(),
+    }
+    pretty
+}
+
+priv fn wire_region_json(mut jw: std.json.Writer, wr: WireRegion) {
+    if wr.is_null {
+        jw.null()
+        return
+    }
+    jw.begin_object()
+    if wr.region_id != 0i64 { jw.field_i64("RegionID", wr.region_id) }
+    if wr.region_code.len() > 0u64 { jw.field_str("RegionCode", wr.region_code) }
+    if wr.region_name.len() > 0u64 { jw.field_str("RegionName", wr.region_name) }
+    if wr.nodes.len() > 0u64 {
+        jw.key("Nodes")
+        jw.begin_array()
+        for i in 0..wr.nodes.len() {
+            wire_node_json(mut jw, wr.nodes[i])
+        }
+        jw.end_array()
+    }
+    jw.end_object()
+}
+
+priv fn wire_node_json(mut jw: std.json.Writer, wn: WireNode) {
+    if wn.is_null {
+        jw.null()
+        return
+    }
+    jw.begin_object()
+    if wn.name.len() > 0u64 { jw.field_str("Name", wn.name) }
+    if wn.region_id != 0i64 { jw.field_i64("RegionID", wn.region_id) }
+    if wn.host_name.len() > 0u64 { jw.field_str("HostName", wn.host_name) }
+    if wn.cert_name.len() > 0u64 { jw.field_str("CertName", wn.cert_name) }
+    if wn.ipv4.len() > 0u64 { jw.field_str("IPv4", wn.ipv4) }
+    if wn.ipv6.len() > 0u64 { jw.field_str("IPv6", wn.ipv6) }
+    if wn.stun_port != 0i64 { jw.field_i64("STUNPort", wn.stun_port) }
+    if wn.derp_port != 0i64 { jw.field_i64("DERPPort", wn.derp_port) }
+    if wn.insecure_for_tests { jw.field_bool("InsecureForTests", true) }
+    jw.end_object()
+}
+
+// --- Tunnel address derivation ---
+
+/// The deterministic tunnel IPv6 address for a node public key, as Go `tcAddrForKey`:
+/// Tailscale's ULA prefix `fd7a:115c:a1e0::/48` with the first 10 bytes of the key.
+pub fn tc_addr_for_key(k: tskey.NodePublic) -> std.sys.IpAddr {
+    let a: [u8; 16] = [0u8; 16]
+    a[0] = 0xfdu8
+    a[1] = 0x7au8
+    a[2] = 0x11u8
+    a[3] = 0x5cu8
+    a[4] = 0xa1u8
+    a[5] = 0xe0u8
+    let raw: [u8; 32] = k.raw32()
+    for i in 0..10u64 { a[6u64 + i] = raw[i] }
+    .V6(std.sys.Ipv6Addr.from_octets(a))
+}
+
+/// The single-address prefix for a node's tunnel address.
+pub fn tc_prefix_for_key(k: tskey.NodePublic) -> tailcfg.Prefix {
+    let p: tailcfg.Prefix = std.Default.default()
+    p.addr = tc_addr_for_key(k)
+    p.bits = 128u8
+    p
+}
+
+/// Derives the path-discovery private key from a node private key, as Go
+/// `discoPrivateForNode`. The two public keys stay unlinkable.
+pub fn disco_private_for_node(k: tskey.NodePrivate) -> tskey.DiscoPrivate {
+    let raw: [u8; 32] = k.raw32()
+    let mac: std.crypto.HmacSha256 = std.crypto.HmacSha256.new(raw)
+    let msg: [u8] = std.bytes.of_str("github.com/tailscale/tailcat disco key v1").view_of()
+    mac.update(msg)
+    let d: [u8; 32] = mac.finish()
+    d[0] = d[0] & 248u8
+    d[31] = (d[31] & 127u8) | 64u8
+    tskey.DiscoPrivate.from_raw32(d)
+}
+
+/// The path-discovery public key derived from a node private key.
+pub fn disco_public_for_node(k: tskey.NodePrivate) -> tskey.DiscoPublic fails { tskey.Error } {
+    let d: tskey.DiscoPrivate = disco_private_for_node(k)
+    d.public()?
+}

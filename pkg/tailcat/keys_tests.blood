@@ -1,0 +1,79 @@
+// Ported from github.com/tailscale/tailcat keyset.go and PrivateKey (BSD-3-Clause)
+namespace tailcat
+
+priv fn kt_h32(s: str) -> [u8; 32] {
+    let v: Vec<u8> = std.enc.hex_decode_vec(s) ?? []
+    let a: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { a[i] = v[i] }
+    a
+}
+
+priv const KT_KEY_JSON: str = "{\n\t\"Private\": \"privkey:7864814ff226ae6a7b27ee4cfd9ebde323fe2a38ea361251fab7542ca1263964\",\n\t\"Public\": {\n\t\t\"ServerPublic\": \"nodekey:93f67543be327e9c0aa0fe34ed2286b8b08ac65c8ba45edda7c3cd9b2757023c\",\n\t\t\"ServerDiscoPublic\": \"discokey:1a920b90c18001648e91fba61d9db1b951afab01b60cbda45341db1d196e4735\",\n\t\t\"PresharedKey\": \"psk:29063d0a6349648cf8d20fb342150dcd6e2d28af14588aa63f9600c9c97957f1\",\n\t\t\"RegionID\": 302\n\t}\n}"
+
+test "tailcat saved key JSON matches Go and round trips" {
+    let pk = private_key_from_json(KT_KEY_JSON) ?? PrivateKey { private: tskey.NodePrivate.from_raw32([0u8; 32]), public: ConnInfo.new() }
+    let want_priv = tskey.NodePrivate.from_raw32(kt_h32("7864814ff226ae6a7b27ee4cfd9ebde323fe2a38ea361251fab7542ca1263964"))
+    assert tskey.NodePrivate.equal(pk.private, want_priv)
+    assert pk.public.server_public == tskey.NodePublic.from_raw32(kt_h32("93f67543be327e9c0aa0fe34ed2286b8b08ac65c8ba45edda7c3cd9b2757023c"))
+    assert pk.public.server_disco_public == tskey.DiscoPublic.from_raw32(kt_h32("1a920b90c18001648e91fba61d9db1b951afab01b60cbda45341db1d196e4735"))
+    assert pk.public.preshared_key.equal(PresharedKey.from_raw32(kt_h32("29063d0a6349648cf8d20fb342150dcd6e2d28af14588aa63f9600c9c97957f1")))
+    assert pk.public.region_id == 302i64
+    assert !pk.public.hybrid
+    assert pk.public.regions.len() == 0u64
+    assert private_key_to_json(pk) == KT_KEY_JSON
+
+    // Invalid documents are typed errors and never include secret text.
+    let bad_json: Option<Error> = try { let _ = private_key_from_json("{not json")?; Option.None } catch { e => Option.Some(e) }
+    match bad_json {
+        .Some(e) => assert e == Error.BadPrivateKeyJson,
+        .None => assert false,
+    }
+    let bad_priv: Option<Error> = try { let _ = private_key_from_json("{\"Private\": \"privkey:xyz\"}")?; Option.None } catch { e => Option.Some(e) }
+    match bad_priv {
+        .Some(e) => {
+            assert e == Error.BadPrivateKey
+            assert !Error.message(e).contains("xyz")
+        }
+        .None => assert false,
+    }
+    let bad_psk: Option<Error> = try { let _ = private_key_from_json("{\"Private\": \"note\"}")?; Option.None } catch { e => Option.Some(e) }
+    match bad_psk {
+        .Some(e) => assert e == Error.BadPrivateKey,
+        .None => assert false,
+    }
+    let bad_psk2: Option<Error> = try { let _ = private_key_from_json("{\"Public\": {\"PresharedKey\": \"psk:00\"}}")?; Option.None } catch { e => Option.Some(e) }
+    match bad_psk2 {
+        .Some(e) => assert e == Error.BadPresharedKey,
+        .None => assert false,
+    }
+}
+
+test "tailcat PrivateKey.new derives a consistent identity" {
+    provide { std.sys.Random.Fixed } {
+        let pk = PrivateKey.new() ?? PrivateKey { private: tskey.NodePrivate.from_raw32([0u8; 32]), public: ConnInfo.new() }
+        assert !tskey.NodePrivate.is_zero(pk.private)
+        let pub = pk.private.public() catch { tskey.Error.ZeroKey => fail Error.BadPrivateKey, tskey.Error.LowOrderPoint => fail Error.BadPrivateKey, tskey.Error.TooShort => fail Error.BadPrivateKey, tskey.Error.BadTag => fail Error.BadPrivateKey, tskey.Error.BadPrefix => fail Error.BadPrivateKey, tskey.Error.BadLength => fail Error.BadPrivateKey, tskey.Error.BadHex => fail Error.BadPrivateKey }
+        assert pub == pk.public.server_public
+        assert pk.public.server_disco_public == (disco_public_for_node(pk.private) ?? tskey.DiscoPublic.from_raw32([0u8; 32]))
+        assert !pk.public.preshared_key.is_zero()
+        assert pk.public.region_id == 0i64
+    }
+}
+
+test "tailcat KeySet add remove contains" {
+    let k = KeySet.new()
+    let a = tskey.NodePublic.from_raw32(kt_h32("93f67543be327e9c0aa0fe34ed2286b8b08ac65c8ba45edda7c3cd9b2757023c"))
+    let b = tskey.NodePublic.from_raw32(kt_h32("1a920b90c18001648e91fba61d9db1b951afab01b60cbda45341db1d196e4735"))
+    assert !k.contains(a)
+    assert k.len() == 0u64
+    k.add(a)
+    k.add(b)
+    k.add(a)
+    assert k.len() == 2u64
+    assert k.contains(a)
+    assert k.contains(b)
+    k.remove(a)
+    assert !k.contains(a)
+    assert k.contains(b)
+    assert k.len() == 1u64
+}

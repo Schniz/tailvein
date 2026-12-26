@@ -1,0 +1,10 @@
+Package {
+    name: "tailcat"
+    version: "0.1.0"
+    caps: [.Random]
+    deps: [
+        Dep { name: "tskey", caps: [.Random] }
+        Dep { name: "tailcfg", caps: [.Random] }
+        Dep { name: "netcheck", caps: [.Random] }
+    ]
+}

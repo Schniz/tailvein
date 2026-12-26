@@ -1,0 +1,407 @@
+// Ported from github.com/tailscale/tailcat disco_test.go and meow behavior in tailcat.go
+// (BSD-3-Clause). Golden packets generated from Go by .tmp.dontcommit/tailcat-live/gen.
+namespace tailcat
+
+priv const MT_NODE_PUB: str = "93f67543be327e9c0aa0fe34ed2286b8b08ac65c8ba45edda7c3cd9b2757023c"
+priv const MT_DISCO_PUB: str = "861fa48f2a1c48e5ff9f4b22491a1b01e089a9b5eb5ad2bb302d5e7dc9216129"
+priv const MT_PING_HEX: str = "6d656f770193f67543be327e9c0aa0fe34ed2286b8b08ac65c8ba45edda7c3cd9b2757023c861fa48f2a1c48e5ff9f4b22491a1b01e089a9b5eb5ad2bb302d5e7dc9216129"
+priv const MT_PING_INST_HEX: str = "6d656f770193f67543be327e9c0aa0fe34ed2286b8b08ac65c8ba45edda7c3cd9b2757023c861fa48f2a1c48e5ff9f4b22491a1b01e089a9b5eb5ad2bb302d5e7dc92161290102030405060708"
+priv const MT_MEOWED_HEX: str = "6d656f7702"
+
+priv fn mt_hex(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+priv fn mt_h32(s: str) -> [u8; 32] {
+    let v: Vec<u8> = mt_hex(s)
+    let a: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { a[i] = v[i] }
+    a
+}
+
+priv fn mt_node_pub() -> tskey.NodePublic {
+    tskey.NodePublic.from_raw32(mt_h32(MT_NODE_PUB))
+}
+
+priv fn mt_disco_pub() -> tskey.DiscoPublic {
+    tskey.DiscoPublic.from_raw32(mt_h32(MT_DISCO_PUB))
+}
+
+priv fn mt_key(fill: u8) -> tskey.NodePublic {
+    tskey.NodePublic.from_raw32([fill; 32])
+}
+
+priv fn mt_disco(fill: u8) -> tskey.DiscoPublic {
+    tskey.DiscoPublic.from_raw32([fill; 32])
+}
+
+test "tailcat meow wire golden packets and parsing" {
+    let node = mt_node_pub()
+    let disco = mt_disco_pub()
+    let inst: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+
+    let ping = encode_meow_ping(node, disco, Option.None)
+    assert std.enc.hex_str(ping.view_of()) == MT_PING_HEX
+    let ping_inst = encode_meow_ping(node, disco, Option.Some(inst))
+    assert std.enc.hex_str(ping_inst.view_of()) == MT_PING_INST_HEX
+    let meowed = encode_meowed()
+    assert std.enc.hex_str(meowed.view_of()) == MT_MEOWED_HEX
+
+    assert is_meow_packet(ping.view_of())
+    assert !is_meowed_packet(ping.view_of())
+    assert is_meow_packet(meowed.view_of())
+    assert is_meowed_packet(meowed.view_of())
+
+    let parsed = parse_meow_ping(ping.view_of())
+    match parsed {
+        .Some(p) => {
+            assert p.node_key == node
+            assert p.disco_key == disco
+            assert p.instance == [0u8; 8]
+        }
+        .None => assert false,
+    }
+    let parsed_inst = parse_meow_ping(ping_inst.view_of())
+    match parsed_inst {
+        .Some(p) => {
+            assert p.node_key == node
+            assert p.disco_key == disco
+            assert p.instance == inst
+        }
+        .None => assert false,
+    }
+    // Trailing bytes are ignored by parse_meow_ping; an older server still accepts the longer
+    // ping, and a truncated instance reads as zero.
+    let with_trailer = std.bytes.Bytes.new()
+    with_trailer.push_bytes(ping.view_of())
+    with_trailer.push_byte(120u8)
+    with_trailer.push_byte(121u8)
+    match parse_meow_ping(with_trailer.view_of()) {
+        .Some(p) => assert p.instance == [0u8; 8],
+        .None => assert false,
+    }
+    for n in 69..77u64 {
+        match parse_meow_ping(ping_inst.view_of()[0..n]) {
+            .Some(p) => assert p.instance == [0u8; 8],
+            .None => assert false,
+        }
+    }
+
+    // Malformed pings and truncations are rejected without trapping.
+    assert parse_meow_ping([]).is_none()
+    assert parse_meow_ping([109u8, 101u8, 111u8]).is_none()
+    assert parse_meow_ping([109u8, 101u8, 111u8, 119u8]).is_none()
+    assert parse_meow_ping(meowed.view_of()).is_none()
+    let unknown_type = std.bytes.Bytes.new()
+    unknown_type.push_bytes([109u8, 101u8, 111u8, 119u8, 127u8])
+    unknown_type.push_bytes(encode_meow_ping(node, disco, Option.None).view_of()[5..69])
+    assert parse_meow_ping(unknown_type.view_of()).is_none()
+    let zero_disco = encode_meow_ping(node, tskey.DiscoPublic.from_raw32([0u8; 32]), Option.None)
+    assert parse_meow_ping(zero_disco.view_of()).is_none()
+    for n in 0..69u64 {
+        assert parse_meow_ping(ping.view_of()[0..n]).is_none()
+    }
+
+    // is_meow_packet table from Go TestIsMeowPacket.
+    assert !is_meow_packet([])
+    assert !is_meow_packet([109u8, 101u8, 111u8])
+    assert is_meow_packet([109u8, 101u8, 111u8, 119u8])
+    assert !is_meow_packet([119u8, 111u8, 101u8, 109u8, 1u8])
+    assert !is_meow_packet([1u8, 0u8, 0u8, 0u8])
+    assert is_meow_packet(ping.view_of())
+    assert is_meow_packet(meowed.view_of())
+    assert is_meow_packet([109u8, 101u8, 111u8, 119u8])
+    assert is_meowed_packet(meowed.view_of())
+    assert !is_meowed_packet(ping.view_of())
+    assert !is_meowed_packet([109u8, 101u8, 111u8, 119u8, 3u8])
+    let meowed_trailer = std.bytes.Bytes.new()
+    meowed_trailer.push_bytes(meowed.view_of())
+    meowed_trailer.push_byte(255u8)
+    assert is_meowed_packet(meowed_trailer.view_of())
+}
+
+test "tailcat MeowServer admits, restarts and ignores packets" {
+    let cfg = MeowServerConfig.new()
+    let s = MeowServer.new(cfg)
+    let a = mt_key(9u8)
+    let d = mt_disco(11u8)
+    let inst1: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let inst2: [u8; 8] = [8, 7, 6, 5, 4, 3, 2, 1]
+    let ping = encode_meow_ping(a, d, Option.Some(inst1))
+
+    let evs: Vec<MeowServerEvent> = []
+    assert s.on_derp_packet(100u64, 1u32, a, ping.view_of(), mut evs)
+    assert evs.len() == 2u64
+    match evs[0] {
+        .PeerAdded { node_key, disco_key, node_id } => {
+            assert node_key == a
+            assert disco_key == d
+            assert node_id == 2i64
+        }
+        _ => assert false,
+    }
+    match evs[1] {
+        .SendMeowed { to, derp_region } => {
+            assert to == a
+            assert derp_region == 1u32
+        }
+        _ => assert false,
+    }
+    assert s.peer_count() == 1u64
+    assert s.has_peer(a)
+    assert s.peer_disco_key(a) == Option.Some(d)
+    assert s.peer_instance(a) == Option.Some(inst1)
+
+    // Same instance duplicate: pong only.
+    let evs2: Vec<MeowServerEvent> = []
+    assert s.on_derp_packet(200u64, 1u32, a, ping.view_of(), mut evs2)
+    assert evs2.len() == 1u64
+    match evs2[0] {
+        .SendMeowed { to, derp_region } => { assert to == a; assert derp_region == 1u32 }
+        _ => assert false,
+    }
+
+    // Restarted client: new instance triggers path reset and pong, same peer ID.
+    let ping2 = encode_meow_ping(a, d, Option.Some(inst2))
+    let evs3: Vec<MeowServerEvent> = []
+    assert s.on_derp_packet(300u64, 1u32, a, ping2.view_of(), mut evs3)
+    assert evs3.len() == 2u64
+    match evs3[0] {
+        .PeerRestarted { node_key, disco_key } => { assert node_key == a; assert disco_key == d }
+        _ => assert false,
+    }
+    match evs3[1] {
+        .SendMeowed { to, derp_region } => { assert to == a; assert derp_region == 1u32 }
+        _ => assert false,
+    }
+    assert s.peer_count() == 1u64
+    assert s.peer_instance(a) == Option.Some(inst2)
+
+    // Meowed inbound and non-meow unknowns are consumed/ignored according to onDERPRecv.
+    let evs4: Vec<MeowServerEvent> = []
+    assert s.on_derp_packet(400u64, 1u32, a, encode_meowed().view_of(), mut evs4)
+    assert evs4.len() == 0u64
+    assert !s.on_derp_packet(400u64, 1u32, mt_key(3u8), [1u8, 0u8, 0u8, 0u8], mut evs4)
+    assert evs4.len() == 0u64
+    // Malformed meow ping returns false.
+    assert !s.on_derp_packet(400u64, 1u32, a, [109u8, 101u8, 111u8, 119u8, 1u8], mut evs4)
+    assert evs4.len() == 0u64
+
+    // Server uses the DERP sender key, not the key embedded in the ping.
+    let b = mt_key(4u8)
+    let spoof = encode_meow_ping(mt_key(5u8), d, Option.None)
+    let evs5: Vec<MeowServerEvent> = []
+    assert s.on_derp_packet(500u64, 1u32, b, spoof.view_of(), mut evs5)
+    assert s.has_peer(b)
+    assert !s.has_peer(mt_key(5u8))
+}
+
+test "tailcat MeowServer allow hook, bounds and refusal" {
+    let cfg = MeowServerConfig.new()
+    cfg.has_allow_hook = true
+    cfg.max_pending_allow = 1u64
+    cfg.max_clients = 1u64
+    let s = MeowServer.new(cfg)
+    let a = mt_key(9u8)
+    let b = mt_key(10u8)
+    let d = mt_disco(11u8)
+    let ping_a = encode_meow_ping(a, d, Option.None)
+    let ping_b = encode_meow_ping(b, d, Option.None)
+
+    let evs: Vec<MeowServerEvent> = []
+    assert s.on_derp_packet(10u64, 1u32, a, ping_a.view_of(), mut evs)
+    assert evs.len() == 1u64
+    match evs[0] {
+        .AllowRequest { node_key } => assert node_key == a,
+        _ => assert false,
+    }
+    assert s.peer_count() == 0u64
+    assert s.pending_count() == 1u64
+
+    // A duplicate while pending is dropped silently; another key hits the pending bound.
+    let evs2: Vec<MeowServerEvent> = []
+    assert s.on_derp_packet(11u64, 1u32, a, ping_a.view_of(), mut evs2)
+    assert evs2.len() == 0u64
+    let evs3: Vec<MeowServerEvent> = []
+    assert s.on_derp_packet(12u64, 1u32, b, ping_b.view_of(), mut evs3)
+    assert evs3.len() == 0u64
+    assert s.pending_count() == 1u64
+
+    let evs4: Vec<MeowServerEvent> = []
+    assert !s.decide_allow(20u64, a, false, mut evs4)
+    assert evs4.len() == 1u64
+    match evs4[0] {
+        .PeerRefused { node_key } => assert node_key == a,
+        _ => assert false,
+    }
+    assert s.peer_count() == 0u64
+    assert s.pending_count() == 0u64
+
+    // Retry asks again; allow adds the peer and asks for a pong.
+    let evs5: Vec<MeowServerEvent> = []
+    assert s.on_derp_packet(30u64, 1u32, a, ping_a.view_of(), mut evs5)
+    let evs6: Vec<MeowServerEvent> = []
+    assert s.decide_allow(40u64, a, true, mut evs6)
+    assert evs6.len() == 2u64
+    match evs6[0] {
+        .PeerAdded { node_key, disco_key, node_id } => {
+            assert node_key == a
+            assert disco_key == d
+            assert node_id == 2i64
+        }
+        _ => assert false,
+    }
+    match evs6[1] {
+        .SendMeowed { to, derp_region } => { assert to == a; assert derp_region == 1u32 }
+        _ => assert false,
+    }
+    assert s.peer_count() == 1u64
+    assert !s.decide_allow(41u64, b, true, mut evs6)
+
+    // Client bound: a second client is not added and gets no pong.
+    let cfg2 = MeowServerConfig.new()
+    cfg2.max_clients = 1u64
+    let s2 = MeowServer.new(cfg2)
+    let evs7: Vec<MeowServerEvent> = []
+    assert s2.on_derp_packet(1u64, 1u32, a, ping_a.view_of(), mut evs7)
+    assert evs7.len() == 2u64
+    let evs8: Vec<MeowServerEvent> = []
+    assert s2.on_derp_packet(2u64, 1u32, b, ping_b.view_of(), mut evs8)
+    assert evs8.len() == 0u64
+    assert s2.peer_count() == 1u64
+    assert !s2.has_peer(b)
+
+    // Idle set-aside and dormant takeback: non-meow packets wake a dormant client without pong.
+    let cfg3 = MeowServerConfig.new()
+    cfg3.idle_timeout_ms = 100u64
+    let s3 = MeowServer.new(cfg3)
+    let evs9: Vec<MeowServerEvent> = []
+    assert s3.on_derp_packet(0u64, 1u32, a, ping_a.view_of(), mut evs9)
+    let evs10: Vec<MeowServerEvent> = []
+    assert s3.sweep_idle(50u64, [], mut evs10) == 0u64
+    assert s3.sweep_idle(100u64, [tc_addr_for_key(a)], mut evs10) == 0u64
+    assert s3.sweep_idle(150u64, [], mut evs10) == 0u64
+    assert s3.sweep_idle(200u64, [], mut evs10) == 1u64
+    assert evs10.len() == 1u64
+    match evs10[0] {
+        .PeerRemoved { node_key } => assert node_key == a,
+        _ => assert false,
+    }
+    assert s3.peer_count() == 0u64
+    assert s3.dormant_count() == 1u64
+    let evs11: Vec<MeowServerEvent> = []
+    assert s3.on_derp_packet(210u64, 1u32, a, [1u8, 0u8, 0u8, 0u8], mut evs11)
+    assert evs11.len() == 1u64
+    match evs11[0] {
+        .PeerAdded { node_key, disco_key, node_id } => {
+            assert node_key == a
+            assert disco_key == d
+            assert node_id == 3i64
+        }
+        _ => assert false,
+    }
+    assert s3.peer_count() == 1u64
+    assert s3.dormant_count() == 0u64
+
+    // DisconnectClient.
+    let evs12: Vec<MeowServerEvent> = []
+    assert s3.disconnect_client(a, mut evs12)
+    assert evs12.len() == 1u64
+    assert !s3.disconnect_client(a, mut evs12)
+    assert s3.peer_count() == 0u64
+}
+
+test "tailcat MeowClient retries, times out and acknowledges" {
+    let server = tskey.NodePublic.from_raw32([5u8; 32])
+    let node = mt_node_pub()
+    let disco = mt_disco_pub()
+    let inst: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let cfg = MeowClientConfig.new(server, node, disco, inst, 1u32)
+    let c = MeowClient.new(cfg)
+    assert MeowClient.state(c) is .Idle
+    assert MeowClient.next_deadline(c).is_none()
+    assert std.enc.hex_str(MeowClient.encode_current_ping(c).view_of()) == MT_PING_INST_HEX
+
+    let evs: Vec<MeowClientEvent> = []
+    assert c.start_ping(1000u64, mut evs)
+    assert evs.len() == 1u64
+    match evs[0] {
+        .SendPing { to, derp_region } => { assert to == server; assert derp_region == 1u32 }
+        _ => assert false,
+    }
+    assert MeowClient.state(c) is .Pinging
+    assert MeowClient.next_deadline(c) == Option.Some(2000u64)
+    assert !c.start_ping(1100u64, mut evs) // already pinging
+
+    let evs2: Vec<MeowClientEvent> = []
+    c.on_timer(1999u64, mut evs2)
+    assert evs2.len() == 0u64
+    c.on_timer(2000u64, mut evs2)
+    assert evs2.len() == 1u64
+    match evs2[0] {
+        .SendPing { to, derp_region } => { assert to == server; assert derp_region == 1u32 }
+        _ => assert false,
+    }
+    assert MeowClient.next_deadline(c) == Option.Some(3000u64)
+    c.on_send_result(false)
+    let evs3: Vec<MeowClientEvent> = []
+    c.on_timer(11000u64, mut evs3)
+    assert evs3.len() == 1u64
+    match evs3[0] {
+        .TimedOut { last_send_failed } => assert last_send_failed,
+        _ => assert false,
+    }
+    assert MeowClient.state(c) is .TimedOut
+    assert MeowClient.next_deadline(c).is_none()
+
+    // A fresh attempt after timeout works, and a meowed from the server acks it.
+    let cfg2 = MeowClientConfig.new(server, node, disco, inst, 1u32)
+    let c2 = MeowClient.new(cfg2)
+    let evs4: Vec<MeowClientEvent> = []
+    assert c2.start_ping(1000u64, mut evs4)
+    // Wrong sender key is ignored (hardening over Go).
+    let evs5: Vec<MeowClientEvent> = []
+    assert !c2.on_derp_packet(1005u64, mt_key(6u8), encode_meowed().view_of(), mut evs5)
+    assert evs5.len() == 0u64
+    assert MeowClient.state(c2) is .Pinging
+    // A meow ping from the server is consumed and ignored.
+    let sping = encode_meow_ping(server, disco, Option.None)
+    assert c2.on_derp_packet(1006u64, server, sping.view_of(), mut evs5)
+    assert evs5.len() == 0u64
+    // Non-meow is not consumed.
+    assert !c2.on_derp_packet(1007u64, server, [1u8, 0u8, 0u8, 0u8], mut evs5)
+    // The ack arrives after 42 ms.
+    assert c2.on_derp_packet(1042u64, server, encode_meowed().view_of(), mut evs5)
+    assert evs5.len() == 1u64
+    match evs5[0] {
+        .Acked { latency_ms } => assert latency_ms == 42u64,
+        _ => assert false,
+    }
+    assert MeowClient.state(c2) is .Acked
+    assert MeowClient.is_acked(c2)
+    assert MeowClient.latency_ms(c2) == Option.Some(42u64)
+    assert MeowClient.next_deadline(c2).is_none()
+    // Duplicate ack is ignored, and a new ping does not restart after ack.
+    let evs6: Vec<MeowClientEvent> = []
+    assert c2.on_derp_packet(1050u64, server, encode_meowed().view_of(), mut evs6)
+    assert evs6.len() == 0u64
+    assert !c2.start_ping(2000u64, mut evs6)
+    assert evs6.len() == 0u64
+
+    // Timeout shorter than retry: timeout deadline wins.
+    let cfg3 = MeowClientConfig.new(server, node, disco, inst, 1u32)
+    cfg3.retry_ms = 1000u64
+    cfg3.timeout_ms = 500u64
+    let c3 = MeowClient.new(cfg3)
+    let evs7: Vec<MeowClientEvent> = []
+    assert c3.start_ping(0u64, mut evs7)
+    assert MeowClient.next_deadline(c3) == Option.Some(500u64)
+    let evs8: Vec<MeowClientEvent> = []
+    c3.on_timer(500u64, mut evs8)
+    assert evs8.len() == 1u64
+    match evs8[0] {
+        .TimedOut { last_send_failed: _ } => {}
+        _ => assert false,
+    }
+    assert MeowClient.state(c3) is .TimedOut
+}

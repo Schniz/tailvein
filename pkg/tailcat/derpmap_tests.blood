@@ -1,0 +1,235 @@
+// Ported from github.com/tailscale/tailcat tailcat_derpmap_null_test.go, pickregion_test.go and
+// Expand / Resolve behavior (BSD-3-Clause)
+namespace tailcat
+
+priv fn dt_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn dt_map_one(region_id: i64, node_name: str, host: str) -> tailcfg.DERPMap {
+    let dm: tailcfg.DERPMap = std.Default.default()
+    let m: Map<i64, tailcfg.DERPRegion> = Map.new<i64, tailcfg.DERPRegion>()
+    let r: tailcfg.DERPRegion = std.Default.default()
+    r.region_id = region_id
+    r.region_code = "x"
+    let n: tailcfg.DERPNode = std.Default.default()
+    n.name = node_name.clone()
+    n.host_name = host.clone()
+    n.region_id = region_id
+    r.nodes.push(move n)
+    m.insert(region_id, move r)
+    dm.regions = Option.Some(m)
+    dm
+}
+
+test "tailcat DERP map decode treats null regions as absent" {
+    provide { std.sys.Random.Fixed } {
+    let dm = decode_derp_map(dt_bytes("{\"Regions\":{\"1\":null}}"))
+    match dm {
+        .None => assert false,
+        .Some(m) => {
+            match m.regions {
+                .Some(regs) => assert !regs.contains(1i64),
+                .None => assert true,
+            }
+        }
+    }
+    // Expand rejects the missing region instead of dereferencing null.
+    let ci = ConnInfo.new()
+    ci.region_id = 1i64
+    let got: Option<Error> = try {
+        let opts = ExpandOptions { derp_map: dm, report: Option.None }
+        ci.expand(opts)?
+        Option.None
+    } catch { e => Option.Some(e) }
+    match got {
+        .Some(e) => assert e == Error.RegionNotFound { region_id: 1i64 },
+        .None => assert false,
+    }
+    assert decode_derp_map([]).is_none()
+    assert decode_derp_map(dt_bytes("not json")).is_none()
+    }
+}
+
+test "tailcat DERP map cache freshness is one hour" {
+    let e = DerpMapCacheEntry { data: [], etag: "", stored_at_ms: 1_000u64 }
+    assert derp_map_cache_fresh(e, 1_000u64)
+    assert derp_map_cache_fresh(e, 1_000u64 + DERPMAP_CACHE_MAX_AGE_MS - 1u64)
+    assert !derp_map_cache_fresh(e, 1_000u64 + DERPMAP_CACHE_MAX_AGE_MS)
+    assert derp_map_cache_fresh(e, 500u64)
+}
+
+test "tailcat PickBestRegion picks lowest latency in map" {
+    let dm = dt_map_one(1i64, "n1", "h1")
+    let report = netcheck.Report.new()
+    report.region_latency.insert(9u32, 1u64)
+    report.region_latency.insert(1u32, 50u64)
+    assert pick_best_region(dm, report) == 1i64
+
+    let report2 = netcheck.Report.new()
+    report2.region_latency.insert(9u32, 1u64)
+    assert pick_best_region(dm, report2) == 0i64
+    let report3 = netcheck.Report.new()
+    assert pick_best_region(dm, report3) == 0i64
+}
+
+test "tailcat ConnInfo.expand region id and auto selection" {
+    provide { std.sys.Random.Fixed } {
+        let dm = dt_map_one(302i64, "n1", "h1")
+        let ci = ConnInfo.new()
+        ci.region_id = 302i64
+        ci.expand(ExpandOptions { derp_map: Option.Some(dm.clone()), report: Option.None })?
+        assert ci.regions.len() == 1u64
+        assert ci.regions[0].region_id == 302i64
+        assert ci.region_id == 302i64
+
+        // Existing regions just get defaults.
+        let ci2 = ConnInfo.new()
+        let r: tailcfg.DERPRegion = std.Default.default()
+        let n: tailcfg.DERPNode = std.Default.default()
+        n.name = "a"
+        r.nodes.push(move n)
+        ci2.regions.push(move r)
+        ci2.expand(ExpandOptions { derp_map: Option.None, report: Option.None })?
+        assert ci2.regions[0].region_id == 1i64
+        assert ci2.regions[0].nodes[0].region_id == 1i64
+
+        // Auto: report selects the best region and clears RegionID.
+        let dm2: tailcfg.DERPMap = std.Default.default()
+        let regs: Map<i64, tailcfg.DERPRegion> = Map.new<i64, tailcfg.DERPRegion>()
+        let r1: tailcfg.DERPRegion = std.Default.default()
+        r1.region_id = 1i64
+        let n1: tailcfg.DERPNode = std.Default.default()
+        n1.name = "a"
+        r1.nodes.push(move n1)
+        regs.insert(1i64, move r1)
+        let r2: tailcfg.DERPRegion = std.Default.default()
+        r2.region_id = 302i64
+        let n2: tailcfg.DERPNode = std.Default.default()
+        n2.name = "b"
+        r2.nodes.push(move n2)
+        regs.insert(302i64, move r2)
+        dm2.regions = Option.Some(regs)
+        let rep = netcheck.Report.new()
+        rep.region_latency.insert(1u32, 100u64)
+        rep.region_latency.insert(302u32, 10u64)
+        let ci3 = ConnInfo.new()
+        ci3.region_id = -1i64
+        ci3.expand(ExpandOptions { derp_map: Option.Some(dm2.clone()), report: Option.Some(rep) })?
+        assert ci3.region_id == 0i64
+        assert ci3.regions.len() == 1u64
+        assert ci3.regions[0].region_id == 302i64
+
+        // Auto with no report falls back to a region from the map.
+        let ci4 = ConnInfo.new()
+        ci4.region_id = -1i64
+        ci4.expand(ExpandOptions { derp_map: Option.Some(dm2.clone()), report: Option.None })?
+        assert ci4.regions.len() == 1u64
+        assert ci4.regions[0].region_id == 1i64 || ci4.regions[0].region_id == 302i64
+
+        let empty: tailcfg.DERPMap = std.Default.default()
+        let ci5 = ConnInfo.new()
+        ci5.region_id = -1i64
+        let got: Option<Error> = try {
+            ci5.expand(ExpandOptions { derp_map: Option.Some(empty), report: Option.None })?
+            Option.None
+        } catch { e => Option.Some(e) }
+        match got {
+            .Some(e) => assert e == Error.NoDerpRegions,
+            .None => assert false,
+        }
+    }
+}
+
+test "tailcat Addr.resolve_with_map trims to two usable nodes" {
+    provide { std.sys.Random.Fixed } {
+        let pub = tskey.NodePublic.from_raw32(kt2_h32("93f67543be327e9c0aa0fe34ed2286b8b08ac65c8ba45edda7c3cd9b2757023c"))
+        let disco = tskey.DiscoPublic.from_raw32(kt2_h32("1a920b90c18001648e91fba61d9db1b951afab01b60cbda45341db1d196e4735"))
+        let psk = PresharedKey.from_raw32(kt2_h32("29063d0a6349648cf8d20fb342150dcd6e2d28af14588aa63f9600c9c97957f1"))
+        let ci = ConnInfo.new()
+        ci.server_public = pub
+        ci.server_disco_public = disco
+        ci.preshared_key = psk
+        ci.region_id = 302i64
+        let a = ci.addr()
+
+        let dm: tailcfg.DERPMap = std.Default.default()
+        let regs: Map<i64, tailcfg.DERPRegion> = Map.new<i64, tailcfg.DERPRegion>()
+        let r: tailcfg.DERPRegion = std.Default.default()
+        r.region_id = 10i64
+        let stun: tailcfg.DERPNode = std.Default.default()
+        stun.name = "s"
+        stun.host_name = "stun.example"
+        stun.stun_only = true
+        r.nodes.push(move stun)
+        let n1: tailcfg.DERPNode = std.Default.default()
+        n1.name = "n1"
+        n1.region_id = 10i64
+        n1.host_name = "h1.example"
+        r.nodes.push(move n1)
+        let n2: tailcfg.DERPNode = std.Default.default()
+        n2.name = "n2"
+        n2.region_id = 10i64
+        n2.host_name = "h2.example"
+        r.nodes.push(move n2)
+        let n3: tailcfg.DERPNode = std.Default.default()
+        n3.name = "n3"
+        n3.region_id = 10i64
+        n3.host_name = "h3.example"
+        r.nodes.push(move n3)
+        regs.insert(302i64, move r)
+        dm.regions = Option.Some(regs)
+        let resolved = a.resolve_with_map(ExpandOptions { derp_map: Option.Some(dm), report: Option.None })?
+        assert resolved.text() == A_RESOLVED
+        let p = parse_addr(resolved)?
+        assert p.region_id == 0i64
+        assert p.regions.len() == 1u64
+        assert p.regions[0].nodes.len() == 2u64
+        assert p.regions[0].nodes[0].host_name == "h1.example"
+        assert p.regions[0].nodes[1].host_name == "h2.example"
+
+        // Already resolved: unchanged.
+        let embedded = parse_addr(Addr.new(A_EMBED))?
+        let unchanged = embedded.addr().resolve_with_map(ExpandOptions { derp_map: Option.None, report: Option.None })?
+        assert unchanged.text() == A_EMBED
+    }
+}
+
+priv fn kt2_h32(s: str) -> [u8; 32] {
+    let v: Vec<u8> = std.enc.hex_decode_vec(s) ?? []
+    let a: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { a[i] = v[i] }
+    a
+}
+
+test "tailcat derp_map_to_netcheck parses node fields" {
+    let dm: tailcfg.DERPMap = std.Default.default()
+    let regs: Map<i64, tailcfg.DERPRegion> = Map.new<i64, tailcfg.DERPRegion>()
+    let r: tailcfg.DERPRegion = std.Default.default()
+    r.region_id = 7i64
+    r.region_code = "x"
+    r.region_name = "Seven"
+    let n: tailcfg.DERPNode = std.Default.default()
+    n.name = "n1"
+    n.region_id = 7i64
+    n.host_name = "h1.example"
+    n.ipv4 = "127.0.0.1"
+    n.ipv6 = "none"
+    n.stun_port = 3478i64
+    n.derp_port = 443i64
+    n.stun_test_ip = "127.0.0.1"
+    r.nodes.push(move n)
+    regs.insert(7i64, move r)
+    dm.regions = Option.Some(regs)
+    let nd = derp_map_to_netcheck(dm)
+    assert nd.regions.len() == 1u64
+    assert nd.regions[0].region_id == 7u32
+    assert nd.regions[0].region_code == "x"
+    assert nd.regions[0].nodes.len() == 1u64
+    assert nd.regions[0].nodes[0].name == "n1"
+    assert nd.regions[0].nodes[0].ipv4 == Option.Some(std.sys.Ipv4Addr.parse("127.0.0.1") ?? std.sys.Ipv4Addr.LOCALHOST)
+    assert nd.regions[0].nodes[0].ipv6.is_none()
+    assert nd.regions[0].nodes[0].stun_port == 3478i32
+    assert nd.regions[0].nodes[0].derp_port == 443u32
+    assert nd.regions[0].nodes[0].stun_test_ip.is_some()
+}
