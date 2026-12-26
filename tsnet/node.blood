@@ -1531,7 +1531,7 @@ priv fn sync_netmap(
         }
         .None => {}
     }
-    let r: Result<Vec<DataEvent>, Error> = try { live.dp.apply_netmap(move nm, wall_ms.to_i64())? }
+    let r: Result<Vec<DataEvent>, Error> = try { live.dp.apply_netmap(nm, wall_ms.to_i64())? }
     let applied = match move r {
         .Ok(_) => true
         .Err(_) => false
