@@ -81,11 +81,11 @@ pub struct EnvValues {
     pub prog: str = "tsnet"
     /// Tailscale debug knobs: `TS_DEBUG_ALWAYS_USE_DERP` or `TS_DEBUG_NEVER_DIRECT_UDP`.
     pub relay_only: bool = false
-    /// Opt-in Linux UDP_SEGMENT / UDP_GRO adapter (`TS_EXPERIMENTAL_UDP_OFFLOAD=off|gso|gro|both|1`).
-    pub udp_gso: bool = false
-    pub udp_gro: bool = false
-    /// Opt-in WireGuard transport AEAD worker count (`TS_EXPERIMENTAL_CRYPTO_WORKERS=0..8`).
-    pub crypto_workers: u64 = 0u64
+    /// Linux UDP_SEGMENT / UDP_GRO adapter (`TS_EXPERIMENTAL_UDP_OFFLOAD=both|1|gso|gro|off|0`, default `both`).
+    pub udp_gso: bool = true
+    pub udp_gro: bool = true
+    /// WireGuard transport AEAD worker count (`TS_EXPERIMENTAL_CRYPTO_WORKERS=auto|0..8`, default `auto`).
+    pub crypto_workers: Option<u64> = Option.None
 }
 
 /// Resolved configuration handed to the engine.
@@ -110,7 +110,7 @@ pub struct Resolved {
     pub relay_only: bool
     pub udp_gso: bool
     pub udp_gro: bool
-    pub crypto_workers: u64
+    pub crypto_workers: Option<u64>
 }
 
 priv fn get_opt(opt: Option<str>) -> str {
@@ -160,23 +160,76 @@ pub fn EnvValues.from_env() -> EnvValues needs { std.sys.Env } {
     }
 }
 
-/// Parse `TS_EXPERIMENTAL_UDP_OFFLOAD`: `off`/`0`/empty, `gso`, `gro`, `both`/`1`.
+/// Parse `TS_EXPERIMENTAL_UDP_OFFLOAD`: empty/`1`/`both` (default), `gso`, `gro`, `off`/`0`.
 /// Returns `(gso, gro)`.
 pub fn parse_udp_offload_mode(v: str) -> (bool, bool) {
-    if v == "1" || v == "both" { return (true, true) }
+    if v.len() == 0u64 || v == "1" || v == "both" { return (true, true) }
     if v == "gso" { return (true, false) }
     if v == "gro" { return (false, true) }
     (false, false)
 }
 
-/// Parse `TS_EXPERIMENTAL_CRYPTO_WORKERS`: clamped `0..=8`; empty or invalid -> `0`.
-pub fn parse_crypto_workers(v: str) -> u64 {
-    if v.len() == 0u64 { return 0u64 }
+/// Parse `TS_EXPERIMENTAL_CRYPTO_WORKERS`: empty/`auto`/invalid -> `None` (auto), else `Some(0..=8)`.
+pub fn parse_crypto_workers(v: str) -> Option<u64> {
+    if v.len() == 0u64 || v == "auto" { return Option.None }
     let parsed: u64 = std.num.parse_u64(v) catch {
-        std.Malformed { .. } => return 0u64,
-        std.Overflow { .. } => return 0u64,
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
     }
-    if parsed > 8u64 { 8u64 } else { parsed }
+    Option.Some(if parsed > 8u64 { 8u64 } else { parsed })
+}
+
+/// Default worker count for a logical CPU count: `<=2 -> 0`, `3 -> 1`, `>=4 -> 2`.
+pub fn default_crypto_workers_for_cpus(cpus: u64) -> u64 {
+    if cpus <= 2u64 { return 0u64 }
+    if cpus == 3u64 { return 1u64 }
+    2u64
+}
+
+/// Parse Linux `/sys/devices/system/cpu/online` list format (e.g. `"0-7\n"`, `"0-1,4-5"`, `"0"`).
+/// Returns total online CPUs, or `0` if empty/malformed.
+pub fn parse_linux_cpu_list(s: str) -> u64 {
+    let n = s.len()
+    let i = 0u64
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r') {
+        i += 1u64
+    }
+    let end = n
+    while end > i && (s.byte(end - 1u64) == ' ' || s.byte(end - 1u64) == '\t' || s.byte(end - 1u64) == '\n' || s.byte(end - 1u64) == '\r') {
+        end -= 1u64
+    }
+    if i >= end { return 0u64 }
+    let total = 0u64
+    while i < end {
+        let lo = 0u64
+        let saw_lo = false
+        while i < end && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            lo = lo * 10u64 + (s.byte(i) - '0').to_u64()
+            saw_lo = true
+            i += 1u64
+        }
+        if !saw_lo { return 0u64 }
+        if i < end && s.byte(i) == '-' {
+            i += 1u64
+            let hi = 0u64
+            let saw_hi = false
+            while i < end && s.byte(i) >= '0' && s.byte(i) <= '9' {
+                hi = hi * 10u64 + (s.byte(i) - '0').to_u64()
+                saw_hi = true
+                i += 1u64
+            }
+            if !saw_hi || hi < lo { return 0u64 }
+            total += hi - lo + 1u64
+        } else {
+            total += 1u64
+        }
+        if i < end {
+            if s.byte(i) != ',' { return 0u64 }
+            i += 1u64
+            if i >= end { return 0u64 }
+        }
+    }
+    total
 }
 
 /// Lowercase ASCII, strip directories and a trailing `.exe`: Go's default hostname rule.
@@ -304,7 +357,10 @@ pub fn Config.resolve(config: Config, env: EnvValues) -> Resolved fails { Error 
         relay_only: env.relay_only,
         udp_gso: env.udp_gso,
         udp_gro: env.udp_gro,
-        crypto_workers: if env.crypto_workers > 8u64 { 8u64 } else { env.crypto_workers },
+        crypto_workers: match env.crypto_workers {
+            .Some(n) => Option.Some(if n > 8u64 { 8u64 } else { n }),
+            .None => Option.None,
+        },
     }
 }
 
