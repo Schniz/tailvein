@@ -271,3 +271,17 @@ test "serve: relays to a Unix-domain socket target" {
         std.r#test.TempDir.close_quiet(move td)
     }
 }
+
+test "serve connection limiter refuses above the cap and warns once" {
+    let limiter = serve_limiter_new(2u64)
+    assert serve_limiter_admit(mut limiter)
+    assert serve_limiter_admit(mut limiter)
+    assert serve_limiter_active(limiter) == 2u64
+    assert !serve_limiter_admit(mut limiter)
+    assert serve_limiter_warn_once(mut limiter)
+    assert !serve_limiter_warn_once(mut limiter)
+    serve_limiter_release(mut limiter)
+    assert serve_limiter_active(limiter) == 1u64
+    assert serve_limiter_admit(mut limiter)
+    assert serve_limiter_active(limiter) == 2u64
+}

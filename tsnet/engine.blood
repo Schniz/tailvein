@@ -44,6 +44,7 @@ pub enum Reply {
     Pong { latency_ms: u64 }
     Count(u64)
     PeerAddrs(Vec<std.sys.IpAddr>)
+    Drained(bool)
     Err(Error)
 }
 
@@ -72,6 +73,7 @@ priv enum Cmd {
     StaticDropped { reply: std.sync.Sink<Reply> }
     ListenAny { reply: std.sync.Sink<Reply> }
     BusyPeers { reply: std.sync.Sink<Reply> }
+    TcpDrained { reply: std.sync.Sink<Reply> }
     Shutdown { reply: std.sync.Sink<Reply> }
 }
 
@@ -118,6 +120,7 @@ priv fn reject_cmd(move cmd: Cmd) {
         .StaticDropped { reply } => reply_err(move reply, Error.Closed)
         .ListenAny { reply } => reply_err(move reply, Error.Closed)
         .BusyPeers { reply } => reply_err(move reply, Error.Closed)
+        .TcpDrained { reply } => reply_err(move reply, Error.Closed)
         .Shutdown { reply } => reply_err(move reply, Error.Closed)
     }
 }
@@ -998,6 +1001,10 @@ priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
         }
         .BusyPeers { reply } => {
             reply_msg(move reply, Reply.PeerAddrs(EngineBackend.busy_peers(backend)))
+            Option.None
+        }
+        .TcpDrained { reply } => {
+            reply_msg(move reply, Reply.Drained(EngineBackend.tcp_drained(backend)))
             Option.None
         }
         .Shutdown { reply } => Option.Some(reply)
@@ -2198,6 +2205,13 @@ priv fn server_shutdown(move server: Server) {
 
 pub fn Server.close(move server: Server) {
     server_shutdown(move server)
+}
+
+/// Releases one shared handle without sending Shutdown (for [[Server.share]] copies that must
+/// not stop the engine another handle still owns).
+pub fn Server.release(move server: Server) {
+    std.sync.Sink.release<Cmd>(move server.sink)
+    server.waker.release()
 }
 
 pub fn Server.close_join(move server: Server, move thread: std.sys.Thread<()>) {

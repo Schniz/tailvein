@@ -322,6 +322,21 @@ test "tailcat CLI forward parsing" {
     assert CliError.message(e5) == "--open-browser requires exactly one port mapping"
     let e6 = c_attempt(["forward", "--open-browser", "tcaddr", "0:80"]) ?? CliError.Failed { message: "" }
     assert CliError.message(e6).contains("not supported")
+    // Default bind is loopback like Go; only an explicit empty --bind= listens on all interfaces.
+    let pdef = c_parse(["forward", "tcaddr", "8080"])
+    match pdef.command {
+        .Forward { bind, .. } => assert bind == "127.0.0.1",
+        _ => assert false,
+    }
+    let pempty = c_parse(["forward", "--bind=", "tcaddr", "8080"])
+    match pempty.command {
+        .Forward { bind, .. } => {
+            assert bind == ""
+            let f = parse_forward_spec(bind, "8080") ?? f1
+            assert f.listen_addr == ":8080"
+        }
+        _ => assert false,
+    }
 }
 
 test "tailcat CLI genkey parsing and help requirements" {

@@ -135,6 +135,8 @@ pub struct Config {
     pub local_endpoints: Vec<std.sys.SocketAddr>
     /// Whether the OS can bind IPv6 sockets; passed to netcheck.
     pub os_has_ipv6: bool = true
+    /// Force every path over DERP: no STUN, no endpoint advertisement and no direct UDP.
+    pub derp_only: bool = false
 }
 
 /// One outgoing UDP datagram.
@@ -357,6 +359,7 @@ pub struct Magicsock {
     priv local_endpoints: Vec<std.sys.SocketAddr>
     priv endpoints: Vec<std.sys.SocketAddr>
     priv os_has_ipv6: bool
+    priv derp_only: bool
 
     priv netcheck: netcheck.Client
     priv stun_arena: netcheck.PacketArena
@@ -409,6 +412,7 @@ pub fn Magicsock.new(move config: Config) -> Magicsock fails { Error } {
         local_endpoints: config.local_endpoints
         endpoints: Vec.new<std.sys.SocketAddr>()
         os_has_ipv6: config.os_has_ipv6
+        derp_only: config.derp_only
         netcheck: netcheck.Client.new()
         stun_arena: netcheck.PacketArena.new()
         derp_region_up: Map.new<u32, bool>()
@@ -613,7 +617,7 @@ pub fn Magicsock.set_peers(mut m: Magicsock, now_ms: u64, inputs: Vec<PeerInput>
 /// path discovery but keeps the best address and endpoint pong history, as Go's
 /// `changedActiveDiscoLocked` does.
 pub fn Magicsock.upsert_peer(mut m: Magicsock, now_ms: u64, input: PeerInput) {
-    let capped_len = std.num.min(input.endpoints.len(), MAX_ENDPOINTS_PER_PEER)
+    let capped_len: u64 = if m.derp_only { 0u64 } else { std.num.min(input.endpoints.len(), MAX_ENDPOINTS_PER_PEER) }
     match m.peers.index_of_opt(input.node_key) {
         .Some(idx) => {
             let pv = m.peers.values_view()[idx]
@@ -762,6 +766,7 @@ priv fn set_snapshot(s: Set<tskey.NodePublic>) -> Vec<tskey.NodePublic> {
 }
 
 priv fn Magicsock.after_peer_ops(mut m: Magicsock, now_ms: u64, mut out: Output) needs { std.sys.Random } {
+    if m.derp_only { return }
     if m.pending_cmm.len() > 0 {
         let fresh = match m.last_endpoints_ms {
             .Some(t) => now_since(now_ms, t) <= ENDPOINTS_FRESH_MS,
@@ -842,11 +847,12 @@ pub fn Magicsock.send(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic, dat
     let idx = m.peers.index_of_opt(peer) ?? return
     let pv = m.peers.values_view()[idx]
     if pv.expired { return }
-    let udp_addr = pv.best.addr
-    let trusted = pv.best_trusted(now_ms)
+    let normal_addr: Option<std.sys.SocketAddr> = pv.best.addr
+    let udp_addr: Option<std.sys.SocketAddr> = if m.derp_only { Option.None } else { normal_addr }
+    let trusted = if m.derp_only { false } else { pv.best_trusted(now_ms) }
     let derp_region = choose_derp_region(m, pv)
 
-    if !trusted {
+    if !trusted && !m.derp_only {
         let old_addrs = pv.endpoint_states.keys()
         let fresh = match m.last_endpoints_ms {
             .Some(t) => now_since(now_ms, t) <= ENDPOINTS_FRESH_MS,
@@ -876,7 +882,7 @@ pub fn Magicsock.send(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic, dat
     })
     m.last_activity_ms = .Some(now_ms)
 
-    let send_udp = match udp_addr { .Some(_) => true, .None => false }
+    let send_udp = if m.derp_only { false } else { match udp_addr { .Some(_) => true, .None => false } }
     let send_derp = if trusted { false } else { derp_region != 0 }
     if send_udp || send_derp {
         let off = out.bytes.len()
@@ -928,6 +934,7 @@ pub fn Magicsock.ping_peer(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic
     }
     let disco_pub = m.disco_public
     let node_pub = m.node_public
+    let derp_only = m.derp_only
     let sent_any = false
     m.peers.with_value_mut(idx, |mut p| {
         p.cli_ping_pending = true
@@ -935,15 +942,17 @@ pub fn Magicsock.ping_peer(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic
             let ok = peer_start_disco_ping(mut p, now_ms, std.sys.SocketAddr.unspecified(derp_region.to_u16()), true, derp_region, PingPurpose.Cli, disco_pub, node_pub, shared, mut out)
             if ok { sent_any = true }
         }
-        if trusted && best_addr is .Some(_) {
-            let addr = match best_addr { .Some(a) => a, .None => std.sys.SocketAddr.unspecified(0) }
-            let ok = peer_start_disco_ping(mut p, now_ms, addr, false, 0, PingPurpose.Cli, disco_pub, node_pub, shared, mut out)
-            if ok { sent_any = true }
-        } else {
-            let eps = p.endpoint_states.keys()
-            for ep in eps {
-                let ok = peer_start_disco_ping(mut p, now_ms, ep, false, 0, PingPurpose.Cli, disco_pub, node_pub, shared, mut out)
+        if !derp_only {
+            if trusted && best_addr is .Some(_) {
+                let addr = match best_addr { .Some(a) => a, .None => std.sys.SocketAddr.unspecified(0) }
+                let ok = peer_start_disco_ping(mut p, now_ms, addr, false, 0, PingPurpose.Cli, disco_pub, node_pub, shared, mut out)
                 if ok { sent_any = true }
+            } else {
+                let eps = p.endpoint_states.keys()
+                for ep in eps {
+                    let ok = peer_start_disco_ping(mut p, now_ms, ep, false, 0, PingPurpose.Cli, disco_pub, node_pub, shared, mut out)
+                    if ok { sent_any = true }
+                }
             }
         }
         if !sent_any { p.cli_ping_pending = false }
@@ -958,6 +967,7 @@ pub fn Magicsock.ping_peer(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic
 
 /// Feeds one UDP datagram from `src`.
 pub fn Magicsock.on_udp(mut m: Magicsock, now_ms: u64, src: std.sys.SocketAddr, pkt: [u8], mut out: Output) needs { std.sys.Random } {
+    if m.derp_only { return }
     match classify_packet(pkt) {
         .Stun => {
             if m.stun_in_progress {
@@ -1476,6 +1486,7 @@ priv fn Magicsock.handle_disco_message(
             m.handle_pong(now_ms, p, derp_region, via_derp, source, mut out)
         }
         .CallMeMaybe(cmm) => {
+            if m.derp_only { return }
             if !via_derp || derp_node_src.is_zero() { return }
             let idx = m.peers.index_of_opt(derp_node_src) ?? return
             let pv = m.peers.values_view()[idx]

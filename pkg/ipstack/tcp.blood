@@ -281,6 +281,21 @@ priv fn Stack.listen_inner(mut s: Stack, local: std.sys.SocketAddr, any_port: bo
     handle
 }
 
+/// Whether no TCP connection has unsent or unacknowledged data and every connection is in a
+/// state that does not need more segments sent or acknowledged (Go tailcat's DrainTCP check).
+pub fn Stack.tcp_drained(s: Stack) -> bool {
+    for sock in s.sockets {
+        if !sock.used || !(sock.kind is .Tcp) { continue }
+        match sock.tcp.state {
+            .SynSent | .SynReceived | .Established | .FinWait1 | .Closing | .CloseWait | .LastAck => return false,
+            _ => {}
+        }
+        if sock.tcp.snd_buf.len > 0u64 { return false }
+        if sock.tcp.fin_queued && !sock.tcp.fin_acked { return false }
+    }
+    true
+}
+
 /// Starts an active TCP connection from `local` (port 0 picks an ephemeral port) to `remote`.
 pub fn Stack.tcp_connect(
     mut s: Stack,

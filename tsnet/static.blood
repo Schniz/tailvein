@@ -9,6 +9,7 @@ pub struct StaticIdentity {
     pub node_key: tskey.NodePrivate
     pub disco_key: tskey.DiscoPrivate
     pub preshared_key: Option<[u8; 32]>
+    pub derp_only: bool = false
 }
 
 /// Events for the static-mode owner. A full channel drops the event; dropped raw DERP packets
@@ -154,6 +155,21 @@ pub fn Node.static_dropped_raw(n: Node) -> u64 {
     })
 }
 
+/// Whether every TCP connection has no unsent or unacknowledged data and is fully quiescent.
+pub fn Node.tcp_drained(n: Node) -> bool {
+    Shared.with_mutex<NodeState, bool>(n.inner, |mut st: NodeState| -> bool {
+        match st.rt {
+            .Some(rt) => {
+                match rt.live {
+                    .Some(live) => ipstack.Stack.tcp_drained(live.stack),
+                    .None => true,
+                }
+            }
+            .None => true,
+        }
+    })
+}
+
 /// Remote peer addresses with an active netstack connection (TCP or UDP, any state).
 /// Used by the tailcat server idle sweep: a peer with a live connection stays in the netmap.
 pub fn Node.busy_peers(n: Node) -> Vec<std.sys.IpAddr> {
@@ -262,6 +278,37 @@ pub fn Server.static_dropped_raw(server: Server) -> u64 fails { Error } {
         .Count(n) => n
         .Err(err) => fail err
         _ => fail Error.Unsupported
+    }
+}
+
+/// Waits until all TCP connections have no unacknowledged data and are fully closed, then
+/// lingers 50 ms so a final ACK can leave the WireGuard pipeline (Go tailcat DrainTCP).
+pub fn Server.drain_tcp(server: Server, timeout_ns: u64) -> () needs { std.sys.Clock } fails { Error } {
+    let start_ns: u64 = std.sys.Clock.now()
+    let deadline: u64 = start_ns + timeout_ns
+    let drained: bool = false
+    while !drained {
+        let ch = std.sync.Channel.unbounded<Reply>()
+        let reply = ch.sink()
+        let rep = submit(server.sink, server.waker, Cmd.TcpDrained { reply }, move ch)?
+        match rep {
+            .Drained(ok) => {
+                if ok { drained = true }
+            }
+            .Err(err) => fail err,
+            _ => fail Error.Unsupported,
+        }
+        if drained { break }
+        let now_ns: u64 = std.sys.Clock.now()
+        if now_ns >= deadline { fail Error.Timeout }
+        std.time.sleep(std.time.millis(1i64))
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let linger_ns: u64 = if deadline > now_ns {
+        std.num.min(deadline - now_ns, 50_000_000u64)
+    } else { 0u64 }
+    if linger_ns > 0u64 {
+        std.time.sleep(std.time.nanos(linger_ns))
     }
 }
 
