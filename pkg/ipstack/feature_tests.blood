@@ -42,6 +42,7 @@ priv fn fcfg() -> Config {
     c.max_fallback_syns = 4
     c.max_timewait = 4
     c.max_retries = 6
+    c.fallback_syn = true
     c
 }
 
@@ -1099,16 +1100,18 @@ test "config defaults match the documented contract" {
     assert c.max_send_buf == 1048576
     assert c.max_recv_buf == 1048576
     assert c.initial_buf == 4096
-    assert c.max_sockets == 1024
+    assert c.max_sockets == 65536
     assert c.max_ooo_segments == 32
     assert c.max_ooo_bytes == 262144
     assert c.max_timewait == 512
-    assert c.rto_min_ms == 1000
+    assert c.rto_min_ms == 200
     assert c.rto_max_ms == 60000
     assert c.max_syn_backlog == 128
     assert c.max_accept_backlog == 128
     assert c.max_fallback_syns == 32
     assert c.timewait_ms == 60000
+    assert c.fallback_syn == false
+    assert c.fin_wait2_ms == 60000
 }
 
 test "syn-sent and syn-received timeouts release sockets" {
@@ -1229,4 +1232,229 @@ test "window scaling negotiates and opens the window past 65535 bytes" {
     assert got.len() == 120000
     assert got == data
     assert a.sockets[cidx].tcp.snd_wnd > 65535
+}
+
+test "syn to closed port gets rst when fallback hook is off" {
+    let ca = fcfg()
+    ca.fallback_syn = false
+    let cb = fcfg()
+    cb.fallback_syn = false
+    let sa: [u8; 16] = [0xd1; 16]
+    let sb: [u8; 16] = [0xd2; 16]
+    let a = Stack.with_config(sa, move ca)
+    let b = Stack.with_config(sb, move cb)
+    a.add_addr(fip4("10.0.0.1")?)
+    b.add_addr(fip4("10.0.0.2")?)
+    let c = a.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", 9996)?) ?? 0
+    let arena = OutArena.new()
+    let _ = a.poll(0, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(0, bytes)
+    }
+    arena.clear()
+    // B answered immediately with RST (no SynNoListener event).
+    let evb = b.take_events()
+    for e in evb {
+        assert !(e is .SynNoListener { .. })
+    }
+    let n = b.poll(1, mut arena)
+    assert n == 1
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        a.on_packet(1, bytes)
+    }
+    assert a.tcp_state(c) is .None
+    let eva = a.take_events()
+    let saw: bool = false
+    for e in eva {
+        if e is .Reset { .. } { saw = true }
+    }
+    assert saw
+}
+
+test "tcp_recv applies silly window avoidance before updating the window" {
+    let (a, b) = fpair()?
+    let ln = b.listen(f4("10.0.0.2", 9620)?) ?? 0
+    let c = a.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", 9620)?) ?? 0
+    let _ = a.tcp_set_nodelay(c, true) ?? ()
+    let srv: u64 = 0
+    let steps: u64 = 0
+    while steps < 20 && srv == 0 {
+        let _ = fpump(mut a, mut b, steps + 1)
+        if b.tcp_accept(ln)? is .Some(h) { srv = h }
+        steps += 1
+    }
+    assert srv != 0
+    let data: Vec<u8> = Vec.filled(4000, 0x61)
+    let _ = a.tcp_send(30, c, data) ?? 0
+    let arena = OutArena.new()
+    let _ = a.poll(30, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(30, bytes)
+    }
+    arena.clear()
+    // Drain B's ACK and record the advertised window.
+    let _ = b.poll(31, mut arena)
+    arena.clear()
+    let sidx = handle_index(srv)
+    let last = b.sockets[sidx].tcp.adv_win_bytes
+    let threshold_raw = b.config.max_recv_buf / 2
+    let mss = effective_mss(b.sockets[sidx])
+    let threshold = if threshold_raw < mss { threshold_raw } else { mss }
+    assert threshold > 200
+    // Small reads below the threshold do not trigger window updates.
+    let read_total: u64 = 0
+    let reads: u64 = 0
+    while read_total + 200 <= threshold && reads < 50 {
+        let out = std.bytes.Bytes.new()
+        let n = b.tcp_recv(32 + reads, srv, mut out, 100)?
+        read_total += n
+        assert !b.sockets[sidx].tcp.ack_now
+        reads += 1
+    }
+    assert b.sockets[sidx].tcp.adv_win_bytes == last
+    // Crossing the threshold triggers a window update.
+    let more: u64 = 0
+    while read_total <= threshold + 200 && more < 50 {
+        let out = std.bytes.Bytes.new()
+        let n = b.tcp_recv(100 + more, srv, mut out, 100)?
+        read_total += n
+        more += 1
+    }
+    assert b.sockets[sidx].tcp.ack_now
+    assert b.sockets[sidx].tcp.adv_win_bytes == last
+}
+
+test "fin-wait-2 times out and releases the socket" {
+    let ca = fcfg()
+    ca.fin_wait2_ms = 50
+    ca.timewait_ms = 100
+    let cb = fcfg()
+    cb.fin_wait2_ms = 50
+    cb.timewait_ms = 100
+    let sa: [u8; 16] = [0xe1; 16]
+    let sb: [u8; 16] = [0xe2; 16]
+    let a = Stack.with_config(sa, move ca)
+    let b = Stack.with_config(sb, move cb)
+    a.add_addr(fip4("10.0.0.1")?)
+    b.add_addr(fip4("10.0.0.2")?)
+    let ln = b.listen(f4("10.0.0.2", 9630)?) ?? 0
+    let c = a.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", 9630)?) ?? 0
+    let _ = a.tcp_set_nodelay(c, true) ?? ()
+    let srv: u64 = 0
+    let steps: u64 = 0
+    while steps < 20 && srv == 0 {
+        let _ = fpump(mut a, mut b, steps + 1)
+        if b.tcp_accept(ln)? is .Some(h) { srv = h }
+        steps += 1
+    }
+    assert srv != 0
+    // Client half-closes; server ACKs but never sends FIN.
+    let _ = a.tcp_shutdown_write(20, c) ?? ()
+    let _ = fpump(mut a, mut b, 21)
+    let _ = fpump(mut a, mut b, 22)
+    assert a.tcp_state(c) is .Some(.FinWait2)
+    assert b.tcp_state(srv) is .Some(.CloseWait)
+    // Wait out the FIN-WAIT-2 timer: the client aborts with RST and releases.
+    let ar = OutArena.new()
+    let _ = a.poll(80, mut ar)
+    assert a.tcp_state(c) is .None
+    for span in ar.packets {
+        let bytes = ar.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(80, bytes)
+    }
+    ar.clear()
+    assert b.tcp_state(srv) is .None
+    let _ = fpump(mut a, mut b, 81)
+    let _ = fpump(mut a, mut b, 82)
+}
+
+priv fn fdata_seg(src_port: u16, dst_port: u16, seq: u32, ack: u32, payload: [u8]) -> TcpSegment {
+    TcpSegment {
+        src_port
+        dst_port
+        seq
+        ack
+        flags: TCP_ACK | TCP_PSH
+        window: 4096
+    }
+}
+
+test "data to a fully closed socket gets rst" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 9640)?
+    let _ = ln
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let cport = a.sockets[cidx].local.port()
+    let sport = b.sockets[sidx].local.port()
+    // Close both directions and let TIME-WAIT expire so both sockets are released.
+    let _ = a.tcp_close(10, c) ?? ()
+    let _ = b.tcp_close(10, srv) ?? ()
+    let _ = fpump(mut a, mut b, 11)
+    let _ = fpump(mut a, mut b, 12)
+    let _ = fpump(mut a, mut b, 13)
+    let _ = fpump(mut a, mut b, 300)
+    let _ = fpump(mut a, mut b, 400)
+    assert a.tcp_state(c) is .None
+    assert b.tcp_state(srv) is .None
+    // A data segment for the old connection now hits no socket and gets RST.
+    let seg = fdata_seg(cport, sport, 100, 100, b"late data")
+    let payload = b"late data"
+    let slen = tcp_segment_len(seg, payload.len())
+    let pkt = std.bytes.Bytes.new()
+    ipv4_header(mut pkt, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_TCP, 64, 60, slen)?
+    let st = tcp_write_header(mut pkt, seg)?
+    pkt.push_bytes(payload)
+    tcp_finish_checksum(mut pkt, fip4("10.0.0.1")?, fip4("10.0.0.2")?, st)
+    b.on_packet(500, pkt.view_of())
+    let arena = OutArena.new()
+    assert b.poll(501, mut arena) == 1
+    let rpkt = arena.buf.view_range(arena.packets[0].off, arena.packets[0].off + arena.packets[0].len)
+    let pinfo = parse_ip(rpkt)?
+    let tseg = rpkt[pinfo.payload_off..pinfo.payload_off + pinfo.payload_len]
+    let th = parse_tcp(tseg, pinfo.src, pinfo.dst)?
+    assert (th.flags & TCP_RST) != 0
+}
+
+test "data to a time-wait socket gets rst" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 9650)?
+    let _ = ln
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let cport = a.sockets[cidx].local.port()
+    let sport = b.sockets[sidx].local.port()
+    // Half close from client, then server closes: client moves to TIME-WAIT.
+    let _ = a.tcp_shutdown_write(10, c) ?? ()
+    let _ = fpump(mut a, mut b, 11)
+    let _ = fpump(mut a, mut b, 12)
+    let _ = b.tcp_close(13, srv) ?? ()
+    let _ = fpump(mut a, mut b, 14)
+    let _ = fpump(mut a, mut b, 15)
+    assert a.tcp_state(c) is .Some(.TimeWait)
+    let seq = a.sockets[cidx].tcp.rcv_nxt
+    let ack = a.sockets[cidx].tcp.snd_max
+    let seg = fdata_seg(sport, cport, seq, ack, b"late")
+    let payload = b"late"
+    let slen = tcp_segment_len(seg, payload.len())
+    let pkt = std.bytes.Bytes.new()
+    ipv4_header(mut pkt, p4("10.0.0.2")?, p4("10.0.0.1")?, PROTO_TCP, 64, 61, slen)?
+    let st = tcp_write_header(mut pkt, seg)?
+    pkt.push_bytes(payload)
+    tcp_finish_checksum(mut pkt, fip4("10.0.0.2")?, fip4("10.0.0.1")?, st)
+    a.on_packet(16, pkt.view_of())
+    let arena = OutArena.new()
+    assert a.poll(17, mut arena) >= 1
+    let saw_rst: bool = false
+    for span in arena.packets {
+        let rpkt = arena.buf.view_range(span.off, span.off + span.len)
+        let pinfo = parse_ip(rpkt)?
+        let tseg = rpkt[pinfo.payload_off..pinfo.payload_off + pinfo.payload_len]
+        let th = parse_tcp(tseg, pinfo.src, pinfo.dst)?
+        if (th.flags & TCP_RST) != 0 { saw_rst = true }
+    }
+    assert saw_rst
 }

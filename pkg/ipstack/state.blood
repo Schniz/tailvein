@@ -116,6 +116,21 @@ pub fn Ring.clear(mut r: Ring) {
 }
 
 
+
+/// Diagnostic TCP counters for measurements and tests. Not used for protocol decisions.
+pub struct TcpStats {
+    pub rto_events: u64 = 0
+    pub fast_retransmits: u64 = 0
+    pub sack_retransmits: u64 = 0
+    pub partial_ack_retransmits: u64 = 0
+    pub retransmit_bytes: u64 = 0
+    pub dup_acks: u64 = 0
+    pub spurious_rto: u64 = 0
+    pub pto_events: u64 = 0
+    pub recovery_probes: u64 = 0
+    pub rto_in_recovery: u64 = 0
+}
+
 /// A pending TCP SYN with no matching listener, waiting for the owner's decision.
 pub struct FallbackSyn {
     pub gen: u32 = 0
@@ -149,6 +164,85 @@ pub enum TcpState {
     Closing
     LastAck
     TimeWait
+}
+
+
+/// Hash index key for one endpoint: 8-byte address words, port and family.
+@derive(Copy, Eq)
+pub struct EndpointKey {
+    pub hi: u64
+    pub lo: u64
+    pub port: u16
+    pub v6: bool
+}
+
+/// Hash index key for a TCP/connected-UDP 4-tuple.
+@derive(Copy, Eq)
+pub struct TcpTupleKey {
+    pub local: EndpointKey
+    pub remote: EndpointKey
+}
+
+/// Hash index key for a listener: address/port plus the any-port flag.
+@derive(Copy, Eq)
+pub struct ListenerKey {
+    pub addr: EndpointKey
+    pub any_port: bool
+}
+
+impl std.SipHash for EndpointKey {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 20] = [0; 20]
+        for i in 0..8 {
+            buf[i] = (x.hi >> (8 * i)).to_u8()
+            buf[8 + i] = (x.lo >> (8 * i)).to_u8()
+        }
+        buf[16] = (x.port >> 8).to_u8()
+        buf[17] = x.port.to_u8()
+        buf[18] = if x.v6 { 1 } else { 0 }
+        key.hash13(buf)
+    }
+}
+
+impl std.SipHash for TcpTupleKey {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 39] = [0; 39]
+        let parts: [EndpointKey; 2] = [x.local, x.remote]
+        let base: u64 = 0
+        for p in parts {
+            for i in 0..8 {
+                buf[base + i] = (p.hi >> (8 * i)).to_u8()
+                buf[base + 8 + i] = (p.lo >> (8 * i)).to_u8()
+            }
+            buf[base + 16] = (p.port >> 8).to_u8()
+            buf[base + 17] = p.port.to_u8()
+            buf[base + 18] = if p.v6 { 1 } else { 0 }
+            base += 19
+        }
+        key.hash13(buf)
+    }
+}
+
+impl std.SipHash for ListenerKey {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 20] = [0; 20]
+        for i in 0..8 {
+            buf[i] = (x.addr.hi >> (8 * i)).to_u8()
+            buf[8 + i] = (x.addr.lo >> (8 * i)).to_u8()
+        }
+        buf[16] = (x.addr.port >> 8).to_u8()
+        buf[17] = x.addr.port.to_u8()
+        buf[18] = if x.addr.v6 { 1 } else { 0 }
+        buf[19] = if x.any_port { 1 } else { 0 }
+        key.hash13(buf)
+    }
+}
+
+/// A SACKed byte range `[l, r)` tracked on the sender scoreboard.
+@derive(Copy, Eq)
+pub struct SackRange {
+    pub l: u32
+    pub r: u32
 }
 
 /// One out-of-order TCP receive segment, kept sorted and disjoint.
@@ -205,6 +299,18 @@ pub struct TcpConn {
     pub sack_ok: bool = false
     pub peer_sack_count: u8 = 0
     pub peer_sack: [[u32; 2]; 4] = [[0, 0], [0, 0], [0, 0], [0, 0]]
+    pub sack_blocks: Vec<SackRange> = []
+    pub high_rxt: u32 = 0
+    pub recovery_retx: u64 = 0
+    pub recovery_probe_deadline: Option<u64> = .None
+    pub pto_deadline: Option<u64> = .None
+    pub limited: u64 = 0
+    pub adv_win_bytes: u64 = 0
+    pub finwait2_deadline: Option<u64> = .None
+    pub cubic_wmax: u64 = 0
+    pub cubic_epoch_start_ms: u64 = 0
+    pub cubic_credit: f64 = 0.0
+    pub min_rtt_ms: u64 = 0
 
     // Retransmission and congestion control.
     pub cwnd: u64 = 0
@@ -275,6 +381,8 @@ pub struct Socket {
     pub syn_children: u64
     pub listener: u64
     pub listener_pending: bool
+    pub in_pollable: bool
+    pub poll_pos: u64
 
     // Fallback-SYN child accepted by the owner.
     pub fallback_ready: bool
@@ -300,6 +408,8 @@ pub fn Socket.new(kind: SocketKind) -> Socket {
         syn_children: 0
         listener: 0
         listener_pending: false
+        in_pollable: false
+        poll_pos: 0
         fallback_ready: false
     }
 }
@@ -360,7 +470,7 @@ pub fn OutArena.clear(mut a: OutArena) {
 pub struct Config {
     pub mtu: u16 = 1280
     pub ttl: u8 = 64
-    pub max_sockets: u64 = 1024
+    pub max_sockets: u64 = 65536
     pub max_listeners: u64 = 64
     pub max_accept_backlog: u64 = 128
     pub max_syn_backlog: u64 = 128
@@ -371,10 +481,11 @@ pub struct Config {
     pub max_recv_buf: u64 = 1048576
     pub initial_buf: u64 = 4096
     pub max_retries: u64 = 8
-    pub rto_min_ms: u64 = 1000
+    pub rto_min_ms: u64 = 200
     pub rto_max_ms: u64 = 60000
     pub delayed_ack_ms: u64 = 40
     pub timewait_ms: u64 = 60000
+    pub fin_wait2_ms: u64 = 60000
     pub keepalive_interval_ms: u64 = 1000
     pub keepalive_max: u64 = 9
     pub max_pending: u64 = 1024
@@ -385,6 +496,7 @@ pub struct Config {
     pub window_scaling: bool = true
     pub timestamps: bool = true
     pub sacks: bool = true
+    pub fallback_syn: bool = false
     pub reassembly: bool = true
     pub max_reassemblies: u64 = 32
     pub max_reassembly_bytes: u64 = 1048576

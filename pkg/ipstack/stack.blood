@@ -34,6 +34,18 @@ pub struct Stack {
     pub ip_id_counter: u16
     pub ephemeral_counter: u64
     pub fallback_counter: u64
+    pub stats: TcpStats
+    pub tcp_index: std.SecureMap<TcpTupleKey, u64>
+    pub udp_conn_index: std.SecureMap<TcpTupleKey, u64>
+    pub udp_bind_index: std.SecureMap<EndpointKey, u64>
+    pub udp_port_count: std.SecureMap<u32, u64>
+    pub listener_index: std.SecureMap<ListenerKey, u64>
+    pub free_slots: Vec<u64>
+    pub pollable: Vec<u64>
+    pub poll_work: Vec<u64>
+    pub listener_count: u64
+    pub used_count: u64
+    pub timewait_list: Vec<u64>
 }
 
 @overflow(wrap)
@@ -49,6 +61,7 @@ pub fn Stack.new(seed: [u8; 16]) -> Stack {
 
 /// Creates a stack with explicit limits.
 pub fn Stack.with_config(seed: [u8; 16], move config: Config) -> Stack {
+    let sip = std.crypto.SipKey.from_bytes(seed)
     Stack {
         config
         seed
@@ -62,6 +75,103 @@ pub fn Stack.with_config(seed: [u8; 16], move config: Config) -> Stack {
         ip_id_counter: 1
         ephemeral_counter: 1
         fallback_counter: 1
+        stats: TcpStats {}
+        tcp_index: std.SecureMap.with_key(sip)
+        udp_conn_index: std.SecureMap.with_key(sip)
+        udp_bind_index: std.SecureMap.with_key(sip)
+        udp_port_count: std.SecureMap.with_key(sip)
+        listener_index: std.SecureMap.with_key(sip)
+        free_slots: []
+        pollable: []
+        poll_work: []
+        listener_count: 0
+        used_count: 0
+        timewait_list: []
+    }
+}
+
+/// Endpoint key for an IP address and port.
+priv fn endpoint_key_ip(ip: std.sys.IpAddr, port: u16) -> EndpointKey {
+    match ip {
+        .V4(a) => EndpointKey { hi: a.bits().to_u64(), lo: 0, port, v6: false }
+        .V6(a) => {
+            let o = a.octets()
+            EndpointKey { hi: std.bytes.load_u64_be(o, 0), lo: std.bytes.load_u64_be(o, 8), port, v6: true }
+        }
+    }
+}
+
+/// Endpoint key for a socket address.
+priv fn endpoint_key(addr: std.sys.SocketAddr) -> EndpointKey {
+    endpoint_key_ip(addr.ip(), addr.port())
+}
+
+/// Endpoint key for an unspecified (wildcard) address of `v6` family and `port`.
+priv fn wildcard_key(v6: bool, port: u16) -> EndpointKey {
+    EndpointKey { hi: 0, lo: 0, port, v6 }
+}
+
+/// 4-tuple key for a TCP socket or connected UDP socket.
+priv fn tuple_key(local: std.sys.SocketAddr, remote: std.sys.SocketAddr) -> TcpTupleKey {
+    TcpTupleKey { local: endpoint_key(local), remote: endpoint_key(remote) }
+}
+
+/// Listener index key.
+priv fn listener_key(local: std.sys.SocketAddr, any_port: bool) -> ListenerKey {
+    ListenerKey { addr: endpoint_key(local), any_port }
+}
+
+/// UDP port-count map key: family bit plus port.
+priv fn udp_port_key(v6: bool, port: u16) -> u32 {
+    (if v6 { 0x10000u32 } else { 0 }) | port.to_u32()
+}
+
+
+/// Whether a socket has pending output or an armed timer that `poll` must service.
+priv fn socket_needs_poll(sock: Socket) -> bool {
+    if !sock.used || !(sock.kind is .Tcp) { return false }
+    let c = sock.tcp
+    let st = c.state
+    if st is .Listen || st is .Closed { return false }
+    if st is .TimeWait || st is .SynSent || st is .SynReceived { return true }
+    if c.need_flush || c.ack_now { return true }
+    if c.ack_deadline is .Some(d) { let _ = d; return true }
+    if c.rto_deadline is .Some(d) { let _ = d; return true }
+    if c.recovery_probe_deadline is .Some(d) { let _ = d; return true }
+    if c.pto_deadline is .Some(d) { let _ = d; return true }
+    if c.persist_deadline is .Some(d) { let _ = d; return true }
+    if c.keepalive_deadline is .Some(d) { let _ = d; return true }
+    if c.finwait2_deadline is .Some(d) { let _ = d; return true }
+    false
+}
+
+/// Marks a socket pollable when it still has work.
+priv fn mark_if_active(mut s: Stack, idx: u64) {
+    if idx < s.sockets.len() && socket_needs_poll(s.sockets[idx]) {
+        mark_pollable(mut s, idx)
+    }
+}
+
+/// Adds a socket to the poll-ready list.
+priv fn mark_pollable(mut s: Stack, idx: u64) {
+    if idx < s.sockets.len() && s.sockets[idx].used && !s.sockets[idx].in_pollable {
+        s.sockets[idx].in_pollable = true
+        s.sockets[idx].poll_pos = s.pollable.len()
+        s.pollable.push(idx)
+    }
+}
+
+/// Removes a socket from the poll-ready list, if present.
+priv fn unmark_pollable(mut s: Stack, idx: u64) {
+    if idx < s.sockets.len() && s.sockets[idx].in_pollable {
+        let pos = s.sockets[idx].poll_pos
+        if s.pollable.try_pop() is .Some(last) {
+            if pos < s.pollable.len() {
+                s.pollable[pos] = last
+                s.sockets[last].poll_pos = pos
+            }
+        }
+        s.sockets[idx].in_pollable = false
     }
 }
 
@@ -122,14 +232,12 @@ pub fn Stack.lookup(s: Stack, handle: u64) -> Option<u64> {
 /// Allocates a free socket slot with a new generation. Returns the handle or None when the
 /// socket table is full.
 priv fn alloc_socket(mut s: Stack, kind: SocketKind) -> Option<u64> {
+    if s.used_count >= s.config.max_sockets { return .None }
     let idx: u64 = 0
-    let found: bool = false
-    while idx < s.sockets.len() {
-        if !s.sockets[idx].used { found = true; break }
-        idx += 1
-    }
-    if !found {
-        if s.sockets.len() >= s.config.max_sockets { return .None }
+    if s.free_slots.try_pop() is .Some(slot) {
+        idx = slot
+    } else {
+        idx = s.sockets.len()
         s.sockets.push(Socket.new(kind))
     }
     let gen = if s.sockets[idx].gen == 0 { 1u32 } else { next_gen(s.sockets[idx].gen) }
@@ -137,15 +245,62 @@ priv fn alloc_socket(mut s: Stack, kind: SocketKind) -> Option<u64> {
     s.sockets[idx] = Socket.new(kind)
     s.sockets[idx].gen = gen
     s.sockets[idx].used = true
+    s.used_count += 1
     .Some(h)
+}
+
+/// Removes a socket from the hash indexes and timer lists before release.
+priv fn index_remove(mut s: Stack, idx: u64) {
+    let sock = s.sockets[idx]
+    let handle = new_handle(idx, sock.gen)
+    if sock.kind is .Udp {
+        let key = endpoint_key(sock.local)
+        let _ = s.udp_bind_index.remove(key)
+        let pk = udp_port_key(sock.local.family() is .V6, sock.local.port())
+        if s.udp_port_count.get_cloned(pk) is .Some(c) {
+            if c <= 1 { let _ = s.udp_port_count.remove(pk) } else { s.udp_port_count.insert(pk, c - 1) }
+        }
+        if sock.udp_connected {
+            let _ = s.udp_conn_index.remove(tuple_key(sock.local, sock.remote))
+        }
+    } else {
+        if sock.tcp.state is .Listen {
+            let _ = s.listener_index.remove(listener_key(sock.local, sock.any_port))
+            if s.listener_count > 0 { s.listener_count -= 1 }
+        } else {
+            let _ = s.tcp_index.remove(tuple_key(sock.local, sock.remote))
+        }
+        if sock.tcp.state is .TimeWait {
+            remove_timewait(mut s, idx)
+        }
+    }
+    let _ = handle
+}
+
+/// Removes a slot from the TIME-WAIT bound list.
+priv fn remove_timewait(mut s: Stack, idx: u64) {
+    let i: u64 = 0
+    while i < s.timewait_list.len() {
+        if s.timewait_list[i] == idx {
+            let _ = s.timewait_list.try_remove(i)
+            return
+        }
+        i += 1
+    }
 }
 
 /// Releases a socket slot, dropping all of its buffers.
 priv fn release_socket(mut s: Stack, idx: u64) {
+    if s.sockets[idx].used {
+        unmark_pollable(mut s, idx)
+        index_remove(mut s, idx)
+        if s.used_count > 0 { s.used_count -= 1 }
+    }
     let gen = s.sockets[idx].gen
     s.sockets[idx] = Socket.new(.Udp)
     s.sockets[idx].gen = gen
     s.sockets[idx].used = false
+    s.free_slots.push(idx)
 }
 
 /// Closes a socket and drops its state. Safe on any valid handle.
@@ -390,28 +545,39 @@ priv fn pick_ephemeral(mut s: Stack, kind: SocketKind, local_ip: std.sys.IpAddr,
         }
         let h = key.hash13(buf[0..40])
         let port: u16 = (49152 + (h % 16384)).to_u16()
-        if !port_in_use(s, kind, local_ip, port) { return .Some(port) }
+        if !port_in_use(s, kind, local_ip, port, remote) { return .Some(port) }
         t += 1
     }
     .None
 }
 
-priv fn port_in_use(s: Stack, kind: SocketKind, local_ip: std.sys.IpAddr, port: u16) -> bool {
-    let i: u64 = 0
-    while i < s.sockets.len() {
-        if s.sockets[i].used && s.sockets[i].kind == kind {
-            let sock = s.sockets[i]
-            let same_kind = match kind {
-                .Tcp => sock.tcp.state is .Listen || sock.tcp.state is .SynSent || sock.tcp.state is .SynReceived || sock.tcp.state is .Established || sock.tcp.state is .FinWait1 || sock.tcp.state is .FinWait2 || sock.tcp.state is .CloseWait || sock.tcp.state is .Closing || sock.tcp.state is .LastAck || sock.tcp.state is .TimeWait,
-                .Udp => true,
+priv fn port_in_use(s: Stack, kind: SocketKind, local_ip: std.sys.IpAddr, port: u16, remote: std.sys.SocketAddr) -> bool {
+    let v6: bool = local_ip is .V6(_)
+    match kind {
+        .Udp => {
+            let exact = endpoint_key_ip(local_ip, port)
+            if s.udp_bind_index.contains(exact) { return true }
+            let wild: bool = match local_ip {
+                .V4(a) => a.bits() == 0,
+                .V6(a) => a.octets() == [0; 16],
             }
-            if same_kind && sock.local.port() == port && (sock.local.ip() == local_ip || local_ip is .V4(a) && a.bits() == 0 || local_ip is .V6(a) && a.octets() == [0; 16]) {
-                return true
+            if wild {
+                let pk = udp_port_key(v6, port)
+                if s.udp_port_count.get_cloned(pk) is .Some(c) && c > 0 { return true }
             }
+            false
         }
-        i += 1
+        .Tcp => {
+            let local = std.sys.SocketAddr.from_ip(local_ip, port)
+            let key = tuple_key(local, remote)
+            if s.tcp_index.contains(key) { return true }
+            if s.listener_index.contains(listener_key(local, false)) { return true }
+            if s.listener_index.contains(ListenerKey { addr: wildcard_key(v6, port), any_port: false }) { return true }
+            let any_exact = ListenerKey { addr: endpoint_key_ip(local_ip, 0), any_port: true }
+            if s.listener_index.contains(any_exact) { return true }
+            false
+        }
     }
-    false
 }
 
 /// Binds a UDP socket to `local`. Port 0 picks an ephemeral port. `local` may be a wildcard
@@ -436,6 +602,11 @@ pub fn Stack.udp_bind(mut s: Stack, local: std.sys.SocketAddr) -> u64 fails { Er
     s.sockets[idx].local = local.with_port(port)
     s.sockets[idx].remote = std.sys.SocketAddr.from_ip(lip, 0)
     s.sockets[idx].readable_reported = false
+    let bind_key = endpoint_key(s.sockets[idx].local)
+    s.udp_bind_index.insert(bind_key, handle)
+    let pk = udp_port_key(s.sockets[idx].local.family() is .V6, port)
+    let pc = s.udp_port_count.get_cloned(pk) ?? 0
+    s.udp_port_count.insert(pk, pc + 1)
     emit(mut s, Event.Writable { handle })
     handle
 }
@@ -446,8 +617,14 @@ pub fn Stack.udp_connect(mut s: Stack, handle: u64, remote: std.sys.SocketAddr) 
     if s.sockets[idx].kind is .Tcp { fail Error.InvalidState }
     let fam_local = s.sockets[idx].local.family()
     if fam_local != remote.family() { fail Error.BadAddress }
+    if s.sockets[idx].udp_connected {
+        let old = tuple_key(s.sockets[idx].local, s.sockets[idx].remote)
+        let _ = s.udp_conn_index.remove(old)
+    }
     s.sockets[idx].remote = remote
     s.sockets[idx].udp_connected = true
+    let ck = tuple_key(s.sockets[idx].local, remote)
+    s.udp_conn_index.insert(ck, handle)
     emit(mut s, Event.Connected { handle })
 }
 
@@ -566,6 +743,15 @@ pub fn Stack.udp_readable(s: Stack, handle: u64) -> bool {
     s.sockets[idx].kind is .Udp && s.sockets[idx].recvq.len() > 0
 }
 
+/// Maps a hash-index handle to a live UDP socket of the expected connected state.
+priv fn udp_idx_for(s: Stack, opt: Option<u64>, want_connected: bool) -> Option<u64> {
+    let .Some(h) = opt else { return .None }
+    let .Some(idx) = s.lookup(h) else { return .None }
+    if !(s.sockets[idx].kind is .Udp) { return .None }
+    if s.sockets[idx].udp_connected != want_connected { return .None }
+    .Some(idx)
+}
+
 priv fn udp_input(
     mut s: Stack,
     now_ms: u64,
@@ -578,33 +764,23 @@ priv fn udp_input(
     let v6: bool = info.version == 6
     let src = std.sys.SocketAddr.from_ip(info.src, hdr.src_port)
     let dst = std.sys.SocketAddr.from_ip(info.dst, hdr.dst_port)
+    let dst_ep = endpoint_key(dst)
+    let src_ep = endpoint_key(src)
+    let exact_conn = TcpTupleKey { local: dst_ep, remote: src_ep }
+    let wild_dst_ep = wildcard_key(v6, hdr.dst_port)
+    let wild_conn = TcpTupleKey { local: wild_dst_ep, remote: src_ep }
     let best_idx: Option<u64> = .None
-    let best_score: u64 = 0
-    let i: u64 = 0
-    while i < s.sockets.len() {
-        if s.sockets[i].used && s.sockets[i].kind is .Udp {
-            let sock = s.sockets[i]
-            if sock.local.port() == hdr.dst_port && sock.local.family() == info.dst.family() {
-                let local_exact = sock.local.ip() == info.dst
-                let local_wild = match sock.local.ip() {
-                    .V4(a) => a.bits() == 0,
-                    .V6(a) => a.octets() == [0; 16],
-                }
-                if local_exact || local_wild {
-                    let remote_ok = if sock.udp_connected {
-                        sock.remote.ip() == info.src && sock.remote.port() == hdr.src_port
-                    } else { true }
-                    if remote_ok {
-                        let score: u64 = (if local_exact { 2 } else { 1 }) + (if sock.udp_connected { 2 } else { 1 })
-                        if score > best_score {
-                            best_score = score
-                            best_idx = .Some(i)
-                        }
-                    }
-                }
-            }
-        }
-        i += 1
+    if udp_idx_for(s, s.udp_conn_index.get_cloned(exact_conn), true) is .Some(i0) {
+        best_idx = .Some(i0)
+    }
+    if best_idx is .None && udp_idx_for(s, s.udp_conn_index.get_cloned(wild_conn), true) is .Some(i1) {
+        best_idx = .Some(i1)
+    }
+    if best_idx is .None && udp_idx_for(s, s.udp_bind_index.get_cloned(dst_ep), false) is .Some(i2) {
+        best_idx = .Some(i2)
+    }
+    if best_idx is .None && udp_idx_for(s, s.udp_bind_index.get_cloned(wild_dst_ep), false) is .Some(i3) {
+        best_idx = .Some(i3)
     }
     if best_idx is .None {
         // Port unreachable, unless the packet was a fragment we cannot embed.
@@ -945,36 +1121,50 @@ pub fn Stack.poll(mut s: Stack, now_ms: u64, mut out: OutArena) -> u64 {
     }
     // Bound TIME-WAIT sockets: evict the oldest entries until at most max_timewait remain.
     let guard: u64 = 0
-    while guard < 4096 {
+    while guard < 4096 && s.timewait_list.len() > s.config.max_timewait {
         guard += 1
-        let tw_count: u64 = 0
         let tw_oldest: u64 = 0
         let tw_best: u64 = 0
         let has_oldest: bool = false
-        let si: u64 = 0
-        while si < s.sockets.len() {
-            if s.sockets[si].used && s.sockets[si].kind is .Tcp && s.sockets[si].tcp.state is .TimeWait {
-                tw_count += 1
-                let d = s.sockets[si].tcp.timewait_deadline ?? 0
+        for ti in s.timewait_list {
+            if ti < s.sockets.len() && s.sockets[ti].used && s.sockets[ti].kind is .Tcp && s.sockets[ti].tcp.state is .TimeWait {
+                let d = s.sockets[ti].tcp.timewait_deadline ?? 0
                 if !has_oldest || d < tw_best {
                     tw_best = d
-                    tw_oldest = si
+                    tw_oldest = ti
                     has_oldest = true
                 }
             }
-            si += 1
         }
-        if tw_count <= s.config.max_timewait || !has_oldest { break }
+        if !has_oldest { break }
         release_socket(mut s, tw_oldest)
     }
-    // Run socket timers and flush TCP output.
-    let n = s.sockets.len()
+    // Run timers and flush only on sockets that are active.
+    s.poll_work.clear()
+    for idx in s.pollable {
+        if idx < s.sockets.len() && s.sockets[idx].in_pollable {
+            s.poll_work.push(idx)
+        }
+    }
+    for idx in s.poll_work {
+        if idx < s.sockets.len() {
+            s.sockets[idx].in_pollable = false
+            s.sockets[idx].poll_pos = 0
+        }
+    }
+    s.pollable.clear()
     let i: u64 = 0
-    while i < n {
-        if s.sockets[i].used {
-            if s.sockets[i].kind is .Tcp {
-                tcp_poll_socket(mut s, i, now_ms, mut out)
+    while i < s.poll_work.len() {
+        let idx = s.poll_work[i]
+        if idx < s.sockets.len() && s.sockets[idx].used {
+            if s.sockets[idx].kind is .Tcp {
+                tcp_poll_socket(mut s, idx, now_ms, mut out)
             }
+        }
+        if idx < s.sockets.len() && s.sockets[idx].used {
+            s.sockets[idx].in_pollable = false
+            s.sockets[idx].poll_pos = 0
+            mark_if_active(mut s, idx)
         }
         i += 1
     }
@@ -1006,9 +1196,9 @@ pub fn Stack.next_deadline(s: Stack) -> Option<u64> {
             if best is .None || fb.expire_ms < (best ?? 0) { best = .Some(fb.expire_ms) }
         }
     }
-    for sock in s.sockets {
-        if sock.used && sock.kind is .Tcp {
-            let d = tcp_next_deadline(sock.tcp)
+    for idx in s.pollable {
+        if idx < s.sockets.len() && s.sockets[idx].used && s.sockets[idx].kind is .Tcp {
+            let d = tcp_next_deadline(s.sockets[idx].tcp)
             if d is .Some(v) {
                 if best is .None || v < (best ?? 0) { best = .Some(v) }
             }

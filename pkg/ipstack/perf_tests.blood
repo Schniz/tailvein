@@ -96,3 +96,109 @@ test "throughput two stacks back to back 64 MiB" {
     assert recv == total
     let _ = checksum_byte
 }
+
+/// Adds `n` idle established TCP sockets to `s` for index scaling measurements.
+priv fn add_idle_conns(mut s: Stack, n: u64, base_port: u16) -> () {
+    for i in 0..n {
+        let .Some(h) = alloc_socket(mut s, .Tcp) else { return }
+        let idx = handle_index(h)
+        let lport: u16 = base_port + (i % 20000).to_u16()
+        let local = std.sys.SocketAddr.from_ip(s.sockets[0].local.ip(), lport)
+        let remote = std.sys.SocketAddr.from_ip(s.sockets[0].remote.ip(), 40000 + (i / 20000).to_u16())
+        s.sockets[idx].local = local
+        s.sockets[idx].remote = remote
+        s.sockets[idx].tcp.state = .Established
+        s.sockets[idx].tcp.snd_una = 1000
+        s.sockets[idx].tcp.snd_nxt = 1000
+        s.sockets[idx].tcp.snd_max = 1000
+        s.sockets[idx].tcp.rcv_nxt = 2000
+        s.tcp_index.insert(tuple_key(local, remote), h)
+    }
+}
+
+priv fn conn_lookup_packets(mut s: Stack, pkt: [u8], iters: u64, now_ms: u64) -> u64 needs { std.sys.Clock } {
+    let arena = OutArena.new()
+    let t0 = std.sys.Clock.now()
+    for _ in 0..iters {
+        s.on_packet(now_ms, pkt)
+        let _ = s.poll(now_ms, mut arena)
+        arena.clear()
+    }
+    let dt = std.sys.Clock.now() - t0
+    dt
+}
+
+test "per-packet cost is O(1) with 10 vs 10000 connections" {
+    provide { std.sys.Host } {
+        let ca = Config.default()
+        let cb = Config.default()
+        let sa: [u8; 16] = [0xc3; 16]
+        let sb: [u8; 16] = [0xc4; 16]
+        let a = Stack.with_config(sa, move ca)
+        let b = Stack.with_config(sb, move cb)
+        let ipa = std.sys.Ipv4Addr.parse("10.0.0.1")?
+        let ipb = std.sys.Ipv4Addr.parse("10.0.0.2")?
+        a.add_addr(.V4(ipa))
+        b.add_addr(.V4(ipb))
+        let ln = b.listen(tp_addr4("10.0.0.2", 8081)?)?
+        let c = a.tcp_connect(0, tp_addr4("10.0.0.1", 0)?, tp_addr4("10.0.0.2", 8081)?)?
+        let _ = a.tcp_set_nodelay(c, true)?
+        let arena = OutArena.new()
+        let now: u64 = 1
+        let srv: u64 = 0
+        let hs: u64 = 0
+        while hs < 20 && srv == 0 {
+            let _ = a.poll(now, mut arena)
+            for span in arena.packets {
+                let bytes = arena.buf.view_range(span.off, span.off + span.len)
+                b.on_packet(now, bytes)
+            }
+            arena.clear()
+            let _ = b.poll(now, mut arena)
+            for span in arena.packets {
+                let bytes = arena.buf.view_range(span.off, span.off + span.len)
+                a.on_packet(now, bytes)
+            }
+            arena.clear()
+            if b.tcp_accept(ln)? is .Some(h) { srv = h }
+            hs += 1
+        }
+        assert srv != 0
+        let cidx = handle_index(c)
+        let cport = a.sockets[cidx].local.port()
+        let sport = b.sockets[handle_index(srv)].local.port()
+        let c_ack = a.sockets[cidx].tcp.snd_max
+        let c_seq = a.sockets[cidx].tcp.rcv_nxt
+        let seg = TcpSegment {
+            src_port: sport
+            dst_port: cport
+            seq: c_seq
+            ack: c_ack
+            flags: TCP_ACK
+            window: 65535
+        }
+        let slen = tcp_segment_len(seg, 0)
+        let pkt = std.bytes.Bytes.new()
+        ipv4_header(mut pkt, ipa, ipb, PROTO_TCP, 64, 62, slen)?
+        let st = tcp_write_header(mut pkt, seg)?
+        tcp_finish_checksum(mut pkt, .V4(ipa), .V4(ipb), st)
+        let pkt_bytes = pkt.view_of()
+        let iters: u64 = 3000
+        // Warm up the 10-connection case.
+        let _ = conn_lookup_packets(mut a, pkt_bytes, 200, 10)
+        add_idle_conns(mut a, 10, 30000)
+        let ns_10 = conn_lookup_packets(mut a, pkt_bytes, iters, 11)
+        add_idle_conns(mut a, 9990, 30000)
+        assert a.used_count == 10001
+        assert a.pollable.len() <= 2
+        assert a.next_deadline() is .None
+        let _ = conn_lookup_packets(mut a, pkt_bytes, 200, 12)
+        let ns_10000 = conn_lookup_packets(mut a, pkt_bytes, iters, 13)
+        // per-packet average, rounded up to avoid zero
+        let per10 = (ns_10 / iters) + 1
+        let per10k = (ns_10000 / iters) + 1
+        std.sys.Stdio.eprintln("ipstack per-packet: 10 conns ${per10} ns, 10000 conns ${per10k} ns")
+        // O(1): the 1000x connection count must not produce a linear slowdown.
+        assert per10k < per10 * 8 + 500
+    }
+}

@@ -137,6 +137,9 @@ priv fn tcp_init_state(
     s.sockets[idx].tcp.srtt_ms = 0
     s.sockets[idx].tcp.rttvar_ms = 0
     s.sockets[idx].tcp.rtt_active = false
+    s.sockets[idx].tcp.cubic_wmax = 0
+    s.sockets[idx].tcp.cubic_epoch_start_ms = 0
+    s.sockets[idx].tcp.cubic_credit = 0.0
     s.sockets[idx].tcp.last_rx_ms = now_ms
 }
 
@@ -231,7 +234,9 @@ priv fn queue_syn_ack(mut s: Stack, idx: u64, now_ms: u64) -> bool {
     }
     let src = sock.local.ip()
     let dst = sock.remote.ip()
-    queue_tcp_packet(mut s, src, dst, seg, b"")
+    let ok = queue_tcp_packet(mut s, src, dst, seg, b"")
+    if ok { s.sockets[idx].tcp.adv_win_bytes = win.to_u64() }
+    ok
 }
 
 // --- Public socket API ---
@@ -260,11 +265,7 @@ priv fn Stack.listen_inner(mut s: Stack, local: std.sys.SocketAddr, any_port: bo
         .V6(a) => a.octets() == [0; 16],
     }
     if !unspecified && !s.is_local(lip) { fail Error.BadAddress }
-    let count: u64 = 0
-    for sock in s.sockets {
-        if sock.used && sock.kind is .Tcp && sock.tcp.state is .Listen { count += 1 }
-    }
-    if count >= s.config.max_listeners { fail Error.NoSpace }
+    if s.listener_count >= s.config.max_listeners { fail Error.NoSpace }
     let .Some(handle) = alloc_socket(mut s, .Tcp) else { fail Error.NoSpace }
     let idx = handle_index(handle)
     s.sockets[idx].local = local
@@ -274,6 +275,8 @@ priv fn Stack.listen_inner(mut s: Stack, local: std.sys.SocketAddr, any_port: bo
     s.sockets[idx].accept_queue = []
     s.sockets[idx].syn_children = 0
     s.sockets[idx].tcp.state = .Listen
+    s.listener_index.insert(listener_key(local, any_port), handle)
+    s.listener_count += 1
     handle
 }
 
@@ -307,6 +310,7 @@ pub fn Stack.tcp_connect(
     } else { local.port() }
     s.sockets[idx].local = std.sys.SocketAddr.from_ip(src_ip, port)
     s.sockets[idx].remote = remote
+    s.tcp_index.insert(tuple_key(s.sockets[idx].local, remote), handle)
     let v6: bool = src_ip is .V6(_)
     let iss = compute_iss(mut s, now_ms, s.sockets[idx].local, remote)
     tcp_init_state(mut s, idx, iss, 0, v6, now_ms)
@@ -347,6 +351,8 @@ pub fn Stack.tcp_connect(
         release_socket(mut s, idx)
         fail Error.QueueFull
     }
+    s.sockets[idx].tcp.adv_win_bytes = win.to_u64()
+    mark_if_active(mut s, idx)
     handle
 }
 
@@ -415,6 +421,7 @@ pub fn Stack.answer_syn(mut s: Stack, now_ms: u64, key: u64, accept: bool) -> Op
     let idx = handle_index(handle)
     s.sockets[idx].local = fb.dst
     s.sockets[idx].remote = fb.src
+    s.tcp_index.insert(tuple_key(fb.dst, fb.src), handle)
     s.sockets[idx].fallback_ready = true
     let v6: bool = fb.dst.family() is .V6
     tcp_init_state(mut s, idx, fb.our_seq, fb.peer_seq, v6, now_ms)
@@ -436,6 +443,7 @@ pub fn Stack.answer_syn(mut s: Stack, now_ms: u64, key: u64, accept: bool) -> Op
         fail Error.QueueFull
     }
     s.fallback[fi].handle = handle
+    mark_if_active(mut s, idx)
     .Some(handle)
 }
 
@@ -452,6 +460,7 @@ pub fn Stack.tcp_send(mut s: Stack, now_ms: u64, handle: u64, data: [u8]) -> u64
     if n < data.len() { s.sockets[idx].tcp.send_blocked = true }
     s.sockets[idx].tcp.need_flush = true
     s.sockets[idx].tcp.last_rx_ms = now_ms
+    mark_if_active(mut s, idx)
     n
 }
 
@@ -470,7 +479,7 @@ pub fn Stack.tcp_recv(
     let avail = s.sockets[idx].tcp.rcv_buf.len
     let n = if avail < max { avail } else { max }
     if n == 0 { return 0 }
-    let oldw = advertised_window(s.sockets[idx])
+    let last_adv = s.sockets[idx].tcp.adv_win_bytes
     let start = out.len()
     out.resize(start + n, 0)
     let copied = Ring.peek_into(s.sockets[idx].tcp.rcv_buf, 0, mut out.slice_mut(start, start + n))
@@ -479,12 +488,17 @@ pub fn Stack.tcp_recv(
     if s.sockets[idx].tcp.rcv_buf.len == 0 {
         s.sockets[idx].readable_reported = false
     }
-    let neww = advertised_window(s.sockets[idx])
+    let new_free = tcp_rcv_free(s.sockets[idx].tcp)
+    let grew = if new_free > last_adv { new_free - last_adv } else { 0 }
+    let half_buf = s.config.max_recv_buf / 2
+    let mss = effective_mss(s.sockets[idx])
+    let threshold = if half_buf < mss { half_buf } else { mss }
     let st = s.sockets[idx].tcp.state
-    if (oldw == 0 || neww > oldw) && n > 0 && !(st is .TimeWait) && !(st is .Closed) {
+    if copied > 0 && (last_adv == 0 || grew >= threshold) && !(st is .TimeWait) && !(st is .Closed) {
         s.sockets[idx].tcp.ack_now = true
         s.sockets[idx].tcp.last_rx_ms = now_ms
     }
+    mark_if_active(mut s, idx)
     copied
 }
 
@@ -522,6 +536,7 @@ pub fn Stack.tcp_set_nodelay(mut s: Stack, handle: u64, on: bool) -> () fails { 
     if !(s.sockets[idx].kind is .Tcp) { fail Error.InvalidState }
     s.sockets[idx].tcp.nodelay = on
     s.sockets[idx].tcp.need_flush = true
+    mark_if_active(mut s, idx)
 }
 
 /// Enables TCP keepalive with an idle period of `idle_ms` (0 disables it).
@@ -533,6 +548,7 @@ pub fn Stack.tcp_set_keepalive(mut s: Stack, now_ms: u64, handle: u64, idle_ms: 
     s.sockets[idx].tcp.keepalive_max = s.config.keepalive_max
     s.sockets[idx].tcp.keepalive_probes = 0
     if idle_ms == 0 { s.sockets[idx].tcp.keepalive_deadline = .None } else { s.sockets[idx].tcp.keepalive_deadline = .Some(now_ms + idle_ms) }
+    mark_if_active(mut s, idx)
 }
 
 /// Queues a FIN for sending (half close of the write side). Data queued before stays queued.
@@ -546,6 +562,7 @@ pub fn Stack.tcp_shutdown_write(mut s: Stack, now_ms: u64, handle: u64) -> () fa
         s.sockets[idx].tcp.fin_seq = sadd(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_buf.len)
         s.sockets[idx].tcp.need_flush = true
         s.sockets[idx].tcp.last_rx_ms = now_ms
+        mark_if_active(mut s, idx)
     }
 }
 
@@ -807,34 +824,27 @@ priv fn tcp_accept_data(
 
 // --- Listener lookup and SYN handling ---
 
+priv fn listener_idx(s: Stack, key: ListenerKey) -> Option<u64> {
+    let .Some(h) = s.listener_index.get_cloned(key) else { return .None }
+    let .Some(idx) = s.lookup(h) else { return .None }
+    if !(s.sockets[idx].kind is .Tcp) { return .None }
+    if !(s.sockets[idx].tcp.state is .Listen) { return .None }
+    .Some(idx)
+}
+
 priv fn find_listener(s: Stack, dst_ip: std.sys.IpAddr, dst_port: u16) -> Option<u64> {
-    let best: Option<u64> = .None
-    let best_score: u64 = 0
-    let i: u64 = 0
-    while i < s.sockets.len() {
-        if s.sockets[i].used && s.sockets[i].kind is .Tcp && s.sockets[i].tcp.state is .Listen {
-            let sock = s.sockets[i]
-            if sock.local.family() == dst_ip.family() {
-                let local_exact = sock.local.ip() == dst_ip
-                let local_wild = match sock.local.ip() {
-                    .V4(a) => a.bits() == 0,
-                    .V6(a) => a.octets() == [0; 16],
-                }
-                let port_ok = sock.any_port || sock.local.port() == dst_port
-                if (local_exact || local_wild) && port_ok {
-                    let s1: u64 = if local_exact { 2 } else { 1 }
-                    let s2: u64 = if !sock.any_port { 2 } else { 1 }
-                    let score = s1 * 4 + s2
-                    if score > best_score {
-                        best_score = score
-                        best = .Some(i)
-                    }
-                }
-            }
-        }
-        i += 1
-    }
-    best
+    let v6: bool = dst_ip is .V6(_)
+    let exact = endpoint_key_ip(dst_ip, dst_port)
+    let wild = wildcard_key(v6, dst_port)
+    let k1 = ListenerKey { addr: exact, any_port: false }
+    if listener_idx(s, k1) is .Some(i) { return .Some(i) }
+    let k2 = ListenerKey { addr: endpoint_key_ip(dst_ip, 0), any_port: true }
+    if listener_idx(s, k2) is .Some(i) { return .Some(i) }
+    let k3 = ListenerKey { addr: wild, any_port: false }
+    if listener_idx(s, k3) is .Some(i) { return .Some(i) }
+    let k4 = ListenerKey { addr: wildcard_key(v6, 0), any_port: true }
+    if listener_idx(s, k4) is .Some(i) { return .Some(i) }
+    .None
 }
 
 priv fn handle_syn_with_listener(
@@ -854,6 +864,7 @@ priv fn handle_syn_with_listener(
     let remote = std.sys.SocketAddr.from_ip(info.src, hdr.src_port)
     s.sockets[idx].local = local
     s.sockets[idx].remote = remote
+    s.tcp_index.insert(tuple_key(local, remote), handle)
     s.sockets[idx].listener = lhandle
     s.sockets[idx].listener_pending = true
     let v6: bool = info.version == 6
@@ -878,6 +889,8 @@ priv fn handle_syn_with_listener(
     if !queue_syn_ack(mut s, idx, now_ms) {
         detach_listener(mut s, idx)
         release_socket(mut s, idx)
+    } else {
+        mark_if_active(mut s, idx)
     }
 }
 
@@ -930,20 +943,16 @@ priv fn handle_fallback_syn(mut s: Stack, now_ms: u64, info: IpInfo, hdr: TcpHea
 // --- Incoming segment dispatch ---
 
 priv fn find_tcp_socket(s: Stack, info: IpInfo, hdr: TcpHeader) -> Option<u64> {
-    let i: u64 = 0
-    while i < s.sockets.len() {
-        if s.sockets[i].used && s.sockets[i].kind is .Tcp {
-            let sock = s.sockets[i]
-            let st = sock.tcp.state
-            if !(st is .Listen) && !(st is .Closed) {
-                if sock.local.ip() == info.dst && sock.local.port() == hdr.dst_port && sock.remote.ip() == info.src && sock.remote.port() == hdr.src_port {
-                    return .Some(i)
-                }
-            }
-        }
-        i += 1
+    let key = TcpTupleKey {
+        local: endpoint_key_ip(info.dst, hdr.dst_port)
+        remote: endpoint_key_ip(info.src, hdr.src_port)
     }
-    .None
+    let .Some(h) = s.tcp_index.get_cloned(key) else { return .None }
+    let .Some(idx) = s.lookup(h) else { return .None }
+    if !(s.sockets[idx].kind is .Tcp) { return .None }
+    let st = s.sockets[idx].tcp.state
+    if st is .Listen || st is .Closed { return .None }
+    .Some(idx)
 }
 
 priv fn tcp_input(mut s: Stack, now_ms: u64, info: IpInfo, hdr: TcpHeader, segment: [u8]) -> () {
@@ -951,6 +960,7 @@ priv fn tcp_input(mut s: Stack, now_ms: u64, info: IpInfo, hdr: TcpHeader, segme
     let found = find_tcp_socket(s, info, hdr)
     if found is .Some(idx) {
         tcp_process(mut s, idx, now_ms, info, hdr, payload)
+        mark_if_active(mut s, idx)
         return
     }
     // No matching socket.
@@ -974,7 +984,11 @@ priv fn let_listener_or_fallback(mut s: Stack, now_ms: u64, info: IpInfo, hdr: T
         handle_syn_with_listener(mut s, lidx, now_ms, info, hdr)
         return .Some(())
     }
-    handle_fallback_syn(mut s, now_ms, info, hdr)
+    if s.config.fallback_syn {
+        handle_fallback_syn(mut s, now_ms, info, hdr)
+    } else {
+        queue_rst_reply(mut s, info, hdr)
+    }
     .Some(())
 }
 
@@ -988,6 +1002,7 @@ priv fn tcp_became_established(mut s: Stack, idx: u64, now_ms: u64) -> () {
     s.sockets[idx].tcp.last_rx_ms = now_ms
     s.sockets[idx].tcp.rto_deadline = .None
     s.sockets[idx].tcp.need_flush = true
+    mark_if_active(mut s, idx)
     if s.sockets[idx].tcp.keepalive_idle_ms > 0 {
         s.sockets[idx].tcp.keepalive_deadline = .Some(now_ms + s.sockets[idx].tcp.keepalive_idle_ms)
     }
@@ -1021,12 +1036,20 @@ priv fn tcp_became_established(mut s: Stack, idx: u64, now_ms: u64) -> () {
 }
 
 priv fn enter_timewait(mut s: Stack, idx: u64, now_ms: u64) -> () {
+    if !(s.sockets[idx].tcp.state is .TimeWait) {
+        s.timewait_list.push(idx)
+    }
     s.sockets[idx].tcp.state = .TimeWait
     s.sockets[idx].tcp.timewait_deadline = .Some(now_ms + s.config.timewait_ms)
     s.sockets[idx].tcp.rto_deadline = .None
     s.sockets[idx].tcp.persist_deadline = .None
     s.sockets[idx].tcp.ack_deadline = .None
     s.sockets[idx].tcp.keepalive_deadline = .None
+    s.sockets[idx].tcp.pto_deadline = .None
+    s.sockets[idx].tcp.recovery_probe_deadline = .None
+    s.sockets[idx].tcp.finwait2_deadline = .None
+    s.sockets[idx].tcp.in_recovery = false
+    s.sockets[idx].tcp.limited = 0
     s.sockets[idx].tcp.ooo.clear()
     s.sockets[idx].tcp.ooo_bytes = 0
 }
@@ -1131,44 +1154,328 @@ priv fn process_receive(
     s.sockets[idx].tcp.need_flush = true
 }
 
-/// Records SACK blocks from an incoming segment, dropping blocks already acknowledged.
-priv fn store_peer_sack(mut s: Stack, idx: u64, hdr: TcpHeader) -> () {
-    if hdr.options.sack_count == 0 { return }
-    let ack = s.sockets[idx].tcp.snd_una
-    let n = hdr.options.sack_count
-    let k: u64 = 0
-    let i: u64 = 0
-    while i < n.to_u64() && i < 4 && k < 4 {
-        let l = hdr.options.sack[i][0]
-        let r = hdr.options.sack[i][1]
-        if seq_lt(l, r) && seq_gt(r, ack) {
-            let nl = if seq_lt(l, ack) { ack } else { l }
-            s.sockets[idx].tcp.peer_sack[k][0] = nl
-            s.sockets[idx].tcp.peer_sack[k][1] = r
-            k += 1
+/// Drops SACK blocks (or trims them) covered by cumulative `ack`.
+priv fn sack_drop_acked(mut s: Stack, idx: u64, ack: u32) -> () {
+    let old = std.mem.replace(mut s.sockets[idx].tcp.sack_blocks, [])
+    let out: Vec<SackRange> = []
+    for b in old {
+        if seq_gt(b.r, ack) {
+            let l = if seq_lt(b.l, ack) { ack } else { b.l }
+            if seq_lt(l, b.r) { out.push(SackRange { l, r: b.r }) }
         }
-        i += 1
     }
-    s.sockets[idx].tcp.peer_sack_count = k.to_u8()
+    s.sockets[idx].tcp.sack_blocks = out
 }
 
-/// Drops SACK blocks covered by the new acknowledgement.
-priv fn filter_peer_sack(mut s: Stack, idx: u64, ack: u32) -> () {
-    let n = s.sockets[idx].tcp.peer_sack_count
-    let k: u64 = 0
+/// Merges one SACKed range into the sorted scoreboard, capped at 128 ranges.
+priv fn sack_add_range(mut s: Stack, idx: u64, l: u32, r: u32) -> () {
+    let blocks = std.mem.replace(mut s.sockets[idx].tcp.sack_blocks, [])
+    let ns = l
+    let ne = r
+    let i: u64 = 0
+    while i < blocks.len() {
+        let b = blocks[i]
+        if seq_le(b.l, ne) && seq_ge(b.r, ns) {
+            if seq_lt(b.l, ns) { ns = b.l }
+            if seq_gt(b.r, ne) { ne = b.r }
+            if blocks.try_remove(i) is .Some(_) {}
+            continue
+        }
+        if seq_gt(b.l, ne) { break }
+        i += 1
+    }
+    blocks.push(SackRange { l: ns, r: ne })
+    let n = blocks.len()
+    let j: u64 = 1
+    while j < n {
+        let k = j
+        while k > 0 && seq_lt(blocks[k].l, blocks[k - 1].l) {
+            blocks.swap(k, k - 1)
+            k -= 1
+        }
+        j += 1
+    }
+    while blocks.len() > 128 {
+        if blocks.try_remove(0) is .Some(_) {}
+    }
+    s.sockets[idx].tcp.sack_blocks = blocks
+}
+
+/// Records SACK blocks from an incoming segment and keeps the legacy latest-option view.
+priv fn store_peer_sack(mut s: Stack, idx: u64, hdr: TcpHeader) -> () {
+    let base_ack = if (hdr.flags & TCP_ACK) != 0 && seq_gt(hdr.ack, s.sockets[idx].tcp.snd_una) && seq_le(hdr.ack, s.sockets[idx].tcp.snd_max) {
+        hdr.ack
+    } else {
+        s.sockets[idx].tcp.snd_una
+    }
+    sack_drop_acked(mut s, idx, base_ack)
+    if hdr.options.sack_count == 0 { return }
+    let maxseq = s.sockets[idx].tcp.snd_max
+    let n = hdr.options.sack_count
+    let up: u64 = 0
     let i: u64 = 0
     while i < n.to_u64() && i < 4 {
-        let l = s.sockets[idx].tcp.peer_sack[i][0]
-        let r = s.sockets[idx].tcp.peer_sack[i][1]
-        if seq_gt(r, ack) {
-            let nl = if seq_lt(l, ack) { ack } else { l }
-            s.sockets[idx].tcp.peer_sack[k][0] = nl
-            s.sockets[idx].tcp.peer_sack[k][1] = r
-            k += 1
+        let l = hdr.options.sack[i][0]
+        let r = hdr.options.sack[i][1]
+        let l2 = if seq_lt(l, base_ack) { base_ack } else { l }
+        let r2 = if seq_gt(r, maxseq) { maxseq } else { r }
+        if seq_lt(l2, r2) {
+            sack_add_range(mut s, idx, l2, r2)
+            if up < 4 {
+                s.sockets[idx].tcp.peer_sack[up][0] = l2
+                s.sockets[idx].tcp.peer_sack[up][1] = r2
+                up += 1
+            }
         }
         i += 1
     }
-    s.sockets[idx].tcp.peer_sack_count = k.to_u8()
+    s.sockets[idx].tcp.peer_sack_count = up.to_u8()
+}
+
+/// Drops SACK blocks covered by the new acknowledgement (legacy helper name).
+priv fn filter_peer_sack(mut s: Stack, idx: u64, ack: u32) -> () {
+    sack_drop_acked(mut s, idx, ack)
+}
+
+/// Bytes of [from, to) covered by SACK blocks.
+priv fn sack_bytes_between(tcp: TcpConn, from: u32, to: u32) -> u64 {
+    let total = seq_diff(to, from)
+    if total <= 0 { return 0 }
+    let tu = total.to_u64()
+    let sum: u64 = 0
+    for b in tcp.sack_blocks {
+        let dl = seq_diff(b.l, from)
+        let dr = seq_diff(b.r, from)
+        if dr <= 0 || dl >= total { continue }
+        let lo = if dl < 0 { 0 } else { dl.to_u64() }
+        let hi = if dr > total { tu } else { dr.to_u64() }
+        if hi > lo { sum += hi - lo }
+    }
+    sum
+}
+
+/// Highest SACKed sequence end in [from, to], or `from` when no block is above it.
+priv fn sack_highest_end(tcp: TcpConn, from: u32, to: u32) -> u32 {
+    let best = from
+    for b in tcp.sack_blocks {
+        let r = if seq_gt(b.r, to) { to } else { b.r }
+        if seq_gt(r, best) { best = r }
+    }
+    best
+}
+
+/// Earliest unSACKed byte at or after `probe0` and before `highest_end`.
+priv fn sack_next_hole_start(tcp: TcpConn, probe0: u32, highest_end: u32) -> Option<u32> {
+    let probe = probe0
+    if seq_ge(probe, highest_end) { return .None }
+    for b in tcp.sack_blocks {
+        if seq_le(b.r, probe) { continue }
+        if seq_le(b.l, probe) && seq_lt(probe, b.r) {
+            probe = b.r
+            continue
+        }
+        // b.l > probe, so probe lies in a hole.
+        break
+    }
+    if seq_lt(probe, highest_end) { .Some(probe) } else { .None }
+}
+
+/// End of the unSACKed hole that starts at `start` (the next block start or `highest_end`).
+priv fn sack_hole_end(tcp: TcpConn, start: u32, highest_end: u32) -> u32 {
+    for b in tcp.sack_blocks {
+        if seq_gt(b.l, start) {
+            if seq_lt(b.l, highest_end) { return b.l }
+            return highest_end
+        }
+    }
+    highest_end
+}
+
+/// Whether sequence `seq` falls inside a SACK block (used by diagnostic counters).
+priv fn sack_contains(tcp: TcpConn, seq: u32) -> bool {
+    for b in tcp.sack_blocks {
+        if seq_ge(seq, b.l) && seq_lt(seq, b.r) { return true }
+    }
+    false
+}
+
+/// RFC 6675-style estimate of bytes outstanding in the network.
+/// Tail above the highest SACKed byte is in flight; holes below it are lost unless
+/// already retransmitted (`recovery_retx`).
+priv fn tcp_pipe_estimate(tcp: TcpConn) -> u64 {
+    let from = tcp.snd_una
+    let to = tcp.snd_max
+    if seq_le(to, from) { return 0 }
+    let he = sack_highest_end(tcp, from, to)
+    let tail = (to.wrapping_sub(he)).to_u64()
+    // Bytes already retransmitted in this recovery (the range up to high_rxt) that
+    // are still not SACKed are in flight; unretransmitted holes below highest_end
+    // are treated as lost and therefore do not consume cwnd.
+    let hi = if seq_lt(tcp.high_rxt, from) { from } else if seq_gt(tcp.high_rxt, he) { he } else { tcp.high_rxt }
+    let span_hi = if seq_gt(hi, from) { (hi.wrapping_sub(from)).to_u64() } else { 0 }
+    let sacked_hi = sack_bytes_between(tcp, from, hi)
+    let retx_inflight = if span_hi > sacked_hi { span_hi - sacked_hi } else { 0 }
+    tail + retx_inflight
+}
+
+/// RACK-like reorder window: a small multiple of the minimum RTT, not the
+/// smoothed RTT, so recovery stalls do not feed back into the probe timeout.
+priv fn tcp_rack_ms(tcp: TcpConn) -> u64 {
+    let base = if tcp.min_rtt_ms > 0 { tcp.min_rtt_ms } else if tcp.srtt_ms > 0 { tcp.srtt_ms } else { 10 }
+    let t = if base * 2 < 2 { 2 } else { base * 2 }
+    if tcp.rto_ms > 0 && t > tcp.rto_ms { tcp.rto_ms } else { t }
+}
+
+/// Tail loss probe timeout (RFC 8985 / RACK draft 7.5): 2*SRTT plus 2 ms when
+/// more than one segment is outstanding, or the worst-case delayed ACK time
+/// (200 ms) when exactly one segment is outstanding.
+priv fn tcp_pto_ms(tcp: TcpConn, rto_min: u64, mss: u64, delayed_ack_ms: u64) -> u64 {
+    let flight = (tcp.snd_max.wrapping_sub(tcp.snd_una)).to_u64()
+    if tcp.srtt_ms == 0 {
+        return if rto_min < 20 { 20 } else { rto_min }
+    }
+    let extra: u64 = if flight <= mss { delayed_ack_ms + 2 } else { 2 }
+    let t = 2 * tcp.srtt_ms + extra
+    if t < 2 { t = 2 }
+    if tcp.rto_ms > 0 && t > tcp.rto_ms { t = tcp.rto_ms }
+    t
+}
+
+/// Cube root for f64 (Newton iteration); returns 0 for non-positive input.
+priv fn cubic_cbrt(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let y0: f64 = if x < 1.0 { 1.0 } else { x }
+    let y = y0
+    let i: u64 = 0
+    while i < 32 {
+        y = (2.0 * y + x / (y * y)) / 3.0
+        i += 1
+    }
+    y
+}
+
+/// CUBIC loss response (RFC 8312): beta 0.7, fast convergence, new epoch.
+priv fn cubic_on_loss(mut s: Stack, idx: u64, now_ms: u64) -> () {
+    let mss = s.sockets[idx].tcp.our_mss.to_u64()
+    let cwnd = s.sockets[idx].tcp.cwnd
+    let prev_wmax = s.sockets[idx].tcp.cubic_wmax
+    let wmax = if prev_wmax > 0 && cwnd < prev_wmax { (cwnd * 85) / 100 } else { cwnd }
+    s.sockets[idx].tcp.cubic_wmax = wmax
+    s.sockets[idx].tcp.cubic_epoch_start_ms = now_ms
+    s.sockets[idx].tcp.cubic_credit = 0.0
+    let thr = (cwnd * 7) / 10
+    let floor = 2 * mss
+    s.sockets[idx].tcp.ssthresh = if thr < floor { floor } else { thr }
+    s.sockets[idx].tcp.cwnd = s.sockets[idx].tcp.ssthresh
+}
+
+/// CUBIC congestion avoidance increment for `acked_span` newly acknowledged bytes.
+priv fn cubic_cwnd_update(mut s: Stack, idx: u64, now_ms: u64, acked_span: u64) -> () {
+    let mss = s.sockets[idx].tcp.our_mss.to_u64()
+    if mss == 0 { return }
+    let cwnd_f = s.sockets[idx].tcp.cwnd.to_f64()
+    if cwnd_f <= 0.0 { return }
+    let mss_f = mss.to_f64()
+    let wmax_seg = s.sockets[idx].tcp.cubic_wmax.to_f64() / mss_f
+    let cwnd_seg = cwnd_f / mss_f
+    let t_ms = if now_ms > s.sockets[idx].tcp.cubic_epoch_start_ms { now_ms - s.sockets[idx].tcp.cubic_epoch_start_ms } else { 0 }
+    let t_s = t_ms.to_f64() / 1000.0
+    let beta: f64 = 0.7
+    let cc: f64 = 0.4
+    let k = cubic_cbrt(wmax_seg * (1.0 - beta) / cc)
+    let dt = t_s - k
+    let w_cubic = cc * dt * dt * dt + wmax_seg
+    let target = w_cubic
+    let inc_f: f64 = 0.0
+    if target <= cwnd_seg {
+        // Reno-friendly region, byte-counted per ACK so sub-millisecond RTT
+        // clock quantisation does not distort the time/RTT ratio.
+        let coeff = 3.0 * (1.0 - beta) / (1.0 + beta)
+        inc_f = (acked_span.to_f64() * mss_f * coeff) / cwnd_f
+    } else {
+        let delta = target - cwnd_seg
+        if delta <= 0.0 { return }
+        inc_f = (acked_span.to_f64() * delta) / cwnd_seg
+    }
+    if inc_f <= 0.0 { return }
+    let credit = s.sockets[idx].tcp.cubic_credit + inc_f
+    let add = credit.to_u64()
+    s.sockets[idx].tcp.cubic_credit = credit - add.to_f64()
+    if add > 0 {
+        let nc = s.sockets[idx].tcp.cwnd + add
+        s.sockets[idx].tcp.cwnd = if nc > (64 << 20) { 64 << 20 } else { nc }
+    }
+}
+
+
+/// Base RTO from SRTT/RTTVAR, clamped to config; used to discard backoff after progress.
+priv fn rto_base_ms(config: Config, tcp: TcpConn) -> u64 {
+    let rto = config.rto_min_ms
+    if tcp.srtt_ms > 0 {
+        let four = if 4 * tcp.rttvar_ms > 100 { 4 * tcp.rttvar_ms } else { 100 }
+        rto = tcp.srtt_ms + four
+        if rto < config.rto_min_ms { rto = config.rto_min_ms }
+        if rto > config.rto_max_ms { rto = config.rto_max_ms }
+    }
+    rto
+}
+
+/// RFC 6675-style SACK recovery: retransmits lost holes up to cwnd based on pipe.
+/// Also used for classic fast retransmit when no SACK blocks are known.
+priv fn tcp_sack_recover(mut s: Stack, idx: u64, now_ms: u64) -> () {
+    if !s.sockets[idx].tcp.in_recovery { return }
+    let mss = effective_mss(s.sockets[idx])
+    let rack = tcp_rack_ms(s.sockets[idx].tcp)
+    let from0 = s.sockets[idx].tcp.snd_una
+    let to0 = s.sockets[idx].tcp.snd_max
+    if !seq_lt(from0, to0) { return }
+    if !s.sockets[idx].tcp.sack_ok || s.sockets[idx].tcp.sack_blocks.len() == 0 {
+        let probe = s.sockets[idx].tcp.high_rxt
+        if seq_lt(probe, from0) { probe = from0 }
+        if seq_lt(probe, to0) {
+            let n = s.tcp_send_retransmit_len(idx, now_ms, probe, mss)
+            if n > 0 {
+                s.sockets[idx].tcp.high_rxt = sadd(probe, n)
+                s.sockets[idx].tcp.recovery_retx += n
+                s.sockets[idx].tcp.recovery_probe_deadline = .Some(now_ms + rack)
+                s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+            }
+        }
+        if s.sockets[idx].tcp.recovery_probe_deadline is .None && seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) {
+            s.sockets[idx].tcp.recovery_probe_deadline = .Some(now_ms + rack)
+        }
+        return
+    }
+    let highest_end = sack_highest_end(s.sockets[idx].tcp, from0, to0)
+    let pipe = tcp_pipe_estimate(s.sockets[idx].tcp)
+    let sent: u64 = 0
+    while sent < 64 && pipe < s.sockets[idx].tcp.cwnd {
+        let c = s.sockets[idx].tcp
+        let probe = c.high_rxt
+        if seq_lt(probe, c.snd_una) { probe = c.snd_una }
+        let hole = sack_next_hole_start(c, probe, highest_end)
+        let .Some(start) = hole else { break }
+        let hend = sack_hole_end(c, start, highest_end)
+        let span = hend.wrapping_sub(start).to_u64()
+        if span == 0 { break }
+        let n = span
+        if n > mss { n = mss }
+        let room = c.cwnd - pipe
+        if n > room { n = room }
+        if n == 0 { break }
+        let got = s.tcp_send_retransmit_len(idx, now_ms, start, n)
+        if got == 0 { break }
+        s.sockets[idx].tcp.high_rxt = sadd(start, got)
+        s.sockets[idx].tcp.recovery_retx += got
+        s.sockets[idx].tcp.recovery_probe_deadline = .Some(now_ms + rack)
+        s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+        s.stats.sack_retransmits += 1
+        pipe += got
+        sent += 1
+    }
+    if s.sockets[idx].tcp.in_recovery && seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) && s.sockets[idx].tcp.recovery_probe_deadline is .None {
+        s.sockets[idx].tcp.recovery_probe_deadline = .Some(now_ms + rack)
+    }
 }
 
 /// Processes an incoming ACK field. Returns true when the segment is acceptable to continue.
@@ -1183,22 +1490,18 @@ priv fn process_ack(
     if (hdr.flags & TCP_ACK) == 0 { return true }
     let st = s.sockets[idx].tcp.state
     if st is .SynSent { return true }
-    store_peer_sack(mut s, idx, hdr)
-    let handle = new_handle(idx, s.sockets[idx].gen)
-    let snd_nxt = s.sockets[idx].tcp.snd_nxt
-    let snd_una = s.sockets[idx].tcp.snd_una
     if seq_gt(hdr.ack, s.sockets[idx].tcp.snd_max) {
-        // ACK for data never sent: challenge ACK and drop the segment.
         let _ = queue_ack_from_sock(mut s, idx, now_ms)
         return false
     }
-    if seq_gt(hdr.ack, snd_una) {
-        // New acknowledgement.
+    store_peer_sack(mut s, idx, hdr)
+    let snd_una0 = s.sockets[idx].tcp.snd_una
+    if seq_gt(hdr.ack, snd_una0) {
         let ack = hdr.ack
-        let acked_span = (ack.wrapping_sub(snd_una)).to_u64()
-        // RTT sample (Karn: only when not retransmitting).
-        let rtt_active = s.sockets[idx].tcp.rtt_active
-        if rtt_active && seq_ge(ack, s.sockets[idx].tcp.rtt_seq) && seq_le(ack, snd_nxt) {
+        let acked_span = (ack.wrapping_sub(snd_una0)).to_u64()
+        let mss = s.sockets[idx].tcp.our_mss.to_u64()
+        // RTT sample (Karn: only while a segment was timed and not retransmitted).
+        if s.sockets[idx].tcp.rtt_active && seq_ge(ack, s.sockets[idx].tcp.rtt_seq) && seq_le(ack, s.sockets[idx].tcp.snd_max) {
             let sample: u64 = if now_ms > s.sockets[idx].tcp.rtt_start_ms { now_ms - s.sockets[idx].tcp.rtt_start_ms } else { 1 }
             if s.sockets[idx].tcp.srtt_ms == 0 {
                 s.sockets[idx].tcp.srtt_ms = sample
@@ -1208,20 +1511,18 @@ priv fn process_ack(
                 s.sockets[idx].tcp.rttvar_ms = (3 * s.sockets[idx].tcp.rttvar_ms + diff) / 4
                 s.sockets[idx].tcp.srtt_ms = (7 * s.sockets[idx].tcp.srtt_ms + sample) / 8
             }
-            let rto: u64 = s.sockets[idx].tcp.srtt_ms + if 4 * s.sockets[idx].tcp.rttvar_ms > 100 { 4 * s.sockets[idx].tcp.rttvar_ms } else { 100 }
-            if rto < s.config.rto_min_ms { rto = s.config.rto_min_ms }
-            if rto > s.config.rto_max_ms { rto = s.config.rto_max_ms }
-            s.sockets[idx].tcp.rto_ms = rto
             s.sockets[idx].tcp.rtt_active = false
-            rtt_active = false
+            if s.sockets[idx].tcp.min_rtt_ms == 0 || sample < s.sockets[idx].tcp.min_rtt_ms {
+                s.sockets[idx].tcp.min_rtt_ms = sample
+            }
         }
         // Consume acknowledged send bytes.
-        let data_end = sadd(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_buf.len)
+        let data_end = sadd(snd_una0, s.sockets[idx].tcp.snd_buf.len)
         let data_acked: u64 = 0
         if seq_ge(ack, data_end) {
             data_acked = s.sockets[idx].tcp.snd_buf.len
         } else {
-            data_acked = (ack.wrapping_sub(s.sockets[idx].tcp.snd_una)).to_u64()
+            data_acked = (ack.wrapping_sub(snd_una0)).to_u64()
             if data_acked > s.sockets[idx].tcp.snd_buf.len { data_acked = s.sockets[idx].tcp.snd_buf.len }
         }
         Ring.consume(mut s.sockets[idx].tcp.snd_buf, data_acked)
@@ -1229,36 +1530,59 @@ priv fn process_ack(
         if seq_gt(ack, s.sockets[idx].tcp.snd_nxt) {
             s.sockets[idx].tcp.snd_nxt = ack
         }
+        sack_drop_acked(mut s, idx, ack)
+        if seq_lt(s.sockets[idx].tcp.high_rxt, ack) {
+            s.sockets[idx].tcp.high_rxt = ack
+        }
+        let rr = s.sockets[idx].tcp.recovery_retx
+        s.sockets[idx].tcp.recovery_retx = if rr > data_acked { rr - data_acked } else { 0 }
+        s.sockets[idx].tcp.limited = 0
         if s.sockets[idx].tcp.fin_queued && s.sockets[idx].tcp.fin_sent && seq_ge(ack, sadd(s.sockets[idx].tcp.fin_seq, 1)) {
             s.sockets[idx].tcp.fin_acked = true
         }
-        // Congestion control (NewReno).
-        let mss = s.sockets[idx].tcp.our_mss.to_u64()
+        // Progress resets the retry counter and any exponential RTO backoff.
+        s.sockets[idx].tcp.retries = 0
+        s.sockets[idx].tcp.rto_ms = rto_base_ms(s.config, s.sockets[idx].tcp)
+        s.sockets[idx].tcp.pto_deadline = .None
         if s.sockets[idx].tcp.in_recovery {
+            let nc = s.sockets[idx].tcp.ssthresh
+            if nc < mss { nc = mss }
+            s.sockets[idx].tcp.cwnd = nc
             if seq_ge(ack, s.sockets[idx].tcp.recover_seq) {
                 s.sockets[idx].tcp.in_recovery = false
-                s.sockets[idx].tcp.cwnd = s.sockets[idx].tcp.ssthresh
-                s.sockets[idx].tcp.dup_acks = 0
-            } else {
-                // Partial ACK: retransmit the next unacked segment immediately.
-                let retx_seq = ack
-                s.sockets[idx].tcp.cwnd = s.sockets[idx].tcp.ssthresh
-                s.tcp_send_retransmit(idx, now_ms, retx_seq, false)
-                s.sockets[idx].tcp.dup_acks = 0
-                s.sockets[idx].tcp.need_flush = true
+                s.sockets[idx].tcp.high_rxt = ack
+                s.sockets[idx].tcp.recovery_retx = 0
+                s.sockets[idx].tcp.recovery_probe_deadline = .None
             }
         } else {
             if s.sockets[idx].tcp.cwnd < s.sockets[idx].tcp.ssthresh {
                 let inc: u64 = if acked_span < mss { acked_span } else { mss }
-                s.sockets[idx].tcp.cwnd += inc
+                let room = s.sockets[idx].tcp.ssthresh - s.sockets[idx].tcp.cwnd
+                s.sockets[idx].tcp.cwnd += if inc < room { inc } else { room }
             } else {
-                let inc: u64 = if s.sockets[idx].tcp.cwnd > 0 { (mss * mss) / s.sockets[idx].tcp.cwnd } else { 1 }
-                s.sockets[idx].tcp.cwnd += if inc < 1 { 1 } else { inc }
+                cubic_cwnd_update(mut s, idx, now_ms, acked_span)
             }
         }
         if s.sockets[idx].tcp.cwnd > (64 << 20) { s.sockets[idx].tcp.cwnd = 64 << 20 }
         s.sockets[idx].tcp.dup_acks = 0
         s.sockets[idx].tcp.last_ack = ack
+        // Continue SACK recovery immediately (partial ACK or newly SACKed data).
+        if s.sockets[idx].tcp.in_recovery {
+            if s.sockets[idx].tcp.sack_ok && s.sockets[idx].tcp.sack_blocks.len() > 0 {
+                tcp_sack_recover(mut s, idx, now_ms)
+            } else {
+                let n = s.tcp_send_retransmit_len(idx, now_ms, ack, 0)
+                if n > 0 {
+                    s.sockets[idx].tcp.high_rxt = sadd(ack, n)
+                    s.stats.partial_ack_retransmits += 1
+                    s.sockets[idx].tcp.recovery_retx += n
+                    s.sockets[idx].tcp.recovery_probe_deadline = .Some(now_ms + tcp_rack_ms(s.sockets[idx].tcp))
+                }
+            }
+            if s.sockets[idx].tcp.in_recovery && s.sockets[idx].tcp.recovery_probe_deadline is .None && seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) {
+                s.sockets[idx].tcp.recovery_probe_deadline = .Some(now_ms + tcp_rack_ms(s.sockets[idx].tcp))
+            }
+        }
         // Update the send window (window scaling applies after the handshake).
         let neww: u32 = if s.sockets[idx].tcp.ws_ok {
             (hdr.window.to_u32()) << s.sockets[idx].tcp.snd_wscale.to_u32()
@@ -1273,20 +1597,20 @@ priv fn process_ack(
         }
         s.sockets[idx].tcp.snd_wl1 = hdr.seq
         s.sockets[idx].tcp.snd_wl2 = ack
-        s.sockets[idx].tcp.retries = 0
-        // Restart or clear the retransmit timer.
         if s.sockets[idx].tcp.snd_una != s.sockets[idx].tcp.snd_nxt || (s.sockets[idx].tcp.fin_queued && s.sockets[idx].tcp.fin_sent && !s.sockets[idx].tcp.fin_acked) {
             s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
         } else {
             s.sockets[idx].tcp.rto_deadline = .None
         }
-        // Wake a blocked writer when send buffer space opens.
+        if !s.sockets[idx].tcp.in_recovery && seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) {
+            s.sockets[idx].tcp.pto_deadline = .Some(now_ms + tcp_pto_ms(s.sockets[idx].tcp, s.config.rto_min_ms, effective_mss(s.sockets[idx]), s.config.delayed_ack_ms))
+        } else {
+            s.sockets[idx].tcp.pto_deadline = .None
+        }
         if s.sockets[idx].tcp.send_blocked && s.sockets[idx].tcp.snd_buf.space() > 0 {
             s.sockets[idx].tcp.send_blocked = false
-            emit(mut s, Event.Writable { handle })
-        } else {
+            emit(mut s, Event.Writable { handle: new_handle(idx, s.sockets[idx].gen) })
         }
-        // FIN acknowledgement state transitions.
         if s.sockets[idx].tcp.fin_acked {
             let st2 = s.sockets[idx].tcp.state
             if st2 is .FinWait1 {
@@ -1294,6 +1618,9 @@ priv fn process_ack(
                     enter_timewait(mut s, idx, now_ms)
                 } else {
                     s.sockets[idx].tcp.state = .FinWait2
+                    if s.config.fin_wait2_ms > 0 {
+                        s.sockets[idx].tcp.finwait2_deadline = .Some(now_ms + s.config.fin_wait2_ms)
+                    }
                 }
             } else if st2 is .Closing {
                 enter_timewait(mut s, idx, now_ms)
@@ -1314,62 +1641,41 @@ priv fn process_ack(
         s.sockets[idx].tcp.need_flush = true
         return true
     }
-    // Duplicate ACK: counts only when no data, SYN, FIN and the window did not change.
     if payload_len == 0 && !has_data_or_fin && (hdr.flags & (TCP_SYN | TCP_FIN)) == 0 && s.sockets[idx].tcp.snd_nxt != s.sockets[idx].tcp.snd_una && hdr.ack == s.sockets[idx].tcp.snd_una {
         s.sockets[idx].tcp.dup_acks += 1
+        s.stats.dup_acks += 1
         s.sockets[idx].tcp.last_ack = hdr.ack
-        let mss = s.sockets[idx].tcp.our_mss.to_u64()
-        if s.sockets[idx].tcp.dup_acks == 3 && !s.sockets[idx].tcp.in_recovery {
-            let inflight: u64 = (s.sockets[idx].tcp.snd_nxt.wrapping_sub(s.sockets[idx].tcp.snd_una)).to_u64()
-            let half = if inflight / 2 > 2 * mss { inflight / 2 } else { 2 * mss }
-            s.sockets[idx].tcp.ssthresh = half
-            s.sockets[idx].tcp.cwnd = s.sockets[idx].tcp.ssthresh + 3 * mss
-            s.sockets[idx].tcp.in_recovery = true
-            s.sockets[idx].tcp.recover_seq = s.sockets[idx].tcp.snd_nxt
-            // Fast retransmit the first unacknowledged hole (or SACK hole).
-            let hole = first_hole(s.sockets[idx].tcp, s.sockets[idx].tcp.snd_una)
-            s.tcp_send_retransmit(idx, now_ms, hole, true)
-            s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
-            s.sockets[idx].tcp.need_flush = true
-        } else if s.sockets[idx].tcp.in_recovery && s.sockets[idx].tcp.dup_acks > 3 {
-            s.sockets[idx].tcp.cwnd += mss
-            // A new SACK block may expose a new hole; retransmit one.
-            if hdr.options.sack_count > 0 {
-                let hole = first_hole(s.sockets[idx].tcp, s.sockets[idx].tcp.snd_una)
-                s.tcp_send_retransmit(idx, now_ms, hole, true)
+        if !s.sockets[idx].tcp.in_recovery {
+            if s.sockets[idx].tcp.dup_acks == 3 {
+                cubic_on_loss(mut s, idx, now_ms)
+                s.sockets[idx].tcp.in_recovery = true
+                s.sockets[idx].tcp.rtt_active = false
+                s.sockets[idx].tcp.recover_seq = s.sockets[idx].tcp.snd_max
+                s.sockets[idx].tcp.high_rxt = s.sockets[idx].tcp.snd_una
+                s.sockets[idx].tcp.recovery_retx = 0
+                s.sockets[idx].tcp.recovery_probe_deadline = .None
+                s.sockets[idx].tcp.pto_deadline = .None
+                s.sockets[idx].tcp.limited = 0
+                s.sockets[idx].tcp.dup_acks = 0
+                s.stats.fast_retransmits += 1
+                tcp_sack_recover(mut s, idx, now_ms)
+                s.sockets[idx].tcp.need_flush = true
+            } else {
+                let unsent_end = sadd(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_buf.len)
+                if s.sockets[idx].tcp.dup_acks <= 2 && seq_lt(s.sockets[idx].tcp.snd_max, unsent_end) {
+                    s.sockets[idx].tcp.limited += 1
+                    s.sockets[idx].tcp.need_flush = true
+                }
             }
         } else {
+            tcp_sack_recover(mut s, idx, now_ms)
         }
     } else {
-        // Window update or non-duplicate; update window if larger.
+        if s.sockets[idx].tcp.in_recovery {
+            tcp_sack_recover(mut s, idx, now_ms)
+        }
     }
     true
-}
-
-/// First sequence in [from, snd_nxt) not covered by a SACK block, or `from`.
-priv fn first_hole(tcp: TcpConn, from: u32) -> u32 {
-    if tcp.dup_acks < 3 { return from }
-    let probe = from
-    let guard: u64 = 0
-    while guard < 8 {
-        guard += 1
-        let inside: bool = false
-        let next_seq = probe
-        let i: u64 = 0
-        while i < tcp.peer_sack_count.to_u64() && i < 4 {
-            let a = tcp.peer_sack[i][0]
-            let b = tcp.peer_sack[i][1]
-            if seq_lt(a, b) && seq_ge(probe, a) && seq_lt(probe, b) {
-                inside = true
-                next_seq = b
-            }
-            i += 1
-        }
-        if !inside { return probe }
-        probe = next_seq
-        if seq_ge(probe, tcp.snd_nxt) { return tcp.snd_nxt }
-    }
-    probe
 }
 
 priv fn tcp_process(
@@ -1548,6 +1854,21 @@ priv fn tcp_process(
     if (hdr.flags & TCP_ACK) == 0 { return }
 
     if st is .TimeWait {
+        if payload.len() > 0 {
+            // Data arriving after the connection fully closed gets a RST.
+            let src_port = s.sockets[idx].local.port()
+            let dst_port = s.sockets[idx].remote.port()
+            let src_ip = s.sockets[idx].local.ip()
+            let dst_ip = s.sockets[idx].remote.ip()
+            if (hdr.flags & TCP_ACK) != 0 {
+                let seg = TcpSegment { src_port, dst_port, seq: hdr.ack, ack: 0, flags: TCP_RST, window: 0 }
+                let _ = queue_tcp_packet(mut s, src_ip, dst_ip, seg, b"")
+            } else {
+                let seg = TcpSegment { src_port, dst_port, seq: 0, ack: s.sockets[idx].tcp.rcv_nxt, flags: TCP_RST | TCP_ACK, window: 0 }
+                let _ = queue_tcp_packet(mut s, src_ip, dst_ip, seg, b"")
+            }
+            return
+        }
         s.sockets[idx].tcp.timewait_deadline = .Some(now_ms + s.config.timewait_ms)
         s.sockets[idx].tcp.ack_now = true
         let _ = handle
@@ -1649,6 +1970,12 @@ priv fn emit_tcp_arena(
         }
     }
     tcp_finish_checksum(mut out.buf, src, dst, seg_start)
+    if (seg.flags & TCP_SYN) == 0 && (seg.flags & TCP_RST) == 0 {
+        let actual: u64 = if s.sockets[idx].tcp.ws_ok {
+            seg.window.to_u64() << s.sockets[idx].tcp.rcv_wscale.to_u64()
+        } else { seg.window.to_u64() }
+        s.sockets[idx].tcp.adv_win_bytes = actual
+    }
     out.packets.push(PacketSpan { off: start, len: out.buf.len() - start })
     true
 }
@@ -1752,23 +2079,37 @@ priv fn tcp_poll_socket(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
         return
     }
 
+    // FIN-WAIT-2 timeout: a peer that never sends FIN must not hold the socket forever.
+    if s.sockets[idx].tcp.state is .FinWait2 && s.sockets[idx].tcp.finwait2_deadline is .Some(fd) && now_ms >= fd {
+        s.abort_socket(idx, now_ms, true, false)
+        return
+    }
+
     // Retransmission timeout (RFC 6298) for synchronized states.
     if s.sockets[idx].tcp.rto_deadline is .Some(d) && now_ms >= d {
-        let unacked = s.sockets[idx].tcp.snd_una != s.sockets[idx].tcp.snd_nxt || (s.sockets[idx].tcp.fin_queued && s.sockets[idx].tcp.fin_sent && !s.sockets[idx].tcp.fin_acked)
+        let unacked = seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) || (s.sockets[idx].tcp.fin_queued && s.sockets[idx].tcp.fin_sent && !s.sockets[idx].tcp.fin_acked)
         if unacked {
+            s.stats.rto_events += 1
+            if s.sockets[idx].tcp.in_recovery { s.stats.rto_in_recovery += 1 }
+            if sack_contains(s.sockets[idx].tcp, s.sockets[idx].tcp.snd_una) {
+                s.stats.spurious_rto += 1
+            }
             s.sockets[idx].tcp.retries += 1
             if s.sockets[idx].tcp.retries > s.config.max_retries {
                 s.abort_socket(idx, now_ms, true, true)
                 return
             }
             let mss = s.sockets[idx].tcp.our_mss.to_u64()
-            let inflight: u64 = (s.sockets[idx].tcp.snd_nxt.wrapping_sub(s.sockets[idx].tcp.snd_una)).to_u64()
-            let half = if inflight / 2 > 2 * mss { inflight / 2 } else { 2 * mss }
-            s.sockets[idx].tcp.ssthresh = half
+            cubic_on_loss(mut s, idx, now_ms)
             s.sockets[idx].tcp.cwnd = mss
             s.sockets[idx].tcp.in_recovery = false
             s.sockets[idx].tcp.dup_acks = 0
             s.sockets[idx].tcp.rtt_active = false
+            s.sockets[idx].tcp.high_rxt = s.sockets[idx].tcp.snd_una
+            s.sockets[idx].tcp.recovery_retx = 0
+            s.sockets[idx].tcp.recovery_probe_deadline = .None
+            s.sockets[idx].tcp.pto_deadline = .None
+            s.sockets[idx].tcp.limited = 0
             let rto = s.sockets[idx].tcp.rto_ms * 2
             if rto > s.config.rto_max_ms { rto = s.config.rto_max_ms }
             s.sockets[idx].tcp.rto_ms = rto
@@ -1781,6 +2122,43 @@ priv fn tcp_poll_socket(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
             }
         } else {
             s.sockets[idx].tcp.rto_deadline = .None
+        }
+    }
+
+    // RACK-like recovery probe: retransmitted holes still unsacked after a reorder window.
+    if s.sockets[idx].tcp.in_recovery && s.sockets[idx].tcp.recovery_probe_deadline is .Some(rd) && now_ms >= rd {
+        s.sockets[idx].tcp.recovery_probe_deadline = .None
+        s.stats.recovery_probes += 1
+        let before = s.stats.sack_retransmits
+        s.sockets[idx].tcp.high_rxt = s.sockets[idx].tcp.snd_una
+        tcp_sack_recover(mut s, idx, now_ms)
+        if s.sockets[idx].tcp.in_recovery && s.stats.sack_retransmits == before && seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) {
+            // Only the tail above the highest SACK is unacked: probe the last segment.
+            let mss = effective_mss(s.sockets[idx])
+            let span = (s.sockets[idx].tcp.snd_max.wrapping_sub(s.sockets[idx].tcp.snd_una)).to_u64()
+            let start: u32 = if span > mss { s.sockets[idx].tcp.snd_max.wrapping_sub(mss.to_u32()) } else { s.sockets[idx].tcp.snd_una }
+            let got = s.tcp_send_retransmit_len(idx, now_ms, start, mss)
+            if got > 0 {
+                s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+            }
+            if s.sockets[idx].tcp.in_recovery && seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) {
+                s.sockets[idx].tcp.recovery_probe_deadline = .Some(now_ms + tcp_rack_ms(s.sockets[idx].tcp))
+            }
+        }
+    }
+
+    // Tail loss probe.
+    if s.sockets[idx].tcp.pto_deadline is .Some(pd) && now_ms >= pd {
+        s.sockets[idx].tcp.pto_deadline = .None
+        s.stats.pto_events += 1
+        if !s.sockets[idx].tcp.in_recovery && seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) {
+            let mss = effective_mss(s.sockets[idx])
+            let span = (s.sockets[idx].tcp.snd_max.wrapping_sub(s.sockets[idx].tcp.snd_una)).to_u64()
+            let start: u32 = if span > mss { s.sockets[idx].tcp.snd_max.wrapping_sub(mss.to_u32()) } else { s.sockets[idx].tcp.snd_una }
+            let _ = s.tcp_send_retransmit_len(idx, now_ms, start, mss)
+            if seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) {
+                s.sockets[idx].tcp.pto_deadline = .Some(now_ms + tcp_pto_ms(s.sockets[idx].tcp, s.config.rto_min_ms, mss, s.config.delayed_ack_ms))
+            }
         }
     }
 
@@ -1821,18 +2199,18 @@ priv fn tcp_poll_socket(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
 
     // Flush new data and FIN (RTO retransmissions also go through here).
     s.tcp_flush(idx, now_ms, mut out)
+    s.sockets[idx].tcp.need_flush = false
 }
 
-/// Sends up to one MSS starting at `seq` (used for RTO, fast retransmit and NewReno partial
-/// ACK). The segment is queued into the pending output buffer.
-priv fn Stack.tcp_send_retransmit(
+/// Retransmits up to `limit` bytes (or one MSS when `limit == 0`) starting at `seq`.
+/// Returns the payload bytes queued (0 when nothing was sent).
+priv fn Stack.tcp_send_retransmit_len(
     mut s: Stack,
     idx: u64,
     now_ms: u64,
     seq: u32,
-    sack_only: bool,
-) -> () {
-    let _ = sack_only
+    limit: u64,
+) -> u64 {
     let snd_una = s.sockets[idx].tcp.snd_una
     let snd_nxt = s.sockets[idx].tcp.snd_nxt
     let buf_len = s.sockets[idx].tcp.snd_buf.len
@@ -1849,22 +2227,25 @@ priv fn Stack.tcp_send_retransmit(
             seg.seq = fin_seq
             let _ = queue_tcp_packet(mut s, src_ip, dst_ip, seg, b"")
         }
-        return
+        return 0
     }
     let mss = effective_mss(s.sockets[idx])
     let end_sent = if seq_lt(snd_nxt, data_end) { snd_nxt } else { data_end }
-    if seq_ge(seq, end_sent) { return }
+    if seq_ge(seq, end_sent) { return 0 }
     let avail = (end_sent.wrapping_sub(seq)).to_u64()
-    if avail > mss { avail = mss }
-    if avail == 0 { return }
+    let cap: u64 = if limit == 0 { mss } else if limit < mss { limit } else { mss }
+    let n: u64 = if avail < cap { avail } else { cap }
+    if n == 0 { return 0 }
     let ring_off = (seq.wrapping_sub(snd_una)).to_u64()
-    let payload: Vec<u8> = Vec.filled(avail, 0)
-    let _ = Ring.peek_into(s.sockets[idx].tcp.snd_buf, ring_off, mut payload.slice_mut(0, avail))
+    let payload: Vec<u8> = Vec.filled(n, 0)
+    let _ = Ring.peek_into(s.sockets[idx].tcp.snd_buf, ring_off, mut payload.slice_mut(0, n))
     let seg = base_segment(s.sockets[idx], now_ms, TCP_ACK | TCP_PSH)
     seg.seq = seq
     let seg2 = attach_sack(move seg, s.sockets[idx].tcp)
+    s.stats.retransmit_bytes += n
     let _ = queue_tcp_packet(mut s, src_ip, dst_ip, seg2, payload)
     s.sockets[idx].tcp.last_tx_ms = now_ms
+    n
 }
 
 priv fn Stack.tcp_send_probe(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) -> () {
@@ -1911,29 +2292,45 @@ priv fn Stack.tcp_flush(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
             let d = seq_diff(c.snd_nxt, c.snd_una)
             if d < 0 { 0 } else if d.to_u64() > data_len + 1 { data_len + 1 } else { d.to_u64() }
         }
+        let outstanding_high: u64 = {
+            let d = seq_diff(c.snd_max, c.snd_una)
+            if d < 0 { 0 } else if d.to_u64() > data_len + 1 { data_len + 1 } else { d.to_u64() }
+        }
         let avail_unsent: u64 = if seq_lt(c.snd_nxt, data_end) {
-            let a = (data_end.wrapping_sub(c.snd_nxt)).to_u64()
-            a
+            data_end.wrapping_sub(c.snd_nxt).to_u64()
         } else { 0 }
         let win = c.snd_wnd.to_u64()
-        let cwnd = c.cwnd
-        let usable = if win < cwnd { win } else { cwnd }
-        // FIN consumes one sequence number, so reserve one for it when queued.
         let reserve_fin: u64 = if c.fin_queued && !c.fin_sent { 1 } else { 0 }
-        if usable > reserve_fin { usable -= reserve_fin } else { usable = 0 }
         if win == 0 && (avail_unsent > 0 || (c.fin_queued && !c.fin_sent)) {
-            // Zero window: arm the persist timer instead of sending.
             if c.persist_deadline is .None {
                 s.sockets[idx].tcp.persist_backoff_ms = s.sockets[idx].tcp.rto_ms
                 s.sockets[idx].tcp.persist_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
             }
             return
         }
+        let room: u64 = 0
+        if c.in_recovery {
+            let pipe = tcp_pipe_estimate(c)
+            let cwnd_room: u64 = if c.cwnd > pipe { c.cwnd - pipe } else { 0 }
+            let win_room: u64 = if win > outstanding_high { win - outstanding_high } else { 0 }
+            room = if cwnd_room < win_room { cwnd_room } else { win_room }
+            if room > reserve_fin { room -= reserve_fin } else { room = 0 }
+        } else {
+            let eff_cwnd = c.cwnd + c.limited * mss
+            let usable = if win < eff_cwnd { win } else { eff_cwnd }
+            if usable > reserve_fin { usable -= reserve_fin } else { usable = 0 }
+            if inflight >= usable {
+                // Window/cwnd full; ensure a tail loss probe is armed if bytes are in flight.
+                if seq_lt(c.snd_una, c.snd_max) && c.pto_deadline is .None {
+                    s.sockets[idx].tcp.pto_deadline = .Some(now_ms + tcp_pto_ms(c, s.config.rto_min_ms, mss, s.config.delayed_ack_ms))
+                }
+                return
+            }
+            room = usable - inflight
+        }
         if avail_unsent > 0 {
-            if inflight >= usable { return }
             let n = avail_unsent
             if n > mss { n = mss }
-            let room = usable - inflight
             if n > room { n = room }
             if n == 0 { return }
             // Nagle (RFC 896): hold a short segment while unacked data is outstanding.
@@ -1944,25 +2341,28 @@ priv fn Stack.tcp_flush(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
             let ring_off = inflight
             let seg = base_segment(sock, now_ms, TCP_ACK | TCP_PSH)
             seg.seq = c.snd_nxt
-            seg = attach_sack(move seg, c)
-            if !emit_tcp_arena(mut s, idx, mut out, seg, ring_off, n) { return }
+            let seg2 = attach_sack(move seg, c)
+            if !emit_tcp_arena(mut s, idx, mut out, seg2, ring_off, n) { return }
             s.sockets[idx].tcp.snd_nxt = sadd(s.sockets[idx].tcp.snd_nxt, n)
             if seq_gt(s.sockets[idx].tcp.snd_nxt, s.sockets[idx].tcp.snd_max) {
                 s.sockets[idx].tcp.snd_max = s.sockets[idx].tcp.snd_nxt
             }
-            if !s.sockets[idx].tcp.rtt_active {
+            if !s.sockets[idx].tcp.in_recovery && !s.sockets[idx].tcp.rtt_active {
                 s.sockets[idx].tcp.rtt_active = true
                 s.sockets[idx].tcp.rtt_seq = s.sockets[idx].tcp.snd_nxt
                 s.sockets[idx].tcp.rtt_start_ms = now_ms
             }
             if s.sockets[idx].tcp.rto_deadline is .None { s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms) }
+            if !s.sockets[idx].tcp.in_recovery && seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) && s.sockets[idx].tcp.pto_deadline is .None {
+                s.sockets[idx].tcp.pto_deadline = .Some(now_ms + tcp_pto_ms(s.sockets[idx].tcp, s.config.rto_min_ms, effective_mss(s.sockets[idx]), s.config.delayed_ack_ms))
+            }
             s.sockets[idx].tcp.last_tx_ms = now_ms
             sent_count += 1
             continue
         }
         // No unsent data: send FIN if queued and not sent yet.
         if c.fin_queued && !c.fin_sent {
-            if usable < 1 { return }
+            if room < 1 { return }
             let seg = base_segment(sock, now_ms, TCP_FIN | TCP_ACK)
             seg.seq = c.snd_nxt
             if !emit_tcp_arena(mut s, idx, mut out, seg, 0, 0) { return }
@@ -2004,6 +2404,15 @@ priv fn tcp_next_deadline(tcp: TcpConn) -> Option<u64> {
         if best is .None || d < (best ?? 0) { best = .Some(d) }
     }
     if tcp.keepalive_deadline is .Some(d) {
+        if best is .None || d < (best ?? 0) { best = .Some(d) }
+    }
+    if tcp.pto_deadline is .Some(d) {
+        if best is .None || d < (best ?? 0) { best = .Some(d) }
+    }
+    if tcp.recovery_probe_deadline is .Some(d) {
+        if best is .None || d < (best ?? 0) { best = .Some(d) }
+    }
+    if tcp.finwait2_deadline is .Some(d) {
         if best is .None || d < (best ?? 0) { best = .Some(d) }
     }
     best
