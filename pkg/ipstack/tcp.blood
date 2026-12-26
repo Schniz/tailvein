@@ -1151,7 +1151,10 @@ priv fn process_receive(
         if s.sockets[idx].tcp.ack_deadline is .None { s.sockets[idx].tcp.ack_deadline = .Some(now_ms + s.config.delayed_ack_ms) }
         if s.sockets[idx].tcp.ack_segments >= 2 { s.sockets[idx].tcp.ack_now = true }
     }
-    if outcome.ooo || outcome.duplicate {
+    if outcome.ooo || outcome.duplicate || (orig_len > 0u64 && !outcome.advanced) {
+        // RFC 9293 3.10.7.4: an unacceptable segment (including a zero-window probe whose data
+        // is trimmed to nothing) must be answered with an ACK. The ACK carries our current
+        // window, so a probe can reopen a sender that lost our last window update.
         s.sockets[idx].tcp.ack_now = true
         s.sockets[idx].tcp.ack_deadline = .None
     }
@@ -1958,6 +1961,21 @@ priv fn tcp_process(
 
     let payload_len = payload.len()
     let has_fin = (hdr.flags & TCP_FIN) != 0
+    // RFC 9293 3.10.7.4: an ACK-only segment outside the receive window (a zero-window or
+    // keepalive probe) must still be answered with an ACK carrying our current window.
+    if payload_len == 0u64 && !has_fin {
+        let rcv_nxt = s.sockets[idx].tcp.rcv_nxt
+        let wnd = tcp_rcv_free(s.sockets[idx].tcp)
+        let seq_ok = if wnd == 0u64 {
+            hdr.seq == rcv_nxt
+        } else {
+            seq_ge(hdr.seq, rcv_nxt) && seq_lt(hdr.seq, sadd(rcv_nxt, wnd))
+        }
+        if !seq_ok {
+            let _ = queue_ack_from_sock(mut s, idx, now_ms)
+            return
+        }
+    }
     let ok = process_ack(mut s, idx, now_ms, rx_gap_ms, hdr, payload_len, payload_len > 0 || has_fin)
     if !ok { return }
     if s.lookup(handle) is .None { return }

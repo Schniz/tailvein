@@ -1870,3 +1870,169 @@ test "recovery probes do not postpone RTO and RTO clears SACK recovery state" {
     assert a.sockets[cidx].tcp.cwnd == a.sockets[cidx].tcp.our_mss.to_u64()
     assert a.sockets[cidx].tcp.rto_ms == 1000
 }
+
+priv fn finject_data(
+    mut b: Stack,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    payload: [u8],
+    now_ms: u64,
+ ) fails { std.Malformed, Error } {
+    let seg = fdata_seg(src_port, dst_port, seq, ack, payload)
+    let slen = tcp_segment_len(seg, payload.len())
+    let pkt = std.bytes.Bytes.new()
+    ipv4_header(mut pkt, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_TCP, 64, 61, slen)?
+    let st = tcp_write_header(mut pkt, seg)?
+    pkt.push_bytes(payload)
+    tcp_finish_checksum(mut pkt, fip4("10.0.0.1")?, fip4("10.0.0.2")?, st)
+    b.on_packet(now_ms, pkt.view_of())
+}
+
+priv fn ffirst_ack_window(arena: OutArena) -> Option<u16> fails { Error } {
+    for span in arena.packets {
+        let pkt = arena.buf.view_range(span.off, span.off + span.len)
+        let pinfo = parse_ip(pkt)?
+        let tseg = pkt[pinfo.payload_off..pinfo.payload_off + pinfo.payload_len]
+        let th = parse_tcp(tseg, pinfo.src, pinfo.dst)?
+        if (th.flags & TCP_ACK) != 0 { return .Some(th.window) }
+    }
+    .None
+}
+
+test "zero-window probe past the window gets an ACK" {
+    let (a, b) = fpair()?
+    let (_ln, c, srv) = fconnect(mut a, mut b, 9666)?
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let cport = a.sockets[cidx].local.port()
+    let sport = b.sockets[sidx].local.port()
+    let payload: Vec<u8> = Vec.filled(9000u64, 0x31)
+    let sent: u64 = 0u64
+    let t: u64 = 100u64
+    let steps: u64 = 0u64
+    while b.sockets[sidx].tcp.rcv_buf.len < 8192u64 && steps < 1000u64 {
+        if sent < payload.len() {
+            let n = a.tcp_send(t, c, payload[sent..]) ?? 0
+            sent += n
+        }
+        let _ = fpump(mut a, mut b, t)
+        t += 1u64
+        steps += 1u64
+    }
+    assert b.sockets[sidx].tcp.rcv_buf.len == 8192u64
+    assert tcp_rcv_free(b.sockets[sidx].tcp) == 0u64
+    // Let the receiver answer the fill with a zero window, and deliver it to A.
+    let arena = OutArena.new()
+    let _ = b.poll(t, mut arena)
+    for span in arena.packets {
+        a.on_packet(t, arena.buf.view_range(span.off, span.off + span.len))
+    }
+    t += 1u64
+    assert a.sockets[cidx].tcp.snd_wnd == 0u32
+    // A sends a one-byte zero-window probe at rcv_nxt. It is beyond the window and must get an ACK.
+    let probe_seq = b.sockets[sidx].tcp.rcv_nxt
+    let probe_ack = a.sockets[cidx].tcp.snd_max
+    finject_data(mut b, cport, sport, probe_seq, probe_ack, b"Z", t)?
+    arena.clear()
+    let _ = b.poll(t, mut arena)
+    let win_opt = ffirst_ack_window(arena)?
+    let win = match win_opt {
+        .Some(w) => w,
+        .None => 65535u16,
+    }
+    assert win_opt is .Some(_)
+    assert win == 0u16
+}
+
+test "lost window update still answers a peer probe and the transfer completes" {
+    let (a, b) = fpair()?
+    let (_ln, c, srv) = fconnect(mut a, mut b, 9667)?
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let cport = a.sockets[cidx].local.port()
+    let sport = b.sockets[sidx].local.port()
+    let total: u64 = 20000u64
+    let payload: Vec<u8> = Vec.filled(total, 0x32)
+    let sent: u64 = 0u64
+    let got: Vec<u8> = Vec.with_capacity<u8>(total)
+    let t: u64 = 100u64
+    let steps: u64 = 0u64
+    while b.sockets[sidx].tcp.rcv_buf.len < 8192u64 && steps < 1000u64 {
+        if sent < total {
+            let n = a.tcp_send(t, c, payload[sent..]) ?? 0
+            sent += n
+        }
+        let _ = fpump(mut a, mut b, t)
+        t += 1u64
+        steps += 1u64
+    }
+    assert b.sockets[sidx].tcp.rcv_buf.len == 8192u64
+    assert a.sockets[cidx].tcp.snd_wnd == 0u32
+    // Application reads: this queues a window-update ACK that we deliberately lose.
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let nread = b.tcp_recv(t, srv, mut out, 4096u64) ?? 0
+    assert nread == 4096u64
+    for x in out.view_of() { got.push(x) }
+    let arena = OutArena.new()
+    let _ = b.poll(t, mut arena)
+    let lost_count = arena.packets.len()
+    assert lost_count > 0u64
+    // Drop the window update, then have the peer probe the old zero window.
+    arena.clear()
+    t += 1u64
+    let probe_seq = b.sockets[sidx].tcp.rcv_nxt.wrapping_sub(1u32)
+    let probe_ack = a.sockets[cidx].tcp.snd_max
+    finject_data(mut b, cport, sport, probe_seq, probe_ack, b"", t)?
+    arena.clear()
+    let _ = b.poll(t, mut arena)
+    let win_opt = ffirst_ack_window(arena)?
+    let win = match win_opt {
+        .Some(w) => w,
+        .None => 0u16,
+    }
+    assert win_opt is .Some(_)
+    assert win > 0u16
+    // Deliver that ACK to A and let the rest of the transfer finish.
+    for span in arena.packets {
+        a.on_packet(t, arena.buf.view_range(span.off, span.off + span.len))
+    }
+    arena.clear()
+    t += 1u64
+    let steps2: u64 = 0u64
+    while got.len() < total && steps2 < 5000u64 {
+        if sent < total {
+            let n = a.tcp_send(t, c, payload[sent..]) ?? 0
+            sent += n
+        }
+        let _ = fpump(mut a, mut b, t)
+        let out2 = std.bytes.Bytes.with_capacity(8192u64)
+        let n2 = b.tcp_recv(t, srv, mut out2, 8192u64) ?? 0
+        for x in out2.view_of() { got.push(x) }
+        let _ = n2
+        t += 1u64
+        steps2 += 1u64
+    }
+    assert got.len() == total
+    assert got == payload
+}
+
+test "segment fully below rcv_nxt gets an ACK" {
+    let (a, b) = fpair()?
+    let (_ln, c, srv) = fconnect(mut a, mut b, 9668)?
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let cport = a.sockets[cidx].local.port()
+    let sport = b.sockets[sidx].local.port()
+    let rcv_nxt = b.sockets[sidx].tcp.rcv_nxt
+    let old_seq = rcv_nxt.wrapping_sub(16u32)
+    let ack = a.sockets[cidx].tcp.snd_max
+    let arena = OutArena.new()
+    let t: u64 = 500u64
+    let _ = b.poll(t, mut arena)
+    arena.clear()
+    finject_data(mut b, cport, sport, old_seq, ack, b"old!", t)?
+    let _ = b.poll(t, mut arena)
+    assert ffirst_ack_window(arena)? is .Some(_)
+}
