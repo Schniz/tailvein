@@ -248,3 +248,96 @@ test "checksum fuzz does not trap" {
     }
     assert true
 }
+
+@overflow(wrap)
+priv fn ref_fold_checksum(sum0: u64) -> u16 {
+    let sum = sum0
+    while (sum >> 16) != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    ((sum & 0xffff).to_u16()) ^ 0xffff
+}
+
+@overflow(wrap)
+priv fn ref_add_words(sum0: u64, data: [u8]) -> u64 {
+    let sum = sum0
+    let i: u64 = 0
+    let n = data.len()
+    while i + 1 < n {
+        sum += ((data[i].to_u64() << 8) | data[i + 1].to_u64())
+        i += 2
+    }
+    if i < n { sum += data[i].to_u64() << 8 }
+    sum
+}
+
+@overflow(wrap)
+priv fn ref_checksum(data: [u8]) -> u16 {
+    ref_fold_checksum(ref_add_words(0u64, data))
+}
+
+@overflow(wrap)
+priv fn ref_pseudo(src: std.sys.IpAddr, dst: std.sys.IpAddr, proto: u8, data: [u8]) -> u16 {
+    let sum: u64 = 0
+    match src {
+        .V4(a) => {
+            match dst {
+                .V4(b) => {
+                    sum = ref_add_words(sum, a.octets())
+                    sum = ref_add_words(sum, b.octets())
+                }
+                .V6(_) => return 0,
+            }
+        }
+        .V6(a) => {
+            match dst {
+                .V6(b) => {
+                    sum = ref_add_words(sum, a.octets())
+                    sum = ref_add_words(sum, b.octets())
+                }
+                .V4(_) => return 0,
+            }
+        }
+    }
+    sum += proto.to_u64()
+    sum += data.len()
+    sum = ref_add_words(sum, data)
+    ref_fold_checksum(sum)
+}
+
+test "wide checksum matches reference for lengths 0..2048, alignments 0..7, IPv4/IPv6 and odd tails" {
+    let size: u64 = 2048u64 + 8u64
+    let buf: Vec<u8> = Vec.with_capacity<u8>(size)
+    let x: u64 = 0x9e3779b97f4a7c15
+    for i in 0..size {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        buf.push((x >> 29).to_u8())
+    }
+    let s4: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.parse("10.1.2.3")?)
+    let d4: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.parse("10.4.5.6")?)
+    let s6: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.parse("fd00::1234")?)
+    let d6: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.parse("fd00::5678")?)
+    for len in 0..2049u64 {
+        for align in 0..8u64 {
+            let data: [u8] = buf[align..align + len]
+            assert checksum(data) == ref_checksum(data)
+            assert pseudo_checksum(s4, d4, PROTO_TCP, data) == ref_pseudo(s4, d4, PROTO_TCP, data)
+            assert pseudo_checksum(s6, d6, PROTO_UDP, data) == ref_pseudo(s6, d6, PROTO_UDP, data)
+        }
+    }
+    // Mismatched families stay zero.
+    assert pseudo_checksum(s4, d6, PROTO_TCP, buf[0..64]) == ref_pseudo(s4, d6, PROTO_TCP, buf[0..64])
+    assert pseudo_checksum(s6, d4, PROTO_TCP, buf[0..64]) == ref_pseudo(s6, d4, PROTO_TCP, buf[0..64])
+}
+
+test "wide checksum matches reference on a maximum-size all-ones payload" {
+    let n: u64 = 65535
+    let buf: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        buf.push(0xff)
+    }
+    let data: [u8] = buf.view_of()
+    assert checksum(data) == ref_checksum(data)
+    let s6: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.parse("fd00::1")?)
+    let d6: std.sys.IpAddr = .V6(std.sys.Ipv6Addr.parse("fd00::2")?)
+    assert pseudo_checksum(s6, d6, PROTO_UDP, data) == ref_pseudo(s6, d6, PROTO_UDP, data)
+    assert checksum(data[0..65534u64]) == ref_checksum(data[0..65534u64])
+}
