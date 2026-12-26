@@ -35,6 +35,22 @@ priv fn pipe_watcher_close(move watcher: std.sys.SignalWatcher) needs { std.sys.
     let _ = r
 }
 
+/// Restores the default action for a signal seen before the connection opened, then raises it,
+/// so an interrupted connect exits by the same signal as Go's default disposition.
+priv fn die_by_signal(sig: std.sys.Signal) -> u8 needs { std.sys.Process } {
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let r: Result<(), std.os.Errno> = try { std.sys.Process.kill(pid, std.sys.Signal.number(sig))? }
+    let _ = r
+    match sig {
+        .Int => 130u8,
+        .Term => 143u8,
+        .Hup => 129u8,
+        .Quit => 131u8,
+        .Usr1 => 138u8,
+        .Usr2 => 140u8,
+    }
+}
+
 priv struct PipeInArg<W> {
     priv writer: W
     priv stdin_raw: i32
@@ -141,11 +157,6 @@ priv fn pipe_peer<R: Peer + ?Discard + std.Portable, W: Peer + ?Discard + std.Po
     chunk: u64,
     drain: () -> (),
 ) -> u8 needs { std.sys.Fs, std.sys.Poll, std.sys.Threads, std.sys.Signals, std.sys.Process, std.sys.Stdio } {
-    std.sys.Process.ignore_sigpipe()
-    let size: u64 = if chunk == 0u64 { RELAY_CHUNK } else { chunk }
-    let stop = std.sync.Shared.new_atomic<u64>(0u64)
-    let failed = std.sync.Shared.new_atomic<u64>(0u64)
-    let signaled = std.sync.Shared.new_atomic<u64>(0u64)
     let watch_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
         std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
     }
@@ -154,12 +165,26 @@ priv fn pipe_peer<R: Peer + ?Discard + std.Portable, W: Peer + ?Discard + std.Po
         .Err(_) => {
             reader.peer_dispose()
             writer.peer_dispose()
-            std.sync.Shared.release_atomic<u64>(move stop)
-            std.sync.Shared.release_atomic<u64>(move failed)
-            std.sync.Shared.release_atomic<u64>(move signaled)
             return 1u8
         }
     }
+    pipe_peer_watcher(move reader, move writer, stdin_raw, stdout_raw, chunk, drain, move watcher)
+}
+
+priv fn pipe_peer_watcher<R: Peer + ?Discard + std.Portable, W: Peer + ?Discard + std.Portable>(
+    move reader: R,
+    move writer: W,
+    stdin_raw: i32,
+    stdout_raw: i32,
+    chunk: u64,
+    drain: () -> (),
+    move watcher: std.sys.SignalWatcher,
+) -> u8 needs { std.sys.Fs, std.sys.Poll, std.sys.Threads, std.sys.Signals, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let size: u64 = if chunk == 0u64 { RELAY_CHUNK } else { chunk }
+    let stop = std.sync.Shared.new_atomic<u64>(0u64)
+    let failed = std.sync.Shared.new_atomic<u64>(0u64)
+    let signaled = std.sync.Shared.new_atomic<u64>(0u64)
     let poll_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
     let code: u8 = 1u8
     match poll_res {
@@ -271,8 +296,9 @@ priv fn pipe_peer<R: Peer + ?Discard + std.Portable, W: Peer + ?Discard + std.Po
     code
 }
 
-/// Production pipe: connection keys, process stdin (0) and stdout (1).
-priv fn pipe_conn(move conn: tsnet.Conn, chunk: u64, drain: () -> ()) -> u8 needs { std.sys.Fs, std.sys.Poll, std.sys.Threads, std.sys.Signals, std.sys.Process, std.sys.Stdio } {
+/// Production pipe: connection keys, process stdin (0) and stdout (1), and the client's
+/// process-wide signal watcher opened before the engine threads started.
+priv fn pipe_conn(move conn: tsnet.Conn, chunk: u64, drain: () -> (), move watcher: std.sys.SignalWatcher) -> u8 needs { std.sys.Fs, std.sys.Poll, std.sys.Threads, std.sys.Signals, std.sys.Process, std.sys.Stdio } {
     let writer_conn = tsnet.Conn.share(conn)
-    pipe_peer(conn_peer_new(move conn), conn_peer_new(move writer_conn), 0i32, 1i32, chunk, drain)
+    pipe_peer_watcher(conn_peer_new(move conn), conn_peer_new(move writer_conn), 0i32, 1i32, chunk, drain, move watcher)
 }

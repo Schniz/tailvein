@@ -16,6 +16,8 @@ pub enum CliError {
     NotSupported { feature: str }
     /// A runtime failure message.
     Failed { message: str }
+    /// A watched signal arrived before the connection was open.
+    Signaled { sig: std.sys.Signal }
 }
 
 pub fn CliError.message(e: CliError) -> str {
@@ -24,7 +26,8 @@ pub fn CliError.message(e: CliError) -> str {
         .UnknownFlag { topic: _, message } => message.clone()
         .Parse { message } => message.clone()
         .NotSupported { feature } => "tailcat: not supported: ${feature}",
-        .Failed { message } => message.clone()
+        .Failed { message } => message.clone(),
+        .Signaled { sig: _ } => ""
     }
 }
 
@@ -1060,6 +1063,7 @@ priv fn validate_serve_spec(spec_text: str) -> PortSpec fails { CliError } {
             .UnknownFlag { message, .. } => fail CliError.Usage { topic: "serve", message },
             .Parse { message } => fail CliError.Usage { topic: "serve", message },
             .Failed { message } => fail CliError.Usage { topic: "serve", message },
+            .Signaled { sig } => fail CliError.Signaled { sig },
         }
     } }
 }

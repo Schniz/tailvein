@@ -430,9 +430,7 @@ priv fn run() -> u8 needs {
                             return 1u8
                         }
                     }
-                    let code: u8 = run_connect(parsed, addr, dest)
-                    pipe_watcher_close(move guard)
-                    code
+                    run_connect(parsed, addr, dest, move guard)
                 }
                 .DnsName { name: _ } => {
                     eprint_line("DNS TXT address lookup is not supported")
@@ -452,14 +450,22 @@ priv fn run() -> u8 needs {
                     return 1u8
                 }
             }
-            let code: u8 = run_forward(parsed, bind, addr_arg, specs)
-            pipe_watcher_close(move guard)
-            code
+            run_forward(parsed, bind, addr_arg, specs, move guard)
         }
         .Ping { until_direct, timeout_ms, addr_arg } => {
             let classified = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
             match classified {
-                .Addr { addr } => run_ping(parsed, addr, until_direct, timeout_ms),
+                .Addr { addr } => {
+                    let guard_res = client_guard_open()
+                    let guard: std.sys.SignalWatcher = match guard_res {
+                        .Ok(w) => w,
+                        .Err(e) => {
+                            eprint_line("tailcat: signals: ${std.text.show(e)}")
+                            return 1u8
+                        }
+                    }
+                    run_ping(parsed, addr, until_direct, timeout_ms, move guard)
+                }
                 .DnsName { name: _ } => {
                     eprint_line("DNS TXT address lookup is not supported")
                     1u8

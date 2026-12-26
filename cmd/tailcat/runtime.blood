@@ -1190,7 +1190,7 @@ priv fn rt_client_drain(mut c: ClientCtx) needs { std.sys.Random } {
     }
 }
 
-priv fn rt_client_start(parsed: Parsed, addr: tailcat.Addr) -> ClientCtx needs {
+priv fn rt_client_start(parsed: Parsed, addr: tailcat.Addr, watcher: std.sys.SignalWatcher) -> ClientCtx needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -1201,6 +1201,7 @@ priv fn rt_client_start(parsed: Parsed, addr: tailcat.Addr) -> ClientCtx needs {
     std.sys.TlsRoots,
     std.sys.Threads,
     std.sys.Net,
+    std.sys.Signals,
     http.Client,
 } fails { CliError } {
     let expanded: Result<(tailcat.ConnInfo, tailcfg.DERPMap), CliError> = try { rt_expand_client(addr, parsed.derpmap_url)? }
@@ -1264,6 +1265,15 @@ priv fn rt_client_start(parsed: Parsed, addr: tailcat.Addr) -> ClientCtx needs {
     let _ = mc.start_ping(start_ms, mut evs)
     rt_client_send_ping(mc, server, region_id, ci.server_public)
     while !acked {
+        let sr: Result<Option<std.sys.Signal>, std.sys.IoError> = try { std.sys.Signals.try_recv(watcher)? }
+        match sr {
+            .Ok(.Some(sig)) => {
+                rt_stop_node(move server, move events, move thread)
+                fail CliError.Signaled { sig }
+            }
+            .Ok(.None) => {}
+            .Err(std.sys.IoError { .. }) => {}
+        }
         let now: u64 = rt_now_ms()
         if now >= deadline_ms {
             rt_stop_node(move server, move events, move thread)
@@ -1336,7 +1346,7 @@ priv fn rt_client_start(parsed: Parsed, addr: tailcat.Addr) -> ClientCtx needs {
     ctx
 }
 
-pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str) -> u8 needs {
+pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str, move watcher: std.sys.SignalWatcher) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -1351,10 +1361,16 @@ pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str) -> u8 needs {
     std.sys.Process,
     http.Client,
 } {
-    let cr: Result<ClientCtx, CliError> = try { rt_client_start(parsed, addr)? }
+    let cr: Result<ClientCtx, CliError> = try { rt_client_start(parsed, addr, watcher)? }
     let ctx: ClientCtx = match move cr {
         .Ok(c) => c,
-        .Err(e) => return fail_cli(e),
+        .Err(e) => {
+            pipe_watcher_close(move watcher)
+            match move e {
+                .Signaled { sig } => return die_by_signal(sig),
+                other => return fail_cli(other),
+            }
+        }
     }
     let server_text: str = ctx.server_addr_ip.text()
     let target: str = if dest.len() == 0u64 {
@@ -1369,18 +1385,19 @@ pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str) -> u8 needs {
         .Ok(c) => c,
         .Err(e) => {
             rt_stop_ctx(move ctx)
+            pipe_watcher_close(move watcher)
             eprint_line("Dial: ${rt_err_tsnet(e)}")
             return 1u8
         }
     }
     let drain_srv: tsnet.Server = tsnet.Server.share(ctx.server)
-    let code: u8 = pipe_conn(move conn, 0u64, { => rt_drain_server(drain_srv) })
+    let code: u8 = pipe_conn(move conn, 0u64, { => rt_drain_server(drain_srv) }, move watcher)
     tsnet.Server.release(move drain_srv)
     rt_stop_ctx(move ctx)
     code
 }
 
-pub fn run_ping(parsed: Parsed, addr: tailcat.Addr, until_direct: bool, timeout_ms: u64) -> u8 needs {
+pub fn run_ping(parsed: Parsed, addr: tailcat.Addr, until_direct: bool, timeout_ms: u64, move watcher: std.sys.SignalWatcher) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -1391,13 +1408,23 @@ pub fn run_ping(parsed: Parsed, addr: tailcat.Addr, until_direct: bool, timeout_
     std.sys.TlsRoots,
     std.sys.Threads,
     std.sys.Net,
+    std.sys.Signals,
+    std.sys.Process,
     http.Client,
 } {
-    let cr: Result<ClientCtx, CliError> = try { rt_client_start(parsed, addr)? }
+    let cr: Result<ClientCtx, CliError> = try { rt_client_start(parsed, addr, watcher)? }
     let ctx: ClientCtx = match move cr {
         .Ok(c) => c,
-        .Err(e) => return fail_cli(e),
+        .Err(e) => {
+            pipe_watcher_close(move watcher)
+            match move e {
+                .Signaled { sig } => return die_by_signal(sig),
+                other => return fail_cli(other),
+            }
+        }
     }
+    // Pings keep Go's default signal action: close the watcher so Ctrl-C kills the process.
+    pipe_watcher_close(move watcher)
     let deadline_ms: u64 = rt_now_ms() + timeout_ms
     let running: bool = true
     while running {
@@ -1479,7 +1506,7 @@ priv fn rt_join_after_forward(move events: std.sync.Channel<tsnet.StaticEvent>, 
     std.sync.Channel.close_drain<tsnet.StaticEvent>(move events, |move ev: tsnet.StaticEvent| { let _ = ev })
 }
 
-pub fn run_forward(parsed: Parsed, bind: str, addr_arg: str, specs: Vec<str>) -> u8 needs {
+pub fn run_forward(parsed: Parsed, bind: str, addr_arg: str, specs: Vec<str>, move watcher: std.sys.SignalWatcher) -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -1488,23 +1515,36 @@ pub fn run_forward(parsed: Parsed, bind: str, addr_arg: str, specs: Vec<str>) ->
     std.sys.Clock,
     std.sys.Dns,
     std.sys.Signals,
+    std.sys.Process,
     std.sys.TlsRoots,
     std.sys.Threads,
     std.sys.Net,
     http.Client,
 } {
-    let classified = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
+    let classified = classify_addr_arg(addr_arg) catch {
+        e => {
+            pipe_watcher_close(move watcher)
+            return fail_cli(e)
+        }
+    }
     let addr: tailcat.Addr = match classified {
         .Addr { addr } => addr,
         .DnsName { name: _ } => {
+            pipe_watcher_close(move watcher)
             eprint_line("DNS TXT address lookup is not supported")
             return 1u8
         }
     }
-    let cr: Result<ClientCtx, CliError> = try { rt_client_start(parsed, addr)? }
+    let cr: Result<ClientCtx, CliError> = try { rt_client_start(parsed, addr, watcher)? }
     let ctx: ClientCtx = match move cr {
         .Ok(c) => c,
-        .Err(e) => return fail_cli(e),
+        .Err(e) => {
+            pipe_watcher_close(move watcher)
+            match move e {
+                .Signaled { sig } => return die_by_signal(sig),
+                other => return fail_cli(other),
+            }
+        }
     }
     let fspecs: Vec<ForwardSpec> = Vec.with_capacity<ForwardSpec>(specs.len())
     for i in 0..specs.len() {
@@ -1512,6 +1552,7 @@ pub fn run_forward(parsed: Parsed, bind: str, addr_arg: str, specs: Vec<str>) ->
         match move fr {
             .Ok(f) => fspecs.push(move f),
             .Err(e) => {
+                pipe_watcher_close(move watcher)
                 rt_stop_ctx(move ctx)
                 return fail_cli(e)
             }
@@ -1519,7 +1560,7 @@ pub fn run_forward(parsed: Parsed, bind: str, addr_arg: str, specs: Vec<str>) ->
     }
     let server_ip: str = ctx.server_addr_ip.text()
     let ClientCtx { server, events, thread, .. } = move ctx
-    let run_res: Result<u8, CliError> = try { forward_run(move server, server_ip, fspecs, parsed.verbose, 0u64)? }
+    let run_res: Result<u8, CliError> = try { forward_run(move server, server_ip, fspecs, parsed.verbose, 0u64, move watcher)? }
     let code: u8 = match move run_res {
         .Ok(c) => c,
         .Err(e) => {

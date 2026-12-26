@@ -184,7 +184,7 @@ priv fn watcher_close(move watcher: std.sys.SignalWatcher) needs { std.sys.Signa
     let _ = r
 }
 
-priv fn run_serve(server: tsnet.Server, move listener: tsnet.Listener) -> u8 needs { std.sys.Stdio, std.sys.Signals, std.sys.Threads } {
+priv fn run_serve(server: tsnet.Server, move listener: tsnet.Listener, move watcher: std.sys.SignalWatcher) -> u8 needs { std.sys.Stdio, std.sys.Signals, std.sys.Threads } {
     let stop = std.sync.Shared.new_atomic<u64>(0u64)
     let arg = LoopArg {
         server: tsnet.Server.share(server)
@@ -197,24 +197,12 @@ priv fn run_serve(server: tsnet.Server, move listener: tsnet.Listener) -> u8 nee
         .Err(err) => {
             let std.sys.Thread.SpawnError { arg: bad, error: _ } = move err
             let LoopArg { server: s0, listener: l0, stop: st0 } = move bad
+            watcher_close(move watcher)
             tsnet.Server.release(move s0)
             tsnet.Listener.close(move l0)
             std.sync.Shared.release_atomic<u64>(move st0)
             std.sync.Shared.release_atomic<u64>(move stop)
             std.sys.Stdio.eprintln("hello: could not start accept thread")
-            return 1u8
-        }
-    }
-    let watch_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
-        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-    }
-    let watcher = match move watch_res {
-        .Ok(w) => w,
-        .Err(_) => {
-            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(stop, |a: std.sync.Atomic<u64>| { a.store(1u64, std.sync.Ordering.Release) })
-            let _ = std.sys.Thread.join(move loop_thread)
-            std.sync.Shared.release_atomic<u64>(move stop)
-            std.sys.Stdio.eprintln("hello: could not watch signals")
             return 1u8
         }
     }
@@ -255,10 +243,23 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         extra_trust_roots_pem: load_ca()
         user_log: tsnet.LogChoice.Stderr
     }
+    // On Linux a watcher blocks signals only on its opener and the threads it spawns later,
+    // so open it before Server.start creates the engine thread.
+    let watch_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    }
+    let watcher = match move watch_res {
+        .Ok(w) => w,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("hello: could not watch signals")
+            return 1u8
+        }
+    }
     let start_res: Result<(tsnet.Server, std.sys.Thread<()>), tsnet.Error> = try { tsnet.Server.start(cfg)? }
     let started = match move start_res {
         .Ok(v) => v,
         .Err(e) => {
+            watcher_close(move watcher)
             std.sys.Stdio.eprintln("hello: start: ${std.text.show(e)}")
             return 1u8
         },
@@ -268,6 +269,7 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
     let st = match move up_res {
         .Ok(v) => v,
         .Err(e) => {
+            watcher_close(move watcher)
             tsnet.Server.close_join(move server, move engine_thread)
             std.sys.Stdio.eprintln("hello: up: ${std.text.show(e)}")
             return 1u8
@@ -283,12 +285,13 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
     let listener = match move listen_res {
         .Ok(l) => l,
         .Err(e) => {
+            watcher_close(move watcher)
             tsnet.Server.close_join(move server, move engine_thread)
             std.sys.Stdio.eprintln("hello: listen: ${std.text.show(e)}")
             return 1u8
         }
     }
-    let code = run_serve(server, move listener)
+    let code = run_serve(server, move listener, move watcher)
     tsnet.Server.close_join(move server, move engine_thread)
     code
 }

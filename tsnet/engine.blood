@@ -2196,6 +2196,7 @@ pub fn Server.start_with_backend<B: Backend + ?Discard + std.Portable>(config: C
 }
 
 /// Public entry point: starts a real node with no backend argument.
+/// On Linux, open signal watchers before Server.start: engine threads inherit the calling thread's blocked-signal mask.
 pub fn Server.start(config: Config) -> (Server, std.sys.Thread<()>)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.sys.Threads } fails { Error } {
     let env = EnvValues.from_env()

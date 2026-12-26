@@ -1659,6 +1659,25 @@ def check_region_no_stun(h, name):
         stop_procs(procs)
 
 
+def check_ctrl_c_connecting(h, name):
+    # A valid server address whose server is not running: the client stays in connect.
+    _, stopped_addr, _ = h.genkey(name, "stopped")
+    for signame, sig in (("SIGINT", signal.SIGINT), ("SIGTERM", signal.SIGTERM)):
+        p = h.start_client(stopped_addr, None)
+        time.sleep(2.0)
+        t0 = time.time()
+        p.signal(sig)
+        rc = p.wait_quiet(5)
+        dt = time.time() - t0
+        if rc is None:
+            p.kill_quiet()
+            p.wait_quiet(2)
+            raise CheckFailed("%s did not exit within 5s while connecting" % signame)
+        need(rc == -sig, "%s connecting exit code %r, want %r; stderr=%r" % (signame, rc, -sig, p.stderr_bytes()))
+        need(dt <= 1.0, "%s connecting took %.2fs, want <= 1s" % (signame, dt))
+    return "SIGINT/SIGTERM exit by signal in <1s while connecting"
+
+
 def check_closed_stdout(h, name):
     key, _, _ = h.genkey(name, "server")
     be = h.new_echo()
@@ -1803,6 +1822,7 @@ CHECKS = [
     ("server-killed", check_server_killed),
     ("addr-errors", check_addr_errors),
     ("ctrl-c", check_ctrl_c),
+    ("ctrl-c-connecting", check_ctrl_c_connecting),
     ("closed-stdout", check_closed_stdout),
     ("region-delayed-stun", check_region_delayed_stun),
     ("region-no-stun", check_region_no_stun),
