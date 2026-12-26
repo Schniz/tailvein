@@ -1635,3 +1635,9 @@ test "backend loop contract: next_deadline triggers on_timer with a wall clock a
         assert st.running
     }
 }
+
+test "engine hot-path state handles stay small" {
+    assert std.mem.size_of<Option<Vec<NodeRuntime>>>() <= 256u64
+    assert std.mem.size_of<Option<Vec<NodeLive>>>() <= 256u64
+    assert std.mem.size_of<Option<Vec<control.Client>>>() <= 256u64
+}

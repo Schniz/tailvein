@@ -311,7 +311,8 @@ priv struct NodeLive {
     waker: std.sys.Waker
     udp4: Option<std.os.Fd>
     udp6: Option<std.os.Fd>
-    control: Option<control.Client>
+    /// One element, on the heap: take/put on every control pump must not copy control.Client.
+    control: Option<Vec<control.Client>>
     mc: magicsock.Magicsock
     dermgr: magicsock.DerpManager
     dp: DataPlane
@@ -326,7 +327,9 @@ priv struct NodeRuntime {
     machine_key: tskey.MachinePrivate
     node_key: tskey.NodePrivate
     disco_key: tskey.DiscoPrivate
-    live: Option<NodeLive>
+    /// One element, on the heap: engine calls move this field out and back on every event.
+    /// Keep the handle small so the move is a pointer, not a copy of NodeLive.
+    live: Option<Vec<NodeLive>>
     control_state: control.State
     udp_port: u16
     local_endpoints: Vec<std.sys.SocketAddr>
@@ -440,7 +443,8 @@ priv struct NodeState {
     store: EngineStore
     machine_key: Option<tskey.MachinePrivate>
     node_key: Option<tskey.NodePrivate>
-    rt: Option<NodeRuntime>
+    /// One element, on the heap: see NodeRuntime.live.
+    rt: Option<Vec<NodeRuntime>>
     static_identity: Option<StaticIdentity>
     events_sink: Option<std.sync.Sink<StaticEvent>>
     initial_netmap: Option<tailcfg.NetmapState>
@@ -605,13 +609,13 @@ priv fn release_live(move live: NodeLive, mut poller: std.sys.Poller, ephemeral:
     let _ = std.sys.Thread.join(move dns_thread)
     std.sync.Channel.close_drain<DnsReply>(move dns_results, |move r: DnsReply| { let _ = r })
     match move control {
-        .Some(ctl) => {
+        .Some(v) => std.Vec.drain_with(move v, |move c: control.Client| {
             if ephemeral {
-                ctl.logout(now, wall)
-                flush_logout(mut ctl, mut poller)
+                c.logout(now, wall)
+                flush_logout(mut c, mut poller)
             }
-            ctl.close()
-        }
+            c.close()
+        })
         .None => {}
     }
     let dout = magicsock.DerpOutput.new()
@@ -637,15 +641,28 @@ priv fn release_live(move live: NodeLive, mut poller: std.sys.Poller, ephemeral:
     }
 }
 
-priv fn take_node_live(mut rt: NodeRuntime) -> Option<NodeLive> {
+priv fn one<T: ?Discard>(move x: T) -> Vec<T> {
+    let v: Vec<T> = Vec.with_capacity<T>(1u64)
+    v.push_linear(x)
+    v
+}
+
+priv fn take_node_live(mut rt: NodeRuntime) -> Option<Vec<NodeLive>> {
     std.mem.replace(mut rt.live, Option.None)
 }
 
 priv fn put_node_live(mut rt: NodeRuntime, move live: NodeLive, mut poller: std.sys.Poller)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    put_node_live_box(mut rt, move one(live), mut poller)
+}
+
+priv fn put_node_live_box(mut rt: NodeRuntime, move live: Vec<NodeLive>, mut poller: std.sys.Poller)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let old = std.mem.replace(mut rt.live, Option.Some(live))
     match move old {
-        .Some(x) => release_live(move x, mut poller, false)
+        .Some(v) => std.Vec.drain_with(move v, |move l: NodeLive| {
+            release_live(move l, mut poller, false)
+        })
         .None => {}
     }
 }
@@ -875,7 +892,7 @@ priv fn build_runtime(
     }
     let seed: [u8; 16] = [0u8; 16]
     for i in 0..16u64 { seed[i] = seed_v[i] }
-    let control_opt: Option<control.Client> = if is_static {
+    let control_opt: Option<Vec<control.Client>> = if is_static {
         Option.None
     } else {
         let roots_str_res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(resolved.extra_trust_roots_pem.view_of())? }
@@ -933,7 +950,7 @@ priv fn build_runtime(
         }
         let now_ns = std.sys.Clock.now()
         ctl.start(now_ns / 1_000_000u64, wall_ts_now())
-        Option.Some(ctl)
+        Option.Some(one(ctl))
     }
     let stack = ipstack.Stack.with_config(seed, ipstack.Config.default())
     let live = NodeLive {
@@ -1192,7 +1209,7 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
         .None => return false,
     }
     let evs: Vec<control.Event> = []
-    ctl.drain_events(mut evs)
+    ctl[0].drain_events(mut evs)
     let did = evs.len() > 0u64
     let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
     for ev in move evs {
@@ -1256,7 +1273,7 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
                 auth_prompt_set(mut rt.auth_prompt, url, now_ms)
             }
             .Netmap { changes } => {
-                on_netmap_event(mut rt, mut live, ctl, changes, now_ms, wall_ms)
+                on_netmap_event(mut rt, mut live, ctl[0], changes, now_ms, wall_ms)
             }
             .Error { error, retry_at_ms: _ } => {
                 let text: str = control_error_message(error)
@@ -1266,7 +1283,7 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
             .PingHeadDone { ok: _, status: _ } => {}
             .EarlyNoise { node_key_challenge: _ } => {}
             .NodeKeyChanged { public: _ } => {
-                let new_key = ctl.node_private()
+                let new_key = ctl[0].node_private()
                 let persisted = false
                 match rt.store {
                     .Some(st) => {
@@ -1307,7 +1324,7 @@ priv fn pump_dns(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Po
                         let ctl_opt = take_control(mut live)
                         match move ctl_opt {
                             .Some(ctl) => {
-                                ctl.on_resolved(rep.host, rep.addresses, now_ms, wall)
+                                ctl[0].on_resolved(rep.host, rep.addresses, now_ms, wall)
                                 put_control(mut live, Option.Some(ctl))
                             }
                             .None => {}
@@ -1374,7 +1391,7 @@ priv fn pump_mc_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
                 let ctl_opt = take_control(mut live)
                 match move ctl_opt {
                     .Some(ctl) => {
-                        let _ = ctl.set_endpoints(control_endpoints(endpoints), now_ms, wall)
+                        let _ = ctl[0].set_endpoints(control_endpoints(endpoints), now_ms, wall)
                         put_control(mut live, Option.Some(ctl))
                     }
                     .None => {
@@ -1388,7 +1405,7 @@ priv fn pump_mc_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
                     .Some(ctl) => {
                         let ni: tailcfg.NetInfo = std.Default.default()
                         ni.preferred_derp = new.to_i64()
-                        let _ = ctl.set_netinfo(ni, now_ms, wall)
+                        let _ = ctl[0].set_netinfo(ni, now_ms, wall)
                         put_control(mut live, Option.Some(ctl))
                     }
                     .None => {
@@ -1661,11 +1678,11 @@ priv fn report_control(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
     let ctl_opt = take_control(mut live)
     match move ctl_opt {
         .Some(ctl) => {
-            let _ = ctl.set_endpoints(control_endpoints(eps2), now_ms, wall)
-            let _ = ctl.set_disco_key(live.mc.disco_public(), now_ms, wall)
+            let _ = ctl[0].set_endpoints(control_endpoints(eps2), now_ms, wall)
+            let _ = ctl[0].set_disco_key(live.mc.disco_public(), now_ms, wall)
             let ni: tailcfg.NetInfo = std.Default.default()
             ni.preferred_derp = live.dermgr.home_region().to_i64()
-            let _ = ctl.set_netinfo(ni, now_ms, wall)
+            let _ = ctl[0].set_netinfo(ni, now_ms, wall)
             put_control(mut live, Option.Some(ctl))
         }
         .None => {}
@@ -2268,7 +2285,7 @@ priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std
                     match move ctl_opt {
                         .Some(ctl) => {
                             let ready = control.Ready { readable: ev.readable, writable: ev.writable }
-                            ctl.on_ready(ev.token.raw, ready, now_ms, wall)
+                            ctl[0].on_ready(ev.token.raw, ready, now_ms, wall)
                             put_control(mut live, Option.Some(ctl))
                         }
                         .None => {}
@@ -2322,14 +2339,14 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
     update_up_state(mut rt, live)
 }
 
-priv fn put_node_live_quiet(mut rt: NodeRuntime, move live: NodeLive)
+priv fn put_node_live_quiet(mut rt: NodeRuntime, move live: Vec<NodeLive>)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let old = std.mem.replace(mut rt.live, Option.Some(live))
     match move old {
-        .Some(x) => {
+        .Some(v) => std.Vec.drain_with(move v, |move l: NodeLive| {
             let p = std.sys.test_poller()
-            release_live(move x, mut p, false)
-        }
+            release_live(move l, mut p, false)
+        })
         .None => {}
     }
 }
@@ -2346,19 +2363,26 @@ priv fn consume_rt(move rt: NodeRuntime, mut poller: std.sys.Poller, ephemeral: 
         .None => {}
     }
     match move live {
-        .Some(l) => release_live(move l, mut poller, ephemeral)
+        .Some(v) => std.Vec.drain_with(move v, |move l: NodeLive| {
+            release_live(move l, mut poller, ephemeral)
+        })
         .None => {}
     }
 }
 
 priv fn restore_rt(mut st: NodeState, move rt: NodeRuntime)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    let old = std.mem.replace(mut st.rt, Option.Some(rt))
+    restore_rt_box(mut st, move one(rt))
+}
+
+priv fn restore_rt_box(mut st: NodeState, move rtb: Vec<NodeRuntime>)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let old = std.mem.replace(mut st.rt, Option.Some(rtb))
     match move old {
-        .Some(r) => {
+        .Some(v) => std.Vec.drain_with(move v, |move r: NodeRuntime| {
             let p = std.sys.test_poller()
             consume_rt(move r, mut p, false)
-        }
+        })
         .None => {}
     }
 }
@@ -2398,7 +2422,9 @@ pub fn Node.release(move n: Node, mut poller: std.sys.Poller)
             .None => {}
         }
         match move rt {
-            .Some(r) => consume_rt(move r, mut poller, resolved.ephemeral)
+            .Some(v) => std.Vec.drain_with(move v, |move r: NodeRuntime| {
+                consume_rt(move r, mut poller, resolved.ephemeral)
+            })
             .None => {}
         }
     }
@@ -2409,20 +2435,20 @@ pub fn Node.on_ready(n: Node, mut poller: std.sys.Poller, events: Vec<std.sys.Po
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
+                    .Some(live_box) => {
                         let now_ns = std.sys.Clock.now()
                         let now_ms = now_ns / 1_000_000u64
                         let wall_ms = wall_ms_now_u64()
-                        rt_handle_ready(mut rt, mut live, mut poller, events, now_ms, wall_ms)
-                        rt_pump(mut rt, mut live, mut poller, now_ms, wall_ms)
-                        put_node_live(mut rt, move live, mut poller)
+                        rt_handle_ready(mut rt_box[0], mut live_box[0], mut poller, events, now_ms, wall_ms)
+                        rt_pump(mut rt_box[0], mut live_box[0], mut poller, now_ms, wall_ms)
+                        put_node_live_box(mut rt_box[0], move live_box, mut poller)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -2434,42 +2460,42 @@ pub fn Node.on_timer(n: Node, mut poller: std.sys.Poller, now_ms: u64, wall_ms: 
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
+                    .Some(live_box) => {
                         let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
-                        let ctl_opt = take_control(mut live)
+                        let ctl_opt = take_control(mut live_box[0])
                         match move ctl_opt {
                             .Some(ctl) => {
-                                ctl.on_timer(now_ms, wall)
-                                put_control(mut live, Option.Some(ctl))
+                                ctl[0].on_timer(now_ms, wall)
+                                put_control(mut live_box[0], Option.Some(ctl))
                             }
                             .None => {}
                         }
-                        live.mc.on_timer(now_ms, mut rt.mc_out)
-                        live.dermgr.on_timer(now_ms, mut poller, mut rt.derp_out)
-                        rt.wg_out.clear()
-                        rt.wg_events.clear()
-                        let r: Result<(), Error> = try { live.dp.on_timer(now_ms, wall_ms, mut rt.wg_out, mut rt.wg_events)? }
+                        live_box[0].mc.on_timer(now_ms, mut rt_box[0].mc_out)
+                        live_box[0].dermgr.on_timer(now_ms, mut poller, mut rt_box[0].derp_out)
+                        rt_box[0].wg_out.clear()
+                        rt_box[0].wg_events.clear()
+                        let r: Result<(), Error> = try { live_box[0].dp.on_timer(now_ms, wall_ms, mut rt_box[0].wg_out, mut rt_box[0].wg_events)? }
                         let _ = match move r { .Ok(()) => {}, .Err(_) => {} }
-                        let nw = rt.wg_out.items.len()
+                        let nw = rt_box[0].wg_out.items.len()
                         for wi in 0..nw {
-                            let it = rt.wg_out.items[wi]
-                            rt.scratch2.clear()
-                            let wb = rt.wg_out.view(it)
-                            rt.scratch2.push_bytes(wb)
+                            let it = rt_box[0].wg_out.items[wi]
+                            rt_box[0].scratch2.clear()
+                            let wb = rt_box[0].wg_out.view(it)
+                            rt_box[0].scratch2.push_bytes(wb)
                             if !it.is_reply_to_source() {
-                                live.mc.send(now_ms, it.peer, rt.scratch2.view_of(), mut rt.mc_out)
+                                live_box[0].mc.send(now_ms, it.peer, rt_box[0].scratch2.view_of(), mut rt_box[0].mc_out)
                             }
                         }
-                        rt.wg_out.clear()
-                        rt_pump(mut rt, mut live, mut poller, now_ms, wall_ms)
-                        put_node_live(mut rt, move live, mut poller)
+                        rt_box[0].wg_out.clear()
+                        rt_pump(mut rt_box[0], mut live_box[0], mut poller, now_ms, wall_ms)
+                        put_node_live_box(mut rt_box[0], move live_box, mut poller)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -2480,18 +2506,18 @@ pub fn Node.next_deadline(n: Node, now_ms: u64) -> Option<u64> {
     Shared.with_mutex<NodeState, Option<u64>>(n.inner, |mut st: NodeState| -> Option<u64> {
         match st.rt {
             .Some(rt) => {
-                let best: Option<u64> = auth_prompt_next(rt.auth_prompt)
-                match rt.live {
+                let best: Option<u64> = auth_prompt_next(rt[0].auth_prompt)
+                match rt[0].live {
                     .Some(live) => {
-                        match live.control {
-                            .Some(ctl) => best = min_opt(best, ctl.next_deadline())
+                        match live[0].control {
+                            .Some(ctl) => best = min_opt(best, ctl[0].next_deadline())
                             .None => {}
                         }
-                        best = min_opt(best, magicsock.Magicsock.next_deadline(live.mc, now_ms))
-                        best = min_opt(best, magicsock.DerpManager.next_deadline(live.dermgr, now_ms))
-                        best = min_opt(best, live.dp.next_deadline(now_ms))
-                        if udp_outbox_stack_room(rt.udp_outbox, rt.mc_out.udp.len()) {
-                            best = min_opt(best, live.stack.next_deadline())
+                        best = min_opt(best, magicsock.Magicsock.next_deadline(live[0].mc, now_ms))
+                        best = min_opt(best, magicsock.DerpManager.next_deadline(live[0].dermgr, now_ms))
+                        best = min_opt(best, live[0].dp.next_deadline(now_ms))
+                        if udp_outbox_stack_room(rt[0].udp_outbox, rt[0].mc_out.udp.len()) {
+                            best = min_opt(best, live[0].stack.next_deadline())
                         }
                     }
                     .None => {}
@@ -2519,16 +2545,16 @@ pub fn Node.listen(n: Node, kind: NetKind, ip: Option<std.sys.IpAddr>, port: u16
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: Result<u64, Error> = Result.Err(Error.NotRunning)
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
-                        out = rt_listen(mut rt, mut live, kind, ip, port)
-                        put_node_live_quiet(mut rt, move live)
+                    .Some(live_box) => {
+                        out = rt_listen(mut rt_box[0], mut live_box[0], kind, ip, port)
+                        put_node_live_quiet(mut rt_box[0], move live_box)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -2592,30 +2618,30 @@ pub fn Node.unlisten(n: Node, listener: u64)
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
+                    .Some(live_box) => {
                         let now = now_ms_now()
-                        let lop = rt.listeners.remove(listener)
+                        let lop = rt_box[0].listeners.remove(listener)
                         match move lop {
                             .Some(l) => {
                                 if l.kind is .Tcp {
                                     for h in l.tcp_handles {
-                                        let r: Result<(), ipstack.Error> = try { live.stack.tcp_close(now, h)? }
+                                        let r: Result<(), ipstack.Error> = try { live_box[0].stack.tcp_close(now, h)? }
                                         let _ = r
                                     }
                                 } else {
-                                    live.stack.close(l.udp_handle)
+                                    live_box[0].stack.close(l.udp_handle)
                                 }
                             }
                             .None => {}
                         }
-                        put_node_live_quiet(mut rt, move live)
+                        put_node_live_quiet(mut rt_box[0], move live_box)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -2628,21 +2654,21 @@ pub fn Node.accept(n: Node, listener: u64) -> Option<Accepted>
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: Option<Accepted> = Option.None
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
-                        let lop = rt.listeners.get_cloned(listener)
+                    .Some(live_box) => {
+                        let lop = rt_box[0].listeners.get_cloned(listener)
                         match move lop {
                             .Some(l) => {
                                 if l.kind is .Tcp {
                                     for h in l.tcp_handles {
                                         if out is .Some(_) { break }
-                                        let r: Result<Option<u64>, ipstack.Error> = try { live.stack.tcp_accept(h)? }
+                                        let r: Result<Option<u64>, ipstack.Error> = try { live_box[0].stack.tcp_accept(h)? }
                                         match move r {
                                             .Ok(maybe) => match maybe {
                                                 .Some(conn) => {
-                                                    match (live.stack.tcp_local(conn), live.stack.tcp_remote(conn)) {
+                                                    match (live_box[0].stack.tcp_local(conn), live_box[0].stack.tcp_remote(conn)) {
                                                         (.Some(local), .Some(remote)) => out = Option.Some(Accepted { conn, local, remote })
                                                         _ => {}
                                                     }
@@ -2656,11 +2682,11 @@ pub fn Node.accept(n: Node, listener: u64) -> Option<Accepted>
                             }
                             .None => {}
                         }
-                        put_node_live_quiet(mut rt, move live)
+                        put_node_live_quiet(mut rt_box[0], move live_box)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -2674,34 +2700,34 @@ pub fn Node.dial(n: Node, kind: NetKind, ip: std.sys.IpAddr, port: u16) -> DialS
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: DialStart = DialStart { dial: 0u64, state: DialState.Refused }
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
+                    .Some(live_box) => {
                         let now = now_ms_now()
                         let remote = std.sys.SocketAddr.from_ip(ip, port)
                         let local = if std.sys.SocketAddr.family(remote) is .V4 { std.sys.SocketAddr.unspecified(0u16) } else { std.sys.SocketAddr.unspecified_v6(0u16) }
                         if kind is .Tcp {
-                            let r: Result<u64, ipstack.Error> = try { live.stack.tcp_connect(now, local, remote)? }
+                            let r: Result<u64, ipstack.Error> = try { live_box[0].stack.tcp_connect(now, local, remote)? }
                             match move r {
                                 .Ok(h) => {
-                                    rt.dials.insert(h, h)
+                                    rt_box[0].dials.insert(h, h)
                                     out = DialStart { dial: h, state: DialState.Pending }
                                 }
                                 .Err(_) => out = DialStart { dial: 0u64, state: DialState.Refused }
                             }
                         } else {
-                            let rb: Result<u64, ipstack.Error> = try { live.stack.udp_bind(local)? }
+                            let rb: Result<u64, ipstack.Error> = try { live_box[0].stack.udp_bind(local)? }
                             match move rb {
                                 .Ok(h) => {
-                                    let rc: Result<(), ipstack.Error> = try { live.stack.udp_connect(h, remote)? }
+                                    let rc: Result<(), ipstack.Error> = try { live_box[0].stack.udp_connect(h, remote)? }
                                     match move rc {
                                         .Ok(()) => {
-                                            let loc = match live.stack.udp_local(h) { .Some(v) => v, .None => local }
+                                            let loc = match live_box[0].stack.udp_local(h) { .Some(v) => v, .None => local }
                                             out = DialStart { dial: h, state: DialState.Connected { conn: h, local: loc, remote } }
                                         }
                                         .Err(_) => {
-                                            live.stack.close(h)
+                                            live_box[0].stack.close(h)
                                             out = DialStart { dial: 0u64, state: DialState.Refused }
                                         }
                                     }
@@ -2709,11 +2735,11 @@ pub fn Node.dial(n: Node, kind: NetKind, ip: std.sys.IpAddr, port: u16) -> DialS
                                 .Err(_) => out = DialStart { dial: 0u64, state: DialState.Refused }
                             }
                         }
-                        put_node_live_quiet(mut rt, move live)
+                        put_node_live_quiet(mut rt_box[0], move live_box)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -2726,19 +2752,19 @@ pub fn Node.cancel_dial(n: Node, dial: u64)
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
-                        let _ = rt.dials.remove(dial)
+                    .Some(live_box) => {
+                        let _ = rt_box[0].dials.remove(dial)
                         let now = now_ms_now()
-                        let r: Result<(), ipstack.Error> = try { live.stack.tcp_abort(now, dial)? }
+                        let r: Result<(), ipstack.Error> = try { live_box[0].stack.tcp_abort(now, dial)? }
                         let _ = r
-                        put_node_live_quiet(mut rt, move live)
+                        put_node_live_quiet(mut rt_box[0], move live_box)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -2751,25 +2777,25 @@ pub fn Node.read(n: Node, conn: u64, max: u64) -> IoRead
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: IoRead = IoRead.Closed
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
+                    .Some(live_box) => {
                         let now = now_ms_now()
-                        match live.stack.tcp_state(conn) {
+                        match live_box[0].stack.tcp_state(conn) {
                             .Some(state) => {
                                 if state is .Closed {
                                     out = IoRead.Closed
                                 } else {
-                                    rt.stack_rx.clear()
-                                    let rr: Result<u64, ipstack.Error> = try { live.stack.tcp_recv(now, conn, mut rt.stack_rx, max)? }
+                                    rt_box[0].stack_rx.clear()
+                                    let rr: Result<u64, ipstack.Error> = try { live_box[0].stack.tcp_recv(now, conn, mut rt_box[0].stack_rx, max)? }
                                     let got = match move rr { .Ok(v) => v, .Err(_) => 0u64 }
                                     if got > 0u64 {
                                         let data: Vec<u8> = Vec.with_capacity<u8>(got)
-                                        data.push_bytes(rt.stack_rx.view_range(0, got))
-                                        rt.stack_rx.clear()
+                                        data.push_bytes(rt_box[0].stack_rx.view_range(0, got))
+                                        rt_box[0].stack_rx.clear()
                                         out = IoRead.Data(data)
-                                    } else if live.stack.tcp_eof(conn) {
+                                    } else if live_box[0].stack.tcp_eof(conn) {
                                         out = IoRead.Eof
                                     } else {
                                         out = IoRead.WouldBlock
@@ -2777,15 +2803,15 @@ pub fn Node.read(n: Node, conn: u64, max: u64) -> IoRead
                                 }
                             }
                             .None => {
-                                rt.stack_rx.clear()
-                                let rr: Result<Option<ipstack.DatagramInfo>, ipstack.Error> = try { live.stack.udp_recv_from(conn, mut rt.stack_rx)? }
+                                rt_box[0].stack_rx.clear()
+                                let rr: Result<Option<ipstack.DatagramInfo>, ipstack.Error> = try { live_box[0].stack.udp_recv_from(conn, mut rt_box[0].stack_rx)? }
                                 match move rr {
                                     .Ok(info_opt) => match info_opt {
                                         .Some(_) => {
-                                            let dlen = rt.stack_rx.len()
+                                            let dlen = rt_box[0].stack_rx.len()
                                             let data: Vec<u8> = Vec.with_capacity<u8>(dlen)
-                                            data.push_bytes(rt.stack_rx.view_of())
-                                            rt.stack_rx.clear()
+                                            data.push_bytes(rt_box[0].stack_rx.view_of())
+                                            rt_box[0].stack_rx.clear()
                                             out = IoRead.Data(data)
                                         }
                                         .None => out = IoRead.WouldBlock
@@ -2794,11 +2820,11 @@ pub fn Node.read(n: Node, conn: u64, max: u64) -> IoRead
                                 }
                             }
                         }
-                        put_node_live_quiet(mut rt, move live)
+                        put_node_live_quiet(mut rt_box[0], move live_box)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -2812,19 +2838,19 @@ pub fn Node.write(n: Node, conn: u64, data: [u8]) -> IoWrite
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: IoWrite = IoWrite.Closed
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
+                    .Some(live_box) => {
                         let now = now_ms_now()
-                        if live.stack.tcp_state(conn) is .Some(_) {
-                            let r: Result<u64, ipstack.Error> = try { live.stack.tcp_send(now, conn, data)? }
+                        if live_box[0].stack.tcp_state(conn) is .Some(_) {
+                            let r: Result<u64, ipstack.Error> = try { live_box[0].stack.tcp_send(now, conn, data)? }
                             match move r {
                                 .Ok(sent) => if sent == 0u64 { out = IoWrite.Blocked } else { out = IoWrite.Accepted(sent) }
                                 .Err(_) => out = IoWrite.Closed
                             }
                         } else {
-                            let r: Result<(), ipstack.Error> = try { live.stack.udp_send(conn, data)? }
+                            let r: Result<(), ipstack.Error> = try { live_box[0].stack.udp_send(conn, data)? }
                             match move r {
                                 .Ok(()) => out = IoWrite.Accepted(data.len())
                                 .Err(e) => {
@@ -2835,11 +2861,11 @@ pub fn Node.write(n: Node, conn: u64, data: [u8]) -> IoWrite
                                 }
                             }
                         }
-                        put_node_live_quiet(mut rt, move live)
+                        put_node_live_quiet(mut rt_box[0], move live_box)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -2852,20 +2878,20 @@ pub fn Node.close_write(n: Node, conn: u64)
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
+                    .Some(live_box) => {
                         let now = now_ms_now()
-                        if live.stack.tcp_state(conn) is .Some(_) {
-                            let r: Result<(), ipstack.Error> = try { live.stack.tcp_shutdown_write(now, conn)? }
+                        if live_box[0].stack.tcp_state(conn) is .Some(_) {
+                            let r: Result<(), ipstack.Error> = try { live_box[0].stack.tcp_shutdown_write(now, conn)? }
                             let _ = r
                         }
-                        put_node_live_quiet(mut rt, move live)
+                        put_node_live_quiet(mut rt_box[0], move live_box)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -2877,23 +2903,23 @@ pub fn Node.close(n: Node, conn: u64)
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
+                    .Some(live_box) => {
                         let now = now_ms_now()
-                        let _ = rt.dials.remove(conn)
-                        if live.stack.tcp_state(conn) is .Some(_) {
-                            let r: Result<(), ipstack.Error> = try { live.stack.tcp_close(now, conn)? }
+                        let _ = rt_box[0].dials.remove(conn)
+                        if live_box[0].stack.tcp_state(conn) is .Some(_) {
+                            let r: Result<(), ipstack.Error> = try { live_box[0].stack.tcp_close(now, conn)? }
                             let _ = r
                         } else {
-                            live.stack.close(conn)
+                            live_box[0].stack.close(conn)
                         }
-                        put_node_live_quiet(mut rt, move live)
+                        put_node_live_quiet(mut rt_box[0], move live_box)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -2905,10 +2931,10 @@ pub fn Node.drain_events(n: Node, mut out: Vec<BackendEvent>)
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
-            .Some(rt) => {
-                let evs: Vec<BackendEvent> = std.mem.replace(mut rt.events, [])
+            .Some(rt_box) => {
+                let evs: Vec<BackendEvent> = std.mem.replace(mut rt_box[0].events, [])
                 for ev in move evs { out.push(ev) }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -2921,15 +2947,15 @@ pub fn Node.udp_send(n: Node, conn: u64, to: std.sys.SocketAddr, data: [u8]) -> 
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: SendOutcome = SendOutcome.Closed
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
-                        let lop = rt.listeners.get_cloned(conn)
+                    .Some(live_box) => {
+                        let lop = rt_box[0].listeners.get_cloned(conn)
                         match move lop {
                             .Some(l) => {
                                 if l.kind is .Udp {
-                                    let r: Result<(), ipstack.Error> = try { live.stack.udp_send_to(l.udp_handle, to, data)? }
+                                    let r: Result<(), ipstack.Error> = try { live_box[0].stack.udp_send_to(l.udp_handle, to, data)? }
                                     match move r {
                                         .Ok(()) => out = SendOutcome.Sent(data.len())
                                         .Err(.QueueFull) => out = SendOutcome.Blocked
@@ -2941,11 +2967,11 @@ pub fn Node.udp_send(n: Node, conn: u64, to: std.sys.SocketAddr, data: [u8]) -> 
                             }
                             .None => {}
                         }
-                        put_node_live_quiet(mut rt, move live)
+                        put_node_live_quiet(mut rt_box[0], move live_box)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -2959,24 +2985,24 @@ pub fn Node.udp_recv(n: Node, conn: u64, max: u64) -> UdpRecv
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: UdpRecv = UdpRecv.Closed
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
-                        let lop = rt.listeners.get_cloned(conn)
+                    .Some(live_box) => {
+                        let lop = rt_box[0].listeners.get_cloned(conn)
                         match move lop {
                             .Some(l) => {
                                 if l.kind is .Udp {
-                                    rt.stack_rx.clear()
-                                    let r: Result<Option<ipstack.DatagramInfo>, ipstack.Error> = try { live.stack.udp_recv_from(l.udp_handle, mut rt.stack_rx)? }
+                                    rt_box[0].stack_rx.clear()
+                                    let r: Result<Option<ipstack.DatagramInfo>, ipstack.Error> = try { live_box[0].stack.udp_recv_from(l.udp_handle, mut rt_box[0].stack_rx)? }
                                     match move r {
                                         .Ok(info_opt) => match info_opt {
                                             .Some(info) => {
-                                                let dlen = rt.stack_rx.len()
+                                                let dlen = rt_box[0].stack_rx.len()
                                                 let cap = if dlen > max { max } else { dlen }
                                                 let data: Vec<u8> = Vec.with_capacity<u8>(cap)
-                                                data.push_bytes(rt.stack_rx.view_range(0, cap))
-                                                rt.stack_rx.clear()
+                                                data.push_bytes(rt_box[0].stack_rx.view_range(0, cap))
+                                                rt_box[0].stack_rx.clear()
                                                 out = UdpRecv.Datagram { from: info.src, data }
                                             }
                                             .None => out = UdpRecv.WouldBlock
@@ -2988,11 +3014,11 @@ pub fn Node.udp_recv(n: Node, conn: u64, max: u64) -> UdpRecv
                             }
                             .None => {}
                         }
-                        put_node_live_quiet(mut rt, move live)
+                        put_node_live_quiet(mut rt_box[0], move live_box)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -3054,16 +3080,16 @@ pub fn Node.ping(n: Node, ip: std.sys.IpAddr) -> bool
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out = false
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = std.mem.replace(mut rt.live, Option.None)
+            .Some(rt_box) => {
+                let live_opt = std.mem.replace(mut rt_box[0].live, Option.None)
                 match move live_opt {
-                    .Some(live) => {
-                        out = rt_ping(mut rt, mut live, ip)
-                        put_node_live_quiet(mut rt, move live)
+                    .Some(live_box) => {
+                        out = rt_ping(mut rt_box[0], mut live_box[0], ip)
+                        put_node_live_quiet(mut rt_box[0], move live_box)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -3074,8 +3100,8 @@ pub fn Node.ping(n: Node, ip: std.sys.IpAddr) -> bool
 pub fn Node.resolve_name(n: Node, host: str, network: str) -> Option<std.sys.IpAddr> {
     Shared.with_mutex<NodeState, Option<std.sys.IpAddr>>(n.inner, |mut st: NodeState| -> Option<std.sys.IpAddr> {
         match st.rt {
-            .Some(rt) => match rt.live {
-                .Some(live) => live.dp.resolve_name(host, network)
+            .Some(rt) => match rt[0].live {
+                .Some(live) => live[0].dp.resolve_name(host, network)
                 .None => Option.None
             }
             .None => Option.None
@@ -3086,8 +3112,8 @@ pub fn Node.resolve_name(n: Node, host: str, network: str) -> Option<std.sys.IpA
 pub fn Node.whois(n: Node, ip: std.sys.IpAddr) -> Option<PeerIdentity> {
     Shared.with_mutex<NodeState, Option<PeerIdentity>>(n.inner, |mut st: NodeState| -> Option<PeerIdentity> {
         match st.rt {
-            .Some(rt) => match rt.live {
-                .Some(live) => live.dp.whois(ip)
+            .Some(rt) => match rt[0].live {
+                .Some(live) => live[0].dp.whois(ip)
                 .None => Option.None
             }
             .None => Option.None
@@ -3100,21 +3126,21 @@ pub fn Node.status(n: Node) -> Status {
         match st.rt {
             .Some(rt) => {
                 let ips: Vec<std.sys.IpAddr> = []
-                match rt.live {
+                match rt[0].live {
                     .Some(live) => {
-                        let a = live.dp.self_addresses()
+                        let a = live[0].dp.self_addresses()
                         match a.0 { .Some(ip) => ips.push(ip), .None => {} }
                         match a.1 { .Some(ip) => ips.push(ip), .None => {} }
                     }
                     .None => {}
                 }
                 Status {
-                    running: rt.up_now
-                    backend_state: rt.backend_state.clone()
+                    running: rt[0].up_now
+                    backend_state: rt[0].backend_state.clone()
                     tailscale_ips: ips
-                    tailnet: rt.tailnet.clone()
-                    auth_url: auth_prompt_url(rt.auth_prompt)
-                    last_error: rt.last_error.clone()
+                    tailnet: rt[0].tailnet.clone()
+                    auth_url: auth_prompt_url(rt[0].auth_prompt)
+                    last_error: rt[0].last_error.clone()
                 }
             }
             .None => Status { running: false, backend_state: "Stopped", tailscale_ips: [], tailnet: "" }
@@ -3125,8 +3151,8 @@ pub fn Node.status(n: Node) -> Status {
 pub fn Node.tailscale_ips(n: Node) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>) {
     Shared.with_mutex<NodeState, (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>)>(n.inner, |mut st: NodeState| -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>) {
         match st.rt {
-            .Some(rt) => match rt.live {
-                .Some(live) => live.dp.self_addresses()
+            .Some(rt) => match rt[0].live {
+                .Some(live) => live[0].dp.self_addresses()
                 .None => (Option.None, Option.None)
             }
             .None => (Option.None, Option.None)
@@ -3137,7 +3163,7 @@ pub fn Node.tailscale_ips(n: Node) -> (Option<std.sys.IpAddr>, Option<std.sys.Ip
 pub fn Node.up_now(n: Node) -> bool {
     Shared.with_mutex<NodeState, bool>(n.inner, |mut st: NodeState| -> bool {
         match st.rt {
-            .Some(rt) => rt.up_now
+            .Some(rt) => rt[0].up_now
             .None => false
         }
     })
@@ -3146,7 +3172,7 @@ pub fn Node.up_now(n: Node) -> bool {
 pub fn Node.up_error(n: Node) -> Option<Error> {
     Shared.with_mutex<NodeState, Option<Error>>(n.inner, |mut st: NodeState| -> Option<Error> {
         match st.rt {
-            .Some(rt) => rt.up_error
+            .Some(rt) => rt[0].up_error
             .None => Option.None
         }
     })

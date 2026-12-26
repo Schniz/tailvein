@@ -62,17 +62,15 @@ priv fn static_emit(mut rt: NodeRuntime, move ev: StaticEvent) -> bool {
 }
 
 /// Takes the control client out of the live node (None in static mode).
-priv fn take_control(mut live: NodeLive) -> Option<control.Client> {
-    let old = move live.control
-    live.control = Option.None
-    old
+priv fn take_control(mut live: NodeLive) -> Option<Vec<control.Client>> {
+    std.mem.replace(mut live.control, Option.None)
 }
 
 /// Puts a control client back; an impossible replaced client is closed.
-priv fn put_control(mut live: NodeLive, move c: Option<control.Client>) needs { std.sys.Net } {
+priv fn put_control(mut live: NodeLive, move c: Option<Vec<control.Client>>) needs { std.sys.Net } {
     let old = std.mem.replace(mut live.control, move c)
     match move old {
-        .Some(x) => x.close(),
+        .Some(v) => std.Vec.drain_with(move v, |move x: control.Client| { x.close() }),
         .None => {}
     }
 }
@@ -109,9 +107,9 @@ pub fn Node.set_netmap(n: Node, move nm: tailcfg.NetmapState)
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
-            .Some(rt) => {
-                rt.pending_nm = Option.Some(nm)
-                restore_rt(mut st, move rt)
+            .Some(rt_box) => {
+                rt_box[0].pending_nm = Option.Some(nm)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => st.initial_netmap = Option.Some(nm),
         }
@@ -124,16 +122,16 @@ pub fn Node.send_raw_derp(n: Node, derp_region: u32, to: tskey.NodePublic, data:
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: Result<(), Error> = Result.Err(Error.NotRunning)
         match move rt_opt {
-            .Some(rt) => {
-                if rt.pending_raw_derp.len() >= 256u64 {
+            .Some(rt_box) => {
+                if rt_box[0].pending_raw_derp.len() >= 256u64 {
                     out = Result.Err(Error.WouldBlock)
                 } else {
                     let copy: Vec<u8> = []
                     copy.push_bytes(data)
-                    rt.pending_raw_derp.push(PendingRawDerp { derp_region, to, data: copy })
+                    rt_box[0].pending_raw_derp.push(PendingRawDerp { derp_region, to, data: copy })
                     out = Result.Ok(())
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
@@ -149,7 +147,7 @@ pub fn Node.send_raw_derp(n: Node, derp_region: u32, to: tskey.NodePublic, data:
 pub fn Node.static_dropped_raw(n: Node) -> u64 {
     Shared.with_mutex<NodeState, u64>(n.inner, |mut st: NodeState| -> u64 {
         match st.rt {
-            .Some(rt) => rt.static_dropped_raw
+            .Some(rt) => rt[0].static_dropped_raw
             .None => 0u64,
         }
     })
@@ -160,8 +158,8 @@ pub fn Node.tcp_drained(n: Node) -> bool {
     Shared.with_mutex<NodeState, bool>(n.inner, |mut st: NodeState| -> bool {
         match st.rt {
             .Some(rt) => {
-                match rt.live {
-                    .Some(live) => ipstack.Stack.tcp_drained(live.stack),
+                match rt[0].live {
+                    .Some(live) => ipstack.Stack.tcp_drained(live[0].stack),
                     .None => true,
                 }
             }
@@ -177,9 +175,9 @@ pub fn Node.busy_peers(n: Node) -> Vec<std.sys.IpAddr> {
         let out: Vec<std.sys.IpAddr> = []
         match st.rt {
             .Some(rt) => {
-                match rt.live {
+                match rt[0].live {
                     .Some(live) => {
-                        for sock in live.stack.sockets {
+                        for sock in live[0].stack.sockets {
                             if !sock.used { continue }
                             if sock.remote.port() == 0u16 { continue }
                             let ip: std.sys.IpAddr = sock.remote.ip()
@@ -207,16 +205,16 @@ pub fn Node.listen_any(n: Node) -> u64
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: Result<u64, Error> = Result.Err(Error.NotRunning)
         match move rt_opt {
-            .Some(rt) => {
-                let live_opt = take_node_live(mut rt)
+            .Some(rt_box) => {
+                let live_opt = take_node_live(mut rt_box[0])
                 match move live_opt {
-                    .Some(live) => {
-                        out = rt_listen_any(mut rt, mut live)
-                        put_node_live_quiet(mut rt, move live)
+                    .Some(live_box) => {
+                        out = rt_listen_any(mut rt_box[0], mut live_box[0])
+                        put_node_live_quiet(mut rt_box[0], move live_box)
                     }
                     .None => {}
                 }
-                restore_rt(mut st, move rt)
+                restore_rt_box(mut st, move rt_box)
             }
             .None => {}
         }
