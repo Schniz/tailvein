@@ -581,6 +581,7 @@ pub fn Proto.open_request(
     path: str,
     body: [u8],
     end_stream: bool,
+    lb_keys: Vec<str>,
 ) -> u32 fails { Error } {
     if !p.established() { fail Error.Protocol }
     let h2_o = std.mem.take(mut p.h2)
@@ -595,6 +596,14 @@ pub fn Proto.open_request(
     headers.push(http.H2Field.new(b":scheme", b"http"))
     headers.push(http.H2Field.new(b":authority", auth_v.view_of()))
     headers.push(http.H2Field.new(b":path", path_v.view_of()))
+    let lb_bytes: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(lb_keys.len())
+    for i in 0..lb_keys.len() {
+        let kb: Vec<u8> = std.bytes.of_str(lb_keys[i])
+        lb_bytes.push(move kb)
+    }
+    for i in 0..lb_bytes.len() {
+        headers.push(http.H2Field.new(b"ts-lb", lb_bytes[i].view_of()))
+    }
     if has_body_ct {
         headers.push(http.H2Field.new(b"content-type", b"application/json"))
     }
@@ -626,7 +635,7 @@ pub fn Proto.open_request(
 
 /// Opens a simple HEAD request over the Noise H2 connection (used for `PingRequest.URLIsNoise`).
 pub fn Proto.open_head_noise(mut p: Proto, path: str) -> u32 fails { Error } {
-    p.open_request(.Head, "HEAD", path, b"", true)?
+    p.open_request(.Head, "HEAD", path, b"", true, Vec.new<str>())?
 }
 
 /// True while `stream` has not completed yet.

@@ -616,6 +616,23 @@ priv fn schedule_auth_retry(mut c: Client, now: u64, err: Error, rate_ms: Option
     set_state(mut c, State.RetryLater { retry_at_ms: at })
 }
 
+/// Schedules an auth retry without an owner error event: used for the normal follow-up
+/// sequences (the server answered the follow-up with the same AuthURL) that are not errors
+/// for the user.
+priv fn schedule_auth_retry_quiet(mut c: Client, now: u64, rate_ms: Option<u64>) needs { std.sys.Random } {
+    let delay: u64 = match rate_ms {
+        .Some(d) => d,
+        .None => {
+            c.auth_backoff_n += 1u64
+            let bits: u64 = next_random_u64()
+            backoff_delay_ms(c.auth_backoff_n, bits)
+        },
+    }
+    let at: u64 = add_ms(now, delay)
+    c.retry_at = .Some(at)
+    set_state(mut c, State.RetryLater { retry_at_ms: at })
+}
+
 priv fn schedule_map_retry(mut c: Client, now: u64, err: Error, rate_ms: Option<u64>) needs { std.sys.Random } {
     let delay: u64 = match rate_ms {
         .Some(d) => d,
@@ -664,6 +681,7 @@ priv fn fail_main(mut c: Client, now: u64, err: Error) needs { std.sys.Net, std.
     let was_logged: bool = c.logged_in
     let was_pending_logout: bool = c.pending_logout
     let was_registering: bool = c.registering
+    let was_followup_pending: bool = c.followup_pending
     release_main(mut c, true)
     if was_pending_logout {
         c.pending_logout = false
@@ -677,6 +695,15 @@ priv fn fail_main(mut c: Client, now: u64, err: Error) needs { std.sys.Net, std.
         return
     }
     if was_registering {
+        if was_followup_pending && c.followup_url.len > 0u64 {
+            // The server can close the long poll when the auth URL is approved. Retry the same
+            // Follow-up promptly and silently; the next response either succeeds, returns the
+            // same AuthURL (still pending), or answers 410 (start over with a fresh register).
+            c.followup_pending = false
+            c.followup_send = true
+            schedule_auth_retry_quiet(mut c, now, .None)
+            return
+        }
         c.followup_pending = false
         schedule_auth_retry(mut c, now, err, .None)
         return
@@ -848,6 +875,55 @@ priv fn build_map_body(mut c: Client, stream: bool, omit_peers: bool) -> str fai
 // Sending streams
 // ---------------------------------------------------------------------------
 
+priv fn node_public_text(priv_key: tskey.NodePrivate) -> Option<str> {
+    let pub_opt: Option<tskey.NodePublic> = try {
+        Option.Some(priv_key.public()?)
+    } catch {
+        tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+            | tskey.Error.LowOrderPoint => Option.None,
+    }
+    match pub_opt {
+        .Some(p) => if p.is_zero() { Option.None } else { Option.Some(p.to_text()) }
+        .None => Option.None
+    }
+}
+
+/// Go `ts2021.AddLBHeader` on `/machine/register`: old node key (when non-zero) then the
+/// request's node key, so every shard routes the follow-up to the node's shard.
+priv fn register_lb_keys(c: Client, logout: bool) -> Vec<str> {
+    let keys: Vec<str> = Vec.new<str>()
+    match c.old_node_key {
+        .Some(old) => match node_public_text(old) {
+            .Some(t) => keys.push(t)
+            .None => {}
+        }
+        .None => {}
+    }
+    let send_key: tskey.NodePrivate = if logout {
+        c.node_key
+    } else {
+        match c.trying_node_key {
+            .Some(k) => k
+            .None => c.node_key
+        }
+    }
+    match node_public_text(send_key) {
+        .Some(t) => keys.push(t)
+        .None => {}
+    }
+    keys
+}
+
+priv fn map_lb_keys(c: Client) -> Vec<str> {
+    let keys: Vec<str> = Vec.new<str>()
+    match node_public_text(c.node_key) {
+        .Some(t) => keys.push(t)
+        .None => {}
+    }
+    keys
+}
+
 priv fn send_register_request(
     mut c: Client,
     now: u64,
@@ -867,12 +943,13 @@ priv fn send_register_request(
             return
         },
     }
+    let lb_keys: Vec<str> = register_lb_keys(c, logout)
     let body_v: Vec<u8> = std.bytes.of_str(body)
     let path: str = join_path(c.base_path, REGISTER_PATH)
     let proto_o = std.mem.take(mut c.proto)
     let .Some(proto) = proto_o else { return }
     let res: std.Result<u32, Error> = try {
-        std.Result.Ok(proto.open_request(.Register, "POST", path, body_v.view_of(), true)?)
+        std.Result.Ok(proto.open_request(.Register, "POST", path, body_v.view_of(), true, lb_keys)?)
     } catch {
         e => std.Result.Err(e),
     }
@@ -908,12 +985,13 @@ priv fn open_map_stream(mut c: Client, now: u64, wall: std.time.Timestamp) needs
             return
         },
     }
+    let lb_keys: Vec<str> = map_lb_keys(c)
     let body_v: Vec<u8> = std.bytes.of_str(body)
     let path: str = join_path(c.base_path, MAP_PATH)
     let proto_o = std.mem.take(mut c.proto)
     let .Some(proto) = proto_o else { return }
     let res: std.Result<u32, Error> = try {
-        std.Result.Ok(proto.open_request(.Map, "POST", path, body_v.view_of(), true)?)
+        std.Result.Ok(proto.open_request(.Map, "POST", path, body_v.view_of(), true, lb_keys)?)
     } catch {
         e => std.Result.Err(e),
     }
@@ -941,12 +1019,13 @@ priv fn send_update_request(mut c: Client, now: u64, wall: std.time.Timestamp) n
             return
         },
     }
+    let lb_keys: Vec<str> = map_lb_keys(c)
     let body_v: Vec<u8> = std.bytes.of_str(body)
     let path: str = join_path(c.base_path, MAP_PATH)
     let proto_o = std.mem.take(mut c.proto)
     let .Some(proto) = proto_o else { return }
     let res: std.Result<u32, Error> = try {
-        std.Result.Ok(proto.open_request(.Update, "POST", path, body_v.view_of(), true)?)
+        std.Result.Ok(proto.open_request(.Update, "POST", path, body_v.view_of(), true, lb_keys)?)
     } catch {
         e => std.Result.Err(e),
     }
@@ -1351,6 +1430,7 @@ priv fn handle_proto_event(
                     if stream != c.register_stream && c.register_stream != 0u32 {
                         return
                     }
+                    let was_followup_pending: bool = c.followup_pending
                     c.register_stream = 0
                     c.register_deadline = .None
                     c.followup_pending = false
@@ -1359,6 +1439,9 @@ priv fn handle_proto_event(
                         let st: State = if c.logged_in { .Running } else { .Registering }
                         emit_error(mut c, Error.Protocol, .None)
                         set_state(mut c, st)
+                    } else if was_followup_pending && c.followup_url.len > 0u64 {
+                        c.followup_send = true
+                        schedule_auth_retry_quiet(mut c, now, .None)
                     } else {
                         schedule_auth_retry(mut c, now, Error.Protocol, .None)
                     }
@@ -1441,6 +1524,21 @@ priv fn handle_register_response(
         return
     }
     if status != 200u16 {
+        if is_followup && status == 410u16 {
+            // 410 Gone on a Follow-up: the auth URL expired or was consumed. Start over with a
+            // fresh register (no Followup); a pending login answers with a new AuthURL and an
+            // approved login answers with success.
+            c.followup_url = ""
+            c.followup_send = false
+            c.followup_pending = false
+            c.register_is_followup = false
+            c.registering = true
+            c.logged_in = false
+            c.retry_at = .None
+            c.auth_backoff_n = 0
+            set_state(mut c, State.Registering)
+            return
+        }
         schedule_auth_retry(mut c, now, Error.RegisterStatus { status }, .None)
         return
     }
@@ -1477,7 +1575,7 @@ priv fn handle_register_response(
         let new_url: str = resp.auth_url.clone()
         if is_followup && new_url == c.followup_url {
             c.followup_send = true
-            schedule_auth_retry(mut c, now, Error.AuthUrlUnchanged, .None)
+            schedule_auth_retry_quiet(mut c, now, .None)
             return
         }
         c.followup_url = new_url.clone()

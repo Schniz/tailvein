@@ -60,6 +60,14 @@ blood build interop/live -o .tmp.dontcommit/live
 
 See `interop/README.md` for the full driver protocol and the Go peers it can dial.
 
+**hello** — `examples/hello` is a small tsnet HTTP server. It listens on `:80` and answers
+`hello <peer name>\n` using `whois` for the remote peer's tailnet address:
+
+```sh
+blood build examples/hello -o .tmp.dontcommit/hello
+.tmp.dontcommit/hello [STATE_DIR] [HOSTNAME]
+```
+
 **tailcat** — with a local DERP/STUN/map helper from `interop/` (`go run ./cmd/derphelper`
 prints `derpmap_url`, `ca_pem_path` and `derp_port`):
 
@@ -83,9 +91,15 @@ python3 interop/tailcat_checks.py    # tailcat Go/Blood in all four combinations
 ```
 
 Both interop suites build the Go helper binaries from the local module cache and start local
-servers only. All interoperability is tested against local servers, never the Tailscale service
-or public relays. `interop/live_checks.py` and `interop/tailcat_checks.py` serialize Blood builds
-with a file lock so they can run in the same checkout.
+servers only. Automatic tests do not contact the Tailscale service or public relays.
+`interop/live_checks.py` and `interop/tailcat_checks.py` serialize Blood builds with a file
+lock so they can run in the same checkout.
+
+On 2026-12-25, `tsnet` was tested by hand against the real Tailscale service: interactive
+login, MagicDNS, TCP, UDP and ping from a macOS peer, `whois`, an HTTP server reached from a
+phone on a mobile network, and ephemeral node removal after close. `tailcat` was not tested
+over the public internet or public relays. Dialling out from Blood was not tested on the real
+service.
 
 ## Layout
 
@@ -93,6 +107,7 @@ with a file lock so they can run in the same checkout.
 - `tsnet/`: public `tsnet` API, engine, static control-free seam and data plane.
 - `pkg/`: SANS-I/O protocol and transport packages.
 - `cmd/tailcat/`: tailcat CLI, relay modules and tests.
+- `examples/hello/`: tsnet HTTP hello example.
 - `interop/`: Go harness and local servers for live checks.
 - `docs/architecture.md`: package design rules.
 - `AGENTS.md`: compiler pin, design rules and merge gate.

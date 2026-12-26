@@ -91,9 +91,24 @@ pub enum BackendEvent {
 
 /// Peer identity returned by WhoIs.
 pub struct PeerIdentity {
+    /// Login name of the peer's user (Go `tailcfg.UserProfile.LoginName`).
     pub user_login: str
+    /// Node FQDN from the netmap (Go `apitype.WhoIsResponse.Node.Name`). It is the MagicDNS
+    /// name with a trailing dot, for example `host.tailnet.ts.net.`. Use
+    /// [[display_name]] for the name without the dot.
     pub node_name: str
+    /// Tailnet addresses assigned to the peer node.
     pub tailscale_ips: Vec<std.sys.IpAddr>
+}
+
+/// The peer's name without the trailing dot, for display. Go `tailcfg.Node.Name` has a trailing
+/// dot; Go's display name (`tailcfg.Node.DisplayName` / `ComputedName`) has none.
+pub fn PeerIdentity.display_name(id: PeerIdentity) -> str {
+    let n: u64 = id.node_name.len
+    if n > 0u64 && id.node_name.byte(n - 1u64) == 46u8 {
+        return id.node_name[..n - 1u64].clone()
+    }
+    id.node_name.clone()
 }
 
 /// Backend status reported by `Status` and `Up`.

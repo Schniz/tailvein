@@ -747,7 +747,9 @@ pub fn DataPlane.whois(dp: DataPlane, ip: std.sys.IpAddr) -> Option<PeerIdentity
         .Some(u) => u.login_name.clone()
         .None => ""
     }
-    let name: str = if node.computed_name.len() > 0 { node.computed_name.clone() } else { node.name.clone() }
+    // Match Go `apitype.WhoIsResponse.Node.Name`: the FQDN with its trailing dot. Use
+    // `computed_name` only when the netmap has no FQDN.
+    let name: str = if node.name.len() > 0 { node.name.clone() } else { node.computed_name.clone() }
     let ips: Vec<std.sys.IpAddr> = []
     for p in node.addresses { ips.push(p.addr) }
     Option.Some(PeerIdentity { user_login: login, node_name: name, tailscale_ips: ips })

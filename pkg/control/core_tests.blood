@@ -289,7 +289,7 @@ test "h2 request and response over noise with split delivery" {
     if !mf.proto.established() { fail Error.Protocol }
 
     // Client opens a register request.
-    let req_id = mf.proto.open_request(.Register, "POST", "/machine/register", b"{\"x\":1}", true)?
+    let req_id = mf.proto.open_request(.Register, "POST", "/machine/register", b"{\"x\":1}", true, Vec.new<str>())?
     let client_wire = std.bytes.Bytes.new()
     mf.proto.drain_out(mut client_wire)
     let server_evs = fixture_feed(mut mf.server, client_wire.view_of())?

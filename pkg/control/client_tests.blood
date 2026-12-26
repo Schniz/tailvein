@@ -11,6 +11,9 @@ priv const TEST_PEER_KEY_SEED: u8 = 9u8
 priv struct Scenario {
     pub auth_key_expected: str = ""
     pub auth_url_then_ok: bool = false
+    pub followup_eof_once: bool = false
+    pub followup_410_once: bool = false
+    pub followup_410_new_url: bool = false
     pub expired_once: bool = false
     pub always_expired: bool = false
     pub register_error: str = ""
@@ -52,7 +55,18 @@ priv struct FakeCtrl {
     pub auth_key_seen: bool = false,
     pub old_node_key_seen: bool = false,
     pub last_followup: str = "",
+    pub followup_requests: Vec<str> = [],
     pub auth_url_issued: bool = false,
+    pub auth_urls_issued: Vec<str> = [],
+    pub followup_eof_done: bool = false,
+    pub followup_410_done: bool = false,
+    pub stale_reset_sent: bool = false,
+    pub auth_url2_text: str = "https://control.test/a/auth/secondpath?token=def",
+    pub register_old_keys: Vec<tskey.NodePublic> = [],
+    pub register_auth_present: Vec<bool> = [],
+    pub register_expiry_zero: Vec<bool> = [],
+    pub register_ephemeral: Vec<bool> = [],
+    pub register_hostinfo_json: Vec<str> = [],
     pub logout_seen: bool = false,
     pub ephemeral_seen: bool = false,
     pub map_requests: u64 = 0,
@@ -61,6 +75,7 @@ priv struct FakeCtrl {
     pub endpoints_seen: Vec<tailcfg.AddrPort> = [],
     pub saw_map_zstd: bool = false,
     pub saw_keep_alive: bool = false,
+    pub saw_lb_header: bool = false,
     pub map_handles_empty: bool = true,
     pub saw_omit_peers: bool = false,
     pub map_stream_id: u32 = 0,
@@ -436,7 +451,19 @@ priv fn server_handle_register(
         if a.auth_key.len > 0u64 { ctrl.auth_key_seen = a.auth_key == ctrl.auth_key_expected && ctrl.auth_key_expected.len > 0u64 }
     }
     if !req.old_node_key.is_zero() { ctrl.old_node_key_seen = true }
-    if req.followup.len > 0u64 { ctrl.last_followup = req.followup.clone() }
+    ctrl.register_old_keys.push(req.old_node_key)
+    ctrl.register_auth_present.push(req.auth is .Some(_))
+    ctrl.register_expiry_zero.push(tailcfg.Time.is_zero(req.expiry))
+    ctrl.register_ephemeral.push(req.ephemeral)
+    let hi_text: str = match req.hostinfo {
+        .Some(hi) => std.json.encode<tailcfg.Hostinfo>(hi)
+        .None => ""
+    }
+    ctrl.register_hostinfo_json.push(hi_text)
+    if req.followup.len > 0u64 {
+        ctrl.last_followup = req.followup.clone()
+        ctrl.followup_requests.push(req.followup.clone())
+    }
 
     // Logout: expiry set far in the past.
     let is_logout: bool = match req.expiry.unix() {
@@ -474,9 +501,35 @@ priv fn server_handle_register(
     }
     if scenario.auth_url_then_ok && req.followup.len == 0u64 && !ctrl.auth_url_issued {
         ctrl.auth_url_issued = true
+        ctrl.auth_urls_issued.push(ctrl.auth_url_text.clone())
         let resp = register_response_json("", true, ctrl.auth_url_text, false)
         let rv: Vec<u8> = std.bytes.of_str(resp)
         server_respond(mut s, id, 200u16, "", "", rv.view_of(), true)?
+        return
+    }
+    if scenario.followup_410_new_url {
+        if req.followup.len > 0u64 && !ctrl.followup_410_done {
+            ctrl.followup_410_done = true
+            server_respond(mut s, id, 410u16, "", "", b"auth path not found", true)?
+            return
+        }
+        if req.followup.len == 0u64 && ctrl.followup_410_done && !ctrl.stale_reset_sent {
+            ctrl.stale_reset_sent = true
+            ctrl.auth_urls_issued.push(ctrl.auth_url2_text.clone())
+            let resp = register_response_json("", true, ctrl.auth_url2_text, false)
+            let rv: Vec<u8> = std.bytes.of_str(resp)
+            server_respond(mut s, id, 200u16, "", "", rv.view_of(), true)?
+            return
+        }
+    }
+    if req.followup.len > 0u64 && scenario.followup_eof_once && !ctrl.followup_eof_done {
+        ctrl.followup_eof_done = true
+        s.close_after_flush = true
+        return
+    }
+    if req.followup.len > 0u64 && scenario.followup_410_once && !ctrl.followup_410_done {
+        ctrl.followup_410_done = true
+        server_respond(mut s, id, 410u16, "", "", b"auth path not found", true)?
         return
     }
     let authorized: bool = !scenario.machine_unauthorized
@@ -665,6 +718,7 @@ priv fn server_handle_h2_event(
                 .Some(m) => m,
                 .None => "",
             }
+            if find_h2_header(headers, "ts-lb") is .Some(_) { ctrl.saw_lb_header = true }
             let mut_entry = ServerStream { path, method, body: std.bytes.Bytes.new() }
             s.streams.insert(stream, mut_entry)
             if end_stream {
@@ -1240,6 +1294,19 @@ test "control client follows AuthURL then the Followup register to Running" {
         assert res.obs.auth_urls[0] == "https://control.test/a/auth/secretpath?token=abc"
         assert res.ctrl.last_followup == res.obs.auth_urls[0]
         assert res.ctrl.register_count == 2u64
+        assert res.ctrl.saw_lb_header
+        assert res.ctrl.register_node_keys.len() == 2u64
+        assert res.ctrl.register_node_keys[0] == res.ctrl.register_node_keys[1]
+        assert res.ctrl.register_old_keys.len() == 2u64
+        assert res.ctrl.register_old_keys[0] == res.ctrl.register_old_keys[1]
+        assert res.ctrl.register_auth_present.len() == 2u64
+        assert res.ctrl.register_auth_present[0] == res.ctrl.register_auth_present[1]
+        assert res.ctrl.register_expiry_zero.len() == 2u64
+        assert res.ctrl.register_expiry_zero[0] && res.ctrl.register_expiry_zero[1]
+        assert res.ctrl.register_ephemeral.len() == 2u64
+        assert res.ctrl.register_ephemeral[0] == res.ctrl.register_ephemeral[1]
+        assert res.ctrl.register_hostinfo_json.len() == 2u64
+        assert res.ctrl.register_hostinfo_json[0] == res.ctrl.register_hostinfo_json[1]
         assert res.obs.errors.len() == 0u64
         let saw_login = false
         for st in res.obs.states {
@@ -1683,3 +1750,79 @@ test "control client refuses PingRequest URLs outside the allowed rules" {
         assert res.final_state is .Running
     }
 }
+
+test "control client retries Followup after the long poll ends with EOF, silently" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            auth_url_then_ok: true,
+            followup_eof_once: true,
+            steps: 500u64,
+        }
+        let res = run_fake(sc)?
+        assert res.obs.auth_urls.len() == 1u64
+        assert res.ctrl.followup_requests.len() == 2u64
+        assert res.ctrl.followup_requests[0] == res.obs.auth_urls[0]
+        assert res.ctrl.followup_requests[1] == res.obs.auth_urls[0]
+        assert res.ctrl.register_count == 3u64
+        assert res.obs.errors.len() == 0u64
+        assert res.final_state is .Running
+    }
+}
+
+test "control client recovers from 410 on the repeated Followup, silently" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            auth_url_then_ok: true,
+            followup_eof_once: true,
+            followup_410_once: true,
+            steps: 600u64,
+        }
+        let res = run_fake(sc)?
+        assert res.obs.auth_urls.len() == 1u64
+        assert res.ctrl.followup_requests.len() == 2u64
+        assert res.ctrl.followup_requests[0] == res.obs.auth_urls[0]
+        assert res.ctrl.followup_requests[1] == res.obs.auth_urls[0]
+        assert res.ctrl.register_count == 4u64
+        assert res.obs.errors.len() == 0u64
+        assert res.final_state is .Running
+    }
+}
+
+test "control client recovers from 410 on one Followup, silently" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            auth_url_then_ok: true,
+            followup_410_once: true,
+            steps: 500u64,
+        }
+        let res = run_fake(sc)?
+        assert res.obs.auth_urls.len() == 1u64
+        assert res.ctrl.followup_requests.len() == 1u64
+        assert res.ctrl.register_count == 3u64
+        assert res.obs.errors.len() == 0u64
+        assert res.final_state is .Running
+    }
+}
+
+test "control client replaces an expired AuthURL after 410 with a new register and URL" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            auth_url_then_ok: true,
+            followup_410_new_url: true,
+            steps: 700u64,
+        }
+        let res = run_fake(sc)?
+        assert res.ctrl.auth_urls_issued.len() == 2u64
+        assert res.ctrl.auth_urls_issued[0] != res.ctrl.auth_urls_issued[1]
+        assert res.obs.auth_urls.len() == 2u64
+        assert res.obs.auth_urls[0] == res.ctrl.auth_urls_issued[0]
+        assert res.obs.auth_urls[1] == res.ctrl.auth_urls_issued[1]
+        assert res.ctrl.followup_requests.len() == 2u64
+        assert res.ctrl.followup_requests[0] == res.ctrl.auth_urls_issued[0]
+        assert res.ctrl.followup_requests[1] == res.ctrl.auth_urls_issued[1]
+        assert res.ctrl.register_count == 4u64
+        assert res.obs.errors.len() == 0u64
+        assert res.final_state is .Running
+    }
+}
+

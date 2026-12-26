@@ -1,0 +1,294 @@
+/// A small HTTP server on the tailnet: listens on :80 and answers `hello <peer name>\n`, where
+/// the peer name comes from `whois` on the connection's remote tailnet IP.
+namespace hello
+
+priv const MAX_HEAD_BYTES: u64 = 16_384u64
+priv const READ_CHUNK_BYTES: u64 = 4_096u64
+priv const READ_TIMEOUT_NS: u64 = 1_000_000_000u64
+priv const ACCEPT_TIMEOUT_NS: u64 = 200_000_000u64
+priv const CONN_STACK_BYTES: u64 = 524_288u64
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        run()
+    }
+}
+
+priv fn thread_options() -> std.sys.Thread.Options {
+    std.sys.Thread.Options { name: Option.None, stack_bytes: Option.Some(CONN_STACK_BYTES) }
+}
+
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(b.view_of()) ?? ()
+    std.sys.Stdio.write_out(b"\n") ?? ()
+}
+
+priv fn load_ca() -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var_non_empty("SSL_CERT_FILE") {
+        .Some(path) => {
+            let r: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(path)? }
+            match move r {
+                .Ok(v) => v,
+                .Err(_) => Vec.new<u8>(),
+            }
+        }
+        .None => Vec.new<u8>(),
+    }
+}
+
+/// Finds the end of an HTTP request head (`\r\n\r\n`), returning the byte offset after it.
+priv fn head_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4u64 { return Option.None }
+    let i: u64 = 3u64
+    while i < data.len() {
+        if data[i] == 10u8 && data[i - 1u64] == 13u8 && data[i - 2u64] == 10u8 && data[i - 3u64] == 13u8 {
+            return Option.Some(i + 1u64)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn send_response(conn: tsnet.Conn, status: str, body: str) {
+    let resp: str = "HTTP/1.1 "
+    resp.push(status)
+    resp.push("\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ")
+    std.text.push_u64(mut resp, body.len())
+    resp.push("\r\n\r\n")
+    resp.push(body)
+    let bytes: Vec<u8> = std.bytes.of_str(resp)
+    let w: Result<(), tsnet.Error> = try { tsnet.Conn.write(conn, bytes.view_of())? }
+    let _ = w
+}
+
+priv fn hello_conn(move server: tsnet.Server, move conn: tsnet.Conn) {
+    let buf = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
+    let done: bool = false
+    let timed_out: bool = false
+    let too_large: bool = false
+    let closed: bool = false
+    while !done && !timed_out && !too_large && !closed {
+        let room: u64 = MAX_HEAD_BYTES - buf.len()
+        if room == 0u64 {
+            too_large = true
+        } else {
+            let max: u64 = if room < READ_CHUNK_BYTES { room } else { READ_CHUNK_BYTES }
+            let r: Result<u64, tsnet.Error> = try { tsnet.Conn.read_timeout(conn, mut buf, max, READ_TIMEOUT_NS)? }
+            match move r {
+                .Ok(0u64) => closed = true,
+                .Ok(_) => {
+                    if head_end(buf.view_of()) is .Some(_) { done = true }
+                }
+                .Err(tsnet.Error.Timeout) => timed_out = true
+                .Err(_) => closed = true
+            }
+        }
+    }
+    if too_large {
+        send_response(conn, "431 Request Header Fields Too Large", "")
+    } else if timed_out {
+        send_response(conn, "408 Request Timeout", "")
+    } else if done {
+        let ip: std.sys.IpAddr = tsnet.Conn.remote_addr(conn).ip()
+        let who: Result<Option<tsnet.PeerIdentity>, tsnet.Error> = try { tsnet.Server.whois(server, ip)? }
+        let name: str = match move who {
+            .Ok(.Some(id)) => id.display_name()
+            .Ok(.None) => "unknown"
+            .Err(_) => "unknown"
+        }
+        let body: str = "hello "
+        body.push(name)
+        body.push("\n")
+        send_response(conn, "200 OK", body)
+    }
+    tsnet.Conn.close(move conn)
+    tsnet.Server.release(move server)
+}
+
+priv struct ActiveConn {
+    priv thread: std.sys.Thread<()>
+}
+
+priv fn reap(mut active: Vec<ActiveConn>) {
+    let keep: Vec<ActiveConn> = Vec.new<ActiveConn>()
+    loop {
+        match active.try_pop() {
+            .Some(slot) => {
+                if std.sys.Thread.is_finished(slot.thread) {
+                    let ActiveConn { thread } = move slot
+                    let _ = std.sys.Thread.join(move thread)
+                } else {
+                    keep.push(move slot)
+                }
+            }
+            .None => break,
+        }
+    }
+    std.Vec.drain_with<ActiveConn>(move keep) { move slot =>
+        active.push(move slot)
+    }
+}
+
+priv fn flag_get(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(s, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+}
+
+priv struct LoopArg {
+    priv server: tsnet.Server
+    priv listener: tsnet.Listener
+    priv stop: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn hello_loop(move arg: LoopArg) needs { std.sys.Threads } {
+    let LoopArg { server, listener, stop } = move arg
+    let active: Vec<ActiveConn> = Vec.new<ActiveConn>()
+    let running: bool = true
+    while running && flag_get(stop) == 0u64 {
+        reap(mut active)
+        let r: Result<tsnet.Conn, tsnet.Error> = try { tsnet.Listener.accept_timeout(listener, ACCEPT_TIMEOUT_NS)? }
+        match move r {
+            .Ok(conn) => {
+                let conn_server = tsnet.Server.share(server)
+                let spawned = std.sys.Thread.spawn<(tsnet.Server, tsnet.Conn), ()>(
+                    (conn_server, move conn),
+                    thread_options(),
+                    { move a => hello_conn(move a.0, move a.1) },
+                )
+                match spawned {
+                    .Ok(thread) => active.push(ActiveConn { thread }),
+                    .Err(err) => {
+                        let std.sys.Thread.SpawnError { arg: bad, error: _ } = move err
+                        let (bad_server, bad_conn) = move bad
+                        tsnet.Server.release(move bad_server)
+                        tsnet.Conn.close(move bad_conn)
+                    }
+                }
+            }
+            .Err(tsnet.Error.Timeout) => {}
+            .Err(tsnet.Error.Closed) => running = false
+            .Err(_) => {}
+        }
+    }
+    std.Vec.drain_with<ActiveConn>(move active) { move slot =>
+        let ActiveConn { thread } = move slot
+        let _ = std.sys.Thread.join(move thread)
+    }
+    tsnet.Listener.close(move listener)
+    tsnet.Server.release(move server)
+    std.sync.Shared.release_atomic<u64>(move stop)
+}
+
+priv fn watcher_close(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let r: Result<(), std.sys.IoError> = try { std.sys.SignalWatcher.close(move watcher)? }
+    let _ = r
+}
+
+priv fn run_serve(server: tsnet.Server, move listener: tsnet.Listener) -> u8 needs { std.sys.Stdio, std.sys.Signals, std.sys.Threads } {
+    let stop = std.sync.Shared.new_atomic<u64>(0u64)
+    let arg = LoopArg {
+        server: tsnet.Server.share(server)
+        listener: move listener
+        stop: stop.share()
+    }
+    let spawned = std.sys.Thread.spawn<LoopArg, ()>(move arg, thread_options(), { move a => hello_loop(move a) })
+    let loop_thread = match spawned {
+        .Ok(t) => t,
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: bad, error: _ } = move err
+            let LoopArg { server: s0, listener: l0, stop: st0 } = move bad
+            tsnet.Server.release(move s0)
+            tsnet.Listener.close(move l0)
+            std.sync.Shared.release_atomic<u64>(move st0)
+            std.sync.Shared.release_atomic<u64>(move stop)
+            std.sys.Stdio.eprintln("hello: could not start accept thread")
+            return 1u8
+        }
+    }
+    let watch_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    }
+    let watcher = match move watch_res {
+        .Ok(w) => w,
+        .Err(_) => {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(stop, |a: std.sync.Atomic<u64>| { a.store(1u64, std.sync.Ordering.Release) })
+            let _ = std.sys.Thread.join(move loop_thread)
+            std.sync.Shared.release_atomic<u64>(move stop)
+            std.sys.Stdio.eprintln("hello: could not watch signals")
+            return 1u8
+        }
+    }
+    out_line("hello: listening on :80")
+    let waiting: bool = true
+    while waiting {
+        if std.sys.Thread.is_finished(loop_thread) { break }
+        let wr: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+            std.sys.Signals.wait(watcher, Option.Some(200_000_000u64))?
+        }
+        match move wr {
+            .Ok(sig) => match sig {
+                .Some(_) => break,
+                .None => {}
+            },
+            .Err(_) => break,
+        }
+    }
+    watcher_close(move watcher)
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(stop, |a: std.sync.Atomic<u64>| { a.store(1u64, std.sync.Ordering.Release) })
+    let _ = std.sys.Thread.join(move loop_thread)
+    std.sync.Shared.release_atomic<u64>(move stop)
+    out_line("hello: stopped")
+    0u8
+}
+
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Signals } {
+    let args = std.os.args()
+    if args.len() > 0u64 && (args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.eprintln("usage: hello [STATE_DIR] [HOSTNAME]")
+        return 0u8
+    }
+    let state_dir: str = if args.len() > 0u64 { args[0].clone() } else { "" }
+    let hostname: str = if args.len() > 1u64 { args[1].clone() } else { "hello" }
+    let cfg = tsnet.Config {
+        dir: state_dir
+        hostname: hostname
+        extra_trust_roots_pem: load_ca()
+        user_log: tsnet.LogChoice.Stderr
+    }
+    let start_res: Result<(tsnet.Server, std.sys.Thread<()>), tsnet.Error> = try { tsnet.Server.start(cfg)? }
+    let started = match move start_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("hello: start: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+    let (server, engine_thread) = started
+    let up_res: Result<tsnet.Status, tsnet.Error> = try { tsnet.Server.up(server, 1_800_000_000_000u64)? }
+    let st = match move up_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            tsnet.Server.close_join(move server, move engine_thread)
+            std.sys.Stdio.eprintln("hello: up: ${std.text.show(e)}")
+            return 1u8
+        }
+    }
+    let ips: str = ""
+    for ip in st.tailscale_ips {
+        if ips.len() > 0u64 { ips.push(" ") }
+        ips.push(ip.text())
+    }
+    out_line("hello: up ips=${ips}")
+    let listen_res: Result<tsnet.Listener, tsnet.Error> = try { tsnet.Server.listen(server, "tcp", ":80")? }
+    let listener = match move listen_res {
+        .Ok(l) => l,
+        .Err(e) => {
+            tsnet.Server.close_join(move server, move engine_thread)
+            std.sys.Stdio.eprintln("hello: listen: ${std.text.show(e)}")
+            return 1u8
+        }
+    }
+    let code = run_serve(server, move listener)
+    tsnet.Server.close_join(move server, move engine_thread)
+    code
+}

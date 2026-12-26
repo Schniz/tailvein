@@ -688,6 +688,14 @@ test "data plane: MagicDNS resolves short name and FQDN from the netmap" {
         nb.computed_name = "go-peer"
         let st = mk_state(na, [nb], [])
         let _ = a.apply_netmap(st, now)?
+        let who = a.whois(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([100, 64, 0, 2])))
+        match who {
+            .Some(id) => {
+                assert id.node_name == "go-peer.tail-scale.ts.net."
+                assert id.display_name() == "go-peer.tail-scale.ts.net"
+            }
+            .None => assert false
+        }
         let ip_peer: Option<std.sys.IpAddr> = a.resolve_name("go-peer", "tcp")
         let ip_fqdn: Option<std.sys.IpAddr> = a.resolve_name("go-peer.tail-scale.ts.net", "tcp")
         let ip_dot: Option<std.sys.IpAddr> = a.resolve_name("GO-PEER.tail-scale.ts.net.", "udp")
