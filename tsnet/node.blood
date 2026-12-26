@@ -2861,6 +2861,9 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
         if pump_stack_out(mut rt, mut live, now_ms, wall_ms) { did = true }
         if pump_stack_events(mut rt, mut live, now_ms) { did = true }
         if rt_flush_udp(mut rt, mut live, now_ms) { did = true }
+        if did && live_rx_can_submit(live) {
+            if read_udp_fd(mut rt, mut live, true, now_ms) { did = true }
+        }
         more = did
     }
     rt_update_udp_write_interest(mut rt, mut live, mut poller, now_ms)

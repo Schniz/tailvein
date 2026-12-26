@@ -4,15 +4,15 @@
 /// `wg.open_prepared_rx` on batched payloads and wake the engine once per completed batch.
 namespace tsnet
 
-pub const CRYPTO_BATCH_SIZE: u64 = 16u64
+pub const CRYPTO_BATCH_SIZE: u64 = 32u64
 pub const CRYPTO_INLINE_THRESHOLD: u64 = 2u64
-pub const CRYPTO_MAX_TX_IN_FLIGHT: u64 = 32u64
-pub const CRYPTO_MAX_RX_IN_FLIGHT: u64 = 32u64
-pub const CRYPTO_WORKER_QUEUE_CAP: u64 = 64u64
-pub const CRYPTO_DONE_QUEUE_CAP: u64 = 64u64
-priv const CRYPTO_FREE_BUF_CAP: u64 = 64u64
-priv const CRYPTO_FREE_VEC_CAP: u64 = 32u64
-priv const CRYPTO_BUF_INIT_CAP: u64 = 24576u64
+pub const CRYPTO_MAX_TX_IN_FLIGHT: u64 = 16u64
+pub const CRYPTO_MAX_RX_IN_FLIGHT: u64 = 16u64
+pub const CRYPTO_WORKER_QUEUE_CAP: u64 = 32u64
+pub const CRYPTO_DONE_QUEUE_CAP: u64 = 32u64
+priv const CRYPTO_FREE_BUF_CAP: u64 = 48u64
+priv const CRYPTO_FREE_VEC_CAP: u64 = 24u64
+priv const CRYPTO_BUF_INIT_CAP: u64 = 49152u64
 
 pub struct TxJob {
     pub tx: wg.PreparedTx
@@ -96,6 +96,7 @@ priv struct CryptoWorkerArgs {
     work_rx: std.sync.Channel<CryptoWork>
     done_tx: std.sync.Sink<CryptoDone>
     waker: std.sys.Waker
+    wake_pending: Shared<std.sync.Atomic<u64>>
 }
 
 priv fn wipe_tx_req(move req: TxBatchReq) {
@@ -165,7 +166,7 @@ priv fn exec_rx_batch(move req: RxBatchReq) -> RxDoneBatch {
 }
 
 priv fn crypto_worker_loop(move args: CryptoWorkerArgs) {
-    let CryptoWorkerArgs { work_rx, done_tx, waker } = move args
+    let CryptoWorkerArgs { work_rx, done_tx, waker, wake_pending } = move args
     loop {
         let got: Result<CryptoWork, std.sync.ChannelClosed> = try { work_rx.recv()? }
         let work = match move got {
@@ -178,7 +179,13 @@ priv fn crypto_worker_loop(move args: CryptoWorkerArgs) {
         }
         let sent = std.sync.Sink.send<CryptoDone>(done_tx, move done)
         match move sent {
-            .Ok(()) => waker.wake(),
+            .Ok(()) => {
+                let do_wake: bool = Shared.with<std.sync.Atomic<u64>, bool>(wake_pending, |a: std.sync.Atomic<u64>| -> bool {
+                    let (_, swapped) = std.sync.Atomic.compare_exchange<u64>(a, 0u64, 1u64, .SeqCst, .Relaxed)
+                    swapped
+                })
+                if do_wake { waker.wake() }
+            }
             .Err(.Closed { item }) => {
                 let _ = item
                 break
@@ -189,6 +196,7 @@ priv fn crypto_worker_loop(move args: CryptoWorkerArgs) {
             }
         }
     }
+    Shared.release_atomic<u64>(move wake_pending)
     std.sync.Sink.release<CryptoDone>(move done_tx)
     waker.release()
     std.sync.Channel.close_drain<CryptoWork>(move work_rx, |move w: CryptoWork| wipe_work(move w))
@@ -198,6 +206,7 @@ pub struct CryptoPool {
     priv work_sinks: Vec<std.sync.Sink<CryptoWork>>
     priv threads: Vec<std.sys.Thread<()>>
     priv done_rx: std.sync.Channel<CryptoDone>
+    priv wake_pending: Shared<std.sync.Atomic<u64>>
     priv num_workers: u64
     pub tx_next_seq: u64
     pub tx_emit_seq: u64
@@ -223,6 +232,7 @@ pub fn CryptoPool.new(workers: u64, move waker: std.sys.Waker) -> Option<CryptoP
     }
     let count: u64 = if workers > 8u64 { 8u64 } else { workers }
     let done_rx = std.sync.Channel.new<CryptoDone>(CRYPTO_DONE_QUEUE_CAP)
+    let wake_pending = Shared.new_atomic<u64>(0u64)
     let work_sinks: Vec<std.sync.Sink<CryptoWork>> = Vec.new_linear<std.sync.Sink<CryptoWork>>()
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
 
@@ -231,7 +241,8 @@ pub fn CryptoPool.new(workers: u64, move waker: std.sys.Waker) -> Option<CryptoP
         let work_sink = work_ch.sink()
         let done_sink = done_rx.sink()
         let wk = waker.share()
-        let args = CryptoWorkerArgs { work_rx: work_ch, done_tx: done_sink, waker: wk }
+        let wp = Shared.share<std.sync.Atomic<u64>>(wake_pending)
+        let args = CryptoWorkerArgs { work_rx: work_ch, done_tx: done_sink, waker: wk, wake_pending: wp }
         let spawned = std.sys.Thread.spawn<CryptoWorkerArgs, ()>(move args, std.sys.Thread.Options {}, { move a => crypto_worker_loop(move a) })
         match move spawned {
             .Ok(t) => {
@@ -239,7 +250,8 @@ pub fn CryptoPool.new(workers: u64, move waker: std.sys.Waker) -> Option<CryptoP
                 threads.push_linear(t)
             }
             .Err(e) => {
-                let CryptoWorkerArgs { work_rx, done_tx, waker: ew } = move e.arg
+                let CryptoWorkerArgs { work_rx, done_tx, waker: ew, wake_pending: ewp } = move e.arg
+                Shared.release_atomic<u64>(move ewp)
                 ew.release()
                 std.sync.Sink.release<CryptoDone>(move done_tx)
                 std.sync.Channel.close_drain<CryptoWork>(move work_rx, |move w: CryptoWork| wipe_work(move w))
@@ -252,6 +264,7 @@ pub fn CryptoPool.new(workers: u64, move waker: std.sys.Waker) -> Option<CryptoP
     let started = threads.len()
     waker.release()
     if started == 0u64 {
+        Shared.release_atomic<u64>(move wake_pending)
         std.Vec.drain_with(move work_sinks, |move s: std.sync.Sink<CryptoWork>| std.sync.Sink.release<CryptoWork>(move s))
         std.Vec.drain_with(move threads, |move t: std.sys.Thread<()>| { let _ = std.sys.Thread.join(move t) })
         std.sync.Channel.close_drain<CryptoDone>(move done_rx, |move d: CryptoDone| { let _ = d })
@@ -262,6 +275,7 @@ pub fn CryptoPool.new(workers: u64, move waker: std.sys.Waker) -> Option<CryptoP
         work_sinks,
         threads,
         done_rx,
+        wake_pending,
         num_workers: started,
         tx_next_seq: 0u64,
         tx_emit_seq: 0u64,
@@ -437,7 +451,11 @@ pub fn CryptoPool.submit_rx(mut pool: CryptoPool, move jobs: Vec<RxJob>, move ci
 }
 
 /// Drains all currently completed worker batches into the per-direction reorder buffers.
+/// Clears `wake_pending` with SeqCst before draining so no worker wakeup can be lost.
 pub fn CryptoPool.drain_done(mut pool: CryptoPool) -> bool {
+    Shared.with<std.sync.Atomic<u64>, ()>(pool.wake_pending, |a: std.sync.Atomic<u64>| {
+        std.sync.Atomic.store<u64>(a, 0u64, .SeqCst)
+    })
     let any = false
     loop {
         let got: Result<CryptoDone, std.sync.TryRecvError> = try { pool.done_rx.try_recv()? }
@@ -490,6 +508,7 @@ pub fn CryptoPool.shutdown(move pool: CryptoPool) {
         work_sinks,
         threads,
         done_rx,
+        wake_pending,
         num_workers: _,
         tx_next_seq: _,
         tx_emit_seq: _,
@@ -509,5 +528,6 @@ pub fn CryptoPool.shutdown(move pool: CryptoPool) {
     std.Vec.drain_with(move work_sinks, |move s: std.sync.Sink<CryptoWork>| std.sync.Sink.release<CryptoWork>(move s))
     std.sync.Channel.close(done_rx)
     std.Vec.drain_with(move threads, |move t: std.sys.Thread<()>| { let _ = std.sys.Thread.join(move t) })
+    Shared.release_atomic<u64>(move wake_pending)
     std.sync.Channel.close_drain<CryptoDone>(move done_rx, |move d: CryptoDone| { let _ = d })
 }
