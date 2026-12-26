@@ -61,6 +61,19 @@ TS_EXPERIMENTAL_UDP_OFFLOAD=both python3 benchmark/run.py \
 
 Leave the variable unset for the default off path. Go benchmark binaries ignore it.
 
+Release opt-in check at commit `5e32ba7` (256 MB direct, 5 counted runs each, same VM):
+
+```sh
+python3 benchmark/run.py --history "linux-udp-offload off"
+TS_EXPERIMENTAL_UDP_OFFLOAD=both python3 benchmark/run.py --history "linux-udp-offload both"
+```
+
+- Blood/Blood direct up: 269.9 -> 527.1 MB/s median; direct down: 272.1 -> 526.9 MB/s.
+- Cross pairs (up): Go/Blood 229.2 -> 572.1 MB/s; Blood/Go 283.1 -> 357.6 MB/s.
+- CPU s/GB (up): sender 3.835 -> 1.777, receiver 3.798 -> 1.979.
+- Go/Go control (`PAIRINGS=[("go","go")]`, 256 MB direct up/down, 5 counted): up 816.1 MB/s, down 839.7 MB/s.
+- Default off ranges overlap the published `32ee90b` baseline rows; every transfer was byte-exact with direct DERP checks passing.
+
 ## Method
 
 - One Go program and one Blood program share the same CLI, protocol, 64 KiB buffer size and
