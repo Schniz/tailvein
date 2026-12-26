@@ -394,3 +394,370 @@ test "ipv6 tcp transfer and half close" {
     assert got == data
 }
 
+
+// ---------------------------------------------------------------------------
+// Bottleneck echo simulator: 5 MB/s, 64 KB drop-tail queue, 20 MB both ways.
+// ---------------------------------------------------------------------------
+
+priv struct StallPacket {
+    pub to_b: bool
+    pub data: Vec<u8>
+    pub sent: u64
+}
+
+priv struct StallLink {
+    pub queue: Vec<StallPacket>
+    pub bytes: u64
+    pub limit: u64
+    pub rate_bpm: u64
+    pub dropped: u64
+}
+
+priv struct StallSim {
+    pub a: Stack
+    pub b: Stack
+    pub to_b: StallLink
+    pub to_a: StallLink
+    pub arena_a: OutArena
+    pub arena_b: OutArena
+    pub now: u64
+    pub step_ms: u64
+    pub dropped: u64
+    pub ev_read_a: bool
+    pub ev_read_b: bool
+}
+
+priv fn stall_seed(seed: u64, salt: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let x: u64 = seed.wrapping_mul(0x9e3779b97f4a7c15).wrapping_add(salt)
+    for i in 0..16 {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out[i] = (x >> 33).to_u8()
+    }
+    out
+}
+
+priv fn stall_link_new(limit: u64, rate_bpm: u64) -> StallLink {
+    StallLink { queue: [], bytes: 0u64, limit, rate_bpm, dropped: 0u64 }
+}
+
+priv fn stall_link_enqueue(mut l: StallLink, to_b: bool, move data: Vec<u8>) -> bool {
+    if data.len() == 0u64 { return true }
+    if l.bytes + data.len() > l.limit {
+        l.dropped += 1u64
+        return false
+    }
+    l.bytes += data.len()
+    l.queue.push(StallPacket { to_b, data, sent: 0u64 })
+    true
+}
+
+priv fn stall_link_drain(mut l: StallLink, mut target: Stack, now: u64, dt_ms: u64) {
+    let budget: u64 = l.rate_bpm * dt_ms
+    while budget > 0u64 && l.queue.len() > 0u64 {
+        let head_len = l.queue[0].data.len()
+        let head_sent = l.queue[0].sent
+        let remaining = head_len - head_sent
+        if budget >= remaining {
+            budget -= remaining
+            let pkt = l.queue.try_remove(0)
+            if pkt is .Some(inf) {
+                l.bytes -= inf.data.len()
+                let bytes = inf.data.view_of()
+                target.on_packet(now, bytes)
+            }
+        } else {
+            l.queue[0].sent = head_sent + budget
+            budget = 0u64
+        }
+    }
+}
+
+priv fn stall_sim_new(seed: u64) -> StallSim fails { std.Malformed } {
+    let cfg_a = Config.default()
+    let cfg_b = Config.default()
+    let a = Stack.with_config(stall_seed(seed, 1u64), move cfg_a)
+    let b = Stack.with_config(stall_seed(seed, 2u64), move cfg_b)
+    a.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?))
+    b.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?))
+    let limit: u64 = 56u64 * 1024u64 + (seed % 17u64) * 1024u64
+    let rate_bpm: u64 = 5_000u64
+    StallSim {
+        a
+        b
+        to_b: stall_link_new(limit, rate_bpm)
+        to_a: stall_link_new(limit, rate_bpm)
+        arena_a: OutArena.new()
+        arena_b: OutArena.new()
+        now: 0u64
+        step_ms: 2u64
+        dropped: 0u64
+        ev_read_a: false
+        ev_read_b: false
+    }
+}
+
+priv fn stall_sim_step(mut s: StallSim) {
+    s.now += s.step_ms
+    stall_link_drain(mut s.to_b, mut s.b, s.now, s.step_ms)
+    stall_link_drain(mut s.to_a, mut s.a, s.now, s.step_ms)
+    let _ = s.a.poll(s.now, mut s.arena_a)
+    let pkts_a = collect_arena(s.arena_a)
+    s.arena_a.clear()
+    let _ = s.b.poll(s.now, mut s.arena_b)
+    let pkts_b = collect_arena(s.arena_b)
+    s.arena_b.clear()
+    let evs_a = s.a.take_events()
+    for ev in move evs_a {
+        if ev is .Readable { handle: _ } { s.ev_read_a = true }
+    }
+    let evs_b = s.b.take_events()
+    for ev in move evs_b {
+        if ev is .Readable { handle: _ } { s.ev_read_b = true }
+    }
+    for pkt in move pkts_a {
+        if !stall_link_enqueue(mut s.to_b, true, move pkt) { s.dropped += 1u64 }
+    }
+    for pkt in move pkts_b {
+        if !stall_link_enqueue(mut s.to_a, false, move pkt) { s.dropped += 1u64 }
+    }
+}
+
+priv fn stall_opt_u64(o: Option<u64>) -> str {
+    match o {
+        .Some(v) => {
+            let s: str = ""
+            std.text.push_u64(mut s, v)
+            s
+        }
+        .None => "none",
+    }
+}
+
+priv fn stall_state_name(st: TcpState) -> str {
+    match st {
+        .Closed => "Closed",
+        .Listen => "Listen",
+        .SynSent => "SynSent",
+        .SynReceived => "SynReceived",
+        .Established => "Established",
+        .FinWait1 => "FinWait1",
+        .FinWait2 => "FinWait2",
+        .CloseWait => "CloseWait",
+        .Closing => "Closing",
+        .LastAck => "LastAck",
+        .TimeWait => "TimeWait",
+    }
+}
+
+priv fn stall_dump_stack(label: str, s: Stack) needs { std.sys.Stdio } {
+    for idx in 0..s.sockets.len() {
+        if s.sockets[idx].used && s.sockets[idx].kind is .Tcp {
+            let c = s.sockets[idx].tcp
+            std.sys.Stdio.eprintln("${label} idx=${idx} state=${stall_state_name(c.state)} snd_una=${c.snd_una} snd_nxt=${c.snd_nxt} snd_max=${c.snd_max} snd_wnd=${c.snd_wnd} snd_buf=${c.snd_buf.len} cwnd=${c.cwnd} ssthresh=${c.ssthresh} in_rec=${c.in_recovery} rec_seq=${c.recover_seq} high_rxt=${c.high_rxt} rec_retx=${c.recovery_retx} rec_probe=${stall_opt_u64(c.recovery_probe_deadline)} pto=${stall_opt_u64(c.pto_deadline)} rto_dl=${stall_opt_u64(c.rto_deadline)} rto_ms=${c.rto_ms} retries=${c.retries} dup_acks=${c.dup_acks} limited=${c.limited} rtt_active=${c.rtt_active} srtt=${c.srtt_ms} rttvar=${c.rttvar_ms} min_rtt=${c.min_rtt_ms}")
+            std.sys.Stdio.eprintln("${label} pollutant rcv_nxt=${c.rcv_nxt} rcv_buf=${c.rcv_buf.len} rcv_space=${c.rcv_buf.space()} rcv_free=${tcp_rcv_free(c)} adv_win=${c.adv_win_bytes} adv_nxt=${c.adv_nxt} adv_valid=${c.adv_valid} adv_grow=${c.adv_allow_grow} ack_now=${c.ack_now} ack_dl=${stall_opt_u64(c.ack_deadline)} ack_segs=${c.ack_segments} last_rx=${c.last_rx_ms} last_tx=${c.last_tx_ms} last_ack=${c.last_ack} persist=${stall_opt_u64(c.persist_deadline)}")
+            let ooo_str: str = "ooo_count=${c.ooo.len()} ooo_bytes=${c.ooo_bytes} ooo="
+            for o in c.ooo {
+                ooo_str.push("[")
+                std.text.push_u64(mut ooo_str, o.seq.to_u64())
+                ooo_str.push("..")
+                std.text.push_u64(mut ooo_str, sadd(o.seq, o.data.len()).to_u64())
+                ooo_str.push("]")
+            }
+            std.sys.Stdio.eprintln("${label} ${ooo_str}")
+            let sack_str: str = "sack_blocks=${c.sack_blocks.len()} "
+            for b in c.sack_blocks {
+                sack_str.push("[")
+                std.text.push_u64(mut sack_str, b.l.to_u64())
+                sack_str.push("..")
+                std.text.push_u64(mut sack_str, b.r.to_u64())
+                sack_str.push("]")
+            }
+            std.sys.Stdio.eprintln("${label} ${sack_str} rto_ev=${s.stats.rto_events} fast=${s.stats.fast_retransmits} sack_rtx=${s.stats.sack_retransmits} partial=${s.stats.partial_ack_retransmits} rtx_bytes=${s.stats.retransmit_bytes} dup=${s.stats.dup_acks} probes=${s.stats.recovery_probes} pto_ev=${s.stats.pto_events} spurious=${s.stats.spurious_rto} rto_rec=${s.stats.rto_in_recovery}")
+        }
+    }
+}
+
+priv fn stall_dump(label: str, s: StallSim) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${label} now=${s.now} step_ms=${s.step_ms} dropped=${s.dropped} link_to_b q=${s.to_b.queue.len()} bytes=${s.to_b.bytes} drop=${s.to_b.dropped} link_to_a q=${s.to_a.queue.len()} bytes=${s.to_a.bytes} drop=${s.to_a.dropped}")
+    stall_dump_stack("${label} A", s.a)
+    stall_dump_stack("${label} B", s.b)
+}
+
+priv fn stall_check_pattern(pat: Vec<u8>, offset: u64, data: [u8]) -> bool {
+    if data.len() == 0u64 { return true }
+    let base: u64 = offset % pat.len()
+    if data[0] != pat[base] { return false }
+    if data[data.len() - 1u64] != pat[(base + data.len() - 1u64) % pat.len()] { return false }
+    let i: u64 = 64u64
+    while i < data.len() {
+        if data[i] != pat[(base + i) % pat.len()] { return false }
+        i += 64u64
+    }
+    true
+}
+
+priv fn stall_run_seed(seed: u64, verbose: bool) -> bool needs { std.sys.Stdio } fails { std.Malformed, Error } {
+    let sim = stall_sim_new(seed)?
+    let addr_a = std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?), 0u16)
+    let addr_b = std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), 80u16)
+    let ln = sim.b.listen(addr_b) ?? 0u64
+    let c = sim.a.tcp_connect(0u64, addr_a, addr_b) ?? 0u64
+    assert ln != 0u64 && c != 0u64
+    let _ = sim.a.tcp_set_nodelay(c, true)?
+    let srv: u64 = 0u64
+    let hs_steps: u64 = 0u64
+    while hs_steps < 10_000u64 && srv == 0u64 {
+        stall_sim_step(mut sim)
+        let ra = try sim.b.tcp_accept(ln)
+        if ra is .Ok(.Some(h)) { srv = h }
+        hs_steps += 1u64
+    }
+    if srv == 0u64 {
+        if verbose { stall_dump("seed=${seed} handshake", sim) }
+        return false
+    }
+    let total: u64 = 20u64 * 1024u64 * 1024u64
+    let pat = test_pattern(65536u64)
+    let a_sent: u64 = 0u64
+    let b_got: u64 = 0u64
+    let a_got: u64 = 0u64
+    let echo_buf: Vec<u8> = Vec.with_capacity<u8>(65536u64)
+    let echo_pos: u64 = 0u64
+    let last_progress: u64 = sim.now
+    let data_ok: bool = true
+    let steps: u64 = 0u64
+    let a_waiting: bool = false
+    let b_waiting: bool = false
+    let failed: bool = false
+    while (a_got < total || b_got < total) && steps < 120_000u64 {
+        // Client offers more than the link rate so the drop-tail queue fills.
+        let offered: u64 = 0u64
+        while a_sent < total && offered < 16384u64 {
+            let off = a_sent % 65536u64
+            let want: u64 = 4096u64
+            let rem_pat: u64 = 65536u64 - off
+            let take: u64 = if total - a_sent < want { total - a_sent } else { want }
+            if take > rem_pat { take = rem_pat }
+            let n = sim.a.tcp_send(sim.now, c, pat.view_range(off, off + take)) ?? 0u64
+            if n == 0u64 { break }
+            a_sent += n
+            offered += n
+        }
+        // Server echoes received bytes back.
+        while echo_pos < echo_buf.len() {
+            let n = sim.b.tcp_send(sim.now, srv, echo_buf[echo_pos..]) ?? 0u64
+            if n == 0u64 { break }
+            echo_pos += n
+        }
+        if echo_pos >= echo_buf.len() {
+            echo_buf.clear()
+            echo_pos = 0u64
+        }
+        // Server receives client data only when a read is pending and Readable woke it.
+        if !b_waiting || sim.ev_read_b {
+            sim.ev_read_b = false
+            let rb: u64 = 0u64
+            let got_b: bool = false
+            while rb < 4u64 {
+                let out_b = std.bytes.Bytes.with_capacity(8192u64)
+                let nb = sim.b.tcp_recv(sim.now, srv, mut out_b, 8192u64) ?? 0u64
+                if nb == 0u64 { break }
+                got_b = true
+                if !stall_check_pattern(pat, b_got, out_b.view_of()) { data_ok = false }
+                b_got += nb
+                echo_buf.push_bytes(out_b.view_of())
+                last_progress = sim.now
+                rb += 1u64
+            }
+            b_waiting = !got_b
+        }
+        // Client receives echoed data only when a read is pending and Readable woke it.
+        if !a_waiting || sim.ev_read_a {
+            sim.ev_read_a = false
+            let ra_cnt: u64 = 0u64
+            let got_a: bool = false
+            while ra_cnt < 4u64 {
+                let out_a = std.bytes.Bytes.with_capacity(8192u64)
+                let na = sim.a.tcp_recv(sim.now, c, mut out_a, 8192u64) ?? 0u64
+                if na == 0u64 { break }
+                got_a = true
+                if !stall_check_pattern(pat, a_got, out_a.view_of()) { data_ok = false }
+                a_got += na
+                last_progress = sim.now
+                ra_cnt += 1u64
+            }
+            a_waiting = !got_a
+        }
+        if sim.now - last_progress > 5000u64 {
+            failed = true
+            break
+        }
+        stall_sim_step(mut sim)
+        steps += 1u64
+    }
+    let ok = !failed && a_got == total && b_got == total && data_ok
+    if !ok && verbose {
+        stall_dump("seed=${seed}", sim)
+    }
+    ok
+}
+
+priv fn stall_run_range(start: u64, count: u64) -> bool needs { std.sys.Stdio } fails { std.Malformed, Error } {
+    for seed in start..start + count {
+        let ok = stall_run_seed(seed, true)?
+        if !ok {
+            std.sys.Stdio.eprintln("FAILED seed=${seed}")
+            return false
+        }
+    }
+    true
+}
+
+test "tcp echo bottleneck seeds 0..200: 0-24" {
+    provide { std.sys.Host } {
+        assert stall_run_range(0u64, 25u64)?
+    }
+}
+
+test "tcp echo bottleneck seeds 0..200: 25-49" {
+    provide { std.sys.Host } {
+        assert stall_run_range(25u64, 25u64)?
+    }
+}
+
+test "tcp echo bottleneck seeds 0..200: 50-74" {
+    provide { std.sys.Host } {
+        assert stall_run_range(50u64, 25u64)?
+    }
+}
+
+test "tcp echo bottleneck seeds 0..200: 75-99" {
+    provide { std.sys.Host } {
+        assert stall_run_range(75u64, 25u64)?
+    }
+}
+
+test "tcp echo bottleneck seeds 0..200: 100-124" {
+    provide { std.sys.Host } {
+        assert stall_run_range(100u64, 25u64)?
+    }
+}
+
+test "tcp echo bottleneck seeds 0..200: 125-149" {
+    provide { std.sys.Host } {
+        assert stall_run_range(125u64, 25u64)?
+    }
+}
+
+test "tcp echo bottleneck seeds 0..200: 150-174" {
+    provide { std.sys.Host } {
+        assert stall_run_range(150u64, 25u64)?
+    }
+}
+
+test "tcp echo bottleneck seeds 0..200: 175-199" {
+    provide { std.sys.Host } {
+        assert stall_run_range(175u64, 25u64)?
+    }
+}
