@@ -485,6 +485,28 @@ def read_prefs_node_key(state_dir):
     return ""
 
 
+def retry_dial_echo(t, ip, payload, attempts=3):
+    last = {}
+    for _ in range(attempts):
+        last = t.cmd("dial %s 7 %s" % (ip, payload), timeout=30)
+        if last.get("ok") and last.get("reply") == payload:
+            return True, last
+        time.sleep(0.5)
+    return False, last
+
+
+def retry_ping(t, ip, attempts=3):
+    last = {}
+    for _ in range(attempts):
+        last = t.cmd("ping %s" % ip, timeout=40)
+        d = last.get("disco") or {}
+        ts = last.get("tsmp") or {}
+        if last.get("ok") and d.get("ok") and ts.get("ok"):
+            return True, last
+        time.sleep(0.5)
+    return False, last
+
+
 def check_item4(t, live_bin, ready, tmp):
     """NodeKeyChanged: persist key first; wg/magicsock/DERP move to it; traffic works; restart uses it."""
     results = []
@@ -518,15 +540,14 @@ def check_item4(t, live_bin, ready, tmp):
         results.append(("item4 node key rotated at control", ok and key1 != key0,
                         "key0=%s key1=%s" % (key0[:24], key1[:24])))
 
-        # Traffic works after the rotation (TCP and TSMP ping).
-        r = t.cmd("dial %s 7 after-rotate" % ip)
-        results.append(("item4 TCP echo after rotation",
-                        bool(r.get("ok")) and r.get("reply") == "after-rotate", json.dumps(r)[:200]))
-        r = t.cmd("ping %s" % ip, timeout=40)
-        d = r.get("disco") or {}
-        ts = r.get("tsmp") or {}
-        results.append(("item4 ping after rotation (disco+TSMP)",
-                        bool(r.get("ok")) and bool(d.get("ok")) and bool(ts.get("ok")),
+        # Traffic works after the rotation (TCP and TSMP ping). Control map updates to both
+        # nodes are asynchronous, so allow a couple of retries for convergence.
+        ok_d, r = retry_dial_echo(t, ip, "after-rotate")
+        results.append(("item4 TCP echo after rotation", ok_d, json.dumps(r)[:200]))
+        ok_p, rp = retry_ping(t, ip)
+        d = rp.get("disco") or {}
+        ts = rp.get("tsmp") or {}
+        results.append(("item4 ping after rotation (disco+TSMP)", ok_p,
                         "disco=%s tsmp=%s" % (json.dumps(d)[:120], json.dumps(ts)[:120])))
     finally:
         b.stop()
