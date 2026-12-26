@@ -131,7 +131,8 @@ def main():
         env["SSL_CERT_FILE"] = info["ca"]
         records = []
         for mode, path in cases:
-            for rnd in range(5):
+            runs = 3 if mode == "loaded" else 5
+            for rnd in range(runs):
                 shift = rnd % len(pairs)
                 for pairing in pairs[shift:] + pairs[:shift]:
                     rec = run_case(bins, env, info, work, mode, path, pairing)

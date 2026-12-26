@@ -71,8 +71,8 @@ The default output is generated. Never edit `RESULTS.md` by hand.
 loaded runs a second connection client->server until the latency client finishes and reports its
 MB/s. Options: `--only idle/direct` (or `loaded/relay`, etc.), `--pairs go/go,blood/blood`.
 
-Default full run: 4 cases x 4 pairings x 5 counted runs = 80 runs. Measured here: idle/relay
-10 runs = 68 s including build; loaded/direct 10 runs = about 300 s on this loaded host.
-Estimated full run: about 23-30 minutes; loaded relay is the main uncertainty. If it exceeds
-25 minutes, cut loaded counted runs from 5 to 3 (saves about 8-10 minutes), or reduce loaded
-relay to go/go and blood/blood (saves about half of loaded relay time).
+Default full run: idle cases 5 counted runs and loaded cases 3 counted runs, all four pairings
+and both paths: 40 idle + 24 loaded = 64 runs. Measured here: idle/relay 10 runs = 68 s
+including build; loaded/direct 10 runs = about 300 s on this loaded host. Estimated full run:
+about 15-20 minutes. If it exceeds 25 minutes, reduce loaded relay to go/go and blood/blood
+(saves about half of loaded relay time).
