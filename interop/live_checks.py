@@ -317,9 +317,90 @@ def check_item2(t, live_bin, ready, tmp):
     return results
 
 
+def peer_status(t, hostname="blood-node"):
+    r = t.cmd("status")
+    for p in r.get("peers", []):
+        if p.get("hostname") == hostname:
+            return p
+    return {}
+
+
+def wait_path(t, hostname, want_direct, timeout=25.0, traffic=None):
+    deadline = time.time() + timeout
+    last = {}
+    while time.time() < deadline:
+        last = peer_status(t, hostname)
+        cur = last.get("cur_addr") or ""
+        if want_direct and cur:
+            return True, last
+        if (not want_direct) and cur == "":
+            return True, last
+        if traffic:
+            traffic()
+        time.sleep(0.4)
+    return False, last
+
+
+def check_item3(t, live_bin, ready, tmp):
+    """block-udp on forces DERP; off returns to a direct path (proved from status)."""
+    results = []
+    state = os.path.join(tmp, "state-item3")
+    os.makedirs(state, exist_ok=True)
+    b = Blood(live_bin, ready, state, mode="serve")
+    try:
+        assert b.line(timeout=10) == "SERVE ok"
+        ip = b.ip4
+        echo = lambda: t.cmd("dial %s 7 path-probe" % ip)
+        r = echo()
+        ok = bool(r.get("ok")) and r.get("reply") == "path-probe"
+        results.append(("item3 initial TCP echo", ok, json.dumps(r)[:200]))
+        ok, p = wait_path(t, "blood-node", True, timeout=15, traffic=echo)
+        results.append(("item3 direct path before block-udp (cur_addr non-empty)", ok,
+                        "cur_addr=%r relay=%r" % (p.get("cur_addr"), p.get("relay"))))
+
+        # Force UDP off on the Go peer.
+        t.cmd("block-udp on")
+        ok, p = wait_path(t, "blood-node", False, timeout=20, traffic=echo)
+        results.append(("item3 block-udp on: status cur_addr empty (DERP)",
+                        ok and p.get("relay") == "test",
+                        "cur_addr=%r relay=%r" % (p.get("cur_addr"), p.get("relay"))))
+
+        # Traffic still works over DERP: TCP, UDP and TSMP ping.
+        r = echo()
+        ok_tcp = bool(r.get("ok")) and r.get("reply") == "path-probe"
+        results.append(("item3 TCP echo over DERP", ok_tcp, json.dumps(r)[:200]))
+        r = t.cmd("udp %s 7 over-derp-udp" % ip)
+        ok_udp = bool(r.get("ok")) and r.get("reply") == "over-derp-udp"
+        results.append(("item3 UDP echo over DERP", ok_udp, json.dumps(r)[:200]))
+        r = t.cmd("ping %s" % ip, timeout=40)
+        d = r.get("disco") or {}
+        ts = r.get("tsmp") or {}
+        ok_ping = bool(r.get("ok")) and bool(d.get("ok")) and bool(ts.get("ok"))
+        results.append(("item3 ping over DERP (disco+TSMP)", ok_ping,
+                        "disco=%s tsmp=%s" % (json.dumps(d)[:160], json.dumps(ts)[:160])))
+        p = peer_status(t, "blood-node")
+        results.append(("item3 status stays DERP during traffic",
+                        (p.get("cur_addr") or "") == "" and p.get("relay") == "test",
+                        "cur_addr=%r relay=%r" % (p.get("cur_addr"), p.get("relay"))))
+
+        # Allow UDP again; path must return to direct.
+        t.cmd("block-udp off")
+        ok, p = wait_path(t, "blood-node", True, timeout=30, traffic=echo)
+        results.append(("item3 block-udp off returns to direct (cur_addr non-empty)", ok,
+                        "cur_addr=%r relay=%r" % (p.get("cur_addr"), p.get("relay"))))
+        r = echo()
+        results.append(("item3 TCP echo after returning direct",
+                        bool(r.get("ok")) and r.get("reply") == "path-probe",
+                        json.dumps(r)[:200]))
+    finally:
+        b.stop()
+    return results
+
+
 CHECKS = [
     ("item1", check_item1),
     ("item2", check_item2),
+    ("item3", check_item3),
 ]
 
 
