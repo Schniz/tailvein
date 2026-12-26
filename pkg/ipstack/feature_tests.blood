@@ -1813,3 +1813,60 @@ test "recovery probe retransmits one segment per RACK interval, not every hole" 
     assert a.stats.retransmit_bytes == 2 * mss
     assert arena.packets.len() == 1
 }
+
+test "recovery probes do not postpone RTO and RTO clears SACK recovery state" {
+    let (a, b) = fpair()?
+    let (_ln, c, srv) = fconnect(mut a, mut b, 9664)?
+    let _ = srv
+    let cidx = handle_index(c)
+    let mss = effective_mss(a.sockets[cidx])
+    let base = a.sockets[cidx].tcp.snd_una
+    let total = 4 * mss
+    let frames: u64 = 0
+    while a.sockets[cidx].tcp.snd_buf.len < total && frames < 32 {
+        let want = total - a.sockets[cidx].tcp.snd_buf.len
+        let chunk: Vec<u8> = Vec.filled(if want < 512 { want } else { 512 }, 0x56)
+        let _ = a.tcp_send(100, c, chunk.view_of()) ?? 0
+        frames += 1
+    }
+    assert a.sockets[cidx].tcp.snd_buf.len == total
+    a.sockets[cidx].tcp.snd_una = base
+    a.sockets[cidx].tcp.snd_nxt = sadd(base, total)
+    a.sockets[cidx].tcp.snd_max = sadd(base, total)
+    a.sockets[cidx].tcp.snd_wnd = 1_000_000
+    a.sockets[cidx].tcp.cwnd = 8 * mss
+    a.sockets[cidx].tcp.ssthresh = 4 * mss
+    a.sockets[cidx].tcp.in_recovery = true
+    a.sockets[cidx].tcp.sack_ok = true
+    a.sockets[cidx].tcp.sack_blocks = [SackRange { l: sadd(base, 2 * mss), r: sadd(base, total) }]
+    a.sockets[cidx].tcp.high_rxt = sadd(base, 2 * mss)
+    a.sockets[cidx].tcp.recovery_retx = 2 * mss
+    a.sockets[cidx].tcp.min_rtt_ms = 1
+    a.sockets[cidx].tcp.rto_ms = 500
+    a.sockets[cidx].tcp.rto_deadline = .Some(1500)
+    a.sockets[cidx].tcp.pto_deadline = .None
+    a.sockets[cidx].tcp.ack_deadline = .None
+    a.sockets[cidx].tcp.persist_deadline = .None
+    a.sockets[cidx].tcp.ack_now = false
+    a.sockets[cidx].tcp.recovery_probe_deadline = .Some(1000)
+    a.stats.recovery_probes = 0
+    a.stats.rto_events = 0
+    a.stats.sack_retransmits = 0
+    a.stats.retransmit_bytes = 0
+    let arena = OutArena.new()
+    let t: u64 = 1000
+    while t <= 1600 {
+        arena.clear()
+        let _ = a.poll(t, mut arena)
+        t += 2
+    }
+    // Probes ran every RACK interval, but the RTO still fired at 1500 ms.
+    assert a.stats.recovery_probes > 1
+    assert a.stats.rto_events == 1
+    assert !a.sockets[cidx].tcp.in_recovery
+    assert a.sockets[cidx].tcp.sack_blocks.len() == 0
+    assert a.sockets[cidx].tcp.recovery_retx == 0
+    assert a.sockets[cidx].tcp.recovery_probe_deadline is .None
+    assert a.sockets[cidx].tcp.cwnd == a.sockets[cidx].tcp.our_mss.to_u64()
+    assert a.sockets[cidx].tcp.rto_ms == 1000
+}
