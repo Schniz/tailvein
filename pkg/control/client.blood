@@ -106,11 +106,13 @@ pub struct Client {
     priv aux_head_done: bool = false,
     priv aux_status: u16 = 0,
     priv aux_content_length: Option<u64> = .None,
+    priv aux_chunked: bool = false,
+    priv aux_body: std.bytes.Bytes,
     priv aux_eof: bool = false,
 }
 
 /// Creates a client. Fails on a bad control URL, unknown-invalid keys, or unsupported auth-key
-/// kinds (OAuth client secret, identity federation JWT). Reads the trust store (`std.sys.Fs`).
+/// kinds (OAuth client secret, identity federation JWT). Builds the trust store (`std.sys.TlsRoots`).
 pub fn Client.new(config: Config) -> Client needs { std.sys.TlsRoots } fails { Error } {
     let cfg = config
     if cfg.control_url.len == 0u64 { fail Error.BadUrl }
@@ -227,6 +229,8 @@ pub fn Client.new(config: Config) -> Client needs { std.sys.TlsRoots } fails { E
         aux_head_done: false,
         aux_status: 0,
         aux_content_length: .None,
+        aux_chunked: false,
+        aux_body: std.bytes.Bytes.new(),
         aux_eof: false,
     }
 }
@@ -367,8 +371,13 @@ pub fn Client.next_deadline(c: Client) -> Option<u64> {
 pub fn Client.start(mut c: Client, now_ms: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
     if c.started { return }
     c.started = true
-    if effective_hostinfo(c) is .None {
+    let hi_opt: Option<tailcfg.Hostinfo> = effective_hostinfo(c)
+    let .Some(hi) = hi_opt else {
         fail_permanent(mut c, Error.MissingHostinfo)
+        return
+    }
+    if hi.backend_log_id.len == 0u64 {
+        fail_permanent(mut c, Error.BadConfig)
         return
     }
     c.registering = true
@@ -725,6 +734,7 @@ priv fn regen_node_key(mut c: Client) -> bool needs { std.sys.Random } {
 priv fn build_register_body(mut c: Client, followup: str, logout: bool) -> str fails { Error } {
     let hi_opt: Option<tailcfg.Hostinfo> = effective_hostinfo(c)
     let .Some(hi) = hi_opt else { fail Error.MissingHostinfo }
+    if hi.backend_log_id.len == 0u64 { fail Error.BadConfig }
     let send_key_priv: tskey.NodePrivate = if logout {
         c.node_key
     } else {
@@ -791,6 +801,7 @@ priv fn build_register_body(mut c: Client, followup: str, logout: bool) -> str f
 priv fn build_map_body(mut c: Client, stream: bool, omit_peers: bool) -> str fails { Error } {
     let hi_opt: Option<tailcfg.Hostinfo> = effective_hostinfo(c)
     let .Some(hi) = hi_opt else { fail Error.MissingHostinfo }
+    if hi.backend_log_id.len == 0u64 { fail Error.BadConfig }
     let np_opt: Option<tskey.NodePublic> = try {
         Option.Some(c.node_key.public()?)
     } catch {
@@ -922,11 +933,11 @@ priv fn open_map_stream(mut c: Client, now: u64, wall: std.time.Timestamp) needs
     }
 }
 
-priv fn send_update_request(mut c: Client, now: u64, wall: std.time.Timestamp) {
+priv fn send_update_request(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Random } {
     let _ = wall
     let body: str = build_map_body(mut c, false, true) catch {
         e => {
-            emit_error(mut c, e, .None)
+            schedule_update_retry(mut c, now, e, .None)
             return
         },
     }

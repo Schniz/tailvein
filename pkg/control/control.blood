@@ -40,6 +40,10 @@ pub const LB_HEADER: str = "Ts-Lb"
 /// JSON body cap for `/key` (Go `httpbody.LimitSizeTo(res, 64<<10)`).
 pub const MAX_KEY_RESPONSE: u64 = 64u64 * 1024u64
 
+/// Raw wire cap for the `/key` connection. Chunked framing overhead can exceed the decoded
+/// body cap; the decoded body is still bounded by [[MAX_KEY_RESPONSE]].
+pub const MAX_KEY_WIRE: u64 = MAX_HEAD_BYTES + 4u64 * MAX_KEY_RESPONSE
+
 /// JSON body cap for register/map-update/ping responses (Go register decode limit is 1 MiB).
 pub const MAX_SMALL_RESPONSE: u64 = 1024u64 * 1024u64
 
@@ -108,6 +112,8 @@ pub enum Stage {
 @derive(Eq, std.Show)
 pub enum Error {
     BadUrl
+    /// Invalid configuration, including an empty `Hostinfo.BackendLogId` (Go refuses to
+    /// register or poll the map without it).
     BadConfig
     BadServerName
     MissingMachineKey

@@ -191,6 +191,8 @@ priv fn release_aux(mut c: Client, emit: bool) needs { std.sys.Net } {
     c.aux_head_done = false
     c.aux_status = 0
     c.aux_content_length = .None
+    c.aux_chunked = false
+    c.aux_body.clear()
     c.aux_eof = false
 }
 
@@ -681,6 +683,8 @@ priv fn begin_aux_connect(mut c: Client, now: u64, wall: std.time.Timestamp) nee
     c.aux_head_done = false
     c.aux_status = 0
     c.aux_content_length = .None
+    c.aux_chunked = false
+    c.aux_body.clear()
     c.aux_eof = false
     let u_opt: Option<ParsedUrl> = c.aux_url.clone()
     let .Some(u) = u_opt else {
@@ -866,7 +870,7 @@ priv fn read_aux_tls(mut c: Client, move s0: tls.io.Stream) -> ReadResult needs 
         let (next, flow) = s.read(mut c.aux_rx)
         match flow {
             .Moved { n: _ } => {
-                if c.aux_rx.len() > MAX_HEAD_BYTES + MAX_KEY_RESPONSE {
+                if c.aux_rx.len() > MAX_KEY_WIRE {
                     next.close()
                     return .TooLarge
                 }
@@ -907,7 +911,7 @@ priv fn read_aux_fd(mut c: Client, fd: std.os.Fd) -> ReadResult needs { std.sys.
                     res = .Eof
                     break
                 }
-                if c.aux_rx.len() > MAX_HEAD_BYTES + MAX_KEY_RESPONSE {
+                if c.aux_rx.len() > MAX_KEY_WIRE {
                     res = .TooLarge
                     break
                 }
@@ -1069,9 +1073,14 @@ priv fn handle_aux_data(mut c: Client, now: u64, wall: std.time.Timestamp) needs
             aux_link_failed(mut c, now, Error.BadHttpResponse)
             return
         }
+        let chunked: bool = false
         let te_opt = header_value(head, "transfer-encoding")
         if te_opt is .Some(te) {
-            if !std.bytes.eq_ignore_ascii_case(te, 0, te.len, "identity") {
+            if std.bytes.eq_ignore_ascii_case(te, 0, te.len, "chunked") {
+                chunked = true
+            } else if std.bytes.eq_ignore_ascii_case(te, 0, te.len, "identity") {
+                chunked = false
+            } else {
                 aux_link_failed(mut c, now, Error.BadHttpResponse)
                 return
             }
@@ -1082,10 +1091,17 @@ priv fn handle_aux_data(mut c: Client, now: u64, wall: std.time.Timestamp) needs
             aux_link_failed(mut c, now, Error.BadHttpResponse)
             return
         }
-        c.aux_head_len = head_len
+        c.aux_rx.consume(head_len)
+        c.aux_head_len = 0
         c.aux_head_done = true
         c.aux_status = status
-        c.aux_content_length = cl
+        c.aux_chunked = chunked
+        if chunked {
+            c.aux_content_length = .None
+        } else {
+            c.aux_content_length = cl
+        }
+        c.aux_body.clear()
     }
     if c.aux_role is .HeadPing {
         let status: u16 = c.aux_status
@@ -1101,16 +1117,47 @@ priv fn handle_aux_data(mut c: Client, now: u64, wall: std.time.Timestamp) needs
         aux_link_failed(mut c, now, Error.KeyFetchStatus { status })
         return
     }
+    if c.aux_chunked {
+        let res: std.Result<ChunkResult, Error> = try {
+            std.Result.Ok(decode_chunked(mut c.aux_rx, mut c.aux_body, MAX_KEY_RESPONSE)?)
+        } catch {
+            ChunkError.TooLarge => std.Result.Err(Error.ResponseTooLarge),
+            ChunkError.Bad => std.Result.Err(Error.BadHttpResponse),
+        }
+        match res {
+            .Err(e) => {
+                aux_link_failed(mut c, now, e)
+                return
+            },
+            .Ok(r) => match r {
+                .Done => {
+                    if c.aux_body.len() == 0u64 {
+                        aux_link_failed(mut c, now, Error.BadKeyResponse)
+                        return
+                    }
+                    let body = std.bytes.Bytes.new()
+                    body.push_bytes(c.aux_body.view_of())
+                    finish_key_fetch(mut c, body.view_of(), now, wall)
+                    return
+                },
+                .NeedMore => {
+                    if c.aux_eof {
+                        aux_link_failed(mut c, now, Error.BadKeyResponse)
+                    }
+                    return
+                },
+            },
+        }
+    }
     match c.aux_content_length {
         .Some(cl) => {
             if cl > MAX_KEY_RESPONSE {
                 aux_link_failed(mut c, now, Error.ResponseTooLarge)
                 return
             }
-            let total: u64 = c.aux_head_len + cl
-            if c.aux_rx.len() >= total {
+            if c.aux_rx.len() >= cl {
                 let body = std.bytes.Bytes.new()
-                body.push_bytes(c.aux_rx.view_range(c.aux_head_len, total))
+                body.push_bytes(c.aux_rx.view_range(0, cl))
                 finish_key_fetch(mut c, body.view_of(), now, wall)
                 return
             }
@@ -1119,18 +1166,17 @@ priv fn handle_aux_data(mut c: Client, now: u64, wall: std.time.Timestamp) needs
             }
         },
         .None => {
-            let avail: u64 = c.aux_rx.len() - c.aux_head_len
-            if avail > MAX_KEY_RESPONSE {
+            if c.aux_rx.len() > MAX_KEY_RESPONSE {
                 aux_link_failed(mut c, now, Error.ResponseTooLarge)
                 return
             }
             if c.aux_eof {
-                if avail == 0u64 {
+                if c.aux_rx.len() == 0u64 {
                     aux_link_failed(mut c, now, Error.BadKeyResponse)
                     return
                 }
                 let body = std.bytes.Bytes.new()
-                body.push_bytes(c.aux_rx.view_range(c.aux_head_len, c.aux_rx.len()))
+                body.push_bytes(c.aux_rx.view_of())
                 finish_key_fetch(mut c, body.view_of(), now, wall)
             }
         },
@@ -1158,12 +1204,19 @@ priv fn handle_aux_eof(mut c: Client, now: u64, wall: std.time.Timestamp) needs 
     }
 }
 
-priv fn finish_key_fetch(mut c: Client, body: [u8], now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+/// Parses the JSON `/key` response. None means the body is not that JSON (the legacy untyped
+/// key form or junk).
+pub fn parse_key_response_json(body: [u8]) -> Option<tailcfg.OverTLSPublicKeyResponse> {
     let parsed: Option<tailcfg.OverTLSPublicKeyResponse> = try {
         Option.Some(std.json.decode_bytes<tailcfg.OverTLSPublicKeyResponse>(body)?)
     } catch {
         std.json.Bad { at: _, field: _, expected: _, found: _ } => Option.None,
     }
+    parsed
+}
+
+priv fn finish_key_fetch(mut c: Client, body: [u8], now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    let parsed: Option<tailcfg.OverTLSPublicKeyResponse> = parse_key_response_json(body)
     match parsed {
         .Some(resp) => {
             if resp.public_key.is_zero() {

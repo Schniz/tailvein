@@ -1,0 +1,243 @@
+// Deterministic seeded fuzz tests: random bytes and mutations of valid server bytes into every
+// protocol stage must never trap and must not grow state without bound.
+namespace control
+
+@overflow(wrap)
+priv fn fuzz_rand(mut state: u64) -> u64 {
+    state ^= state << 13u64
+    state ^= state >> 7u64
+    state ^= state << 17u64
+    state
+}
+
+priv fn fuzz_client_proto() -> Proto fails { Error } {
+    let control_priv = fake_key(10u8)
+    let control_pub: tskey.MachinePublic = control_priv.public() catch {
+        tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+            | tskey.Error.LowOrderPoint => fail Error.MissingMachineKey,
+    }
+    Proto.new_with_ephemeral(
+        fake_key(60u8),
+        control_pub,
+        CAPABILITY_VERSION.to_u16(),
+        fake_key(180u8),
+        "",
+        "control.test:443",
+    )?
+}
+
+priv fn fuzz_push(mut proto_mut: Proto, data: [u8]) -> bool {
+    let ok = try {
+        proto_mut.push_wire(data)?
+        true
+    } catch {
+        e => { let _ = e; false },
+    }
+    ok
+}
+
+test "fuzz parsers accept random input without trapping and stay bounded" {
+    let state: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let alphabet = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:/?#[]@!$&'()*+,;=%.-_\r\n\t "
+    for iter in 0..250u64 {
+        let r = fuzz_rand(mut state)
+        let n: u64 = r % 120u64
+        let s: str = ""
+        for j in 0..n {
+            let rr = fuzz_rand(mut state)
+            let c: u8 = alphabet[(rr % alphabet.len)] & 127u8
+            s.push_byte(c)
+        }
+        let _ = try {
+            let _ = parse_url(s, (iter % 2u64) == 0u64)?;
+            true
+        } catch {
+            UrlError.Bad => false,
+        }
+        let redacted = redact_server_text(s)
+        assert redacted.len <= 400u64
+        let _ = parse_retry_after_seconds(s)
+        let _ = unsupported_auth_key(s)
+        let _ = parse_chunk_size(std.bytes.of_str(s).view_of())
+        let _ = bounded_text(s)
+    }
+    let state2: u64 = 0xD1B5_4A32_D192_ED03u64
+    for iter in 0..300u64 {
+        let r = fuzz_rand(mut state2)
+        let n: u64 = r % 600u64
+        let b = Vec.with_capacity<u8>(n)
+        for _j in 0..n {
+            b.push((fuzz_rand(mut state2) % 256u64).to_u8())
+        }
+        let arr: [u8] = b.view_of()
+        let _ = response_status(arr)
+        let _ = header_value(arr, "upgrade")
+        let _ = header_value(arr, "transfer-encoding")
+        let _ = head_end(arr)
+        let _ = parse_chunk_size(arr)
+        let _ = parse_key_response_json(arr)
+        // Chunked decoder on random bytes, bounded to 64 decoded bytes.
+        let rx = std.bytes.Bytes.new()
+        rx.push_bytes(arr)
+        let body = std.bytes.Bytes.new()
+        let _ = try {
+            let _ = decode_chunked(mut rx, mut body, 64u64)?;
+            true
+        } catch {
+            ChunkError.Bad => false,
+            ChunkError.TooLarge => false,
+        }
+        assert body.len() <= 64u64
+    }
+}
+
+test "fuzz decode_chunked on mutated valid chunked bodies stays bounded" {
+    let valid = "1a;ext=1\r\n0123456789abcdefghijklmnopqrstuv\r\n5\r\nworld\r\n0\r\nX-T: 1\r\n\r\n"
+    let wv: Vec<u8> = std.bytes.of_str(valid)
+    let state: u64 = 0x1234_5678_9ABC_DEF1u64
+    for _iter in 0..300u64 {
+        let r = fuzz_rand(mut state)
+        let cut: u64 = r % wv.len()
+        let copy = Vec.with_capacity<u8>(wv.len())
+        copy.push_bytes(wv.view_of())
+        let r2 = fuzz_rand(mut state)
+        let pos: u64 = r2 % copy.len()
+        let oob = pos >= cut
+        let mask: u8 = (1u8 << ((fuzz_rand(mut state) % 8u64).to_u8())) | 1u8
+        copy[pos] = copy[pos] ^ mask
+        let rx = std.bytes.Bytes.new()
+        rx.push_bytes(copy.view_of()[0..cut])
+        rx.push_bytes(copy.view_of()[cut..])
+        let body = std.bytes.Bytes.new()
+        let _ = try {
+            let _ = decode_chunked(mut rx, mut body, 64u64)?;
+            true
+        } catch {
+            ChunkError.Bad => false,
+            ChunkError.TooLarge => false,
+        }
+        assert body.len() <= 64u64
+        let _ = oob
+    }
+}
+
+test "fuzz Proto upgrade, Noise, early payload and H2 stages with mutations" {
+    let early_json = "{\"nodeKeyChallenge\":\"chalpub:0000000000000000000000000000000000000000000000000000000000000000\"}"
+    let f0 = make_fixture(early_json)?
+    let valid = std.bytes.Bytes.new()
+    valid.push_bytes(f0.server.init_wire.view_of())
+    let head_len_opt = head_end(valid.view_of())
+    let .Some(head_len) = head_len_opt else { assert false; return }
+    // Layout: 101 head, 51-byte Noise response, one sealed early record, then H2 records.
+    let early_rec_len: u64 = 28u64 + early_json.len
+    let noise_end: u64 = head_len + 51u64
+    let early_end: u64 = noise_end + early_rec_len
+    assert early_end <= valid.len()
+    let starts: Vec<u64> = [0u64, head_len, noise_end, early_end]
+    let ends: Vec<u64> = [head_len, noise_end, early_end, valid.len()]
+    let state: u64 = 0xA5A5_5A5A_F0F0_0F0Fu64
+    for stage in 0..4u64 {
+        let start = starts[stage]
+        let end = ends[stage]
+        let span: u64 = end - start
+        for _iter in 0..50u64 {
+            let proto = fuzz_client_proto()?
+            let mp = proto
+            let copy = std.bytes.Bytes.new()
+            copy.push_bytes(valid.view_of())
+            let pos = start + (fuzz_rand(mut state) % span)
+            let old = copy.byte(pos)
+            let mask: u8 = (1u8 << ((fuzz_rand(mut state) % 8u64).to_u8())) | 1u8
+            let mut_byte: [u8; 1] = [old ^ mask]
+            // Overwrite the byte by building a fresh buffer.
+            let mutated = std.bytes.Bytes.new()
+            mutated.push_bytes(copy.view_range(0, pos))
+            mutated.push_bytes(mut_byte)
+            mutated.push_bytes(copy.view_range(pos + 1u64, copy.len()))
+            let split = fuzz_rand(mut state) % (mutated.len() + 1u64)
+            let ok1 = fuzz_push(mut mp, mutated.view_range(0, split))
+            let ok2 = ok1 && fuzz_push(mut mp, mutated.view_range(split, mutated.len()))
+            let _ = ok2
+            assert mp.pending_head_bytes() <= MAX_HEAD_BYTES
+            let out = std.bytes.Bytes.new()
+            mp.drain_out(mut out)
+            assert out.len() <= MAX_HEAD_BYTES + 4096u64
+        }
+        // Random truncation of the same valid wire.
+        for _iter in 0..25u64 {
+            let proto = fuzz_client_proto()?
+            let mp = proto
+            let cut = fuzz_rand(mut state) % (valid.len() + 1u64)
+            let _ = fuzz_push(mut mp, valid.view_range(0, cut))
+            assert mp.pending_head_bytes() <= MAX_HEAD_BYTES
+        }
+    }
+    // Pure random bytes into a fresh Proto (head stage) with random chunking.
+    for _iter in 0..80u64 {
+        let proto = fuzz_client_proto()?
+        let mp = proto
+        let n: u64 = fuzz_rand(mut state) % 400u64
+        let buf = Vec.with_capacity<u8>(n)
+        for _j in 0..n { buf.push((fuzz_rand(mut state) % 256u64).to_u8()) }
+        let at: u64 = 0u64
+        while at < n {
+            let take = std.num.min<u64>(1u64 + (fuzz_rand(mut state) % 17u64), n - at)
+            let _ = fuzz_push(mut mp, buf.view_of()[at..at + take])
+            assert mp.pending_head_bytes() <= MAX_HEAD_BYTES
+            at += take
+        }
+        let out = std.bytes.Bytes.new()
+        mp.drain_out(mut out)
+        assert out.len() <= MAX_HEAD_BYTES + 4096u64
+    }
+}
+
+test "fuzz H2 frames over an established Noise connection never trap or grow" {
+    let state: u64 = 0x0F1E_2D3C_4B5A_6978u64
+    for iter in 0..40u64 {
+        let f = make_fixture("")?
+        let mf = f
+        let proto = mf.proto
+        let init_copy = std.bytes.Bytes.new()
+        init_copy.push_bytes(mf.server.init_wire.view_of())
+        let ok = fuzz_push(mut proto, init_copy.view_of())
+        assert ok
+        assert proto.established()
+        let evs: Vec<ProtoEvent> = []
+        proto.drain_events(mut evs)
+        // Seal either random plaintext or a mutated valid SETTINGS frame as the next records.
+        let plain = std.bytes.Bytes.new()
+        if iter % 2u64 == 0u64 {
+            let n: u64 = 32u64 + (fuzz_rand(mut state) % 480u64)
+            for _j in 0..n { plain.push_byte((fuzz_rand(mut state) % 256u64).to_u8()) }
+        } else {
+            let settings = std.bytes.Bytes.new()
+            let dummy = http.H2Conn.open(.Server, http.H2Config.streaming(), mut settings)
+            let _ = dummy
+            let sv = settings.view_of()
+            let copy = Vec.with_capacity<u8>(sv.len())
+            copy.push_bytes(sv)
+            let pos = fuzz_rand(mut state) % copy.len()
+            copy[pos] = copy[pos] ^ ((fuzz_rand(mut state) % 255u64 + 1u64).to_u8())
+            plain.push_bytes(copy.view_of())
+        }
+        let wire = std.bytes.Bytes.new()
+        let sealed = try {
+            mf.server.conn.seal(plain.view_of(), mut wire)?
+            true
+        } catch {
+            e => { let _ = e; false }
+        }
+        if sealed {
+            let _ = fuzz_push(mut proto, wire.view_of())
+            let out = std.bytes.Bytes.new()
+            proto.drain_out(mut out)
+            assert proto.pending_head_bytes() == 0u64
+            assert out.len() <= MAX_RX_BUFFER
+        }
+        let evs2: Vec<ProtoEvent> = []
+        proto.drain_events(mut evs2)
+        assert evs2.len() <= 8u64
+    }
+}

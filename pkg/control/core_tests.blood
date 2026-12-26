@@ -395,3 +395,106 @@ test "oversized upgrade head and bad early JSON are rejected" {
     }
     assert rejected
 }
+
+
+// ---------------------------------------------------------------------------
+// Chunked transfer decoding for /key
+// ---------------------------------------------------------------------------
+
+priv fn chunk_decode_all(text: str, max: u64) -> str fails { ChunkError, std.Malformed } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(text)
+    let body = std.bytes.Bytes.new()
+    let r = decode_chunked(mut rx, mut body, max)?
+    match r {
+        .NeedMore => fail ChunkError.Bad,
+        .Done => (),
+    }
+    body.to_str()?
+}
+
+test "chunked decoder accepts the standard example at every split" {
+    let wire = "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"
+    let s: str = chunk_decode_all(wire, 64u64)?
+    assert s == "Wikipedia"
+    // Feed the same wire one byte at a time, resuming the decoder.
+    let rx = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let done = false
+    for i in 0..wire.len {
+        let b: [u8; 1] = [wire.byte(i)]
+        rx.push_bytes(b)
+        let r = decode_chunked(mut rx, mut body, 64u64)?
+        if r is .Done { done = true }
+    }
+    assert done && (body.to_str() ?? "") == "Wikipedia"
+    // Every two-chunk split point resumes correctly.
+    let split: u64 = 1u64
+    while split < wire.len {
+        let rx2 = std.bytes.Bytes.new()
+        let body2 = std.bytes.Bytes.new()
+        let wv: Vec<u8> = std.bytes.of_str(wire)
+        rx2.push_bytes(wv.view_of()[0..split])
+        let r1 = decode_chunked(mut rx2, mut body2, 64u64)?
+        if r1 is .NeedMore {
+            rx2.push_bytes(wv.view_of()[split..])
+            let r2 = decode_chunked(mut rx2, mut body2, 64u64)?
+            assert r2 is .Done
+        }
+        assert (body2.to_str() ?? "") == "Wikipedia"
+        split += 1u64
+    }
+}
+
+test "chunked decoder handles extensions, trailers and leading zeros" {
+    let s1: str = chunk_decode_all("000a;name=value\r\n0123456789\r\n0\r\nX-Trailer: yes\r\n\r\n", 16u64)?
+    assert s1 == "0123456789"
+    let s2: str = chunk_decode_all("0\r\n\r\n", 16u64)?
+    assert s2 == ""
+}
+
+test "chunked decoder rejects malformed chunks and overflow before waiting for data" {
+    let cases: Vec<str> = [
+        "zzzz\r\n",
+        "\r\n",
+        "-1\r\n",
+        "fffffffffffffffff\r\n",
+        "4\r\nWikiX\r\n0\r\n\r\n",
+        "4\r\nWik",
+    ]
+    for c in cases {
+        let bad = try {
+            let _ = chunk_decode_all(c, 64u64)?;
+            false
+        } catch {
+            ChunkError.Bad => true,
+            ChunkError.TooLarge => false,
+            std.Malformed { .. } => false,
+        }
+        assert bad
+    }
+    // Size above the decoded cap fails before the payload arrives.
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("11\r\n")
+    let body = std.bytes.Bytes.new()
+    let too_big = try {
+        let _ = decode_chunked(mut rx, mut body, 16u64)?;
+        false
+    } catch {
+        ChunkError.TooLarge => true,
+        ChunkError.Bad => false,
+    }
+    assert too_big
+    // A body exactly at the cap passes; one byte over fails.
+    let s: str = chunk_decode_all("10\r\n0123456789abcdef\r\n0\r\n\r\n", 16u64)?
+    assert s == "0123456789abcdef"
+    let over = try {
+        let _ = chunk_decode_all("10\r\n0123456789abcdef\r\n0\r\n\r\n", 15u64)?;
+        false
+    } catch {
+        ChunkError.TooLarge => true,
+        ChunkError.Bad => false,
+        std.Malformed { .. } => false,
+    }
+    assert over
+}

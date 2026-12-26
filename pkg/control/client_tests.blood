@@ -27,6 +27,16 @@ priv struct Scenario {
     pub watchdog_ms: u64 = 120_000u64
     pub steps: u64 = 400u64
     pub step_ms: u64 = 10u64
+    pub wall_base_ms: u64 = 0u64
+    pub control_host: str = "127.0.0.1"
+    pub resolve_addrs: Vec<str> = []
+    pub empty_resolve: bool = false
+    pub dial_timeout_ms: u64 = 2_000u64
+    pub connect_timeout_ms: u64 = 5_000u64
+    pub empty_backend_log_id: bool = false
+    pub chunked_key_response: bool = false
+    pub chunked_key_too_large: bool = false
+    pub ping_mode: u64 = 0u64
 }
 
 priv struct FakeCtrl {
@@ -55,16 +65,25 @@ priv struct FakeCtrl {
     pub saw_omit_peers: bool = false,
     pub map_stream_id: u32 = 0,
     pub last_node_key: Option<tskey.NodePublic> = .None,
+    pub ping_enable: bool = false,
+    pub ping_url: str = "",
+    pub ping_url_is_noise: bool = false,
+    pub ping_types: str = "",
+    pub ping_duplicate: bool = false,
+    pub ping_sent: bool = false,
+    pub noise_head_requests: u64 = 0,
+    pub http_head_requests: u64 = 0,
 }
 
 priv struct ServerStream {
     pub path: str = "",
+    pub method: str = "",
     pub body: std.bytes.Bytes,
 }
 
 impl std.Default for ServerStream {
     fn default() -> ServerStream {
-        ServerStream { path: "", body: std.bytes.Bytes.new() }
+        ServerStream { path: "", method: "", body: std.bytes.Bytes.new() }
     }
 }
 
@@ -98,6 +117,8 @@ priv struct Observed {
     pub ping_heads: Vec<bool> = [],
     pub early_noise: u64 = 0,
     pub fd_ops: u64 = 0,
+    pub fd_registers: u64 = 0,
+    pub resolve_requests: u64 = 0,
     pub saw_running: bool = false,
     pub sent_endpoints: bool = false,
     pub sent_logout: bool = false,
@@ -372,6 +393,24 @@ priv fn server_respond(
     s.h2 = .Some(h2)
 }
 
+priv fn server_respond_head_only(mut s: ServerConn, id: u32, status: u16) fails { Error } {
+    let h2_o = std.mem.take(mut s.h2)
+    let .Some(h2) = h2_o else { return }
+    let st_text: str = ""
+    std.text.push_u64(mut st_text, status.to_u64())
+    let st_v: Vec<u8> = std.bytes.of_str(st_text)
+    let headers: Vec<http.H2Field> = [http.H2Field.new(b":status", st_v.view_of())]
+    try {
+        h2.send_headers(id, headers, true, mut s.h2_out)?
+    } catch {
+        http.H2Error { stream, code } => {
+            s.h2 = .Some(h2)
+            fail Error.H2Failure { stream, code: http.H2Code.to_u32(code) }
+        },
+    }
+    s.h2 = .Some(h2)
+}
+
 priv fn server_handle_register(
     mut s: ServerConn,
     mut ctrl: FakeCtrl,
@@ -531,6 +570,35 @@ priv fn server_handle_map(
         },
     }
     s.h2 = .Some(h2_2)
+    if ctrl.ping_enable && !ctrl.ping_sent {
+        ctrl.ping_sent = true
+        let ping_resp: tailcfg.MapResponse = std.Default.default()
+        ping_resp.keep_alive = true
+        ping_resp.ping_request = .Some(tailcfg.PingRequest {
+            url: ctrl.ping_url.clone(),
+            url_is_noise: ctrl.ping_url_is_noise,
+            log: false,
+            types: ctrl.ping_types.clone(),
+            ip: .None,
+            payload: [],
+        })
+        let pjson = std.json.encode<tailcfg.MapResponse>(ping_resp)
+        let pfr = frame_json(pjson)
+        let copies: u64 = if ctrl.ping_duplicate { 2u64 } else { 1u64 }
+        for _i in 0..copies {
+            let h2_o3 = std.mem.take(mut s.h2)
+            let .Some(h2_3) = h2_o3 else { return }
+            try {
+                h2_3.send_data(id, pfr.view_of(), false, mut s.h2_out)?
+            } catch {
+                http.H2Error { stream, code } => {
+                    s.h2 = .Some(h2_3)
+                    fail Error.H2Failure { stream, code: http.H2Code.to_u32(code) }
+                },
+            }
+            s.h2 = .Some(h2_3)
+        }
+    }
 }
 
 priv fn server_push_after_update(
@@ -593,7 +661,11 @@ priv fn server_handle_h2_event(
                 .Some(p) => p,
                 .None => "",
             }
-            let mut_entry = ServerStream { path, body: std.bytes.Bytes.new() }
+            let method: str = match find_h2_header(headers, ":method") {
+                .Some(m) => m,
+                .None => "",
+            }
+            let mut_entry = ServerStream { path, method, body: std.bytes.Bytes.new() }
             s.streams.insert(stream, mut_entry)
             if end_stream {
                 server_complete_stream(mut s, mut ctrl, scenario, stream)?
@@ -631,13 +703,39 @@ priv fn server_complete_stream(
     let entry = s.streams.take_or_default(stream)
     let _ = s.streams.remove(stream)
     let path = entry.path.clone()
+    let method = entry.method.clone()
     let body = std.bytes.Bytes.new()
     std.mem.swap(mut body, mut entry.body)
-    if path.ends_with("/machine/register") {
+    if method == "HEAD" {
+        ctrl.noise_head_requests += 1u64
+        server_respond_head_only(mut s, stream, 200u16)?
+    } else if path.ends_with("/machine/register") {
         server_handle_register(mut s, mut ctrl, scenario, stream, body.view_of())?
     } else if path.ends_with("/machine/map") {
         server_handle_map(mut s, mut ctrl, scenario, stream, body.view_of())?
     }
+}
+
+priv fn push_chunk(mut b: std.bytes.Bytes, data: [u8]) {
+    let n: u64 = data.len
+    if n == 0u64 { return }
+    let hex: str = ""
+    let digits: u64 = if n >= 1u64 << 32u64 { 9u64 } else if n >= 1u64 << 28u64 { 8u64 } else if n >= 1u64 << 24u64 { 7u64 } else if n >= 1u64 << 20u64 { 6u64 } else if n >= 1u64 << 16u64 { 5u64 } else if n >= 1u64 << 12u64 { 4u64 } else if n >= 1u64 << 8u64 { 3u64 } else if n >= 1u64 << 4u64 { 2u64 } else { 1u64 }
+    let i: u64 = digits
+    while i > 0u64 {
+        i -= 1u64
+        let nib: u8 = ((n >> (i * 4u64)) & 0xFu64).to_u8()
+        let c: u8 = if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) }
+        hex.push_byte(c)
+    }
+    b.push_str(hex)
+    b.push_str("\r\n")
+    b.push_bytes(data)
+    b.push_str("\r\n")
+}
+
+priv fn wall_at(scenario: Scenario, now: u64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: ((scenario.wall_base_ms + now) * 1_000_000u64).to_i64() }
 }
 
 priv fn server_tick(mut s: ServerConn, mut ctrl: FakeCtrl, scenario: Scenario, now: u64) needs { std.sys.Net } fails { Error } {
@@ -657,7 +755,11 @@ priv fn server_tick(mut s: ServerConn, mut ctrl: FakeCtrl, scenario: Scenario, n
         let text = std.text.from_utf8_slice(head) ?? ""
         s.rx.consume(he)
         s.head_done = true
-        if text.starts_with("GET /key") || text.starts_with("GET /") {
+        if text.starts_with("HEAD ") {
+            ctrl.http_head_requests += 1u64
+            s.tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            s.close_after_flush = true
+        } else if text.starts_with("GET /key") || text.starts_with("GET /") {
             s.is_key = true
             ctrl.key_requests += 1
             let bad: bool = scenario.bad_key_response_first && ctrl.key_requests == 1u64
@@ -670,11 +772,26 @@ priv fn server_tick(mut s: ServerConn, mut ctrl: FakeCtrl, scenario: Scenario, n
                 }
                 std.json.encode<tailcfg.OverTLSPublicKeyResponse>(resp)
             }
-            let resp_text: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
-            std.text.push_u64(mut resp_text, body_text.len)
-            resp_text.push("\r\nConnection: close\r\n\r\n")
-            resp_text.push(body_text)
-            s.tx.push_str(resp_text)
+            if scenario.chunked_key_response || scenario.chunked_key_too_large {
+                s.tx.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                if scenario.chunked_key_too_large {
+                    // 0x10001 = 65537 > MAX_KEY_RESPONSE.
+                    s.tx.push_str("10001\r\n")
+                } else {
+                    let bv: Vec<u8> = std.bytes.of_str(body_text)
+                    let n = bv.len()
+                    push_chunk(mut s.tx, bv[0..1])
+                    push_chunk(mut s.tx, bv[1..10])
+                    push_chunk(mut s.tx, bv[10..n])
+                    s.tx.push_str("0\r\n\r\n")
+                }
+            } else {
+                let resp_text: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                std.text.push_u64(mut resp_text, body_text.len)
+                resp_text.push("\r\nConnection: close\r\n\r\n")
+                resp_text.push(body_text)
+                s.tx.push_str(resp_text)
+            }
             s.close_after_flush = true
         } else if text.starts_with("POST /ts2021") {
             ctrl.upgrade_requests += 1
@@ -811,11 +928,20 @@ priv fn drain_client(
             match move ev {
                 .Fd { op, token, fd, interest } => {
                     obs.fd_ops += 1u64
+                    if op is .Register { obs.fd_registers += 1u64 }
                     let _ = apply_fd_op(mut poll, token, fd, op, interest)
                 },
                 .ResolveNeeded { host } => {
-                    let addrs: Vec<str> = ["127.0.0.1"]
-                    client.on_resolved(host, addrs, now, wall)
+                    obs.resolve_requests += 1u64
+                    if scenario.empty_resolve {
+                        let addrs: Vec<str> = []
+                        client.on_resolved(host, addrs, now, wall)
+                    } else if scenario.resolve_addrs.len() > 0u64 {
+                        client.on_resolved(host, scenario.resolve_addrs, now, wall)
+                    } else {
+                        let addrs: Vec<str> = ["127.0.0.1"]
+                        client.on_resolved(host, addrs, now, wall)
+                    }
                 },
                 .NodeKeyChanged { public } => {
                     obs.event_order.push("nodekey")
@@ -898,6 +1024,31 @@ priv fn run_fake(scenario: Scenario) -> RunResult needs { std.sys.Net, std.sys.R
         control_pub,
         auth_key_expected: scenario.auth_key_expected.clone(),
     }
+    if scenario.ping_mode > 0u64 {
+        mut_ctrl.ping_enable = true
+    }
+    if scenario.ping_mode == 1u64 || scenario.ping_mode == 6u64 {
+        mut_ctrl.ping_url = "https://control.test/ping/noise"
+        mut_ctrl.ping_url_is_noise = true
+        mut_ctrl.ping_types = ""
+        mut_ctrl.ping_duplicate = scenario.ping_mode == 6u64
+    } else if scenario.ping_mode == 2u64 {
+        mut_ctrl.ping_url = "http://127.0.0.1:${port}/ping/aux"
+        mut_ctrl.ping_url_is_noise = false
+        mut_ctrl.ping_types = ""
+    } else if scenario.ping_mode == 3u64 {
+        mut_ctrl.ping_url = "ftp://bad.example/ping"
+        mut_ctrl.ping_url_is_noise = false
+        mut_ctrl.ping_types = ""
+    } else if scenario.ping_mode == 4u64 {
+        mut_ctrl.ping_url = "http://control.test/ping/noise"
+        mut_ctrl.ping_url_is_noise = true
+        mut_ctrl.ping_types = ""
+    } else if scenario.ping_mode == 5u64 {
+        mut_ctrl.ping_url = ""
+        mut_ctrl.ping_url_is_noise = false
+        mut_ctrl.ping_types = ""
+    }
     let conns: Vec<ServerConn> = []
     let mut_obs = Observed {}
     let auth_key: str = if scenario.auth_key_expected.len > 0u64 {
@@ -907,12 +1058,14 @@ priv fn run_fake(scenario: Scenario) -> RunResult needs { std.sys.Net, std.sys.R
     }
     let hi: tailcfg.Hostinfo = std.Default.default()
     hi.hostname = "blood-test"
-    hi.backend_log_id = "test-backend-log-id"
+    if !scenario.empty_backend_log_id {
+        hi.backend_log_id = "test-backend-log-id"
+    }
     hi.os = "linux"
     let machine_key = make_test_key(130u8)
     let node_key = make_test_node_key(140u8)
     let cfg = Config {
-        control_url: "http://127.0.0.1:${port}",
+        control_url: "http://${scenario.control_host}:${port}",
         machine_key,
         node_key,
         auth_key,
@@ -920,11 +1073,11 @@ priv fn run_fake(scenario: Scenario) -> RunResult needs { std.sys.Net, std.sys.R
         hostinfo: .Some(hi),
         token_base: TEST_CLIENT_TOKEN_BASE,
         watchdog_ms: scenario.watchdog_ms,
-        dial_timeout_ms: 2_000u64,
-        connect_timeout_ms: 5_000u64,
+        dial_timeout_ms: scenario.dial_timeout_ms,
+        connect_timeout_ms: scenario.connect_timeout_ms,
     }
     let client = Client.new(cfg)?
-    client.start(0u64, std.time.Timestamp { ns: 0i64 })
+    client.start(0u64, wall_at(scenario, 0u64))
 
     let now: u64 = 0u64
     let step: u64 = 0u64
@@ -939,8 +1092,8 @@ priv fn run_fake(scenario: Scenario) -> RunResult needs { std.sys.Net, std.sys.R
         }
         for ev in toks {
             if ev.token.raw == TOK_LISTENER { continue }
-            client.on_ready(ev.token.raw, Ready { readable: ev.readable, writable: ev.writable }, now, std.time.Timestamp { ns: (now * 1_000_000u64).to_i64() })
-            drain_client(mut client, mut poll, mut mut_obs, scenario, now, std.time.Timestamp { ns: (now * 1_000_000u64).to_i64() })
+            client.on_ready(ev.token.raw, Ready { readable: ev.readable, writable: ev.writable }, now, wall_at(scenario, now))
+            drain_client(mut client, mut poll, mut mut_obs, scenario, now, wall_at(scenario, now))
         }
         // 2. Accept new server-side connections.
         let accepted: u64 = 0u64
@@ -983,10 +1136,10 @@ priv fn run_fake(scenario: Scenario) -> RunResult needs { std.sys.Net, std.sys.R
             break
         }
         // 4. Drain events produced by server responses.
-        drain_client(mut client, mut poll, mut mut_obs, scenario, now, std.time.Timestamp { ns: (now * 1_000_000u64).to_i64() })
+        drain_client(mut client, mut poll, mut mut_obs, scenario, now, wall_at(scenario, now))
         // 5. Advance fake time and deliver timers.
         now += scenario.step_ms
-        let wall = std.time.Timestamp { ns: (now * 1_000_000u64).to_i64() }
+        let wall = wall_at(scenario, now)
         client.on_timer(now, wall)
         drain_client(mut client, mut poll, mut mut_obs, scenario, now, wall)
     }
@@ -1322,3 +1475,211 @@ test "control client bounds a hostile map frame length and retries the map" {
     }
 }
 
+
+
+test "control client reads a chunked /key response in many small chunks" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            chunked_key_response: true,
+            steps: 300u64,
+        }
+        let res = run_fake(sc)?
+        assert res.ctrl.key_requests == 1u64
+        assert res.obs.errors.len() == 0u64
+        assert res.final_state is .Running
+        assert res.ctrl.register_count == 1u64
+    }
+}
+
+test "control client bounds an oversized chunked /key response" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            chunked_key_too_large: true,
+            steps: 120u64,
+        }
+        let res = run_fake(sc)?
+        let saw = false
+        for err in res.obs.errors {
+            if err is .ResponseTooLarge { saw = true }
+        }
+        assert saw
+        assert res.ctrl.key_requests >= 1u64
+        assert !(res.final_state is .Running)
+    }
+}
+
+test "control client rejects an empty hostinfo backend_log_id" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            empty_backend_log_id: true,
+            steps: 60u64,
+        }
+        let res = run_fake(sc)?
+        assert res.final_state is .Failed { error: _ }
+        let saw = false
+        for err in res.obs.errors {
+            if err is .BadConfig { saw = true }
+        }
+        assert saw
+        assert res.ctrl.upgrade_requests == 0u64
+        assert res.ctrl.register_count == 0u64
+    }
+}
+
+test "control client fails over when the first resolved address times out" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            control_host: "control.test",
+            resolve_addrs: ["127.0.0.2", "127.0.0.1"],
+            dial_timeout_ms: 100u64,
+            connect_timeout_ms: 1_000u64,
+            steps: 400u64,
+        }
+        let res = run_fake(sc)?
+        assert res.obs.errors.len() == 0u64
+        assert res.final_state is .Running
+        assert res.ctrl.register_count == 1u64
+        assert res.ctrl.key_requests == 1u64
+        assert res.obs.resolve_requests >= 1u64
+        assert res.obs.fd_registers >= 2u64
+    }
+}
+
+test "control client fails over when the first resolved address refuses" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            control_host: "control.test",
+            resolve_addrs: ["::1", "127.0.0.1"],
+            dial_timeout_ms: 300u64,
+            connect_timeout_ms: 1_000u64,
+            steps: 400u64,
+        }
+        let res = run_fake(sc)?
+        assert res.obs.errors.len() == 0u64
+        assert res.final_state is .Running
+        assert res.ctrl.register_count == 1u64
+        assert res.obs.resolve_requests >= 1u64
+    }
+}
+
+test "control client backs off when every resolved address fails" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            control_host: "control.test",
+            resolve_addrs: ["127.0.0.2"],
+            dial_timeout_ms: 50u64,
+            connect_timeout_ms: 200u64,
+            steps: 250u64,
+            step_ms: 20u64,
+        }
+        let res = run_fake(sc)?
+        let saw_connect_failed = false
+        let saw_retry_later = false
+        for err in res.obs.errors {
+            if err is .ConnectFailed { stage } {
+                if stage is .Dial { saw_connect_failed = true }
+            }
+        }
+        for st in res.obs.states {
+            if st is .RetryLater { retry_at_ms: _ } { saw_retry_later = true }
+        }
+        assert saw_connect_failed && saw_retry_later
+        assert res.obs.resolve_requests >= 2u64
+        assert res.ctrl.key_requests == 0u64
+        assert res.ctrl.register_count == 0u64
+    }
+}
+
+test "control client backs off on an empty resolved address list" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            control_host: "control.test",
+            empty_resolve: true,
+            steps: 250u64,
+            step_ms: 20u64,
+        }
+        let res = run_fake(sc)?
+        let saw_resolve = false
+        let saw_retry_later = false
+        for err in res.obs.errors {
+            if err is .ConnectFailed { stage } {
+                if stage is .Resolve { saw_resolve = true }
+            }
+        }
+        for st in res.obs.states {
+            if st is .RetryLater { retry_at_ms: _ } { saw_retry_later = true }
+        }
+        assert saw_resolve && saw_retry_later
+        assert res.obs.resolve_requests >= 2u64
+        assert res.ctrl.register_count == 0u64
+    }
+}
+
+test "control client answers a PingRequest HEAD over Noise" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            ping_mode: 1u64,
+            steps: 250u64,
+        }
+        let res = run_fake(sc)?
+        assert res.obs.ping_heads.len() == 1u64 && res.obs.ping_heads[0]
+        assert res.ctrl.noise_head_requests == 1u64
+        assert res.ctrl.http_head_requests == 0u64
+        assert res.obs.errors.len() == 0u64
+        assert res.final_state is .Running
+    }
+}
+
+test "control client answers a PingRequest HEAD over the auxiliary connection" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            ping_mode: 2u64,
+            steps: 250u64,
+        }
+        let res = run_fake(sc)?
+        assert res.obs.ping_heads.len() == 1u64 && res.obs.ping_heads[0]
+        assert res.ctrl.http_head_requests == 1u64
+        assert res.ctrl.noise_head_requests == 0u64
+        assert res.obs.errors.len() == 0u64
+        assert res.final_state is .Running
+    }
+}
+
+test "control client dedupes a repeated PingRequest URL" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            ping_mode: 6u64,
+            steps: 250u64,
+        }
+        let res = run_fake(sc)?
+        assert res.obs.ping_heads.len() == 1u64 && res.obs.ping_heads[0]
+        assert res.ctrl.noise_head_requests == 1u64
+        assert res.obs.errors.len() == 0u64
+    }
+}
+
+test "control client refuses PingRequest URLs outside the allowed rules" {
+    provide { std.sys.Host } {
+        // ftp scheme.
+        let sc = Scenario { ping_mode: 3u64, steps: 200u64 }
+        let res = run_fake(sc)?
+        assert res.obs.ping_heads.len() == 1u64 && !res.obs.ping_heads[0]
+        assert res.ctrl.noise_head_requests == 0u64 && res.ctrl.http_head_requests == 0u64
+        assert res.final_state is .Running
+    }
+    provide { std.sys.Host } {
+        // URLIsNoise with an http scheme.
+        let sc = Scenario { ping_mode: 4u64, steps: 200u64 }
+        let res = run_fake(sc)?
+        assert res.obs.ping_heads.len() == 1u64 && !res.obs.ping_heads[0]
+        assert res.ctrl.noise_head_requests == 0u64 && res.ctrl.http_head_requests == 0u64
+    }
+    provide { std.sys.Host } {
+        // Empty URL is ignored, as Go does.
+        let sc = Scenario { ping_mode: 5u64, steps: 200u64 }
+        let res = run_fake(sc)?
+        assert res.obs.ping_heads.len() == 0u64
+        assert res.ctrl.noise_head_requests == 0u64 && res.ctrl.http_head_requests == 0u64
+        assert res.final_state is .Running
+    }
+}

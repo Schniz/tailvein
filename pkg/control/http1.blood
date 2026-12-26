@@ -328,3 +328,104 @@ priv fn is_authority_byte(c: u8) -> bool {
 priv fn is_url_tail_byte(c: u8) -> bool {
     c != ' ' && c != '"' && c != '\'' && c != '\t' && c != '\r' && c != '\n' && c != ')' && c != '(' && c != ',' && c != '>'
 }
+
+/// Chunked transfer decoding failures for the bootstrap HTTP/1.1 body reader.
+@derive(Copy, Eq, std.Show)
+pub enum ChunkError {
+    /// Malformed chunk framing, size line or trailer.
+    Bad
+    /// Decoded body would exceed the caller's bound.
+    TooLarge
+}
+
+/// One step of [[decode_chunked]].
+@derive(Copy, Eq, std.Show)
+pub enum ChunkResult {
+    /// Need more bytes in `rx`; calls may resume where they stopped.
+    NeedMore
+    /// The terminating zero-size chunk (and optional trailers) was consumed.
+    Done
+}
+
+priv const MAX_CHUNK_LINE: u64 = 128u64
+priv const MAX_CHUNK_TRAILERS: u64 = 4096u64
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+/// Parses a chunk-size line (without CRLF), allowing `;extensions` and surrounding OWS.
+pub fn parse_chunk_size(line: [u8]) -> Option<u64> {
+    let end: u64 = line.len
+    for i in 0..line.len {
+        if line[i] == ';' { end = i; break }
+    }
+    let s0: u64 = 0u64
+    let s1: u64 = end
+    while s0 < s1 && (line[s0] == ' ' || line[s0] == '\t') { s0 += 1u64 }
+    while s1 > s0 && (line[s1 - 1u64] == ' ' || line[s1 - 1u64] == '\t') { s1 -= 1u64 }
+    if s1 == s0 { return .None }
+    let v: u64 = 0u64
+    for i in s0..s1 {
+        let .Some(d) = hex_value(line[i]) else { return .None }
+        if v > (std.u64.MAX - d.to_u64()) / 16u64 { return .None }
+        v = v * 16u64 + d.to_u64()
+    }
+    .Some(v)
+}
+
+/// Incrementally decodes a chunked body from `rx` into `body`.
+///
+/// Consumes exactly the complete chunk framing from `rx` and appends decoded bytes to `body`;
+/// bytes after the complete body (if any) stay in `rx`. A chunk whose decoded size would push
+/// `body` past `max` fails with `TooLarge` before waiting for its payload.
+pub fn decode_chunked(
+    mut rx: std.bytes.Bytes,
+    mut body: std.bytes.Bytes,
+    max: u64,
+) -> ChunkResult fails { ChunkError } {
+    loop {
+        let rxv: [u8] = rx.view_of()
+        let crlf: u64 = std.bytes.find(rxv, 0u64, rxv.len(), b"\r\n")
+        if crlf >= rxv.len() {
+            if rxv.len() > MAX_CHUNK_LINE { fail ChunkError.Bad }
+            return .NeedMore
+        }
+        if crlf > MAX_CHUNK_LINE { fail ChunkError.Bad }
+        let line_end: u64 = crlf
+        let size_opt: Option<u64> = parse_chunk_size(rxv[0..line_end])
+        let .Some(chunk_size) = size_opt else { fail ChunkError.Bad }
+        let line_total: u64 = crlf + 2u64
+        if chunk_size == 0u64 {
+            // Do not consume the zero-size line until the trailer section is complete:
+            // resume starts from the same line on the next call.
+            if rxv.len() >= line_total + 2u64 && rxv[line_total] == '\r' && rxv[line_total + 1u64] == '\n' {
+                rx.consume(line_total + 2u64)
+                return .Done
+            }
+            let trail_end: u64 = std.bytes.find(rxv, line_total, rxv.len(), b"\r\n\r\n")
+            if trail_end >= rxv.len() {
+                if rxv.len() - line_total > MAX_CHUNK_TRAILERS { fail ChunkError.Bad }
+                return .NeedMore
+            }
+            if trail_end + 4u64 - line_total > MAX_CHUNK_TRAILERS { fail ChunkError.Bad }
+            rx.consume(trail_end + 4u64)
+            return .Done
+        }
+        if chunk_size > max || body.len() > max - chunk_size {
+            fail ChunkError.TooLarge
+        }
+        let need: u64 = line_total + chunk_size + 2u64
+        if rx.len() < need { return .NeedMore }
+        let data: [u8] = rx.view_of()
+        let cr_at: u64 = line_total + chunk_size
+        if data[cr_at] != '\r' || data[cr_at + 1u64] != '\n' {
+            fail ChunkError.Bad
+        }
+        body.push_bytes(data[line_total..cr_at])
+        rx.consume(need)
+    }
+}
