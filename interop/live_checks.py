@@ -7,6 +7,8 @@ servers plus a Go tsnet peer, and runs each live check. Prints PASS/FAIL per
 check and exits non-zero if any check fails.
 """
 import base64
+import fcntl
+import hashlib
 import json
 import os
 import select
@@ -108,12 +110,26 @@ class Testnet:
             self.proc.kill()
 
 
+def _blood_build_lock():
+    """Serialize Blood builds across check scripts sharing this checkout."""
+    tag = hashlib.sha256(ROOT.encode()).hexdigest()[:16]
+    path = os.path.join(tempfile.gettempdir(), "tailvein-blood-build-%s.lock" % tag)
+    fh = open(path, "w")
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    return fh
+
+
 def build_live(tmpdir, release=True):
     out = os.path.join(tmpdir, "live")
     args = ["blood", "build", "interop/live", "-o", out]
     if release:
         args.append("--release")
-    subprocess.run(args, cwd=ROOT, env=ENV, check=True)
+    lock = _blood_build_lock()
+    try:
+        subprocess.run(args, cwd=ROOT, env=ENV, check=True)
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
     return out
 
 

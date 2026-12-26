@@ -16,7 +16,9 @@ isolates the saved-key and DERP-map cache directories.
 """
 import argparse
 import atexit
+import fcntl
 import hashlib
+import http.server
 import json
 import os
 import re
@@ -30,6 +32,7 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.request
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 INTEROP = os.path.join(ROOT, "interop")
@@ -311,6 +314,118 @@ def recv_exact_py(conn, n):
 # ---------------------------------------------------------------------------
 # Process management
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Delayed DERP proxy and custom DERP-map server (for the end-to-end drain check)
+# ---------------------------------------------------------------------------
+
+class DelayProxy:
+    """TCP proxy that adds a fixed delay to every chunk in both directions."""
+
+    def __init__(self, host, port, delay_s):
+        self.target = (host, port)
+        self.delay_s = delay_s
+        self.closed = False
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.sock.settimeout(0.2)
+        self.port = self.sock.getsockname()[1]
+        self.thread = threading.Thread(target=self._accept, daemon=True)
+        self.thread.start()
+
+    def _accept(self):
+        while not self.closed:
+            try:
+                c, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+
+    def _serve(self, c):
+        try:
+            u = socket.create_connection(self.target, timeout=5)
+        except OSError:
+            try:
+                c.close()
+            except OSError:
+                pass
+            return
+        c.settimeout(0.2)
+        u.settimeout(0.2)
+
+        def pump(src, dst):
+            try:
+                while not self.closed:
+                    try:
+                        data = src.recv(16384)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    if self.delay_s:
+                        time.sleep(self.delay_s)
+                    try:
+                        dst.sendall(data)
+                    except OSError:
+                        break
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+            finally:
+                pass
+
+        t1 = threading.Thread(target=pump, args=(c, u), daemon=True)
+        t2 = threading.Thread(target=pump, args=(u, c), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        for sock in (c, u):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def close(self):
+        self.closed = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class MapServer:
+    """Tiny HTTP server for one modified DERP map body."""
+
+    def __init__(self, body):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d/derpmap.json" % self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
 
 class CheckFailed(Exception):
     pass
@@ -1405,6 +1520,87 @@ def check_addr_errors(h, name):
     need(b'"ServerPublic": "nodekey:' in out, "parse valid address stdout %r" % out[:300])
 
 
+
+def check_closed_stdout(h, name):
+    key, _, _ = h.genkey(name, "server")
+    be = h.new_echo()
+    srv, addr = h.start_server(name, key, "18080:127.0.0.1:%d" % be.port)
+    argv = [h.client_bin, "--derpmap-url=" + h.helper_info["derpmap_url"], addr, "18080"]
+    p = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=h.env(),
+    )
+    try:
+        p.stdout.close()
+        try:
+            p.stdin.write(b"closed stdout\n")
+            p.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        try:
+            rc = p.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            raise CheckFailed("client did not exit after closed stdout")
+        err = p.stderr.read()
+        need(rc == -signal.SIGPIPE, "closed-stdout exit code %r, want -SIGPIPE; stderr=%r" % (rc, err[-400:]))
+        need(err == b"", "closed-stdout stderr %r, want empty" % err)
+        return "died by SIGPIPE"
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        for f in (p.stdin, p.stderr):
+            try:
+                if f:
+                    f.close()
+            except Exception:
+                pass
+
+
+def check_drain_delay(h, name):
+    orig = h.helper_info
+    delay_s = 0.025
+    proxy = DelayProxy("127.0.0.1", orig["derp_port"], delay_s)
+    maps = None
+    try:
+        body = urllib.request.urlopen(orig["derpmap_url"], timeout=10).read()
+        dm = json.loads(body)
+        for reg in dm.get("Regions", {}).values():
+            for node in reg.get("Nodes", []):
+                node["DERPPort"] = proxy.port
+        maps = MapServer(json.dumps(dm).encode())
+        info = dict(orig)
+        info["derpmap_url"] = maps.url
+        key, _, _ = h.genkey(name, "server", info=info)
+        # One-shot server mode exercises both drain hooks: the server drains before
+        # exiting after its stdout copy, and the client drains before exiting on EOF.
+        srv, addr = h.start_server(name, key, None, info=info, env_extra=DERP_ONLY_ENV)
+        payload = bytes(((i * 131 + 17) & 0xFF) for i in range(64 * 1024))
+        p = h.start_client(addr, None, info=info, env_extra=DERP_ONLY_ENV)
+        p.write(payload)
+        p.close_stdin()
+        rc = p.wait_exit(60)
+        need(rc == 0, "drain-delay client exit %r: stderr=%r" % (rc, p.stderr_bytes()))
+        src = srv.wait_exit(30)
+        need(src == 0, "drain-delay one-shot server exit %r: stderr=%r" % (src, srv.stderr_bytes()))
+        need(p.stdout_bytes() == b"", "drain-delay client stdout %r, want empty" % p.stdout_bytes()[:100])
+        got = srv.stdout_bytes()
+        need(
+            got == payload,
+            "drain-delay lost or changed last bytes: got %d of %d bytes" % (len(got), len(payload)),
+        )
+        return "64KiB with +%dms DERP delay in both directions" % int(delay_s * 1000)
+    finally:
+        if maps is not None:
+            maps.close()
+        proxy.close()
+
+
 def check_ctrl_c(h, name):
     key, _, _ = h.genkey(name, "server")
     be = h.new_echo()
@@ -1465,6 +1661,8 @@ CHECKS = [
     ("server-killed", check_server_killed),
     ("addr-errors", check_addr_errors),
     ("ctrl-c", check_ctrl_c),
+    ("closed-stdout", check_closed_stdout),
+    ("drain-delay", check_drain_delay),
     ("bulk-100mb", check_bulk_100mb),
     ("full-duplex", check_full_duplex),
 ]
@@ -1502,15 +1700,29 @@ def build_derphelper(tmp):
     return out
 
 
+def _blood_build_lock():
+    """Serialize Blood builds across check scripts sharing this checkout."""
+    tag = hashlib.sha256(ROOT.encode()).hexdigest()[:16]
+    path = os.path.join(tempfile.gettempdir(), "tailvein-blood-build-%s.lock" % tag)
+    fh = open(path, "w")
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    return fh
+
+
 def build_blood_tailcat(tmp):
     out = os.path.join(tmp, "tailcat-blood")
-    r = subprocess.run(
-        ["blood", "build", "cmd/tailcat", "-o", out],
-        cwd=ROOT,
-        env=BLOOD_ENV,
-        capture_output=True,
-        text=True,
-    )
+    lock = _blood_build_lock()
+    try:
+        r = subprocess.run(
+            ["blood", "build", "cmd/tailcat", "-o", out],
+            cwd=ROOT,
+            env=BLOOD_ENV,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
     if r.returncode != 0:
         raise RuntimeError("build Blood tailcat failed:\n%s\n%s" % (r.stdout, r.stderr))
     return out

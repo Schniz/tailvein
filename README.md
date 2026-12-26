@@ -1,77 +1,103 @@
 # tailvein
 
-A port of Tailscale's Go `tsnet` library, and later `tailcat`, to the Blood programming language.
+A Blood port of Tailscale's `tsnet` library and `tailcat` CLI. The protocol packages are
+SANS-I/O state machines; `tsnet` is the only package that owns sockets, threads and clocks.
 
-The workspace is a Blood workspace. Each protocol package is a without-I/O (SANS-I/O) state
-machine. Only `tsnet` owns sockets, tasks and clocks.
+> **Warning:** Blood's cryptography and TLS/HTTP stack are unaudited. This port is not for
+> production.
 
-> **Warning:** Blood's cryptography (`std.crypto`, `pkg/tls`, `pkg/tls.io`, `pkg/http/tls`) is
-> unaudited and not for production. This port is also not for production.
+The workspace pins Blood **0.0.23** in `workspace.blood`; commands in this folder select
+`~/.blood/toolchains/v0.0.23` automatically. Check with `blood --version`.
 
-## Package status
+## What works
 
-| Package | Kind | Status | Depends on |
-|---|---|---|---|
-| `pkg/nacl` | crypto primitives | done: HSalsa20, XSalsa20, secretbox, box, tests | std only |
-| `pkg/tskey` | key types | done: machine, node, disco, challenge keys, tests | `nacl` |
-| `pkg/tsnoise` | protocol | placeholder | `tskey` |
-| `pkg/tailcfg` | protocol types | placeholder | `tskey` |
-| `pkg/disco` | protocol | placeholder | `nacl`, `tskey` |
-| `pkg/stun` | protocol | placeholder | none |
-| `pkg/derp` | protocol | placeholder | `nacl`, `tskey` |
-| `pkg/wg` | protocol | placeholder | `tskey` |
-| `pkg/ipstack` | protocol | placeholder | none |
-| `pkg/pktfilter` | protocol | placeholder | `tailcfg` |
-| `pkg/netcheck` | protocol | placeholder | `stun`, `tailcfg` |
-| `pkg/control` | transport adapter | placeholder | `tskey`, `tsnoise`, `tailcfg`, `http`, `tls`, `tls.io` |
-| `pkg/magicsock` | transport adapter | placeholder | `tskey`, `disco`, `stun`, `derp`, `netcheck`, `tailcfg`, `wg`, `tls`, `tls.io` |
-| `tsnet` | public API and engine | placeholder | all of the above, `http` |
+- **`tsnet`**: the Go-style public API — `Server.start` / `start_static`, `Server.listen`,
+  `Server.listen_packet`, `Server.listen_any`, `Server.dial`, `Listener.accept`, `Conn` read /
+  write / half-close, `Server.up` / `status` / `tailscale_ips` / `whois` / `ping`, graceful
+  shutdown, interactive login, persistent node keys, and the control-free static netmap seam
+  used by tailcat.
+- **`cmd/tailcat`**: `serve` (one-shot stdout, port sets, ranges, host:port and Unix-socket
+  targets, catch-all Unix socket, proxy targets, `--allow`, `--psk`, `--log` and the idle-client
+  sweep), `forward`, `ping` (`--until-direct`), `parse`, `resolve`, `genkey`, `printpub`,
+  `version` and `help`. DERP-only paths honour `TS_DEBUG_ALWAYS_USE_DERP` and
+  `TS_DEBUG_NEVER_DIRECT_UDP`. `serve` caps concurrent relayed connections at 1024 (override
+  with `TAILCAT_MAX_CONNECTIONS`).
+- **Libraries**: `pkg/tailcat` (address wire format, keys, DERP map, Meow handshake), plus the
+  protocol and transport packages under `pkg/` (`nacl`, `tskey`, `tailcfg`, `disco`, `stun`,
+  `derp`, `wg`, `ipstack`, `pktfilter`, `netcheck`, `control`, `magicsock`).
 
-Protocol packages do not use host capabilities, except `.Random` where key or nonce generation
-needs it. Leaf packages declare `caps: []` or `caps: [.Random]`.
+## Unsupported
 
-## Compiler version
+- **`tsnet`**: `ListenTLS`, Funnel, SSH, OAuth / workload identity federation, peer relay,
+  hybrid post-quantum handshakes, tailnet lock, and DERP hash pins.
+- **`tailcat`**: SSH, file copy/listing/receive, `exec`, exit-node, SOCKS5, web/browse, QR
+  codes, `--hybrid`, and DNS TXT address lookup.
 
-The workspace pins the compiler in `workspace.blood`:
-
-```blood
-Workspace {
-    members: ["pkg/*", "tsnet"]
-    toolchain: "0.0.23"
-    ...
-}
-```
-
-The pin makes any `blood` command run in this folder switch to
-`~/.blood/toolchains/v0.0.23`. The global default stays at 0.0.20. `blood toolchain use 0.0.23`
-writes the same pin. `BLOOD_TOOLCHAIN=local` ignores the pin.
+Unsupported tailcat features fail with `tailcat: not supported: <feature>`.
 
 ## Build and test
 
 ```sh
-blood check        # whole workspace
-blood lint         # whole workspace, zero findings
-blood test         # whole workspace tests
-blood test pkg/nacl
-blood test pkg/tskey
-blood map --sig 'nacl.*'
-blood map --sig 'tskey.*'
+blood check                 # type-check the whole workspace
+blood lint                  # must report zero findings
+blood test                  # unit and integration tests
+blood build interop/live -o .tmp.dontcommit/live
+blood build cmd/tailcat -o .tmp.dontcommit/tailcat
 ```
 
-The compiler version must be 0.0.23. Verify with `blood --version` in the repo root.
+Put temporary output under `.tmp.dontcommit/` (ignored by git). Do not write it in the root.
 
-`package.lock` pins Blood's own packages (`http`, `tls`, `tls.io`, `schedule`) to the `v0.0.23`
-tag. Run `blood pkg lock` after a manifest change.
+## Examples
+
+**tsnet** — `interop/live/main.blood` is a small driver over the public `tsnet` API. Start the
+local Go testnet from `interop/` (`go run ./cmd/testnet`), then run the built driver with the
+control URL, CA path, state dir and auth key it prints:
+
+```sh
+blood build interop/live -o .tmp.dontcommit/live
+.tmp.dontcommit/live <control_url> <ca_pem_path> <state_dir> <auth_key> serve 0
+```
+
+See `interop/README.md` for the full driver protocol and the Go peers it can dial.
+
+**tailcat** — with a local DERP/STUN/map helper from `interop/` (`go run ./cmd/derphelper`
+prints `derpmap_url`, `ca_pem_path` and `derp_port`):
+
+```sh
+B=.tmp.dontcommit/tailcat
+$B genkey --key=my-server --region=1 --force
+SSL_CERT_FILE=<ca_pem_path> $B serve --key=my-server --derpmap-url=<derpmap_url> \
+    --full-address 8080:127.0.0.1:8080 &
+# Use the tc... address printed on stderr:
+SSL_CERT_FILE=<ca_pem_path> $B --derpmap-url=<derpmap_url> <tc-addr> 8080
+```
+
+`interop/tailcat_checks.py` sets this whole local setup up for you.
+
+## Checks
+
+```sh
+blood check && blood lint && blood test
+python3 interop/live_checks.py       # tsnet vs Go testnet (local control/DERP/STUN)
+python3 interop/tailcat_checks.py    # tailcat Go/Blood in all four combinations
+```
+
+Both interop suites build the Go helper binaries from the local module cache and start local
+servers only. All interoperability is tested against local servers, never the Tailscale service
+or public relays. `interop/live_checks.py` and `interop/tailcat_checks.py` serialize Blood builds
+with a file lock so they can run in the same checkout.
 
 ## Layout
 
-- `workspace.blood`: workspace members, the compiler pin and the workspace grants.
-- `pkg/*`: one package per folder, flat package name equal to the folder name.
-- `tsnet`: the top-level public package.
-- `docs/architecture.md`: the design that every package follows.
-- `interop/`: live interoperability tests against the Go implementation (separate workstream).
+- `workspace.blood`: workspace members, compiler pin and grants.
+- `tsnet/`: public `tsnet` API, engine, static control-free seam and data plane.
+- `pkg/`: SANS-I/O protocol and transport packages.
+- `cmd/tailcat/`: tailcat CLI, relay modules and tests.
+- `interop/`: Go harness and local servers for live checks.
+- `docs/architecture.md`: package design rules.
+- `AGENTS.md`: compiler pin, design rules and merge gate.
 
 ## License
 
 BSD-3-Clause. See `LICENSE`. Ported files carry the header
-`// Ported from tailscale.com/<path> (BSD-3-Clause)`.
+`// Ported from <upstream path> (BSD-3-Clause)`.

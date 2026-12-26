@@ -245,7 +245,7 @@ test "pipe: remote EOF stops a blocked stdin read and exits 0" {
     }
 }
 
-test "pipe: closed stdout (EPIPE) is an error exit code and skips the drain" {
+test "pipe: closed socket stdout fails EPIPE, exits 1 and skips the drain" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let (in_r, in_w) = p_pair()
         let (out_w, out_r) = p_pair()

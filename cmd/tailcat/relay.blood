@@ -152,18 +152,6 @@ priv fn copy_fd_to_fd(src_raw: i32, dst_raw: i32, chunk: u64) -> CopyEnd needs {
     )
 }
 
-/// Copies a whole peer stream to `out_raw` (the one-shot `serve` stdout mode). Returns true on a
-/// clean EOF, false on a read or write failure.
-priv fn copy_peer_to_raw<P: Peer + ?Discard>(move peer: P, out_raw: i32, chunk: u64) -> bool needs { std.sys.Net } {
-    let ok = match copy_peer_to_fd(peer, out_raw, chunk) {
-        .SourceEof => true
-        .SourceFailed => false
-        .DestFailed => false
-    }
-    peer.peer_dispose()
-    ok
-}
-
 // ---------------------------------------------------------------------------
 // tsnet.Conn adapter
 // ---------------------------------------------------------------------------
