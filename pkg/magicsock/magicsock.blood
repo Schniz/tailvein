@@ -377,6 +377,8 @@ pub struct Magicsock {
     priv timed_peers: Set<tskey.NodePublic>
     priv pending_cmm: Set<tskey.NodePublic>
     priv lost_pings: Set<tskey.NodePublic>
+    pub test_peer_probes: u64
+    pub test_peer_removals: u64
 }
 
 /// Creates a magicsock core. The keys must be non-zero usable Curve25519 keys.
@@ -419,7 +421,20 @@ pub fn Magicsock.new(move config: Config) -> Magicsock fails { Error } {
         timed_peers: Set.new<tskey.NodePublic>()
         pending_cmm: Set.new<tskey.NodePublic>()
         lost_pings: Set.new<tskey.NodePublic>()
+        test_peer_probes: 0u64
+        test_peer_removals: 0u64
     }
+}
+
+/// Test diagnostic: one counted peer map lookup.
+priv fn peer_idx(mut m: Magicsock, key: tskey.NodePublic) -> Option<u64> {
+    m.test_peer_probes += 1u64
+    m.peers.index_of_opt(key)
+}
+
+/// Test diagnostic: count peer records visited by a collection scan.
+priv fn count_peer_visits(mut m: Magicsock, n: u64) {
+    m.test_peer_probes += n
 }
 
 /// Our node public key.
@@ -470,7 +485,7 @@ priv fn peer_ensure_shared(mut p: Peer, d: tskey.DiscoPrivate) -> Option<tskey.D
 }
 
 priv fn Magicsock.peer_shared(mut m: Magicsock, key: tskey.NodePublic) -> Option<tskey.DiscoShared> {
-    let idx = m.peers.index_of_opt(key) ?? return .None
+    let idx = peer_idx(mut m, key) ?? return .None
     let d = m.disco_private
     let result: Option<tskey.DiscoShared> = .None
     m.peers.with_value_mut(idx, |mut p| { result = peer_ensure_shared(mut p, d) })
@@ -531,7 +546,7 @@ priv fn Magicsock.disco_index_remove(mut m: Magicsock, dk: tskey.DiscoPublic, ke
 }
 
 priv fn refresh_timed_peer(mut m: Magicsock, key: tskey.NodePublic) {
-    let idx = m.peers.index_of_opt(key)
+    let idx = peer_idx(mut m, key)
     match idx {
         .None => {
             let _ = m.timed_peers.remove(key)
@@ -564,7 +579,7 @@ priv fn sync_pending_cmm(mut m: Magicsock, key: tskey.NodePublic) {
 }
 
 priv fn Magicsock.emit_peer_status(mut m: Magicsock, key: tskey.NodePublic, now_ms: u64, mut out: Output) {
-    let idx = m.peers.index_of_opt(key) ?? return
+    let idx = peer_idx(mut m, key) ?? return
     let derp_region = choose_derp_region(m, m.peers.values_view()[idx])
     m.peers.with_value_mut(idx, |mut p| { p.emit_path_if_changed(now_ms, derp_region, mut out) })
     refresh_timed_peer(mut m, key)
@@ -614,7 +629,7 @@ pub fn Magicsock.set_peers(mut m: Magicsock, now_ms: u64, inputs: Vec<PeerInput>
 /// `changedActiveDiscoLocked` does.
 pub fn Magicsock.upsert_peer(mut m: Magicsock, now_ms: u64, input: PeerInput) {
     let capped_len = std.num.min(input.endpoints.len(), MAX_ENDPOINTS_PER_PEER)
-    match m.peers.index_of_opt(input.node_key) {
+    match peer_idx(mut m, input.node_key) {
         .Some(idx) => {
             let pv = m.peers.values_view()[idx]
             let disco_changed = pv.disco_key != input.disco_key
@@ -686,6 +701,7 @@ pub fn Magicsock.upsert_peer(mut m: Magicsock, now_ms: u64, input: PeerInput) {
 
 /// Removes a peer and all its path state.
 pub fn Magicsock.remove_peer(mut m: Magicsock, peer: tskey.NodePublic) {
+    m.test_peer_removals += 1u64
     let old_addrs = match m.peers.get_view(peer) {
         .Some(pv) => pv.endpoint_states.keys()
         .None => Vec.new<std.sys.SocketAddr>(),
@@ -768,11 +784,12 @@ priv fn Magicsock.after_peer_ops(mut m: Magicsock, now_ms: u64, mut out: Output)
             .None => false,
         }
         let keys = set_snapshot(m.pending_cmm)
+        count_peer_visits(mut m, keys.len())
         let disco_pub = m.disco_public
         let need_stun = false
         let my_eps = m.endpoints.clone()
         for k in keys {
-            let idx = m.peers.index_of_opt(k)
+            let idx = peer_idx(mut m, k)
             match idx {
                 .None => {
                     let _ = m.pending_cmm.remove(k)
@@ -811,7 +828,7 @@ priv fn Magicsock.after_peer_ops(mut m: Magicsock, now_ms: u64, mut out: Output)
         let keys = set_snapshot(m.lost_pings)
         for k in keys {
             let _ = m.lost_pings.remove(k)
-            let idx_opt = m.peers.index_of_opt(k)
+            let idx_opt = peer_idx(mut m, k)
             match idx_opt {
                 .None => {}
                 .Some(i) => {
@@ -839,7 +856,7 @@ priv fn Magicsock.after_peer_ops(mut m: Magicsock, now_ms: u64, mut out: Output)
 /// Sends one WireGuard datagram to `peer`, using the best direct path or DERP (or both while
 /// the best address is not trusted).
 pub fn Magicsock.send(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic, data: [u8], mut out: Output) needs { std.sys.Random } {
-    let idx = m.peers.index_of_opt(peer) ?? return
+    let idx = peer_idx(mut m, peer) ?? return
     let pv = m.peers.values_view()[idx]
     if pv.expired { return }
     let udp_addr = pv.best.addr
@@ -908,7 +925,7 @@ pub fn Magicsock.send_raw_derp(mut m: Magicsock, derp_region: u32, to: tskey.Nod
 /// [[Event.PingResult]] when a pong arrives or all pings time out. Returns whether any ping
 /// was sent.
 pub fn Magicsock.ping_peer(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic, mut out: Output) -> bool needs { std.sys.Random } {
-    let idx = m.peers.index_of_opt(peer) ?? return false
+    let idx = peer_idx(mut m, peer) ?? return false
     let pv = m.peers.values_view()[idx]
     let bad = pv.expired || pv.disco_key.is_zero()
     let trusted = pv.best_trusted(now_ms)
@@ -978,7 +995,7 @@ pub fn Magicsock.on_udp(mut m: Magicsock, now_ms: u64, src: std.sys.SocketAddr, 
             let from_key: Option<tskey.NodePublic> = owner_key
             let trust_extended = false
             match owner_key {
-                .Some(k) => match m.peers.index_of_opt(k) {
+                .Some(k) => match peer_idx(mut m, k) {
                     .Some(idx) => {
                         m.peers.with_value_mut(idx, |mut p| {
                             p.last_recv_udp_ms = .Some(now_ms)
@@ -1009,7 +1026,7 @@ pub fn Magicsock.on_udp(mut m: Magicsock, now_ms: u64, src: std.sys.SocketAddr, 
 
 /// Feeds one DERP packet from `from` at `derp_region`.
 pub fn Magicsock.on_derp(mut m: Magicsock, now_ms: u64, derp_region: u32, from: tskey.NodePublic, pkt: [u8], mut out: Output) needs { std.sys.Random } {
-    if m.peers.index_of_opt(from) is .Some(_) {
+    if peer_idx(mut m, from) is .Some(_) {
         m.peer_fallback_region.insert(from, derp_region)
     }
     if is_meow_packet(pkt) {
@@ -1025,7 +1042,7 @@ pub fn Magicsock.on_derp(mut m: Magicsock, now_ms: u64, derp_region: u32, from: 
                 let off = out.bytes.len()
                 out.bytes.push_bytes(pkt)
                 let len = pkt.len()
-                if m.peers.index_of_opt(from) is .Some(idx) {
+                if peer_idx(mut m, from) is .Some(idx) {
                     m.peers.with_value_mut(idx, |mut p| { p.last_recv_wg_ms = .Some(now_ms) })
                 }
                 m.last_activity_ms = .Some(now_ms)
@@ -1069,6 +1086,7 @@ pub fn Magicsock.on_timer(mut m: Magicsock, now_ms: u64, mut out: Output) needs 
     }
 
     let keys = set_snapshot(m.timed_peers)
+    count_peer_visits(mut m, keys.len())
     let disco_pub = m.disco_public
     let node_pub = m.node_public
     let fresh = match m.last_endpoints_ms {
@@ -1077,7 +1095,7 @@ pub fn Magicsock.on_timer(mut m: Magicsock, now_ms: u64, mut out: Output) needs 
     }
     let my_eps = m.endpoints.clone()
     for k in keys {
-        let idx_opt = m.peers.index_of_opt(k)
+        let idx_opt = peer_idx(mut m, k)
         let idx = match idx_opt {
             .Some(i) => i,
             .None => {
@@ -1477,7 +1495,7 @@ priv fn Magicsock.handle_disco_message(
         }
         .CallMeMaybe(cmm) => {
             if !via_derp || derp_node_src.is_zero() { return }
-            let idx = m.peers.index_of_opt(derp_node_src) ?? return
+            let idx = peer_idx(mut m, derp_node_src) ?? return
             let pv = m.peers.values_view()[idx]
             if pv.disco_key != source { return }
             let eps: Vec<std.sys.SocketAddr> = cmm.my_number.clone()
@@ -1493,7 +1511,7 @@ priv fn Magicsock.handle_disco_message(
     if !via_derp {
         match src_addr {
             .Some(src) => match m.addr_owner.get_cloned(addr_key(src)) {
-                .Some(k) => match m.peers.index_of_opt(k) {
+                .Some(k) => match peer_idx(mut m, k) {
                     .Some(idx) => {
                         m.peers.with_value_mut(idx, |mut p| { p.last_recv_udp_ms = .Some(now_ms) })
                     }
@@ -1521,20 +1539,20 @@ priv fn Magicsock.handle_ping(
     let found_reply = false
     if via_derp {
         if derp_node_src.is_zero() { return }
-        let idx = m.peers.index_of_opt(derp_node_src) ?? return
+        let idx = peer_idx(mut m, derp_node_src) ?? return
         if m.peers.values_view()[idx].disco_key != source_disco { return }
         if !ping.node_key.is_zero() && ping.node_key != derp_node_src { return }
         found_reply = true
     } else {
         let src = match src_addr { .Some(a) => a, .None => return }
         if !ping.node_key.is_zero() {
-            let idx = m.peers.index_of_opt(ping.node_key) ?? return
+            let idx = peer_idx(mut m, ping.node_key) ?? return
             if m.peers.values_view()[idx].disco_key != source_disco { return }
         }
         let peers = m.peers_with_disco(source_disco)
         if peers.len() == 0 { return }
         for key in peers {
-            let idx = m.peers.index_of_opt(key) ?? continue
+            let idx = peer_idx(mut m, key) ?? continue
             let old_addrs = m.peers.values_view()[idx].endpoint_states.keys()
             let dup = false
             let tx = ping.tx_id
@@ -1578,7 +1596,7 @@ priv fn Magicsock.handle_pong(
 ) {
     let peers = m.peers_with_disco(source_disco)
     for key in peers {
-        let idx = m.peers.index_of_opt(key) ?? continue
+        let idx = peer_idx(mut m, key) ?? continue
         let tx = pong.tx_id
         if sent_ping_index(m.peers.values_view()[idx], tx) is .None { continue }
         let src = pong.src

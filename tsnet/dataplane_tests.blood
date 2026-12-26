@@ -703,7 +703,7 @@ test "data plane: MagicDNS resolves short name and FQDN from the netmap" {
 }
 
 test "data plane: one peer delta with 10000 peers does not copy the netmap" {
-    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+    provide { std.sys.Host } {
         let now: i64 = 1_700_000_000_000i64
         let ska = tskey.NodePrivate.new()?
         let pka = ska.public()?
@@ -743,16 +743,23 @@ test "data plane: one peer delta with 10000 peers does not copy the netmap" {
         kb2[3] = 0xA5u8
         kb2[31] = ((5000u64 & 0x7Fu64).to_u8()) + 1u8
         let changed = mk_node(100i64 + 5000i64, [100, 64, 20, 136], tskey.NodePublic.from_raw32(kb2), "peer-renamed")
+        let visits_before = dp.peer_visit_count()
         let t_delta = std.time.Timer.start()
         let r2: Result<Vec<DataEvent>, Error> = try { dp.apply_peer_delta(5100i64, Option.Some(changed), now)? }
         let delta_ms = std.time.Timer.elapsed_ms(t_delta)
+        let visits_after = dp.peer_visit_count()
         match move r2 {
             .Ok(evs) => assert evs.len() == 0u64
             .Err(_) => assert false
         }
         assert dp.active_peer_count() == 10000u64
-        assert delta_ms <= 5u64
-        assert setup_ms < 60000u64
+        // Deterministic: one peer delta must not scan the other 9,999 peers.
+        assert visits_after == visits_before
+        let diag: str = "tsnet 10k delta ms="
+        std.text.push_u64(mut diag, delta_ms)
+        diag.push(" setup_ms=")
+        std.text.push_u64(mut diag, setup_ms)
+        std.sys.Stdio.eprintln(diag)
         dp.wipe()
     }
 }

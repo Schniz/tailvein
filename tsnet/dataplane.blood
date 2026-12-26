@@ -43,6 +43,7 @@ pub struct DataPlane {
     priv users: Map<i64, tailcfg.UserProfile>
     /// WireGuard pre-shared key applied to newly configured peers (tailcat static mode).
     priv peer_preshared_key: Option<[u8; 32]>
+    priv peer_visits: u64
 }
 
 pub fn DataPlane.new(node_key: tskey.NodePrivate) -> DataPlane needs { std.sys.Random } fails { Error } {
@@ -78,6 +79,7 @@ pub fn DataPlane.new_with_psk(node_key: tskey.NodePrivate, preshared_key: Option
         caps_dirty: false,
         users: Map.new<i64, tailcfg.UserProfile>(),
         peer_preshared_key: preshared_key,
+        peer_visits: 0u64,
     }
 }
 
@@ -232,6 +234,7 @@ pub fn DataPlane.apply_netmap(mut dp: DataPlane, state: tailcfg.NetmapState, now
     dp.users = move users
     let all: Map<i64, tailcfg.Node> = Map.new<i64, tailcfg.Node>()
     let sorted = state.sorted_peers()
+    dp.peer_visits += sorted.len()
     for n in sorted {
         all.insert(n.id, n.clone())
     }
@@ -243,6 +246,7 @@ pub fn DataPlane.apply_netmap(mut dp: DataPlane, state: tailcfg.NetmapState, now
         .None => {}
     }
     let cap_ids: Vec<i64> = dp.all_peers.keys()
+    dp.peer_visits += cap_ids.len()
     for id in cap_ids {
         match dp.all_peers.lookup(id) {
             .Some(n) => add_node_caps(mut caps, n)
@@ -277,6 +281,9 @@ priv fn allowed_equal(a: Vec<wg.Prefix>, b: Vec<wg.Prefix>) -> bool {
 
 pub fn DataPlane.caps_dirty(dp: DataPlane) -> bool { dp.caps_dirty }
 
+/// Number of peer records examined by whole-netmap scans (test diagnostic for O(1) deltas).
+pub fn DataPlane.peer_visit_count(dp: DataPlane) -> u64 { dp.peer_visits }
+
 /// Rebuilds the filter capability index from active self/peer nodes when capabilities or
 /// addresses changed since the last rebuild.
 pub fn DataPlane.refresh_caps(mut dp: DataPlane) {
@@ -287,6 +294,7 @@ pub fn DataPlane.refresh_caps(mut dp: DataPlane) {
         .None => {}
     }
     let ids: Vec<i64> = dp.peers.keys()
+    dp.peer_visits += ids.len()
     for id in ids {
         match dp.peers.get_view(id) {
             .Some(p) => add_node_caps(mut caps, p.node)
@@ -586,6 +594,7 @@ priv fn sync_peers(mut dp: DataPlane, now_wall_ms: i64) -> Vec<DataEvent> fails 
     let events: Vec<DataEvent> = []
     // Active peers that are gone, expired, or whose key changed are removed from wg/routes.
     let active_ids: Vec<i64> = dp.peers.keys()
+    dp.peer_visits += active_ids.len()
     for id in active_ids {
         let desired_node: Option<tailcfg.Node> = match dp.all_peers.lookup(id) {
             .Some(n) => {
@@ -614,6 +623,7 @@ priv fn sync_peers(mut dp: DataPlane, now_wall_ms: i64) -> Vec<DataEvent> fails 
     }
     // Add new peers and update changed allowed IPs / metadata.
     let desired_ids: Vec<i64> = dp.all_peers.keys()
+    dp.peer_visits += desired_ids.len()
     for id in desired_ids {
         let node_opt = dp.all_peers.lookup(id)
         let .Some(node) = node_opt else { continue }

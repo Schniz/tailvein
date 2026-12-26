@@ -2,6 +2,7 @@ Package {
     name: "tailcfg"
     version: "0.1.0"
     caps: [.Random]
+    test_caps: [.Clock, .Stdio]
     deps: [
         Dep { name: "tskey", caps: [.Random] }
     ]

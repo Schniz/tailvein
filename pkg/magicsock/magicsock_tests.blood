@@ -791,7 +791,7 @@ priv fn establish_direct(mut m: ManySetup, target_addr: std.sys.SocketAddr, mut 
 /// 10,000 peers: set_peers is O(n) and a second identical set_peers keeps path state and is
 /// cheaper; peer number 10,000 can send and receive.
 test "10k peers: set_peers twice keeps state and peer 10000 sends and receives" {
-    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+    provide { std.sys.Host } {
         let target_addr = addr("198.51.100.99:9000")
         let setup = many_setup(10000, target_addr)?
         let out = Output.new()
@@ -804,9 +804,13 @@ test "10k peers: set_peers twice keeps state and peer 10000 sends and receives" 
         let before = must_status(Magicsock.peer_status(setup.core, setup.target_key, 3000))
         assert before.trusted
         assert before.addr == .Some(target_addr)
+        let removals0 = setup.core.test_peer_removals
         let t1 = std.sys.Clock.now()
         setup.core.set_peers(3000, setup.inputs)
         let second_ns = std.sys.Clock.now() - t1
+        // Deterministic: an identical set_peers update removes no peers (no path reset).
+        assert setup.core.test_peer_removals == removals0
+        assert Magicsock.peer_count(setup.core) == 10000u64
         let after = must_status(Magicsock.peer_status(setup.core, setup.target_key, 3000))
         assert after.trusted
         assert after.addr == .Some(target_addr)
@@ -822,7 +826,11 @@ test "10k peers: set_peers twice keeps state and peer 10000 sends and receives" 
         }
         // Idle peers are not in the timer set.
         assert setup.core.timed_peers.len() <= 1
-        assert second_ns <= first_ns
+        let diag: str = "magicsock 10k set_peers first_ms="
+        std.text.push_u64(mut diag, first_ns / 1_000_000u64)
+        diag.push(" second_ms=")
+        std.text.push_u64(mut diag, second_ns / 1_000_000u64)
+        std.sys.Stdio.eprintln(diag)
     }
 }
 
@@ -835,8 +843,9 @@ priv fn must_never_peer() -> Peer {
     )
 }
 
-priv fn bench_loop(mut core: Magicsock, target_key: tskey.NodePublic, target_addr: std.sys.SocketAddr, iters: u64, mut out: Output) -> u64 needs { std.sys.Clock, std.sys.Random } {
+priv fn bench_loop(mut core: Magicsock, target_key: tskey.NodePublic, target_addr: std.sys.SocketAddr, iters: u64, mut out: Output) -> (u64, u64) needs { std.sys.Clock, std.sys.Random } {
     let payload: [u8; 16] = [4u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let probes0 = core.test_peer_probes
     let t0 = std.sys.Clock.now()
     for _ in 0..iters {
         out.clear()
@@ -846,15 +855,16 @@ priv fn bench_loop(mut core: Magicsock, target_key: tskey.NodePublic, target_add
         core.on_timer(2000, mut out)
     }
     let elapsed = std.sys.Clock.now() - t0
+    let probes = core.test_peer_probes - probes0
     assert out.recv.len() == 1
     out.clear()
-    elapsed
+    (elapsed, probes)
 }
 
 /// With 10 and with 10,000 peers, send + incoming WireGuard (and deadline/timer work) cost
 /// about the same. Ratio is loose and uses the best of 3 runs to stay stable.
 test "10 vs 10,000 peers: send and receive cost is constant" {
-    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+    provide { std.sys.Host } {
         let target_addr = addr("198.51.100.77:8000")
         let ten = many_setup(10, target_addr)?
         let big = many_setup(10000, target_addr)?
@@ -867,16 +877,29 @@ test "10 vs 10,000 peers: send and receive cost is constant" {
         // Warmup.
         let _ = bench_loop(mut ten.core, ten.target_key, target_addr, 200, mut out_a)
         let _ = bench_loop(mut big.core, big.target_key, target_addr, 200, mut out_b)
-        let a1 = bench_loop(mut ten.core, ten.target_key, target_addr, 4000, mut out_a)
-        let b1 = bench_loop(mut big.core, big.target_key, target_addr, 4000, mut out_b)
-        let a2 = bench_loop(mut ten.core, ten.target_key, target_addr, 4000, mut out_a)
-        let b2 = bench_loop(mut big.core, big.target_key, target_addr, 4000, mut out_b)
-        let a3 = bench_loop(mut ten.core, ten.target_key, target_addr, 4000, mut out_a)
-        let b3 = bench_loop(mut big.core, big.target_key, target_addr, 4000, mut out_b)
-        let ns10 = std.num.min(std.num.min(a1, a2), a3)
-        let ns10k = std.num.min(std.num.min(b1, b2), b3)
-        // A loose ratio: constant-cost paths stay close; 10k must not be 5x of 10.
-        assert ns10k <= ns10 * 5 + 1_000_000
+        let iters: u64 = 4000u64
+        let a1 = bench_loop(mut ten.core, ten.target_key, target_addr, iters, mut out_a)
+        let b1 = bench_loop(mut big.core, big.target_key, target_addr, iters, mut out_b)
+        let a2 = bench_loop(mut ten.core, ten.target_key, target_addr, iters, mut out_a)
+        let b2 = bench_loop(mut big.core, big.target_key, target_addr, iters, mut out_b)
+        let a3 = bench_loop(mut ten.core, ten.target_key, target_addr, iters, mut out_a)
+        let b3 = bench_loop(mut big.core, big.target_key, target_addr, iters, mut out_b)
+        let ns10 = std.num.min(std.num.min(a1.0, a2.0), a3.0)
+        let ns10k = std.num.min(std.num.min(b1.0, b2.0), b3.0)
+        // Deterministic: each packet does the same number of peer probes with 10 or 10,000
+        // peers, and no peer collection is scanned.
+        assert a1.1 == a2.1 && a2.1 == a3.1
+        assert b1.1 == b2.1 && b2.1 == b3.1
+        assert a1.1 / iters <= 32u64
+        assert b1.1 == a1.1
+        assert ten.core.timed_peers.len() == big.core.timed_peers.len()
+        let diag: str = "magicsock 10 peers ns/iter="
+        std.text.push_u64(mut diag, ns10 / iters)
+        diag.push(" 10000 peers ns/iter=")
+        std.text.push_u64(mut diag, ns10k / iters)
+        diag.push(" probes/iter=")
+        std.text.push_u64(mut diag, a1.1 / iters)
+        std.sys.Stdio.eprintln(diag)
     }
 }
 
