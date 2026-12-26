@@ -483,8 +483,8 @@ pub struct Config {
     pub max_listeners: u64 = 64
     pub max_accept_backlog: u64 = 128
     pub max_syn_backlog: u64 = 128
-    pub max_ooo_segments: u64 = 32
-    pub max_ooo_bytes: u64 = 262144
+    pub max_ooo_segments: u64 = 128
+    pub max_ooo_bytes: u64 = 1048576
     pub max_timewait: u64 = 512
     pub max_send_buf: u64 = 1048576
     pub max_recv_buf: u64 = 1048576

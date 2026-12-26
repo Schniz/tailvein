@@ -1101,8 +1101,8 @@ test "config defaults match the documented contract" {
     assert c.max_recv_buf == 1048576
     assert c.initial_buf == 4096
     assert c.max_sockets == 65536
-    assert c.max_ooo_segments == 32
-    assert c.max_ooo_bytes == 262144
+    assert c.max_ooo_segments == 128
+    assert c.max_ooo_bytes == 1048576
     assert c.max_timewait == 512
     assert c.rto_min_ms == 200
     assert c.rto_max_ms == 60000

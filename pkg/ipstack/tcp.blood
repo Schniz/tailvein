@@ -715,7 +715,7 @@ priv fn ooo_insert(mut s: Stack, idx: u64, seq: u32, data: [u8]) -> bool {
     // Expand the merged range across overlaps and adjacencies.
     let changed: bool = true
     let guard: u64 = 0
-    while changed && guard < 64 {
+    while changed && guard < 128 {
         changed = false
         guard += 1
         let i: u64 = 0
