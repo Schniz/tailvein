@@ -301,7 +301,8 @@ test "DERP conn_read reschedules buffered TLS records after the per-turn cap" {
         // in the socket buffers, so the last read leaves records buffered in the TLS session
         // with an empty socket: waiting for socket readiness would stall forever.
         let src = tskey.NodePublic.from_raw32([9u8; 32])
-        let payload: Vec<u8> = Vec.filled<u8>(1000, 0x5au8)
+        // Keep each record small so all 70 fit in the socket buffers before the first read.
+        let payload: Vec<u8> = Vec.filled<u8>(8, 0x5au8)
         let frames: u64 = 70u64
         let i: u64 = 0u64
         while i < frames {
@@ -314,6 +315,26 @@ test "DERP conn_read reschedules buffered TLS records after the per-turn cap" {
             mut_stream = rx_server_write(move mut_stream, frame.view_of())
             i += 1u64
         }
+        // Loopback delivery is asynchronous; wait until every record reached the client socket.
+        let want: u64 = frames * (derp.FRAME_HEADER_LEN + 32u64 + payload.len() + 22u64)
+        let spins3: u64 = 0u64
+        let arrived: bool = false
+        while !arrived && spins3 < 1_000_000u64 {
+            spins3 += 1u64
+            match m.conns[0].stream {
+                .Some(st) => {
+                    let avail_opt: Option<u64> = try { Option.Some(st.readable()?) } catch {
+                        std.sys.IoError { kind: _, path: _ } => Option.None,
+                    }
+                    match avail_opt {
+                        .Some(avail) => if avail >= want { arrived = true }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        assert arrived
         DerpManager.on_socket_ready(mut m, now, 1, PollReady { readable: true, writable: false }, mut poll, mut out)
         let got_first = out.events.len()
         assert got_first == 64u64
@@ -332,5 +353,245 @@ test "DERP conn_read reschedules buffered TLS records after the per-turn cap" {
             .Some(st) => st.close(),
             .None => {}
         }
+    }
+}
+
+test "DERP TLS receive of 64 MiB keeps connection buffers bounded" {
+    provide { std.sys.Host } {
+        let client_priv = tskey.NodePrivate.from_raw32({
+            let raw = rx_hex(RX_CLIENT_PRIV)
+            let a: [u8; 32] = [0; 32]
+            for i in 0..32 { a[i] = raw[i] }
+            a
+        })
+        let _ = client_priv.public()?
+        let identity = rx_tls_server()?
+        defer identity.close()
+        let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move ln)
+        let port = std.sys.Net.local_port(ln)?
+        let node = DerpNode.new(1, "t1", "example.test")
+        node.ipv4 = "127.0.0.1"
+        node.ipv6 = "none"
+        node.derp_port = port
+        let dm = dm_with_node(move node)
+        let cfg = DerpManagerConfig {
+            node_private: client_priv
+            derp_map: dm
+            extra_roots_pem: Option.Some(rx_root_pem())
+            use_system_roots: false
+        }
+        let poll: std.sys.Poller = std.sys.Poll.open()?
+        defer {
+            let _ = try {
+                std.sys.Poll.close(mut poll)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        }
+        let out = DerpOutput.new()
+        let now: u64 = 1000u64
+        let m = DerpManager.new(move cfg)?
+        defer DerpManager.close(move m, now, mut poll, mut out)
+        DerpManager.ensure_region(mut m, now, 1, mut poll, mut out)
+        let accepted_fd = std.sys.Net.accept(ln)?
+        let _ = std.sys.Net.set_nonblocking(accepted_fd, true) ?? ()
+        let seed: [u8; 32] = [7u8; 32]
+        let server_hs: Option<tls.io.Handshake> = Option.Some(tls.io.Handshake.server_manual(identity, move accepted_fd, seed))
+        let server_stream: Option<tls.io.Stream> = Option.None
+        let spins: u64 = 0u64
+        while server_stream is .None && spins < 1_000_000u64 {
+            spins += 1u64
+            if server_hs is .Some(_) {
+                let hs_opt = std.mem.replace(mut server_hs, Option.None)
+                match move hs_opt {
+                    .Some(h) => {
+                        let drive_opt: Option<tls.io.Drive> = try {
+                            Option.Some(h.advance()?)
+                        } catch {
+                            tls.Error.Cert { .. } => Option.None,
+                            tls.Error.Alert { .. } => Option.None,
+                            tls.Error.Protocol { .. } => Option.None,
+                            tls.Error.Truncated { .. } => Option.None,
+                            tls.Error.Io { .. } => Option.None,
+                        }
+                        match move drive_opt {
+                            .Some(d) => match move d {
+                                .Waiting { hs: nxt } => {
+                                    let old = std.mem.replace(mut server_hs, Option.Some(nxt))
+                                    match move old {
+                                        .Some(o) => o.close(),
+                                        .None => {}
+                                    }
+                                }
+                                .Open { stream: st } => {
+                                    let old = std.mem.replace(mut server_stream, Option.Some(st))
+                                    match move old {
+                                        .Some(o) => o.close(),
+                                        .None => {}
+                                    }
+                                }
+                            }
+                            .None => { assert false }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            DerpManager.on_socket_ready(mut m, now, 1, PollReady { readable: true, writable: true }, mut poll, mut out)
+        }
+        assert server_stream is .Some(_)
+        let s0 = std.mem.replace(mut server_stream, Option.None)
+        let mut_stream = rx_must_stream(move s0)
+        out.clear()
+        let head = std.bytes.Bytes.new()
+        head.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n")
+        head.push_bytes(rx_hex(RX_SERVER_KEY_FRAME).view_of())
+        head.push_bytes(rx_hex(RX_SERVER_INFO_FRAME).view_of())
+        mut_stream = rx_server_write(move mut_stream, head.view_of())
+        let saw_connected: bool = false
+        let spins2: u64 = 0u64
+        while !saw_connected && spins2 < 100_000u64 {
+            spins2 += 1u64
+            DerpManager.on_socket_ready(mut m, now, 1, PollReady { readable: true, writable: true }, mut poll, mut out)
+            for i in 0..out.events.len() {
+                match out.events[i] {
+                    .Connected { derp_region: r } => if r == 1 { saw_connected = true }
+                    _ => {}
+                }
+            }
+        }
+        assert saw_connected
+        out.clear()
+        let src = tskey.NodePublic.from_raw32([9u8; 32])
+        let payload: Vec<u8> = Vec.filled(16_384u64, 0x6bu8)
+        let body: Vec<u8> = Vec.with_capacity(32u64 + payload.len())
+        body.push_bytes(src.raw32()[..])
+        body.push_bytes(payload.view_of())
+        let frame = std.bytes.Bytes.new()
+        derp.encode_frame_header(derp.FRAME_RECV_PACKET, body.len().to_u32(), mut frame)
+        frame.push_bytes(body.view_of())
+        let fed: u64 = 0u64
+        let target: u64 = 64u64 * 1024u64 * 1024u64
+        // One turn reads at most 64 TLS records plus a carried partial frame from the previous
+        // turn; the arena capacity may double once to 2 MiB around that bound.
+        let limit: u64 = 2u64 * 1024u64 * 1024u64
+        let s = mut_stream
+        while fed < target {
+            s = rx_server_write(move s, frame.view_of())
+            DerpManager.on_socket_ready(mut m, now, 1, PollReady { readable: true, writable: false }, mut poll, mut out)
+            fed += payload.len()
+            assert out.bytes.len() <= limit && out.bytes.cap() <= limit
+            out.clear()
+            let c = m.conns[0]
+            assert c.rx_plain.len() <= limit && c.rx_plain.cap() <= limit
+            assert c.leftover.len() <= limit && c.leftover.cap() <= limit
+            assert c.pending_plain.len() <= limit && c.pending_plain.cap() <= limit
+            assert c.client_out.len() <= limit && c.client_out.cap() <= limit
+            assert out.bytes.len() <= limit && out.bytes.cap() <= limit
+        }
+        s.close()
+        match move server_hs {
+            .Some(h) => h.close(),
+            .None => {}
+        }
+        match move server_stream {
+            .Some(st) => st.close(),
+            .None => {}
+        }
+    }
+}
+
+test "DERP plain receive of 64 MiB keeps connection buffers bounded" {
+    provide { std.sys.Host } {
+        let client_priv = tskey.NodePrivate.from_raw32({
+            let raw = rx_hex(RX_CLIENT_PRIV)
+            let a: [u8; 32] = [0; 32]
+            for i in 0..32 { a[i] = raw[i] }
+            a
+        })
+        let _ = client_priv.public()?
+        let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move ln)
+        let port = std.sys.Net.local_port(ln)?
+        let node = DerpNode.new(1, "t1", "example.test")
+        node.ipv4 = "127.0.0.1"
+        node.ipv6 = "none"
+        node.derp_port = port
+        node.insecure_for_tests = true
+        let dm = dm_with_node(move node)
+        let cfg = DerpManagerConfig {
+            node_private: client_priv
+            derp_map: dm
+            plain_http: true
+            use_system_roots: false
+        }
+        let poll: std.sys.Poller = std.sys.Poll.open()?
+        defer {
+            let _ = try {
+                std.sys.Poll.close(mut poll)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        }
+        let out = DerpOutput.new()
+        let now: u64 = 1000u64
+        let m = DerpManager.new(move cfg)?
+        defer DerpManager.close(move m, now, mut poll, mut out)
+        DerpManager.ensure_region(mut m, now, 1, mut poll, mut out)
+        let accepted_fd = std.sys.Net.accept(ln)?
+        let head = std.bytes.Bytes.new()
+        head.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n")
+        head.push_bytes(rx_hex(RX_SERVER_KEY_FRAME).view_of())
+        head.push_bytes(rx_hex(RX_SERVER_INFO_FRAME).view_of())
+        let wrote_head = try { std.sys.Fs.write_all(accepted_fd, head.view_of())?; true } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+        assert wrote_head
+        let saw_connected: bool = false
+        let spins: u64 = 0u64
+        while !saw_connected && spins < 100_000u64 {
+            spins += 1u64
+            DerpManager.on_socket_ready(mut m, now, 1, PollReady { readable: true, writable: true }, mut poll, mut out)
+            for i in 0..out.events.len() {
+                match out.events[i] {
+                    .Connected { derp_region: r } => if r == 1 { saw_connected = true }
+                    _ => {}
+                }
+            }
+        }
+        assert saw_connected
+        out.clear()
+        let src = tskey.NodePublic.from_raw32([9u8; 32])
+        let payload: Vec<u8> = Vec.filled(16_384u64, 0x6bu8)
+        let body: Vec<u8> = Vec.with_capacity(32u64 + payload.len())
+        body.push_bytes(src.raw32()[..])
+        body.push_bytes(payload.view_of())
+        let frame = std.bytes.Bytes.new()
+        derp.encode_frame_header(derp.FRAME_RECV_PACKET, body.len().to_u32(), mut frame)
+        frame.push_bytes(body.view_of())
+        let fed: u64 = 0u64
+        let target: u64 = 64u64 * 1024u64 * 1024u64
+        // One turn reads at most 64 wire chunks plus a carried partial frame.
+        let limit: u64 = 2u64 * 1024u64 * 1024u64
+        while fed < target {
+            let wrote_frame = try { std.sys.Fs.write_all(accepted_fd, frame.view_of())?; true } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            assert wrote_frame
+            DerpManager.on_socket_ready(mut m, now, 1, PollReady { readable: true, writable: false }, mut poll, mut out)
+            fed += payload.len()
+            assert out.bytes.len() <= limit && out.bytes.cap() <= limit
+            out.clear()
+            let c = m.conns[0]
+            assert c.rx_plain.len() <= limit && c.rx_plain.cap() <= limit
+            assert c.leftover.len() <= limit && c.leftover.cap() <= limit
+            assert c.pending_plain.len() <= limit && c.pending_plain.cap() <= limit
+            assert c.client_out.len() <= limit && c.client_out.cap() <= limit
+            assert out.bytes.len() <= limit && out.bytes.cap() <= limit
+        }
+        std.sys.Net.close_quiet(move accepted_fd)
     }
 }

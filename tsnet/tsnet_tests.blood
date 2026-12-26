@@ -852,3 +852,17 @@ test "UDP outbox registers write interest and drains on a writable event with no
         std.sys.Poll.close(mut poller)?
     }
 }
+
+test "draining DERP output releases received bytes and keeps queued events" {
+    let out: magicsock.DerpOutput = magicsock.DerpOutput.new()
+    let chunk: Vec<u8> = Vec.filled(65536u64, 0x5au8)
+    for _ in 0..8u64 {
+        out.bytes.push_bytes(chunk.view_of())
+    }
+    out.events.push(magicsock.DerpOutputEvent.WriteDropped { derp_region: 1u32 })
+    assert out.bytes.len() == 524288u64
+    derp_output_released(mut out)
+    assert out.bytes.len() == 0u64
+    assert out.bytes.cap() <= 1024u64 * 1024u64
+    assert out.events.len() == 1u64
+}

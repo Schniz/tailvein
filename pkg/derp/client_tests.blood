@@ -853,3 +853,34 @@ test "event byte accessors bound their range and reject invalid UTF-8" {
         assert whole.len() == bad.len()
     }
 }
+
+test "64 MiB of receive frames keeps derp client buffers bounded" {
+    provide { std.sys.Random.Fixed } {
+        let out = std.bytes.Bytes.new()
+        let c = Client.new(client_priv(), ClientConfig { server_key: .Some(server_pub()) }, 0, mut out)?
+        out.clear()
+        let events: Vec<Event> = []
+        c.on_bytes(vector_frame("server_info"), 0, mut events, mut out)?
+        events.clear()
+        out.clear()
+        let source: Vec<u8> = Vec.filled(32u64, 0x42u8)
+        let payload: Vec<u8> = Vec.filled(60_000u64, 0x5au8)
+        let body: Vec<u8> = Vec.with_capacity(32u64 + payload.len())
+        body.push_bytes(source.view_of())
+        body.push_bytes(payload.view_of())
+        let frame = make_frame(FRAME_RECV_PACKET, body.view_of())
+        let total: u64 = 64u64 * 1024u64 * 1024u64
+        let fed: u64 = 0u64
+        let now: u64 = 1000u64
+        while fed < total {
+            c.on_bytes(frame.view_of(), now, mut events, mut out)?
+            fed += payload.len()
+            events.clear()
+            out.clear()
+            assert c.arena.cap() <= 1024u64 * 1024u64
+            assert c.pending.cap() <= 1024u64 * 1024u64
+            assert out.cap() <= 1024u64 * 1024u64
+        }
+        assert fed >= total
+    }
+}

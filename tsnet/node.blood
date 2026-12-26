@@ -1349,6 +1349,11 @@ priv fn pump_dns(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Po
     did
 }
 
+/// Releases the received-byte arena after its events are drained. The capacity stays for reuse.
+priv fn derp_output_released(mut out: magicsock.DerpOutput) {
+    out.bytes.clear()
+}
+
 priv fn pump_derp_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64) -> bool
     needs { std.sys.Random } {
     let evs: Vec<magicsock.DerpOutputEvent> = std.mem.replace(mut rt.derp_out.events, [])
@@ -1377,6 +1382,7 @@ priv fn pump_derp_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64) -
             .WriteDropped { derp_region: _ } => {}
         }
     }
+    derp_output_released(mut rt.derp_out)
     did
 }
 
