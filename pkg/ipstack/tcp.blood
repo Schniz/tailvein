@@ -70,6 +70,29 @@ priv fn advertised_window(sock: Socket) -> u16 {
     if raw > 65535 { 65535 } else { raw.to_u16() }
 }
 
+/// Delayed-ACK coalescing for steady bulk data: ACK every N in-order segments, with the
+/// delay limited to 1 ms while N > 2. The first 64 segments of a connection and the 64 after
+/// a loss keep N = 2 so slow start and recovery are not slowed.
+priv const BULK_ACK_GUARD_SEGS: u64 = 64
+priv const BULK_ACK_MS: u64 = 1
+
+priv fn rx_is_full_size(sock: Socket, len: u64) -> bool {
+    let mss = sock.tcp.our_mss.to_u64()
+    if mss <= 64u64 { return false }
+    len + 64u64 >= mss
+}
+
+priv fn bulk_ack_segments(sock: Socket) -> u64 {
+    let raw = advertised_window(sock).to_u64()
+    let win = if sock.tcp.ws_ok { raw << sock.tcp.rcv_wscale.to_u64() } else { raw }
+    let mss = effective_mss(sock)
+    let denom = if mss == 0u64 { 1u64 } else { mss }
+    let n = (win / denom) / 4u64
+    if n < 2u64 { return 2u64 }
+    if n > 16u64 { return 16u64 }
+    n
+}
+
 /// Computes the initial sequence number with the RFC 6528 keyed hash over the tuple, time
 /// and a monotonic counter.
 priv fn compute_iss(mut s: Stack, now_ms: u64, local: std.sys.SocketAddr, remote: std.sys.SocketAddr) -> u32 {
@@ -148,6 +171,10 @@ priv fn tcp_init_state(
     s.sockets[idx].tcp.cubic_credit = 0.0
     s.sockets[idx].tcp.cubic_last_update_ms = 0
     s.sockets[idx].tcp.last_rx_ms = now_ms
+    s.sockets[idx].tcp.ack_deadline = .None
+    s.sockets[idx].tcp.ack_now = false
+    s.sockets[idx].tcp.ack_segments = 0
+    s.sockets[idx].tcp.ack_guard_segs = 64
 }
 
 priv fn base_segment(sock: Socket, now_ms: u64, flags: u16) -> TcpSegment {
@@ -1130,9 +1157,19 @@ priv fn process_receive(
     payload: [u8],
 ) -> () {
     let orig_len = payload.len()
+    let rcv_before = s.sockets[idx].tcp.rcv_nxt
+    let had_ooo = s.sockets[idx].tcp.ooo.len() > 0u64
     let outcome = DataOutcome { advanced: false, ooo: false, duplicate: false }
     if orig_len > 0 {
         outcome = tcp_accept_data(mut s, idx, hdr.seq, payload, now_ms)
+    }
+    let filled_hole = outcome.advanced && had_ooo
+    let seq_before_rcv = orig_len > 0 && seq_lt(hdr.seq, rcv_before)
+    let loss_seen = outcome.ooo || outcome.duplicate || filled_hole || seq_before_rcv
+    if loss_seen {
+        s.sockets[idx].tcp.ack_guard_segs = BULK_ACK_GUARD_SEGS
+        s.sockets[idx].tcp.ack_now = true
+        s.sockets[idx].tcp.ack_deadline = .None
     }
     if outcome.advanced {
         let handle = new_handle(idx, s.sockets[idx].gen)
@@ -1148,9 +1185,34 @@ priv fn process_receive(
                 s.sockets[idx].tcp.ts_recent = tv
             }
         }
-        s.sockets[idx].tcp.ack_segments += 1
-        if s.sockets[idx].tcp.ack_deadline is .None { s.sockets[idx].tcp.ack_deadline = .Some(now_ms + s.config.delayed_ack_ms) }
-        if s.sockets[idx].tcp.ack_segments >= 2 { s.sockets[idx].tcp.ack_now = true }
+        let guarded = s.sockets[idx].tcp.ack_guard_segs > 0u64
+        if !loss_seen && guarded {
+            s.sockets[idx].tcp.ack_guard_segs -= 1u64
+        }
+        let sock = s.sockets[idx]
+        let is_full = orig_len > 0u64 && rx_is_full_size(sock, orig_len)
+        let steady = !guarded && !loss_seen
+        let short_tail = steady && orig_len > 0u64 && !is_full
+        if short_tail {
+            // A short segment at the end of a bulk burst is ACKed at once for latency.
+            s.sockets[idx].tcp.ack_now = true
+            s.sockets[idx].tcp.ack_deadline = .None
+        } else {
+            let n = if steady && is_full { bulk_ack_segments(sock) } else { 2u64 }
+            s.sockets[idx].tcp.ack_segments += 1u64
+            let limit = if n > 2u64 { BULK_ACK_MS } else { s.config.delayed_ack_ms }
+            let d2 = now_ms + limit
+            if s.sockets[idx].tcp.ack_deadline is .None {
+                s.sockets[idx].tcp.ack_deadline = .Some(d2)
+            } else if n > 2u64 {
+                if s.sockets[idx].tcp.ack_deadline is .Some(d) && d > d2 {
+                    s.sockets[idx].tcp.ack_deadline = .Some(d2)
+                }
+            }
+            if s.sockets[idx].tcp.ack_segments >= n {
+                s.sockets[idx].tcp.ack_now = true
+            }
+        }
     }
     if outcome.ooo || outcome.duplicate || (orig_len > 0u64 && !outcome.advanced) {
         // RFC 9293 3.10.7.4: an unacceptable segment (including a zero-window probe whose data

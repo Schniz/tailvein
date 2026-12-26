@@ -338,6 +338,8 @@ pub struct TcpConn {
     pub ack_deadline: Option<u64> = .None
     pub ack_now: bool = false
     pub ack_segments: u64 = 0
+    /// Segments still forced to ACK every 2: the first 64 of a connection and 64 after a loss.
+    pub ack_guard_segs: u64 = 64
     pub persist_deadline: Option<u64> = .None
     pub persist_backoff_ms: u64 = 0
     pub timewait_deadline: Option<u64> = .None

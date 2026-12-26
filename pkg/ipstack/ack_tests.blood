@@ -1,0 +1,249 @@
+namespace ipstack
+
+priv fn ack_cfg(recv_cap: u64) -> Config {
+    let c = Config.default()
+    c.mtu = 1280
+    c.rto_min_ms = 50
+    c.rto_max_ms = 500
+    c.delayed_ack_ms = 40
+    c.timewait_ms = 100
+    c.initial_buf = 4096
+    c.max_send_buf = 4096
+    c.max_recv_buf = recv_cap
+    c
+}
+
+priv fn ack_addr(ip: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+    std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse(ip)?), port)
+}
+
+priv fn ack_pump(mut a: Stack, mut b: Stack, now_ms: u64) -> u64 {
+    let arena = OutArena.new()
+    let n1 = a.poll(now_ms, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(now_ms, bytes)
+    }
+    arena.clear()
+    let n2 = b.poll(now_ms, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        a.on_packet(now_ms, bytes)
+    }
+    arena.clear()
+    n1 + n2
+}
+
+priv fn ack_pair(recv_cap: u64) -> (Stack, Stack) fails { std.Malformed } {
+    let sa: [u8; 16] = [0x61; 16]
+    let sb: [u8; 16] = [0x62; 16]
+    let a = Stack.with_config(sa, ack_cfg(recv_cap))
+    let b = Stack.with_config(sb, ack_cfg(recv_cap))
+    a.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?))
+    b.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?))
+    (a, b)
+}
+
+priv fn ack_connect(mut a: Stack, mut b: Stack, port: u16) -> (u64, u64) fails { std.Malformed, Error } {
+    let ln = b.listen(ack_addr("10.0.0.2", port)?)?
+    let c = a.tcp_connect(0, ack_addr("10.0.0.1", 0)?, ack_addr("10.0.0.2", port)?)?
+    let _ = a.tcp_set_nodelay(c, true)?
+    let srv: u64 = 0
+    let steps: u64 = 0
+    while steps < 40u64 && srv == 0u64 {
+        let _ = ack_pump(mut a, mut b, steps + 1u64)
+        let acc = b.tcp_accept(ln)?
+        if acc is .Some(h) { srv = h }
+        steps += 1u64
+    }
+    if srv == 0u64 { fail Error.InvalidState }
+    (ln, srv)
+}
+
+priv fn ack_inject(mut b: Stack, sidx: u64, now_ms: u64, seq: u32, plen: u64, flags: u16) -> () fails { Error } {
+    let sock = b.sockets[sidx]
+    let src = sock.remote
+    let dst = sock.local
+    let src_ip = match src.ip() { .V4(v) => v, .V6(_) => fail Error.BadAddress }
+    let dst_ip = match dst.ip() { .V4(v) => v, .V6(_) => fail Error.BadAddress }
+    let seg = TcpSegment {
+        src_port: src.port()
+        dst_port: dst.port()
+        seq
+        ack: sock.tcp.snd_nxt
+        flags: flags | TCP_ACK
+        window: 4096
+    }
+    let payload: Vec<u8> = Vec.filled(plen, 0x61u8)
+    let pkt = std.bytes.Bytes.new()
+    let slen = tcp_segment_len(seg, plen)
+    ipv4_header(mut pkt, src_ip, dst_ip, PROTO_TCP, 64, 1, slen)?
+    let s = tcp_write_header(mut pkt, seg)?
+    pkt.push_bytes(payload.view_of())
+    tcp_finish_checksum(mut pkt, src.ip(), dst.ip(), s)
+    b.on_packet(now_ms, pkt.view_of())
+}
+
+priv fn ack_poll(mut b: Stack, now_ms: u64) -> u64 {
+    let arena = OutArena.new()
+    let n = b.poll(now_ms, mut arena)
+    arena.clear()
+    n
+}
+
+priv fn ack_seg_len(b: Stack, sidx: u64) -> u64 {
+    let mss = b.sockets[sidx].tcp.our_mss.to_u64()
+    if mss > 24u64 { mss - 12u64 } else { mss }
+}
+
+// Drives the first 64 connection segments (the N=2 guard) and returns the next sequence number.
+priv fn ack_warm_guard(mut b: Stack, sidx: u64, now_ms: u64) -> u32 fails { Error } {
+    let seg_len = ack_seg_len(b, sidx)
+    let cur = b.sockets[sidx].tcp.rcv_nxt
+    let i: u64 = 0
+    while i < 64u64 {
+        let s = sadd(cur, (seg_len * i))
+        ack_inject(mut b, sidx, now_ms, s, seg_len, TCP_ACK)?
+        let _ = ack_poll(mut b, now_ms)
+        i += 1u64
+    }
+    sadd(cur, (seg_len * 64u64))
+}
+
+test "bulk in-order data coalesces ACKs and guards the first 64 segments" {
+    let (a, b) = ack_pair(4_000_000u64)?
+    let (ln, srv) = ack_connect(mut a, mut b, 200)?
+    let _ = ln
+    let sidx = handle_index(srv)
+    let seg_len = ack_seg_len(b, sidx)
+    let now = 100u64
+    let cur = b.sockets[sidx].tcp.rcv_nxt
+    let guard_acks: u64 = 0
+    let i: u64 = 0
+    while i < 64u64 {
+        ack_inject(mut b, sidx, now, sadd(cur, (seg_len * i)), seg_len, TCP_ACK)?
+        guard_acks += ack_poll(mut b, now)
+        i += 1u64
+    }
+    assert guard_acks == 32u64
+    let cur2 = sadd(cur, (seg_len * 64u64))
+    let bulk_acks: u64 = 0
+    let j: u64 = 0
+    while j < 1000u64 {
+        ack_inject(mut b, sidx, now, sadd(cur2, (seg_len * j)), seg_len, TCP_ACK)?
+        bulk_acks += ack_poll(mut b, now)
+        j += 1u64
+    }
+    // N=16: 62 ACKs for 992 segments; the last 8 segments wait for the 1 ms timer.
+    assert bulk_acks == 62u64
+    assert ack_poll(mut b, now + 1u64) == 1u64
+}
+
+test "ACK sent at once for out-of-order, duplicate, hole fill and FIN" {
+    let (a, b) = ack_pair(4_000_000u64)?
+    let (ln, srv) = ack_connect(mut a, mut b, 201)?
+    let _ = ln
+    let sidx = handle_index(srv)
+    let seg_len = ack_seg_len(b, sidx)
+    let now = 100u64
+    let cur = ack_warm_guard(mut b, sidx, now)?
+    // Out-of-order segment: immediate ACK.
+    ack_inject(mut b, sidx, now, sadd(cur, seg_len), seg_len, TCP_ACK)?
+    assert ack_poll(mut b, now) == 1u64
+    // Missing segment fills the hole: immediate ACK.
+    ack_inject(mut b, sidx, now, cur, seg_len, TCP_ACK)?
+    assert ack_poll(mut b, now) == 1u64
+    let last = sadd(cur, seg_len)
+    let cur2 = sadd(cur, (seg_len * 2u64))
+    // Duplicate of an already received segment: immediate ACK.
+    ack_inject(mut b, sidx, now, last, seg_len, TCP_ACK)?
+    assert ack_poll(mut b, now) == 1u64
+    // FIN: immediate ACK.
+    ack_inject(mut b, sidx, now, cur2, 0u64, TCP_ACK | TCP_FIN)?
+    assert ack_poll(mut b, now) == 1u64
+}
+
+test "bulk guard resets to N=2 after a loss and short segment ACKs at once" {
+    let (a, b) = ack_pair(4_000_000u64)?
+    let (ln, srv) = ack_connect(mut a, mut b, 202)?
+    let _ = ln
+    let sidx = handle_index(srv)
+    let seg_len = ack_seg_len(b, sidx)
+    let now = 100u64
+    let cur = ack_warm_guard(mut b, sidx, now)?
+    // A gap is a loss signal: immediate ACK resets the N=2 guard for 64 segments.
+    ack_inject(mut b, sidx, now, sadd(cur, seg_len), seg_len, TCP_ACK)?
+    assert ack_poll(mut b, now) == 1u64
+    ack_inject(mut b, sidx, now, cur, seg_len, TCP_ACK)?
+    assert ack_poll(mut b, now) == 1u64
+    let base = sadd(cur, (seg_len * 2u64))
+    let guarded_acks: u64 = 0
+    let i: u64 = 0
+    while i < 64u64 {
+        ack_inject(mut b, sidx, now, sadd(base, (seg_len * i)), seg_len, TCP_ACK)?
+        guarded_acks += ack_poll(mut b, now)
+        i += 1u64
+    }
+    assert guarded_acks == 32u64
+    // A short segment in bulk (guard spent) is ACKed at once.
+    let tail = sadd(base, (seg_len * 64u64))
+    ack_inject(mut b, sidx, now, tail, 64u64, TCP_ACK | TCP_PSH)?
+    assert ack_poll(mut b, now) == 1u64
+}
+
+test "window opening from zero or a large step ACKs at once" {
+    // Zero window: fill the receive buffer, read one segment, expect an immediate window update.
+    let (a0, b0) = ack_pair(4096u64)?
+    let (ln0, srv0) = ack_connect(mut a0, mut b0, 203)?
+    let _ = ln0
+    let sidx0 = handle_index(srv0)
+    let seg_len0 = ack_seg_len(b0, sidx0)
+    let now = 100u64
+    let cur0 = b0.sockets[sidx0].tcp.rcv_nxt
+    let i: u64 = 0
+    while i < 4u64 {
+        ack_inject(mut b0, sidx0, now, sadd(cur0, (seg_len0 * i)), seg_len0, TCP_ACK)?
+        let _ = ack_poll(mut b0, now)
+        i += 1u64
+    }
+    assert b0.sockets[sidx0].tcp.adv_win_bytes == 0u64
+    let out0 = std.bytes.Bytes.new()
+    let _ = b0.tcp_recv(now, srv0, mut out0, seg_len0)?
+    assert ack_poll(mut b0, now) == 1u64
+    // Large step: free at least one MSS from a nonzero window, expect an immediate update.
+    let (a1, b1) = ack_pair(65536u64)?
+    let (ln1, srv1) = ack_connect(mut a1, mut b1, 204)?
+    let _ = ln1
+    let sidx1 = handle_index(srv1)
+    let seg_len1 = ack_seg_len(b1, sidx1)
+    let cur1 = b1.sockets[sidx1].tcp.rcv_nxt
+    ack_inject(mut b1, sidx1, now, cur1, seg_len1, TCP_ACK)?
+    ack_inject(mut b1, sidx1, now, sadd(cur1, seg_len1), seg_len1, TCP_ACK)?
+    assert ack_poll(mut b1, now) == 1u64
+    let out1 = std.bytes.Bytes.new()
+    let _ = b1.tcp_recv(now, srv1, mut out1, seg_len1)?
+    assert ack_poll(mut b1, now) == 1u64
+}
+
+test "bulk tail segments are ACKed within 2 ms" {
+    let (a, b) = ack_pair(4_000_000u64)?
+    let (ln, srv) = ack_connect(mut a, mut b, 205)?
+    let _ = ln
+    let sidx = handle_index(srv)
+    let seg_len = ack_seg_len(b, sidx)
+    let now = 500u64
+    let cur = ack_warm_guard(mut b, sidx, now)?
+    let i: u64 = 0
+    while i < 5u64 {
+        ack_inject(mut b, sidx, now, sadd(cur, (seg_len * i)), seg_len, TCP_ACK)?
+        assert ack_poll(mut b, now) == 0u64
+        i += 1u64
+    }
+    let .Some(d) = b.next_deadline() else { assert false; return }
+    assert d == now + 1u64
+    assert ack_poll(mut b, now + 1u64) == 1u64
+    // A short final segment is ACKed at once.
+    let tail = sadd(cur, (seg_len * 5u64))
+    ack_inject(mut b, sidx, now + 1u64, tail, 48u64, TCP_ACK | TCP_PSH)?
+    assert ack_poll(mut b, now + 1u64) == 1u64
+}
