@@ -1495,7 +1495,9 @@ priv fn tcp_sack_recover(mut s: Stack, idx: u64, now_ms: u64) -> () {
                 s.sockets[idx].tcp.high_rxt = sadd(probe, n)
                 s.sockets[idx].tcp.recovery_retx += n
                 s.sockets[idx].tcp.recovery_probe_deadline = .Some(now_ms + rack)
-                s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+                if s.sockets[idx].tcp.rto_deadline is .None {
+                    s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+                }
             }
         }
         if s.sockets[idx].tcp.recovery_probe_deadline is .None && seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) {
@@ -1525,7 +1527,9 @@ priv fn tcp_sack_recover(mut s: Stack, idx: u64, now_ms: u64) -> () {
         s.sockets[idx].tcp.high_rxt = sadd(start, got)
         s.sockets[idx].tcp.recovery_retx += got
         s.sockets[idx].tcp.recovery_probe_deadline = .Some(now_ms + rack)
-        s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+        if s.sockets[idx].tcp.rto_deadline is .None {
+            s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+        }
         s.stats.sack_retransmits += 1
         pipe += got
         sent += 1
@@ -2194,6 +2198,7 @@ priv fn tcp_poll_socket(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
             s.sockets[idx].tcp.recovery_probe_deadline = .None
             s.sockets[idx].tcp.pto_deadline = .None
             s.sockets[idx].tcp.limited = 0
+            s.sockets[idx].tcp.sack_blocks.clear()
             let rto = s.sockets[idx].tcp.rto_ms * 2
             if rto > s.config.rto_max_ms { rto = s.config.rto_max_ms }
             s.sockets[idx].tcp.rto_ms = rto
@@ -2220,7 +2225,9 @@ priv fn tcp_poll_socket(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
         let got = s.tcp_send_retransmit_len(idx, now_ms, s.sockets[idx].tcp.snd_una, mss)
         if got > 0 {
             s.sockets[idx].tcp.recovery_retx += got
-            s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+            if s.sockets[idx].tcp.rto_deadline is .None {
+                s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+            }
         }
         if s.sockets[idx].tcp.in_recovery && seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) {
             s.sockets[idx].tcp.recovery_probe_deadline = .Some(now_ms + tcp_rack_ms(s.sockets[idx].tcp))
