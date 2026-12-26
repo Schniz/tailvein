@@ -2488,7 +2488,7 @@ priv fn update_up_state(mut rt: NodeRuntime, live: NodeLive) {
     rt.up_now = want
 }
 
-priv fn read_udp_fd(mut rt: NodeRuntime, mut live: NodeLive, is_v4: bool, now_ms: u64) -> bool
+priv fn read_udp_fd(mut rt: NodeRuntime, mut live: NodeLive, is_v4: bool, now_ms: u64, wall_ms: u64) -> bool
     needs { std.sys.Net, std.sys.Random, UdpOffload } {
     let fop = take_fd(mut live, is_v4)
     let any = false
@@ -2536,6 +2536,9 @@ priv fn read_udp_fd(mut rt: NodeRuntime, mut live: NodeLive, is_v4: bool, now_ms
                         rt.scratch.push_bytes(b)
                         live.mc.on_udp(now_ms, src, rt.scratch.view_of(), mut rt.mc_out)
                     }
+                    // Service one GRO aggregate through expensive WG/TCP work before reading the
+                    // next aggregate, so the kernel receive queue cannot fill during a long turn.
+                    let _ = pump_mc_recv(mut rt, mut live, now_ms, wall_ms)
                 }
                 put_fd(mut live, is_v4, Option.Some(std.os.from_raw(raw)))
             } else {
@@ -2569,10 +2572,10 @@ priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std
     for i in 0..events.len() {
         let ev = events[i]
         if ev.token.raw == UDP4_TOKEN {
-            if ev.readable { let _ = read_udp_fd(mut rt, mut live, true, now_ms) }
+            if ev.readable { let _ = read_udp_fd(mut rt, mut live, true, now_ms, wall_ms) }
             if ev.writable { let _ = rt_flush_udp(mut rt, mut live, now_ms) }
         } else if ev.token.raw == UDP6_TOKEN {
-            if ev.readable { let _ = read_udp_fd(mut rt, mut live, false, now_ms) }
+            if ev.readable { let _ = read_udp_fd(mut rt, mut live, false, now_ms, wall_ms) }
             if ev.writable { let _ = rt_flush_udp(mut rt, mut live, now_ms) }
         } else {
             match magicsock.DerpManager.region_for_token(live.dermgr, ev.token) {
