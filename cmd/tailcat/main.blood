@@ -143,7 +143,7 @@ priv fn run_genkey(
     embed_derp_map: bool,
     psk: bool,
     derpmap_url: str,
-) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, http.Client } {
+) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Net, http.Client } {
     if list {
         let dir: str = keys_dir() catch { e => return fail_cli(e) }
         let entries = std.sys.Fs.list(dir) catch {
@@ -241,8 +241,15 @@ priv fn run_genkey(
         return 0u8
     }
     if region_value.len() == 0u64 {
-        eprint_line("selecting the nearest DERP region with netcheck is not available in Phase A; specify --region")
-        return 1u8
+        let best: i64 = match dm {
+            .Some(d) => rt_pick_best_region(d),
+            .None => 0i64,
+        }
+        if best == 0i64 {
+            eprint_line("couldn't determine the closest DERP region; specify --region")
+            return 1u8
+        }
+        pk.public.region_id = best
     }
     if match_str.len() > 0u64 {
         match dm {
@@ -366,9 +373,13 @@ priv fn run() -> u8 needs {
                 return 0u8
             }
             let dm: tailcfg.DERPMap = fetch_derp_map(parsed.derpmap_url, "client") catch { e => return fail_cli(e) }
+            let report_opt: Option<netcheck.Report> = Option.None
+            if ci.region_id == -1i64 {
+                report_opt = rt_netcheck_report(dm)
+            }
             let resolved = addr.resolve_with_map(tailcat.ExpandOptions {
                 derp_map: Option.Some(dm)
-                report: Option.None
+                report: report_opt
             }) catch {
                 e => {
                     eprint_line(tailcat.Error.message(e))

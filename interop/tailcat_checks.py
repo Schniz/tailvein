@@ -1521,6 +1521,144 @@ def check_addr_errors(h, name):
 
 
 
+
+def _start_region_helpers(h, name, delays_ms, names):
+    """Start one local DERP helper per region and serve one merged DERP map."""
+    procs = []
+    merged = {"Regions": {}}
+    info0 = None
+    stun_ports = []
+    try:
+        for i, delay in enumerate(delays_ms):
+            rid = i + 1
+            rname = names[i]
+            p, info = h._start_helper([
+                "--region-id=%d" % rid,
+                "--region-code=%s" % rname,
+                "--region-name=%s" % rname,
+                "--stun-delay-ms=%d" % delay,
+            ])
+            procs.append(p)
+            if info0 is None:
+                info0 = info
+            stun_ports.append(info["stun_port"])
+            body = urllib.request.urlopen(info["derpmap_url"], timeout=10).read()
+            dm = json.loads(body)
+            merged["Regions"].update(dm.get("Regions", {}))
+        maps = MapServer(json.dumps(merged).encode())
+        info_out = dict(info0)
+        info_out["derpmap_url"] = maps.url
+        info_out["region_stun_ports"] = stun_ports
+        return procs, maps, info_out
+    except BaseException:
+        stop_procs(procs)
+        raise
+
+
+def _genkey_auto(h, name, info):
+    key = os.path.join(h.fresh_dir(name), "auto.private.json")
+    rc, out, err, p = h.run_once(
+        [h.server_bin, "genkey", "--key=" + key, "--region=auto", "--derpmap-url=" + info["derpmap_url"]],
+        timeout=20,
+        info=info,
+    )
+    need(rc == 0, "genkey --region=auto failed: rc=%r err=%r" % (rc, p.err_tail()))
+    return key, out.decode("utf-8", "replace").strip()
+
+
+def check_region_delayed_stun(h, name):
+    procs, maps, info = _start_region_helpers(h, name, [0, 80, 150], ["fast", "mid", "slow"])
+    try:
+        key, auto_addr = _genkey_auto(h, name, info)
+        picks = []
+        times = []
+        for i in range(10):
+            t0 = time.time()
+            srv, addr = h.start_server(name, key, None, info=info)
+            dt = time.time() - t0
+            m = srv.wait_stderr_re(re.compile(rb"# Selected bootstrap relay region (\d+), ([^\n]+)"), 5)
+            need(m is not None, "run %d: no selected-region line; stderr=%r" % (i, srv.err_tail()))
+            picks.append((m.group(1).decode(), m.group(2).decode().strip()))
+            times.append(dt)
+            srv.kill_quiet()
+            srv.wait_exit(5)
+        need(
+            all(p == ("1", "fast") for p in picks),
+            "delayed STUN: selected regions over 10 runs %r, want 1 fast each time" % picks,
+        )
+        # genkey --fixed-region runs netcheck during key generation.
+        fkey = os.path.join(h.fresh_dir(name), "fixed.private.json")
+        rc, out, err, p = h.run_once(
+            [h.server_bin, "genkey", "--key=" + fkey, "--fixed-region", "--derpmap-url=" + info["derpmap_url"]],
+            timeout=20,
+            info=info,
+        )
+        need(rc == 0, "genkey --fixed-region failed: rc=%r err=%r" % (rc, p.err_tail()))
+        with open(fkey) as f:
+            conf = json.load(f)
+        need(
+            conf["Public"]["RegionID"] == 1,
+            "genkey --fixed-region chose RegionID %r, want 1" % conf["Public"].get("RegionID"),
+        )
+        # resolve on a RegionID=-1 auto address runs netcheck and embeds the fast region.
+        rc, out, err, p = h.run_once(
+            [h.server_bin, "--derpmap-url=" + info["derpmap_url"], "resolve", auto_addr],
+            timeout=20,
+            info=info,
+        )
+        need(rc == 0, "resolve auto address failed: rc=%r err=%r" % (rc, p.err_tail()))
+        resolved = out.decode("utf-8", "replace").strip()
+        need(resolved != auto_addr, "resolve did not expand the auto address")
+        rc, out, err, p = h.run_once([h.server_bin, "parse", resolved], timeout=20, info=info)
+        need(rc == 0, "parse resolved failed: rc=%r err=%r" % (rc, p.err_tail()))
+        parsed = json.loads(out.decode("utf-8"))
+        regions = parsed.get("Region") or []
+        fast_port = info["region_stun_ports"][0]
+        nodes = regions[0].get("Nodes", []) if regions else []
+        need(
+            nodes and nodes[0].get("STUNPort") == fast_port,
+            "resolve embedded region STUN port %r, want fast region port %r"
+            % (nodes[0].get("STUNPort") if nodes else None, fast_port),
+        )
+        # A client using the RegionID=-1 address also runs netcheck in Expand and reaches
+        # the server through the fast region.
+        be = h.new_echo()
+        srv, addr = h.start_server(name, key, "18080:127.0.0.1:%d" % be.port, info=info)
+        m = srv.wait_stderr_re(re.compile(rb"# Selected bootstrap relay region (\d+), ([^\n]+)"), 5)
+        need(m is not None and m.group(1) == b"1", "client-path server did not pick fast region")
+        rc, out, err, _ = h.ping(auto_addr, info=info)
+        need(rc == 0, "ping auto address through netcheck: rc=%r out=%r err=%r" % (rc, out, err))
+        srv.kill_quiet()
+        srv.wait_exit(5)
+        return "10/10 picked 1 fast; genkey --fixed-region, resolve and client ping too; start avg %.0f ms, max %.0f ms" % (
+            sum(times) * 1000.0 / len(times),
+            max(times) * 1000.0,
+        )
+    finally:
+        maps.close()
+        stop_procs(procs)
+
+
+def check_region_no_stun(h, name):
+    procs, maps, info = _start_region_helpers(h, name, [8000, 8000, 8000], ["r1", "r2", "r3"])
+    try:
+        key, _auto_addr = _genkey_auto(h, name, info)
+        t0 = time.time()
+        srv, addr = h.start_server(name, key, None, info=info)
+        dt = time.time() - t0
+        m = srv.wait_stderr_re(re.compile(rb"# Selected bootstrap relay region (\d+), ([^\n]+)"), 5)
+        need(m is not None, "no-STUN: no selected-region line; stderr=%r" % srv.err_tail())
+        rid = m.group(1).decode()
+        need(rid in ("1", "2", "3"), "no-STUN fallback selected invalid region %r" % rid)
+        srv.kill_quiet()
+        srv.wait_exit(5)
+        need(dt <= 8.0, "no-STUN fallback took %.1fs, want bounded <= 8s" % dt)
+        return "no STUN: fell back to region %s in %.2fs" % (rid, dt)
+    finally:
+        maps.close()
+        stop_procs(procs)
+
+
 def check_closed_stdout(h, name):
     key, _, _ = h.genkey(name, "server")
     be = h.new_echo()
@@ -1662,6 +1800,8 @@ CHECKS = [
     ("addr-errors", check_addr_errors),
     ("ctrl-c", check_ctrl_c),
     ("closed-stdout", check_closed_stdout),
+    ("region-delayed-stun", check_region_delayed_stun),
+    ("region-no-stun", check_region_no_stun),
     ("drain-delay", check_drain_delay),
     ("bulk-100mb", check_bulk_100mb),
     ("full-duplex", check_full_duplex),

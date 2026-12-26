@@ -93,7 +93,16 @@ func makeTestCert(dir string) (string, tls.Certificate, error) {
 
 func main() {
 	noSTUN := flag.Bool("no-stun", false, "do not start a STUN server; the DERP map node has no STUN port")
+	regionID := flag.Int("region-id", 1, "DERP region ID for this helper")
+	regionCode := flag.String("region-code", "test", "DERP region code for this helper")
+	regionName := flag.String("region-name", "local test", "DERP region name for this helper")
+	stunDelayMS := flag.Int("stun-delay-ms", 0, "delay each STUN response by this many milliseconds")
 	flag.Parse()
+	if *regionID <= 0 {
+		panic("region-id must be positive")
+	}
+	nodeName := fmt.Sprintf("t%d", *regionID)
+	stunDelay := time.Duration(*stunDelayMS) * time.Millisecond
 
 	dir, err := os.MkdirTemp("", "tailcat-local-derp-*")
 	if err != nil {
@@ -126,7 +135,12 @@ func main() {
 				if err != nil {
 					continue
 				}
-				_, _ = stunPC.WriteToUDPAddrPort(stun.Response(txid, src), src)
+				go func(txid stun.TxID, src netip.AddrPort) {
+					if stunDelay > 0 {
+						time.Sleep(stunDelay)
+					}
+					_, _ = stunPC.WriteToUDPAddrPort(stun.Response(txid, src), src)
+				}(txid, src)
 			}
 		}()
 	}
@@ -151,9 +165,10 @@ func main() {
 		}
 	}()
 
+	rid := tailcfg.DERPRegionID(*regionID)
 	derpNode := &tailcfg.DERPNode{
-		Name:             "t1",
-		RegionID:         1,
+		Name:             nodeName,
+		RegionID:         rid,
 		HostName:         "127.0.0.1",
 		IPv4:             "127.0.0.1",
 		IPv6:             "none",
@@ -165,10 +180,10 @@ func main() {
 		derpNode.STUNTestIP = "127.0.0.1"
 	}
 	dm := &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
-		1: {
-			RegionID:   1,
-			RegionCode: "test",
-			RegionName: "local test",
+		rid: {
+			RegionID:   rid,
+			RegionCode: *regionCode,
+			RegionName: *regionName,
 			Nodes:      []*tailcfg.DERPNode{derpNode},
 		},
 	}}
@@ -196,7 +211,9 @@ func main() {
 		"derp_port":   derpLn.Addr().(*net.TCPAddr).Port,
 		"stun_port":   stunPort,
 		"no_stun":     *noSTUN,
-		"region_id":   1,
+		"region_id":   *regionID,
+		"region_code": *regionCode,
+		"region_name": *regionName,
 		"derp_url":    fmt.Sprintf("https://%s/derp", derpLn.Addr()),
 		"state_dir":   dir,
 	}

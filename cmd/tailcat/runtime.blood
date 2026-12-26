@@ -270,22 +270,26 @@ priv fn rt_build_server_addr(pk: tailcat.PrivateKey, reg: tailcfg.DERPRegion, fu
     ci.addr()
 }
 
-priv fn rt_expand_server(pk: tailcat.PrivateKey, derpmap_url: str) -> tailcat.ConnInfo needs { http.Client, std.sys.Random, std.sys.Stdio } fails { CliError } {
+priv fn rt_expand_server(pk: tailcat.PrivateKey, derpmap_url: str) -> tailcat.ConnInfo needs { http.Client, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net } fails { CliError } {
     let ci: tailcat.ConnInfo = pk.public.clone()
     let needs_map: bool = ci.regions.len() == 0u64
     let dm_opt: Option<tailcfg.DERPMap> = Option.None
+    let report_opt: Option<netcheck.Report> = Option.None
     if needs_map {
         let dm: tailcfg.DERPMap = fetch_derp_map(derpmap_url, "server") catch { e => fail e }
-        dm_opt = Option.Some(dm)
         if ci.region_id == 0i64 { ci.region_id = -1i64 }
+        if ci.region_id == -1i64 {
+            report_opt = rt_netcheck_report(dm)
+        }
+        dm_opt = Option.Some(move dm)
     }
-    ci.expand(tailcat.ExpandOptions { derp_map: dm_opt, report: Option.None }) catch {
+    ci.expand(tailcat.ExpandOptions { derp_map: dm_opt, report: report_opt }) catch {
         e => fail CliError.Failed { message: tailcat.Error.message(e) },
     }
     ci
 }
 
-priv fn rt_expand_client(addr: tailcat.Addr, derpmap_url: str) -> (tailcat.ConnInfo, tailcfg.DERPMap) needs { http.Client, std.sys.Random, std.sys.Stdio } fails { CliError } {
+priv fn rt_expand_client(addr: tailcat.Addr, derpmap_url: str) -> (tailcat.ConnInfo, tailcfg.DERPMap) needs { http.Client, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Net } fails { CliError } {
     let ci: tailcat.ConnInfo = tailcat.parse_addr(addr) catch {
         e => fail CliError.Failed { message: tailcat.Error.message(e) },
     }
@@ -293,11 +297,15 @@ priv fn rt_expand_client(addr: tailcat.Addr, derpmap_url: str) -> (tailcat.ConnI
         fail CliError.Failed { message: "legacy tailcat address lacks a separate disco key; generate a new address with an updated tailcat server" }
     }
     let dm_opt: Option<tailcfg.DERPMap> = Option.None
+    let report_opt: Option<netcheck.Report> = Option.None
     if ci.regions.len() == 0u64 {
         let dm: tailcfg.DERPMap = fetch_derp_map(derpmap_url, "client") catch { e => fail e }
-        dm_opt = Option.Some(dm)
         if ci.region_id == 0i64 { ci.region_id = -1i64 }
-        ci.expand(tailcat.ExpandOptions { derp_map: dm_opt, report: Option.None }) catch {
+        if ci.region_id == -1i64 {
+            report_opt = rt_netcheck_report(dm)
+        }
+        dm_opt = Option.Some(move dm)
+        ci.expand(tailcat.ExpandOptions { derp_map: dm_opt, report: report_opt }) catch {
             e => fail CliError.Failed { message: tailcat.Error.message(e) },
         }
     } else {
@@ -368,6 +376,222 @@ priv fn rt_duration_text(ms: u64) -> str {
         return "${s}s"
     }
     "${ms}ms"
+}
+
+
+// ---------------------------------------------------------------------------
+// Standalone netcheck (region auto-selection at the CLI edge)
+// ---------------------------------------------------------------------------
+
+priv fn rt_nc_open_socket(mut poller: std.sys.Poller, v6: bool, token: u64) -> Option<i32>
+    needs { std.sys.Net, std.sys.Poll } {
+    let addr: std.sys.SocketAddr = if v6 {
+        std.sys.SocketAddr.unspecified_v6(0u16)
+    } else {
+        std.sys.SocketAddr.unspecified(0u16)
+    }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.bind_udp(addr)? }
+    let fd: std.os.Fd = match move fd_res {
+        .Ok(f) => f,
+        .Err(_) => return Option.None,
+    }
+    let nb: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(fd, true)? }
+    match move nb {
+        .Ok(()) => {}
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
+    }
+    let reg: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+    }
+    match move reg {
+        .Ok(()) => {}
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
+    }
+    Option.Some(std.os.into_raw(move fd))
+}
+
+priv fn rt_nc_cleanup(mut poller: std.sys.Poller, fd4: Option<i32>, fd6: Option<i32>)
+    needs { std.sys.Net, std.sys.Poll } {
+    match fd4 {
+        .Some(r) => {
+            let f = std.os.from_raw(r)
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, f.borrow())?; true } catch { std.sys.IoError { .. } => false }
+            let _ = std.os.into_raw(move f)
+            std.sys.Net.close_quiet(std.os.from_raw(r))
+        }
+        .None => {}
+    }
+    match fd6 {
+        .Some(r) => {
+            let f = std.os.from_raw(r)
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, f.borrow())?; true } catch { std.sys.IoError { .. } => false }
+            let _ = std.os.into_raw(move f)
+            std.sys.Net.close_quiet(std.os.from_raw(r))
+        }
+        .None => {}
+    }
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rt_nc_send(fd4: Option<i32>, fd6: Option<i32>, addr: std.sys.SocketAddr, bytes: [u8]) -> bool
+    needs { std.sys.Net } {
+    let raw: i32 = match std.sys.SocketAddr.family(addr) {
+        .V4 => match fd4 {
+            .Some(r) => r,
+            .None => return false,
+        },
+        .V6 => match fd6 {
+            .Some(r) => r,
+            .None => return false,
+        },
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let r: Result<u64, std.sys.IoError> = try { std.sys.Net.send_to(fd, addr, bytes)? }
+    let _ = std.os.into_raw(move fd)
+    match move r {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn rt_nc_drain_fd(raw: i32, mut client: netcheck.Client, now_ms: u64, mut buf: std.bytes.Bytes) -> bool
+    needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let got: bool = false
+    let i: u64 = 0u64
+    while i < 64u64 {
+        buf.clear()
+        let r: Result<std.sys.DatagramInfo, std.sys.IoError> = try { std.sys.Net.recv_from(fd, mut buf, 2048u64)? }
+        match move r {
+            .Ok(info) => {
+                let _ = netcheck.Client.on_stun_reply(mut client, now_ms, buf.view_range(0, info.len))
+                got = true
+                i += 1u64
+            }
+            .Err(_) => break,
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    got
+}
+
+priv fn rt_nc_have_v4() -> bool needs { std.sys.Net } {
+    let r: Result<Vec<std.sys.Ipv4Addr>, std.sys.IoError> = try { std.sys.Net.local_addrs()? }
+    match move r {
+        .Ok(v) => v.len() > 0u64,
+        .Err(_) => false,
+    }
+}
+
+/// Runs one standalone netcheck report with STUN probes to `dm`'s regions. Returns None when
+/// sockets or the report state machine fail. Matches Go PickBestRegion's timing: finish when all
+/// planned probe sets answer (loopback maps return immediately), when enough regions answered,
+/// or at the 3 s STUN limit. The HTTPS latency fallback for UDP-blocked networks is not ported;
+/// when STUN gets no UDP at all the missing fallback samples are marked failed so the caller
+/// falls back to a random region at the STUN limit instead of waiting for the 5 s report timeout.
+priv fn rt_netcheck_report(dm: tailcfg.DERPMap) -> Option<netcheck.Report>
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } {
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
+    let poller: std.sys.Poller = match move poll_res {
+        .Ok(p) => p,
+        .Err(_) => return Option.None,
+    }
+    let fd4: Option<i32> = rt_nc_open_socket(mut poller, false, 1u64)
+    let fd6: Option<i32> = rt_nc_open_socket(mut poller, true, 2u64)
+    if fd4 is .None && fd6 is .None {
+        rt_nc_cleanup(mut poller, fd4, fd6)
+        return Option.None
+    }
+    let have_v4: bool = (fd4 is .Some(_)) || rt_nc_have_v4()
+    let if_state = netcheck.InterfaceState {
+        have_v4
+        have_v6: fd6 is .Some(_)
+        os_has_ipv6: fd6 is .Some(_),
+    }
+    let client: netcheck.Client = netcheck.Client.new()
+    let dm_nc: netcheck.DerpMap = tailcat.derp_map_to_netcheck(dm)
+    let opts: netcheck.ReportOptions = netcheck.ReportOptions.new()
+    let start_ms: u64 = rt_now_ms()
+    let begun: bool = try {
+        netcheck.Client.begin_report(mut client, start_ms, dm_nc, if_state, opts)?
+        true
+    } catch {
+        netcheck.Error.ConcurrentReport => false,
+        netcheck.Error.InvalidOptions => false,
+    }
+    let result: Option<netcheck.Report> = Option.None
+    let running: bool = begun
+    let arena: netcheck.PacketArena = netcheck.PacketArena.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16u64)
+    let hard_deadline_ms: u64 = start_ms + netcheck.STUN_PROBE_TIMEOUT_MS + 250u64
+    while running {
+        let now_ms: u64 = rt_now_ms()
+        arena.clear()
+        let _ = netcheck.Client.on_timer(mut client, now_ms, mut arena) catch { std.os.Errno { .. } => 0 }
+        for p in arena.packets {
+            let bytes = arena.bytes.view_range(p.off, p.off + p.len)
+            let sent_ok: bool = rt_nc_send(fd4, fd6, p.addr, bytes)
+            let _ = netcheck.Client.on_send_result(mut client, p.tx_id, sent_ok)
+        }
+        match fd4 {
+            .Some(raw) => { let _ = rt_nc_drain_fd(raw, mut client, now_ms, mut buf) }
+            .None => {}
+        }
+        match fd6 {
+            .Some(raw) => { let _ = rt_nc_drain_fd(raw, mut client, now_ms, mut buf) }
+            .None => {}
+        }
+        // No HTTPS fallback is ported; finish the fallback phase at the STUN limit with no samples.
+        let need = netcheck.Client.regions_needing_fallback(client)
+        for rid in need {
+            netcheck.Client.on_https_failed(mut client, rid)
+        }
+        if netcheck.Client.is_done(client) {
+            match netcheck.Client.finish(mut client, now_ms) {
+                .Some(rep) => result = Option.Some(rep),
+                .None => {}
+            }
+            running = false
+        } else if now_ms >= hard_deadline_ms {
+            running = false
+        } else {
+            let next_opt: Option<u64> = netcheck.Client.next_deadline(client)
+            let next_ms: u64 = match next_opt {
+                .Some(v) => v,
+                .None => {
+                    running = false
+                    break
+                }
+            }
+            let now2: u64 = rt_now_ms()
+            let wait_ns: u64 = if next_ms <= now2 { 0u64 } else { (next_ms - now2) * 1_000_000u64 }
+            ready.clear()
+            let waited: Result<u64, std.sys.IoError> = try { std.sys.Poll.wait(mut poller, mut ready, Option.Some(wait_ns))? }
+            match move waited {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+    rt_nc_cleanup(mut poller, fd4, fd6)
+    result
+}
+
+/// Runs netcheck over `dm` and returns the lowest-latency region ID, or 0 when there is no
+/// usable latency (Go tailcat PickBestRegion).
+priv fn rt_pick_best_region(dm: tailcfg.DERPMap) -> i64
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random } {
+    match rt_netcheck_report(dm) {
+        .Some(rep) => tailcat.pick_best_region(dm, rep),
+        .None => 0i64,
+    }
 }
 
 // ---------------------------------------------------------------------------
