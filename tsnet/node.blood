@@ -2447,6 +2447,15 @@ priv fn pump_crypto_done(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, w
     did
 }
 
+/// Returns the drained receive batch buffer to the output arena so its capacity is reused, unless
+/// new packets arrived while the batch was processed.
+priv fn put_mc_recv_buf(mut rt: NodeRuntime, move items: Vec<magicsock.RecvPacket>) {
+    if rt.mc_out.recv.len() == 0u64 {
+        items.clear()
+        rt.mc_out.recv = items
+    }
+}
+
 priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) -> bool
     needs { std.sys.Random, std.sys.Threads } {
     if rt.mc_out.recv.len() == 0u64 { return false }
@@ -2461,10 +2470,13 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
         let pool_opt = take_crypto_pool(mut live)
         let pool = match move pool_opt {
             .Some(p) => p,
-            .None => return false,
+            .None => {
+                put_mc_recv_buf(mut rt, move items)
+                return false
+            },
         }
         let (batch_jobs, batch_cipher) = CryptoPool.take_rx_bufs(mut pool)
-        for rv in move items {
+        for rv in items {
             did = true
             let b = rt.mc_out.recv_bytes(rv)
             let src: std.sys.SocketAddr = match rv.src {
@@ -2511,9 +2523,10 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
             CryptoPool.submit_rx(mut pool, move batch_jobs, move batch_cipher)
         }
         put_crypto_pool(mut live, Option.Some(pool))
+        put_mc_recv_buf(mut rt, move items)
         return did
     }
-    for rv in move items {
+    for rv in items {
         did = true
         let b = rt.mc_out.recv_bytes(rv)
         let src: std.sys.SocketAddr = match rv.src {
@@ -2529,6 +2542,7 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
         route_wg_out_item(mut rt, mut live, now_ms, rv.via_derp, rv.derp_region, rv.from, rv.src)
         deliver_wg_accepted(mut rt, mut live, now_ms, wall_ms)
     }
+    put_mc_recv_buf(mut rt, move items)
     did
 }
 
