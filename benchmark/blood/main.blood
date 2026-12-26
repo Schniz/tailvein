@@ -333,9 +333,9 @@ priv fn do_serve(server: tsnet.Server, ip: str, port: u16, op: str, load: bool) 
     }
     let hdr = std.bytes.Bytes.with_capacity(9u64)
     if !read_exact(conn, mut hdr, 9u64)? { fail tsnet.Error.Closed }
-    let op = hdr.byte(0u64)
+    let opcode = hdr.byte(0u64)
     let n: u64 = std.bytes.load_u64_be(hdr.view_of(), 1u64)
-    if op == 'U' {
+    if opcode == 'U' {
         let (secs, exact, cpu) = recv_payload(conn, pattern(UP_A, UP_B), n)?
         let ack: u8 = if exact { 'K' } else { 'E' }
         tsnet.Conn.write(conn, [ack])?
@@ -343,7 +343,7 @@ priv fn do_serve(server: tsnet.Server, ip: str, port: u16, op: str, load: bool) 
         if !read_exact(conn, mut done, 1u64)? { fail tsnet.Error.Closed }
         print_result("up", "receiver", n, secs, exact, cpu)
         if !exact { return 1u8 }
-    } else if op == 'D' {
+    } else if opcode == 'D' {
         let cpu0 = cpu_ns()
         let secs = send_payload(conn, pattern(DN_A, DN_B), n)?
         let ack = std.bytes.Bytes.with_capacity(1u64)
