@@ -488,12 +488,16 @@ priv fn peer_ensure_shared(mut p: Peer, d: tskey.DiscoPrivate) -> Option<tskey.D
     s
 }
 
-priv fn Magicsock.peer_shared(mut m: Magicsock, key: tskey.NodePublic) -> Option<tskey.DiscoShared> {
-    let idx = peer_idx(mut m, key) ?? return .None
+priv fn Magicsock.peer_shared_idx(mut m: Magicsock, idx: u64) -> Option<tskey.DiscoShared> {
     let d = m.disco_private
     let result: Option<tskey.DiscoShared> = .None
     m.peers.with_value_mut(idx, |mut p| { result = peer_ensure_shared(mut p, d) })
     result
+}
+
+priv fn Magicsock.peer_shared(mut m: Magicsock, key: tskey.NodePublic) -> Option<tskey.DiscoShared> {
+    let idx = peer_idx(mut m, key) ?? return .None
+    m.peer_shared_idx(idx)
 }
 
 priv fn Magicsock.sync_peer_addr_index(mut m: Magicsock, key: tskey.NodePublic, old_addrs: Vec<std.sys.SocketAddr>) {
@@ -549,24 +553,36 @@ priv fn Magicsock.disco_index_remove(mut m: Magicsock, dk: tskey.DiscoPublic, ke
     }
 }
 
+priv fn refresh_timed_peer_idx(mut m: Magicsock, idx: u64, key: tskey.NodePublic) {
+    let p = m.peers.values_view()[idx]
+    let has_hb = p.next_heartbeat_ms is .Some(_)
+    let has_pings = p.sent_pings.len() > 0
+    let has_trust = p.emitted_trusted && p.trust_until_ms is .Some(_)
+    if has_hb || has_pings || has_trust {
+        let _ = m.timed_peers.insert(key)
+    } else {
+        let _ = m.timed_peers.remove(key)
+    }
+}
+
 priv fn refresh_timed_peer(mut m: Magicsock, key: tskey.NodePublic) {
     let idx = peer_idx(mut m, key)
     match idx {
         .None => {
             let _ = m.timed_peers.remove(key)
-            return
         }
         .Some(i) => {
-            let p = m.peers.values_view()[i]
-            let has_hb = p.next_heartbeat_ms is .Some(_)
-            let has_pings = p.sent_pings.len() > 0
-            let has_trust = p.emitted_trusted && p.trust_until_ms is .Some(_)
-            if has_hb || has_pings || has_trust {
-                let _ = m.timed_peers.insert(key)
-            } else {
-                let _ = m.timed_peers.remove(key)
-            }
+            refresh_timed_peer_idx(mut m, i, key)
         }
+    }
+}
+
+priv fn sync_pending_cmm_idx(mut m: Magicsock, idx: u64, key: tskey.NodePublic) {
+    let want = m.peers.values_view()[idx].want_cmm_after_stun
+    if want {
+        let _ = m.pending_cmm.insert(key)
+    } else {
+        let _ = m.pending_cmm.remove(key)
     }
 }
 
@@ -592,19 +608,8 @@ priv fn Magicsock.emit_peer_status_idx(mut m: Magicsock, idx: u64, key: tskey.No
         needs_changed = prev_needs != now_needs
     })
     if force_timer_refresh || needs_changed {
-        let p = m.peers.values_view()[idx]
-        let has_any = p.next_heartbeat_ms is .Some(_) || p.sent_pings.len() > 0 || (p.emitted_trusted && p.trust_until_ms is .Some(_))
-        if has_any {
-            let _ = m.timed_peers.insert(key)
-        } else {
-            let _ = m.timed_peers.remove(key)
-        }
+        refresh_timed_peer_idx(mut m, idx, key)
     }
-}
-
-priv fn Magicsock.emit_peer_status(mut m: Magicsock, key: tskey.NodePublic, now_ms: u64, mut out: Output) {
-    let idx = peer_idx(mut m, key) ?? return
-    m.emit_peer_status_idx(idx, key, now_ms, mut out, true)
 }
 
 priv fn Magicsock.peers_with_disco(m: Magicsock, dk: tskey.DiscoPublic) -> Vec<tskey.NodePublic> {
@@ -825,7 +830,7 @@ priv fn Magicsock.after_peer_ops(mut m: Magicsock, now_ms: u64, mut out: Output)
                     }
                     let derp_region = choose_derp_region(m, m.peers.values_view()[i])
                     if fresh && derp_region != 0 {
-                        let shared_opt = m.peer_shared(k)
+                        let shared_opt = m.peer_shared_idx(i)
                         m.peers.with_value_mut(i, |mut p| { p.want_cmm_after_stun = false })
                         let _ = m.pending_cmm.remove(k)
                         match shared_opt {
@@ -896,7 +901,7 @@ pub fn Magicsock.send(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic, dat
         let my_eps = m.endpoints.clone()
         let disco_pub = m.disco_public
         let node_pub = m.node_public
-        let shared_opt = m.peer_shared(peer)
+        let shared_opt = m.peer_shared_idx(idx)
         match shared_opt {
             .Some(shared) => {
                 m.peers.with_value_mut(idx, |mut p| {
@@ -906,7 +911,7 @@ pub fn Magicsock.send(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic, dat
             .None => {}
         }
         m.sync_peer_addr_index(peer, old_addrs)
-        sync_pending_cmm(mut m, peer)
+        sync_pending_cmm_idx(mut m, idx, peer)
     }
     let timer_dirty = false
     m.peers.with_value_mut(idx, |mut p| {
@@ -961,7 +966,7 @@ pub fn Magicsock.ping_peer(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic
         out.events.push(Event.PingResult { peer: peer, ok: false, latency_ms: 0, via_derp: false, derp_region: 0, addr: .None })
         return false
     }
-    let shared_opt = m.peer_shared(peer)
+    let shared_opt = m.peer_shared_idx(idx)
     let shared = match shared_opt {
         .Some(s) => s,
         .None => {
@@ -997,7 +1002,7 @@ pub fn Magicsock.ping_peer(mut m: Magicsock, now_ms: u64, peer: tskey.NodePublic
     if !sent_any {
         out.events.push(Event.PingResult { peer: peer, ok: false, latency_ms: 0, via_derp: false, derp_region: derp_region, addr: .None })
     }
-    refresh_timed_peer(mut m, peer)
+    refresh_timed_peer_idx(mut m, idx, peer)
     m.after_peer_ops(now_ms, mut out)
     sent_any
 }
@@ -1039,7 +1044,7 @@ pub fn Magicsock.on_udp(mut m: Magicsock, now_ms: u64, src: std.sys.SocketAddr, 
                             }
                         })
                         if trust_extended {
-                            m.emit_peer_status(k, now_ms, mut out)
+                            m.emit_peer_status_idx(idx, k, now_ms, mut out, true)
                         }
                     }
                     .None => {}
@@ -1056,7 +1061,8 @@ pub fn Magicsock.on_udp(mut m: Magicsock, now_ms: u64, src: std.sys.SocketAddr, 
 
 /// Feeds one DERP packet from `from` at `derp_region`.
 pub fn Magicsock.on_derp(mut m: Magicsock, now_ms: u64, derp_region: u32, from: tskey.NodePublic, pkt: [u8], mut out: Output) needs { std.sys.Random } {
-    if peer_idx(mut m, from) is .Some(_) {
+    let from_idx_opt = peer_idx(mut m, from)
+    if from_idx_opt is .Some(_) {
         m.peer_fallback_region.insert(from, derp_region)
     }
     if is_meow_packet(pkt) {
@@ -1072,7 +1078,7 @@ pub fn Magicsock.on_derp(mut m: Magicsock, now_ms: u64, derp_region: u32, from: 
                 let off = out.bytes.len()
                 out.bytes.push_bytes(pkt)
                 let len = pkt.len()
-                if peer_idx(mut m, from) is .Some(idx) {
+                if from_idx_opt is .Some(idx) {
                     m.peers.with_value_mut(idx, |mut p| { p.last_recv_wg_ms = .Some(now_ms) })
                 }
                 m.last_activity_ms = .Some(now_ms)
@@ -1136,7 +1142,7 @@ pub fn Magicsock.on_timer(mut m: Magicsock, now_ms: u64, mut out: Output) needs 
         let pv = m.peers.values_view()[idx]
         let derp_region = choose_derp_region(m, pv)
         let old_addrs = pv.endpoint_states.keys()
-        let shared_opt = m.peer_shared(k)
+        let shared_opt = m.peer_shared_idx(idx)
         m.peers.with_value_mut(idx, |mut p| {
             // Expire sent pings.
             let i: u64 = 0
@@ -1209,9 +1215,8 @@ pub fn Magicsock.on_timer(mut m: Magicsock, now_ms: u64, mut out: Output) needs 
             }
         })
         m.sync_peer_addr_index(k, old_addrs)
-        sync_pending_cmm(mut m, k)
-        refresh_timed_peer(mut m, k)
-        m.emit_peer_status(k, now_ms, mut out)
+        sync_pending_cmm_idx(mut m, idx, k)
+        m.emit_peer_status_idx(idx, k, now_ms, mut out, true)
     }
     m.after_peer_ops(now_ms, mut out)
 }
@@ -1462,7 +1467,7 @@ priv fn Magicsock.send_disco_pings_for_peer(mut m: Magicsock, now_ms: u64, idx: 
     let my_eps = m.endpoints.clone()
     let disco_pub = m.disco_public
     let node_pub = m.node_public
-    let shared_opt = m.peer_shared(key)
+    let shared_opt = m.peer_shared_idx(idx)
     match shared_opt {
         .Some(shared) => {
             m.peers.with_value_mut(idx, |mut p| {
@@ -1472,8 +1477,8 @@ priv fn Magicsock.send_disco_pings_for_peer(mut m: Magicsock, now_ms: u64, idx: 
         .None => {}
     }
     m.sync_peer_addr_index(key, old_addrs)
-    sync_pending_cmm(mut m, key)
-    refresh_timed_peer(mut m, key)
+    sync_pending_cmm_idx(mut m, idx, key)
+    refresh_timed_peer_idx(mut m, idx, key)
 }
 
 priv fn Magicsock.handle_disco_message(
@@ -1682,8 +1687,7 @@ priv fn Magicsock.handle_pong(
                 }
             }
         })
-        refresh_timed_peer(mut m, key)
-        m.emit_peer_status(key, now_ms, mut out)
+        m.emit_peer_status_idx(idx, key, now_ms, mut out, true)
         return
     }
 }

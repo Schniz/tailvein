@@ -890,7 +890,7 @@ test "10 vs 10,000 peers: send and receive cost is constant" {
         // peers, and no peer collection is scanned.
         assert a1.1 == a2.1 && a2.1 == a3.1
         assert b1.1 == b2.1 && b2.1 == b3.1
-        assert a1.1 / iters <= 32u64
+        assert a1.1 / iters <= 4u64
         assert b1.1 == a1.1
         assert ten.core.timed_peers.len() == big.core.timed_peers.len()
         let diag: str = "magicsock 10 peers ns/iter="
