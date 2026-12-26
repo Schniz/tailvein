@@ -184,7 +184,7 @@ priv struct NodeLive {
     waker: std.sys.Waker
     udp4: Option<std.os.Fd>
     udp6: Option<std.os.Fd>
-    control: control.Client
+    control: Option<control.Client>
     mc: magicsock.Magicsock
     dermgr: magicsock.DerpManager
     dp: DataPlane
@@ -222,6 +222,7 @@ priv struct NodeRuntime {
     dials: Map<u64, u64>
     events: Vec<BackendEvent>
     pending_rebuild: bool
+    pending_nm: Option<tailcfg.NetmapState>
     pending_udp: Vec<(std.sys.SocketAddr, Vec<u8>)>
     up_now: bool
     up_event_sent: bool
@@ -232,6 +233,10 @@ priv struct NodeRuntime {
     tailnet: str
     backend_state: str
     auth_url: Option<str>
+    events_sink: Option<std.sync.Sink<StaticEvent>>
+    static_dropped_raw: u64
+    pending_raw_derp: Vec<PendingRawDerp>
+    netmap_peer_keys: Set<tskey.NodePublic>
 }
 
 priv fn empty_runtime(
@@ -270,6 +275,7 @@ priv fn empty_runtime(
         dials: Map.new<u64, u64>()
         events: []
         pending_rebuild: false
+        pending_nm: Option.None
         pending_udp: []
         up_now: false
         up_event_sent: false
@@ -280,6 +286,10 @@ priv fn empty_runtime(
         tailnet: ""
         backend_state: "Starting"
         auth_url: Option.None
+        events_sink: Option.None
+        static_dropped_raw: 0u64
+        pending_raw_derp: []
+        netmap_peer_keys: Set.new<tskey.NodePublic>()
     }
 }
 
@@ -294,6 +304,9 @@ priv struct NodeState {
     machine_key: Option<tskey.MachinePrivate>
     node_key: Option<tskey.NodePrivate>
     rt: Option<NodeRuntime>
+    static_identity: Option<StaticIdentity>
+    events_sink: Option<std.sync.Sink<StaticEvent>>
+    initial_netmap: Option<tailcfg.NetmapState>
 }
 
 priv struct DnsWorkerArgs {
@@ -317,6 +330,9 @@ pub fn Node.new(move resolved: Resolved, move store: EngineStore) -> Node {
         machine_key: Option.None
         node_key: Option.None
         rt: Option.None
+        static_identity: Option.None
+        events_sink: Option.None
+        initial_netmap: Option.None
     }
     Node { inner: Shared.new_mutex<NodeState>(st) }
 }
@@ -451,11 +467,16 @@ priv fn release_live(move live: NodeLive, mut poller: std.sys.Poller, ephemeral:
     std.sync.Sink.release<DnsRequest>(move dns_requests)
     let _ = std.sys.Thread.join(move dns_thread)
     std.sync.Channel.close_drain<DnsReply>(move dns_results, |move r: DnsReply| { let _ = r })
-    if ephemeral {
-        control.logout(now, wall)
-        flush_logout(mut control, mut poller)
+    match move control {
+        .Some(ctl) => {
+            if ephemeral {
+                ctl.logout(now, wall)
+                flush_logout(mut ctl, mut poller)
+            }
+            ctl.close()
+        }
+        .None => {}
     }
-    control.close()
     let dout = magicsock.DerpOutput.new()
     dermgr.close(now, mut poller, mut dout)
     dout.clear()
@@ -511,9 +532,25 @@ pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
     let store_share: EngineStore = Shared.with_mutex<NodeState, EngineStore>(n.inner, |mut st: NodeState| -> EngineStore {
         st.store.share()
     })
-    let built = build_runtime(mut poller, resolved, machine_key, node_key)
+    let static_identity: Option<StaticIdentity> = Shared.with_mutex<NodeState, Option<StaticIdentity>>(n.inner, |mut st: NodeState| -> Option<StaticIdentity> {
+        st.static_identity.clone()
+    })
+    let events_sink: Option<std.sync.Sink<StaticEvent>> = Shared.with_mutex<NodeState, Option<std.sync.Sink<StaticEvent>>>(n.inner, |mut st: NodeState| -> Option<std.sync.Sink<StaticEvent>> {
+        std.mem.replace(mut st.events_sink, Option.None)
+    })
+    let initial_nm: Option<tailcfg.NetmapState> = Shared.with_mutex<NodeState, Option<tailcfg.NetmapState>>(n.inner, |mut st: NodeState| -> Option<tailcfg.NetmapState> {
+        std.mem.replace(mut st.initial_netmap, Option.None)
+    })
+    let built = build_runtime(mut poller, resolved, machine_key, node_key, static_identity)
     match move built {
         .Ok(rt) => {
+            let old_sink = move rt.events_sink
+            rt.events_sink = events_sink
+            match move old_sink {
+                .Some(s) => std.sync.Sink.release<StaticEvent>(move s)
+                .None => {}
+            }
+            rt.pending_nm = initial_nm
             let old_store = std.mem.replace(mut rt.store, Option.Some(store_share))
             match move old_store {
                 .Some(x) => EngineStore.release(move x)
@@ -525,6 +562,10 @@ pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
             Result.Ok(())
         }
         .Err(e) => {
+            match move events_sink {
+                .Some(s) => std.sync.Sink.release<StaticEvent>(move s)
+                .None => {}
+            }
             EngineStore.release(move store_share)
             Result.Err(e)
         }
@@ -535,9 +576,19 @@ priv fn build_runtime(
     mut poller: std.sys.Poller,
     resolved: Resolved,
     machine_key: tskey.MachinePrivate,
-    node_key: tskey.NodePrivate,
+    persisted_node_key: tskey.NodePrivate,
+    static_identity: Option<StaticIdentity>,
 ) -> Result<NodeRuntime, Error>
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs } {
+    let is_static: bool = static_identity is .Some(_)
+    let node_key: tskey.NodePrivate = match static_identity {
+        .Some(si) => si.node_key,
+        .None => persisted_node_key,
+    }
+    let psk: Option<[u8; 32]> = match static_identity {
+        .Some(si) => si.preshared_key,
+        .None => Option.None,
+    }
     let waker_res: Result<std.sys.Waker, std.sys.IoError> = try { poller.waker(std.sys.WAKE_TOKEN)? }
     let waker = match move waker_res {
         .Ok(w) => w
@@ -599,7 +650,7 @@ priv fn build_runtime(
             return Result.Err(Error.ThreadSpawn)
         }
     }
-    let dp_res: Result<DataPlane, Error> = try { DataPlane.new(node_key)? }
+    let dp_res: Result<DataPlane, Error> = try { DataPlane.new_with_psk(node_key, psk)? }
     let dp = match move dp_res {
         .Ok(d) => d
         .Err(e) => {
@@ -608,13 +659,18 @@ priv fn build_runtime(
             return Result.Err(e)
         }
     }
-    let disco_res: Result<tskey.DiscoPrivate, std.os.Errno> = try { tskey.DiscoPrivate.new()? }
-    let disco_priv = match move disco_res {
-        .Ok(k) => k
-        .Err(_) => {
-            cleanup_dns(move req_sink, move res_ch, move dns_thread)
-            cleanup_fds_waker(move waker, Option.Some(fd4), move fd6, mut poller)
-            return Result.Err(Error.Io)
+    let disco_priv: tskey.DiscoPrivate = match static_identity {
+        .Some(si) => si.disco_key,
+        .None => {
+            let disco_res: Result<tskey.DiscoPrivate, std.os.Errno> = try { tskey.DiscoPrivate.new()? }
+            match move disco_res {
+                .Ok(k) => k
+                .Err(_) => {
+                    cleanup_dns(move req_sink, move res_ch, move dns_thread)
+                    cleanup_fds_waker(move waker, Option.Some(fd4), move fd6, mut poller)
+                    return Result.Err(Error.Io)
+                }
+            }
         }
     }
     let disco_pub_res: Result<tskey.DiscoPublic, tskey.Error> = try { disco_priv.public()? }
@@ -663,66 +719,10 @@ priv fn build_runtime(
             return Result.Err(map_mc_error(e))
         }
     }
-    let roots_str_res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(resolved.extra_trust_roots_pem.view_of())? }
-    let roots_str = match move roots_str_res {
-        .Ok(v) => v
-        .Err(_) => {
-            let dout = magicsock.DerpOutput.new()
-            dermgr.close(now_ms_now(), mut poller, mut dout)
-            dout.clear()
-            cleanup_dns(move req_sink, move res_ch, move dns_thread)
-            cleanup_fds_waker(move waker, Option.Some(fd4), move fd6, mut poller)
-            return Result.Err(Error.BadConfig)
-        }
-    }
-    let log_res: Result<LogConfig, Error> = try { load_log_config(resolved.root_path)? }
-    let log_cfg = match move log_res {
-        .Ok(c) => c
-        .Err(e) => {
-            let dout = magicsock.DerpOutput.new()
-            dermgr.close(now_ms_now(), mut poller, mut dout)
-            dout.clear()
-            cleanup_dns(move req_sink, move res_ch, move dns_thread)
-            cleanup_fds_waker(move waker, Option.Some(fd4), move fd6, mut poller)
-            return Result.Err(e)
-        }
-    }
-    let backend_log_id = LogConfig.public_id_hex(log_cfg)
-    let ctl_url: str = if resolved.control_url.len() > 0u64 { resolved.control_url.clone() } else { "https://controlplane.tailscale.com" }
-    let hi = make_hostinfo(resolved, backend_log_id)
-    let eps = control_endpoints(leps)
-    let ctl_cfg = control.Config {
-        control_url: ctl_url
-        machine_key: machine_key
-        node_key: node_key
-        auth_key: resolved.auth_key.clone()
-        ephemeral: resolved.ephemeral
-        hostinfo: Option.Some(hi)
-        endpoints: eps
-        disco_key: Option.Some(disco_pub)
-        extra_roots_pem: roots_str
-        tags: resolved.advertise_tags.clone()
-        token_base: TOKEN_CONTROL_BASE
-    }
-    let ctl_res: Result<control.Client, control.Error> = try { control.Client.new(ctl_cfg)? }
-    let control = match move ctl_res {
-        .Ok(c) => c
-        .Err(e) => {
-            let dout = magicsock.DerpOutput.new()
-            dermgr.close(now_ms_now(), mut poller, mut dout)
-            dout.clear()
-            cleanup_dns(move req_sink, move res_ch, move dns_thread)
-            cleanup_fds_waker(move waker, Option.Some(fd4), move fd6, mut poller)
-            return Result.Err(map_control_error(e))
-        }
-    }
-    let now_ns = std.sys.Clock.now()
-    control.start(now_ns / 1_000_000u64, wall_ts_now())
     let seed_v_res: Result<Vec<u8>, std.os.Errno> = try { std.sys.Random.bytes(16u64)? }
     let seed_v = match move seed_v_res {
         .Ok(v) => v
         .Err(_) => {
-            control.close()
             let dout = magicsock.DerpOutput.new()
             dermgr.close(now_ms_now(), mut poller, mut dout)
             dout.clear()
@@ -733,12 +733,72 @@ priv fn build_runtime(
     }
     let seed: [u8; 16] = [0u8; 16]
     for i in 0..16u64 { seed[i] = seed_v[i] }
+    let control_opt: Option<control.Client> = if is_static {
+        Option.None
+    } else {
+        let roots_str_res: Result<str, std.Malformed> = try { std.text.from_utf8_slice(resolved.extra_trust_roots_pem.view_of())? }
+        let roots_str = match move roots_str_res {
+            .Ok(v) => v
+            .Err(_) => {
+                let dout = magicsock.DerpOutput.new()
+                dermgr.close(now_ms_now(), mut poller, mut dout)
+                dout.clear()
+                cleanup_dns(move req_sink, move res_ch, move dns_thread)
+                cleanup_fds_waker(move waker, Option.Some(fd4), move fd6, mut poller)
+                return Result.Err(Error.BadConfig)
+            }
+        }
+        let log_res: Result<LogConfig, Error> = try { load_log_config(resolved.root_path)? }
+        let log_cfg = match move log_res {
+            .Ok(c) => c
+            .Err(e) => {
+                let dout = magicsock.DerpOutput.new()
+                dermgr.close(now_ms_now(), mut poller, mut dout)
+                dout.clear()
+                cleanup_dns(move req_sink, move res_ch, move dns_thread)
+                cleanup_fds_waker(move waker, Option.Some(fd4), move fd6, mut poller)
+                return Result.Err(e)
+            }
+        }
+        let backend_log_id = LogConfig.public_id_hex(log_cfg)
+        let ctl_url: str = if resolved.control_url.len() > 0u64 { resolved.control_url.clone() } else { "https://controlplane.tailscale.com" }
+        let hi = make_hostinfo(resolved, backend_log_id)
+        let eps = control_endpoints(leps)
+        let ctl_cfg = control.Config {
+            control_url: ctl_url
+            machine_key: machine_key
+            node_key: node_key
+            auth_key: resolved.auth_key.clone()
+            ephemeral: resolved.ephemeral
+            hostinfo: Option.Some(hi)
+            endpoints: eps
+            disco_key: Option.Some(disco_pub)
+            extra_roots_pem: roots_str
+            tags: resolved.advertise_tags.clone()
+            token_base: TOKEN_CONTROL_BASE
+        }
+        let ctl_res: Result<control.Client, control.Error> = try { control.Client.new(ctl_cfg)? }
+        let ctl = match move ctl_res {
+            .Ok(c) => c
+            .Err(e) => {
+                let dout = magicsock.DerpOutput.new()
+                dermgr.close(now_ms_now(), mut poller, mut dout)
+                dout.clear()
+                cleanup_dns(move req_sink, move res_ch, move dns_thread)
+                cleanup_fds_waker(move waker, Option.Some(fd4), move fd6, mut poller)
+                return Result.Err(map_control_error(e))
+            }
+        }
+        let now_ns = std.sys.Clock.now()
+        ctl.start(now_ns / 1_000_000u64, wall_ts_now())
+        Option.Some(ctl)
+    }
     let stack = ipstack.Stack.with_config(seed, ipstack.Config.default())
     let live = NodeLive {
         waker
         udp4: Option.Some(fd4)
         udp6: fd6
-        control
+        control: control_opt
         mc
         dermgr
         dp
@@ -748,6 +808,10 @@ priv fn build_runtime(
         dns_thread
     }
     let rt = empty_runtime(resolved, machine_key, node_key, disco_priv, port4, leps)
+    if is_static {
+        rt.control_state = .Running
+        rt.backend_state = "Running"
+    }
     put_node_live(mut rt, move live, mut poller)
     Result.Ok(rt)
 }
@@ -962,9 +1026,14 @@ priv fn queue_dns(mut rt: NodeRuntime, mut live: NodeLive, kind: DnsKind, host: 
 }
 
 priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64) -> bool
-    needs { std.sys.Poll, std.sys.Stdio, std.sys.Fs } {
+    needs { std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Net } {
+    let ctl_opt = take_control(mut live)
+    let ctl = match move ctl_opt {
+        .Some(c) => c,
+        .None => return false,
+    }
     let evs: Vec<control.Event> = []
-    live.control.drain_events(mut evs)
+    ctl.drain_events(mut evs)
     let did = evs.len() > 0u64
     let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
     for ev in move evs {
@@ -1011,14 +1080,14 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
                 log_auth_url(rt, url)
             }
             .Netmap { changes } => {
-                on_netmap_event(mut rt, mut live, changes, now_ms, wall_ms)
+                on_netmap_event(mut rt, mut live, ctl, changes, now_ms, wall_ms)
             }
             .Error { error: _, retry_at_ms: _ } => {}
             .PingRequest { kind: _, url: _, ip: _, payload: _, log: _ } => {}
             .PingHeadDone { ok: _, status: _ } => {}
             .EarlyNoise { node_key_challenge: _ } => {}
             .NodeKeyChanged { public: _ } => {
-                let new_key = live.control.node_private()
+                let new_key = ctl.node_private()
                 let persisted = false
                 match rt.store {
                     .Some(st) => {
@@ -1039,6 +1108,7 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
     }
     let _ = now_ms
     let _ = wall
+    put_control(mut live, Option.Some(ctl))
     did
 }
 
@@ -1056,7 +1126,14 @@ priv fn pump_dns(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Po
                 match rep.kind {
                     .Control => {
                         let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
-                        live.control.on_resolved(rep.host, rep.addresses, now_ms, wall)
+                        let ctl_opt = take_control(mut live)
+                        match move ctl_opt {
+                            .Some(ctl) => {
+                                ctl.on_resolved(rep.host, rep.addresses, now_ms, wall)
+                                put_control(mut live, Option.Some(ctl))
+                            }
+                            .None => {}
+                        }
                     }
                     .Derp => {
                         let ips: Vec<std.sys.IpAddr> = []
@@ -1113,16 +1190,42 @@ priv fn pump_mc_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
     for ev in move evs {
         match move ev {
             .EndpointsChanged { endpoints } => {
-                let _ = live.control.set_endpoints(control_endpoints(endpoints), now_ms, wall)
+                let ctl_opt = take_control(mut live)
+                match move ctl_opt {
+                    .Some(ctl) => {
+                        let _ = ctl.set_endpoints(control_endpoints(endpoints), now_ms, wall)
+                        put_control(mut live, Option.Some(ctl))
+                    }
+                    .None => {
+                        let _ = static_emit(mut rt, .EndpointsChanged { endpoints })
+                    }
+                }
             }
             .HomeDerpChanged { old: _, new } => {
-                let ni: tailcfg.NetInfo = std.Default.default()
-                ni.preferred_derp = new.to_i64()
-                let _ = live.control.set_netinfo(ni, now_ms, wall)
+                let ctl_opt = take_control(mut live)
+                match move ctl_opt {
+                    .Some(ctl) => {
+                        let ni: tailcfg.NetInfo = std.Default.default()
+                        ni.preferred_derp = new.to_i64()
+                        let _ = ctl.set_netinfo(ni, now_ms, wall)
+                        put_control(mut live, Option.Some(ctl))
+                    }
+                    .None => {
+                        let _ = static_emit(mut rt, .HomeDerpChanged { derp_region: new })
+                    }
+                }
             }
             .PathChanged { peer: _, kind: _, addr: _, derp_region: _, latency_ms: _, trusted: _ } => {}
             .PingResult { peer: _, ok: _, latency_ms: _, via_derp: _, derp_region: _, addr: _ } => {}
-            .RawDerpPacket { derp_region: _, from: _, off: _, len: _ } => {}
+            .RawDerpPacket { derp_region, from, off, len } => {
+                if rt.events_sink is .Some(_) {
+                    let data: Vec<u8> = []
+                    let bytes = rt.mc_out.raw_derp_bytes(off, len)
+                    data.push_bytes(bytes)
+                    let dropped = static_emit(mut rt, .RawDerpPacket { derp_region, from, data })
+                    if dropped { rt.static_dropped_raw += 1u64 }
+                }
+            }
         }
     }
     did
@@ -1253,7 +1356,7 @@ priv fn rebuild_transport(
     live2
 }
 
-priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, changes: Vec<tailcfg.Change>, now_ms: u64, wall_ms: u64) {
+priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Client, changes: Vec<tailcfg.Change>, now_ms: u64, wall_ms: u64) {
     let _ = now_ms
     let self_changed = false
     let filter_changed = false
@@ -1280,7 +1383,7 @@ priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, changes: Vec<ta
             _ => {}
         }
     }
-    let nm = live.control.netmap()
+    let nm = ctl.netmap()
     if self_changed || filter_changed {
         let _evs = live.dp.apply_self_delta(nm, wall_ms.to_i64())
     }
@@ -1364,11 +1467,77 @@ priv fn report_control(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
     let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
     let eps_sas = live.mc.endpoints()
     let eps2 = if eps_sas.len() > 0u64 { eps_sas } else { rt.local_endpoints.clone() }
-    let _ = live.control.set_endpoints(control_endpoints(eps2), now_ms, wall)
-    let _ = live.control.set_disco_key(live.mc.disco_public(), now_ms, wall)
-    let ni: tailcfg.NetInfo = std.Default.default()
-    ni.preferred_derp = live.dermgr.home_region().to_i64()
-    let _ = live.control.set_netinfo(ni, now_ms, wall)
+    let ctl_opt = take_control(mut live)
+    match move ctl_opt {
+        .Some(ctl) => {
+            let _ = ctl.set_endpoints(control_endpoints(eps2), now_ms, wall)
+            let _ = ctl.set_disco_key(live.mc.disco_public(), now_ms, wall)
+            let ni: tailcfg.NetInfo = std.Default.default()
+            ni.preferred_derp = live.dermgr.home_region().to_i64()
+            let _ = ctl.set_netinfo(ni, now_ms, wall)
+            put_control(mut live, Option.Some(ctl))
+        }
+        .None => {}
+    }
+}
+
+/// Static-mode full netmap apply. Control mode uses incremental on_netmap_event instead.
+priv fn sync_netmap(
+    move live: NodeLive,
+    mut rt: NodeRuntime,
+    mut poller: std.sys.Poller,
+    now_ms: u64,
+    wall_ms: u64,
+) -> NodeLive
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
+    let nm_opt = std.mem.replace(mut rt.pending_nm, Option.None)
+    let nm = match move nm_opt {
+        .Some(v) => v
+        .None => return live
+    }
+    let domain_copy: str = nm.domain.clone()
+    let keys_set: Set<tskey.NodePublic> = Set.new<tskey.NodePublic>()
+    let peer_ids = nm.peers.keys()
+    for id in peer_ids {
+        match nm.peers.lookup(id) {
+            .Some(node) => { let _ = keys_set.insert(node.key) }
+            .None => {}
+        }
+    }
+    let derp_opt: Option<tailcfg.DERPMap> = nm.derp_map.clone()
+    match derp_opt {
+        .Some(dm_tc) => {
+            let changed = match rt.current_derp {
+                .Some(old) => !(old == dm_tc)
+                .None => true
+            }
+            if changed {
+                rt.current_derp = Option.Some(dm_tc.clone())
+                let r = rebuild_derp(move live, mut rt, mut poller, dm_tc, now_ms)
+                live = r.0
+            }
+        }
+        .None => {}
+    }
+    let r: Result<Vec<DataEvent>, Error> = try { live.dp.apply_netmap(move nm, wall_ms.to_i64())? }
+    let applied = match move r {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !applied { return live }
+    rt.netmap_peer_keys = keys_set
+    rt.tailnet = domain_copy
+    let addrs = live.dp.self_addresses()
+    match addrs.0 { .Some(ip) => live.stack.add_addr(ip), .None => {} }
+    match addrs.1 { .Some(ip) => live.stack.add_addr(ip), .None => {} }
+    let nodes = live.dp.active_nodes()
+    let inputs: Vec<magicsock.PeerInput> = []
+    for n in nodes {
+        inputs.push(peer_input_from_node(n))
+    }
+    live.mc.set_peers(now_ms, inputs)
+    live.dp.refresh_caps()
+    live
 }
 
 priv fn send_udp_buf(mut rt: NodeRuntime, mut live: NodeLive, to: std.sys.SocketAddr) -> bool
@@ -1719,8 +1888,15 @@ priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std
                     live.dermgr.on_socket_ready(now_ms, r, ready, mut poller, mut rt.derp_out)
                 }
                 .None => {
-                    let ready = control.Ready { readable: ev.readable, writable: ev.writable }
-                    live.control.on_ready(ev.token.raw, ready, now_ms, wall)
+                    let ctl_opt = take_control(mut live)
+                    match move ctl_opt {
+                        .Some(ctl) => {
+                            let ready = control.Ready { readable: ev.readable, writable: ev.writable }
+                            ctl.on_ready(ev.token.raw, ready, now_ms, wall)
+                            put_control(mut live, Option.Some(ctl))
+                        }
+                        .None => {}
+                    }
                 }
             }
         }
@@ -1747,10 +1923,15 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
             report_control(mut rt, mut live, now_ms, wall_ms)
             did = true
         }
+        if rt.pending_nm is .Some(_) {
+            live = sync_netmap(move live, mut rt, mut poller, now_ms, wall_ms)
+            did = true
+        }
         if pump_dns(mut rt, mut live, mut poller, now_ms, wall_ms) { did = true }
         if pump_derp_events(mut rt, mut live, now_ms) { did = true }
         if pump_mc_events(mut rt, mut live, now_ms, wall_ms) { did = true }
         if pump_mc_recv(mut rt, mut live, now_ms, wall_ms) { did = true }
+        if flush_static_derp(mut rt, mut live, now_ms) { did = true }
         if route_mc_out(mut rt, mut live, mut poller, now_ms) { did = true }
         if pump_stack_out(mut rt, mut live, now_ms, wall_ms) { did = true }
         if pump_stack_events(mut rt, mut live, now_ms) { did = true }
@@ -1774,7 +1955,11 @@ priv fn put_node_live_quiet(mut rt: NodeRuntime, move live: NodeLive)
 
 priv fn consume_rt(move rt: NodeRuntime, mut poller: std.sys.Poller, ephemeral: bool)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    let NodeRuntime { live, store, .. } = move rt
+    let NodeRuntime { live, store, events_sink, .. } = move rt
+    match move events_sink {
+        .Some(s) => std.sync.Sink.release<StaticEvent>(move s)
+        .None => {}
+    }
     match move store {
         .Some(s) => EngineStore.release(move s)
         .None => {}
@@ -1825,8 +2010,12 @@ priv fn put_fd(mut live: NodeLive, v4: bool, move f: Option<std.os.Fd>)
 pub fn Node.release(move n: Node, mut poller: std.sys.Poller)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.release_mutex_with<NodeState>(move n.inner) { move st =>
-        let NodeState { resolved, store, machine_key: _, node_key: _, rt } = move st
+        let NodeState { resolved, store, machine_key: _, node_key: _, rt, static_identity: _, events_sink, initial_netmap: _ } = move st
         EngineStore.release(move store)
+        match move events_sink {
+            .Some(s) => std.sync.Sink.release<StaticEvent>(move s)
+            .None => {}
+        }
         match move rt {
             .Some(r) => consume_rt(move r, mut poller, resolved.ephemeral)
             .None => {}
@@ -1869,7 +2058,14 @@ pub fn Node.on_timer(n: Node, mut poller: std.sys.Poller, now_ms: u64, wall_ms: 
                 match move live_opt {
                     .Some(live) => {
                         let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
-                        live.control.on_timer(now_ms, wall)
+                        let ctl_opt = take_control(mut live)
+                        match move ctl_opt {
+                            .Some(ctl) => {
+                                ctl.on_timer(now_ms, wall)
+                                put_control(mut live, Option.Some(ctl))
+                            }
+                            .None => {}
+                        }
                         live.mc.on_timer(now_ms, mut rt.mc_out)
                         live.dermgr.on_timer(now_ms, mut poller, mut rt.derp_out)
                         rt.wg_out.clear()
@@ -1905,7 +2101,10 @@ pub fn Node.next_deadline(n: Node, now_ms: u64) -> Option<u64> {
             .Some(rt) => match rt.live {
                 .Some(live) => {
                     let best: Option<u64> = Option.None
-                    best = min_opt(best, live.control.next_deadline())
+                    match live.control {
+                        .Some(ctl) => best = min_opt(best, ctl.next_deadline())
+                        .None => {}
+                    }
                     best = min_opt(best, magicsock.Magicsock.next_deadline(live.mc, now_ms))
                     best = min_opt(best, magicsock.DerpManager.next_deadline(live.dermgr, now_ms))
                     best = min_opt(best, live.dp.next_deadline(now_ms))

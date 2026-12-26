@@ -42,6 +42,7 @@ pub enum Reply {
     IPs { v4: Option<std.sys.IpAddr>, v6: Option<std.sys.IpAddr> }
     WhoIs(Option<PeerIdentity>)
     Pong { latency_ms: u64 }
+    Count(u64)
     Err(Error)
 }
 
@@ -65,6 +66,10 @@ priv enum Cmd {
     WhoIs { ip: std.sys.IpAddr, reply: std.sync.Sink<Reply> }
     WhoIsName { name: str, reply: std.sync.Sink<Reply> }
     Ping { ip: std.sys.IpAddr, timeout_ns: u64, reply: std.sync.Sink<Reply> }
+    SetNetmap { netmap: tailcfg.NetmapState, reply: std.sync.Sink<Reply> }
+    SendRawDerp { derp_region: u32, to: tskey.NodePublic, data: Vec<u8>, reply: std.sync.Sink<Reply> }
+    StaticDropped { reply: std.sync.Sink<Reply> }
+    ListenAny { reply: std.sync.Sink<Reply> }
     Shutdown { reply: std.sync.Sink<Reply> }
 }
 
@@ -106,6 +111,10 @@ priv fn reject_cmd(move cmd: Cmd) {
         .WhoIs { ip: _, reply } => reply_err(move reply, Error.Closed)
         .WhoIsName { name: _, reply } => reply_err(move reply, Error.Closed)
         .Ping { ip: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
+        .SetNetmap { netmap: _, reply } => reply_err(move reply, Error.Closed)
+        .SendRawDerp { derp_region: _, to: _, data: _, reply } => reply_err(move reply, Error.Closed)
+        .StaticDropped { reply } => reply_err(move reply, Error.Closed)
+        .ListenAny { reply } => reply_err(move reply, Error.Closed)
         .Shutdown { reply } => reply_err(move reply, Error.Closed)
     }
 }
@@ -165,6 +174,7 @@ priv struct ListenerSlot {
     backlog: Vec<ConnRef>
     pending_accept: Option<PendingAcceptSlot>
     closed: bool
+    any_port: bool
 }
 
 priv struct PacketSlot {
@@ -601,7 +611,7 @@ priv fn reply_conn_closed(move c: ConnSlot) {
 }
 
 priv fn reply_listener_closed(move l: ListenerSlot) {
-    let ListenerSlot { network: _, host: _, port: _, ln_on: _, kind: _, backend_id: _, backlog: _, pending_accept, closed: _ } = move l
+    let ListenerSlot { network: _, host: _, port: _, ln_on: _, kind: _, backend_id: _, backlog: _, pending_accept, closed: _, any_port: _ } = move l
     match move pending_accept {
         .Some(a) => accept_slot_err(move a, Error.Closed)
         .None => {}
@@ -959,8 +969,60 @@ priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
             handle_ping(mut st, backend, ip, timeout_ns, move reply)
             Option.None
         }
+        .SetNetmap { netmap, reply } => {
+            let r: Result<(), Error> = try { EngineBackend.set_netmap(backend, move netmap)? }
+            match move r {
+                .Ok(()) => reply_done(move reply),
+                .Err(e) => reply_err(move reply, e),
+            }
+            Option.None
+        }
+        .SendRawDerp { derp_region, to, data, reply } => {
+            let r: Result<(), Error> = try { EngineBackend.send_raw_derp(backend, derp_region, to, data.view_of())? }
+            match move r {
+                .Ok(()) => reply_done(move reply),
+                .Err(e) => reply_err(move reply, e),
+            }
+            Option.None
+        }
+        .StaticDropped { reply } => {
+            reply_msg(move reply, Reply.Count(EngineBackend.static_dropped(backend)))
+            Option.None
+        }
+        .ListenAny { reply } => {
+            handle_listen_any(mut st, backend, move reply)
+            Option.None
+        }
         .Shutdown { reply } => Option.Some(reply)
     }
+}
+
+priv fn handle_listen_any<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, move reply: std.sync.Sink<Reply>) needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let id = alloc_listener_id(mut st)
+    let backend_res: Result<u64, Error> = try { backend.listen_any()? }
+    let backend_id = match move backend_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            free_listener_id(mut st, id)
+            reply_err(move reply, e)
+            return
+        }
+    }
+    let slot = ListenerSlot {
+        network: "tcp",
+        host: Option.None,
+        port: 0u16,
+        ln_on: ListenOn.Tailnet,
+        kind: NetKind.Tcp,
+        backend_id,
+        backlog: [],
+        pending_accept: Option.None,
+        closed: false,
+        any_port: true,
+    }
+    put_listener(mut st, id, move slot)
+    st.backend_listeners.insert(backend_id, id)
+    reply_msg(move reply, Reply.Listener { id, addr: ListenAddr { host: Option.None, port: 0u16 }, network: "tcp" })
 }
 
 priv fn handle_listen<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, network: str, host: Option<std.sys.IpAddr>, port: u16, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
@@ -1003,6 +1065,7 @@ priv fn handle_listen<B: Backend + ?Discard + std.Portable>(mut st: EngineState,
         backlog: [],
         pending_accept: Option.None,
         closed: false,
+        any_port: false,
     }
     put_listener(mut st, id, move slot)
     st.backend_listeners.insert(backend_id, id)
@@ -1337,7 +1400,9 @@ priv fn handle_close_listener<B: Backend + ?Discard + std.Portable>(mut st: Engi
             }
             backend.unlisten(backend_id)
             let _ = st.backend_listeners.remove(backend_id)
-            st.table.release(l.network, l.host, l.port, l.ln_on, listener)
+            if !l.any_port {
+                st.table.release(l.network, l.host, l.port, l.ln_on, listener)
+            }
             free_listener_id(mut st, listener)
             reply_listener_closed(move l)
             reply_done(move reply)
