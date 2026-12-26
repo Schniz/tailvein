@@ -31,7 +31,7 @@ import (
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
-	"tailscale.com/tstest/integration/testcontrol"
+	"tailvein/interop/internal/testcontrol"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 )

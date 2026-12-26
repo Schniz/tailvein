@@ -559,11 +559,88 @@ def check_item4(t, live_bin, ready, tmp):
     return results
 
 
+def check_item5(t, live_bin, ready, tmp):
+    """Restart with same state dir keeps node key/IP and adds no node; ephemeral node is removed."""
+    results = []
+    state = os.path.join(tmp, "state-item5")
+    os.makedirs(state, exist_ok=True)
+    ip = ""
+    key0 = ""
+    machine0 = ""
+    count0 = 0
+    b = Blood(live_bin, ready, state, mode="serve")
+    try:
+        assert b.line(timeout=10) == "SERVE ok"
+        ip = b.ip4
+        assert wait_go_peer_known(t, ip), "go-peer did not learn blood-node in time"
+        r = t.cmd("dial %s 7 before-restart" % ip)
+        results.append(("item5 traffic before restart",
+                        bool(r.get("ok")) and r.get("reply") == "before-restart", json.dumps(r)[:200]))
+        n0 = nodes_by_ip(t, ip)
+        key0 = n0.get("node_key", "")
+        machine0 = n0.get("machine_key", "")
+        count0 = len(t.cmd("nodes").get("nodes", []))
+        results.append(("item5 node registered", key0 != "" and machine0 != "" and count0 >= 2,
+                        "key=%s machine=%s nodes=%d" % (key0[:24], machine0[:24], count0)))
+    finally:
+        b.stop()
+
+    b2 = Blood(live_bin, ready, state, mode="serve", extra=[ip])
+    try:
+        assert b2.line(timeout=10) == "SERVE ok"
+        ip2 = b2.ip4
+        assert wait_go_peer_known(t, ip2), "go-peer did not learn restarted blood-node"
+        r = t.cmd("dial %s 7 after-restart" % ip2)
+        results.append(("item5 traffic after restart",
+                        bool(r.get("ok")) and r.get("reply") == "after-restart" and ip2 == ip,
+                        "ip=%s/%s %s" % (ip, ip2, json.dumps(r)[:200])))
+        n2 = nodes_by_ip(t, ip)
+        key2 = n2.get("node_key", "")
+        machine2 = n2.get("machine_key", "")
+        count2 = len(t.cmd("nodes").get("nodes", []))
+        results.append(("item5 restart keeps node key, IP, machine and adds no node",
+                        key2 == key0 and machine2 == machine0 and count2 == count0,
+                        "key=%s/%s machine=%s/%s nodes=%d/%d" % (
+                            key0[:24], key2[:24], machine0[:24], machine2[:24], count0, count2)))
+    finally:
+        b2.stop()
+
+    # Ephemeral node: must be gone from control after close (logout).
+    eph_state = os.path.join(tmp, "state-item5-eph")
+    os.makedirs(eph_state, exist_ok=True)
+    eb = Blood(live_bin, ready, eph_state, mode="serve", ephemeral=True)
+    eph_ip = ""
+    try:
+        assert eb.line(timeout=10) == "SERVE ok"
+        eph_ip = eb.ip4
+        assert wait_go_peer_known(t, eph_ip), "go-peer did not learn ephemeral blood-node"
+        n = nodes_by_ip(t, eph_ip)
+        r = t.cmd("dial %s 7 ephemeral-echo" % eph_ip)
+        results.append(("item5 ephemeral node registered and reachable",
+                        n.get("node_key", "") != "" and bool(r.get("ok")) and r.get("reply") == "ephemeral-echo",
+                        "key=%s %s" % (n.get("node_key", "")[:24], json.dumps(r)[:160])))
+    finally:
+        code, out, err = eb.stop()
+    results.append(("item5 ephemeral node stopped cleanly", code == 0, "code=%d out=%r" % (code, out[-120:])))
+    gone = False
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if not nodes_by_ip(t, eph_ip):
+            gone = True
+            break
+        time.sleep(0.25)
+    remaining = [n.get("hostname") for n in t.cmd("nodes").get("nodes", [])]
+    results.append(("item5 ephemeral node gone from control after close", gone,
+                    "ip=%s remaining=%s" % (eph_ip, remaining)))
+    return results
+
+
 CHECKS = [
     ("item1", check_item1),
     ("item2", check_item2),
     ("item3", check_item3),
     ("item4", check_item4),
+    ("item5", check_item5),
 ]
 
 

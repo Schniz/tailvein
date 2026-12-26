@@ -402,6 +402,57 @@ priv fn cleanup_dns(
     std.sync.Channel.close_drain<DnsReply>(move res_ch, |move r: DnsReply| { let _ = r })
 }
 
+/// Best-effort flush of a logout register request for an ephemeral node before close.
+priv fn flush_logout(mut control: control.Client, mut poller: std.sys.Poller)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let start = std.sys.Clock.now()
+    let deadline = if start > std.u64.MAX - 2_000_000_000u64 { std.u64.MAX } else { start + 2_000_000_000u64 }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let done = false
+    while !done {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline { break }
+        let now_ms = now_ns / 1_000_000u64
+        let wall = wall_ts_now()
+        let evs: Vec<control.Event> = []
+        control.drain_events(mut evs)
+        for ev in move evs {
+            match move ev {
+                .Fd { op, token, fd, interest } => {
+                    match op {
+                        .Register => {
+                            let _ = try { std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: token }, interest)?; true } catch { std.sys.IoError { .. } => false }
+                        }
+                        .Modify => {
+                            let _ = try { std.sys.Poll.modify(mut poller, fd, std.sys.Token { raw: token }, interest)?; true } catch { std.sys.IoError { .. } => false }
+                        }
+                        .Deregister => {
+                            let _ = try { std.sys.Poll.deregister(mut poller, fd)?; true } catch { std.sys.IoError { .. } => false }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let cur = control.state()
+        if cur is .LoggedOut {
+            done = true
+            break
+        }
+        control.on_timer(now_ms, wall)
+        ready.clear()
+        let left = if deadline > now_ns { deadline - now_ns } else { 0u64 }
+        let slice_ns = if left < 20_000_000u64 { left } else { 20_000_000u64 }
+        let _ = try { std.sys.Poll.wait(mut poller, mut ready, Option.Some(slice_ns))?; true } catch { std.sys.IoError { .. } => false }
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            let rdy = control.Ready { readable: ev.readable, writable: ev.writable }
+            control.on_ready(ev.token.raw, rdy, now_ms, wall)
+        }
+    }
+    let _ = done
+}
+
 priv fn release_live(move live: NodeLive, mut poller: std.sys.Poller, ephemeral: bool)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let now = now_ms_now()
@@ -412,6 +463,7 @@ priv fn release_live(move live: NodeLive, mut poller: std.sys.Poller, ephemeral:
     std.sync.Channel.close_drain<DnsReply>(move dns_results, |move r: DnsReply| { let _ = r })
     if ephemeral {
         control.logout(now, wall)
+        flush_logout(mut control, mut poller)
     }
     control.close()
     let dout = magicsock.DerpOutput.new()
