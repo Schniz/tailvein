@@ -416,6 +416,16 @@ pub fn EngineBackend.static_dropped<F: Backend + ?Discard + std.Portable>(b: Eng
     }
 }
 
+pub fn EngineBackend.tcp_drained<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> bool {
+    match b {
+        .Real(n) => Node.tcp_drained(n),
+        .Fake(f) => {
+            let _ = f
+            true
+        }
+    }
+}
+
 pub fn EngineBackend.busy_peers<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> Vec<std.sys.IpAddr> {
     match b {
         .Real(n) => Node.busy_peers(n),

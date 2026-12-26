@@ -367,6 +367,7 @@ priv struct NodeRuntime {
     static_dropped_raw: u64
     pending_raw_derp: Vec<PendingRawDerp>
     netmap_peer_keys: Set<tskey.NodePublic>
+    derp_only: bool
 }
 
 priv fn empty_runtime(
@@ -423,6 +424,7 @@ priv fn empty_runtime(
         static_dropped_raw: 0u64
         pending_raw_derp: []
         netmap_peer_keys: Set.new<tskey.NodePublic>()
+        derp_only: false
     }
 }
 
@@ -722,6 +724,10 @@ priv fn build_runtime(
         .Some(si) => si.preshared_key,
         .None => Option.None,
     }
+    let derp_only: bool = match static_identity {
+        .Some(si) => si.derp_only,
+        .None => false,
+    }
     let waker_res: Result<std.sys.Waker, std.sys.IoError> = try { poller.waker(std.sys.WAKE_TOKEN)? }
     let waker = match move waker_res {
         .Ok(w) => w
@@ -821,6 +827,7 @@ priv fn build_runtime(
         derp_map: magicsock.DerpMap.new()
         local_endpoints: leps.clone()
         os_has_ipv6: fd6 is .Some(_)
+        derp_only
     }
     let mc_res: Result<magicsock.Magicsock, magicsock.Error> = try { magicsock.Magicsock.new(mc_cfg)? }
     let mc = match move mc_res {
@@ -941,6 +948,7 @@ priv fn build_runtime(
         dns_thread
     }
     let rt = empty_runtime(resolved, machine_key, node_key, disco_priv, port4, leps)
+    rt.derp_only = derp_only
     if is_static {
         rt.control_state = .Running
         rt.backend_state = "Running"
@@ -1426,6 +1434,7 @@ priv fn rebuild_derp(
         derp_map: mc_map.clone()
         local_endpoints: rt.local_endpoints.clone()
         os_has_ipv6: live.udp6 is .Some(_)
+        derp_only: rt.derp_only
     }
     let new_mc_res: Result<magicsock.Magicsock, magicsock.Error> = try { magicsock.Magicsock.new(mac_cfg)? }
     let new_mc = match move new_mc_res {

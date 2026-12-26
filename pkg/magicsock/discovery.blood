@@ -91,12 +91,14 @@ pub fn Magicsock.re_stun(mut m: Magicsock, now_ms: u64, mut out: Output) needs {
 }
 
 priv fn maybe_start_re_stun(mut m: Magicsock, now_ms: u64, mut out: Output) needs { std.sys.Random } {
+    if m.derp_only { return }
     if m.stun_in_progress { return }
     if m.derp_map.regions.len() == 0 { return }
     m.start_re_stun(now_ms, mut out)
 }
 
 priv fn Magicsock.start_re_stun(mut m: Magicsock, now_ms: u64, mut out: Output) needs { std.sys.Random } {
+    if m.derp_only { return }
     if m.stun_in_progress { return }
     if m.derp_map.regions.len() == 0 { return }
     let dm = derp_map_to_netcheck(m.derp_map)

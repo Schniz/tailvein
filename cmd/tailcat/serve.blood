@@ -7,6 +7,42 @@
 /// accepted connection's destination port, dials it, and relays.
 namespace tailcatcli
 
+/// Default connection cap for `serve`: one connection costs two relay OS threads.
+priv const SERVE_MAX_CONNECTIONS: u64 = 1024u64
+
+/// Bounds the number of concurrent relayed `serve` connections and remembers whether the
+/// cap warning was already printed (one log line, not one per refused connection).
+@derive(Copy)
+priv struct ServeLimiter {
+    priv cap: u64
+    priv active: u64
+    priv warned: bool
+}
+
+priv fn serve_limiter_new(cap: u64) -> ServeLimiter {
+    ServeLimiter { cap, active: 0u64, warned: false }
+}
+
+priv fn serve_limiter_admit(mut l: ServeLimiter) -> bool {
+    if l.active >= l.cap { return false }
+    l.active += 1u64
+    true
+}
+
+priv fn serve_limiter_release(mut l: ServeLimiter) {
+    if l.active > 0u64 { l.active -= 1u64 }
+}
+
+priv fn serve_limiter_warn_once(mut l: ServeLimiter) -> bool {
+    if l.warned { return false }
+    l.warned = true
+    true
+}
+
+priv fn serve_limiter_active(l: ServeLimiter) -> u64 {
+    l.active
+}
+
 priv enum ServeTarget {
     Tcp { host: str, port: u16 }
     Unix { path: str }
@@ -196,6 +232,36 @@ priv fn dial_serve_target(target: ServeTarget) -> Option<i32> needs { std.sys.Ne
 /// A rejected port, a failed target dial, or a failed relay start disposes the peer (closes the
 /// accepted connection, as Go `c.Close()` does). `Stdout` copies the whole stream to `stdout_raw`
 /// (the one-shot server mode).
+/// One-shot stdout copy. Standard output is usually a pipe, not a socket, so writes go through
+/// `std.sys.Fs.write_all` rather than the socket descriptor helpers.
+priv fn serve_copy_peer_to_stdout<P: Peer + ?Discard>(move peer: P, out_raw: i32, chunk: u64) -> bool needs { std.sys.Fs } {
+    let size: u64 = if chunk == 0u64 { RELAY_CHUNK } else { chunk }
+    let fd: std.os.Fd = std.os.from_raw(out_raw)
+    let ok: bool = true
+    loop {
+        match peer.peer_read(size) {
+            .Data(data) => {
+                let r: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, data.view_of())? }
+                match r {
+                    .Ok(()) => {}
+                    .Err(_) => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            .Eof => break,
+            .Failed => {
+                ok = false
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    peer.peer_dispose()
+    ok
+}
+
 priv fn serve_dispatch<P: Peer + ?Discard + std.Portable>(
     move peer: P,
     port: u16,
@@ -203,7 +269,7 @@ priv fn serve_dispatch<P: Peer + ?Discard + std.Portable>(
     stdout_raw: i32,
     chunk: u64,
     verbose: bool,
-) -> ServeOutcome needs { std.sys.Net, std.sys.Dns, std.sys.Unix, std.sys.Threads, std.sys.Stdio } {
+) -> ServeOutcome needs { std.sys.Net, std.sys.Dns, std.sys.Unix, std.sys.Threads, std.sys.Stdio, std.sys.Fs } {
     let target = serve_target(spec, port)
     let label: str = serve_target_label(target)
     match target {
@@ -212,7 +278,7 @@ priv fn serve_dispatch<P: Peer + ?Discard + std.Portable>(
             ServeOutcome.Rejected
         }
         .Stdout => {
-            let ok = copy_peer_to_raw(move peer, stdout_raw, chunk)
+            let ok = serve_copy_peer_to_stdout(move peer, stdout_raw, chunk)
             ServeOutcome.Stdout { ok }
         }
         .Tcp { host, port: tport } => {
@@ -255,7 +321,7 @@ priv fn serve_dispatch<P: Peer + ?Discard + std.Portable>(
 }
 
 /// Handles one accepted `tsnet.Conn`, using its local (destination) port to choose the target.
-priv fn serve_accepted(move conn: tsnet.Conn, spec: PortSpec, stdout_raw: i32, chunk: u64, verbose: bool) -> ServeOutcome needs { std.sys.Net, std.sys.Dns, std.sys.Unix, std.sys.Threads, std.sys.Stdio } {
+priv fn serve_accepted(move conn: tsnet.Conn, spec: PortSpec, stdout_raw: i32, chunk: u64, verbose: bool) -> ServeOutcome needs { std.sys.Net, std.sys.Dns, std.sys.Unix, std.sys.Threads, std.sys.Stdio, std.sys.Fs } {
     let local: std.sys.SocketAddr = tsnet.Conn.local_addr(conn)
     let port: u16 = local.port()
     serve_dispatch(conn_peer_new(move conn), port, spec, stdout_raw, chunk, verbose)
@@ -265,7 +331,7 @@ priv fn serve_accepted(move conn: tsnet.Conn, spec: PortSpec, stdout_raw: i32, c
 /// Each relayed connection's supervisor thread is reaped as it finishes; `close` joins the rest.
 /// `drain` is called in one-shot stdout mode, after the connection is closed and before return
 /// (Go's `Server.DrainTCP`; pass a no-op until tsnet exposes drain).
-priv fn serve_run(move listener: tsnet.Listener, spec: PortSpec, chunk: u64, verbose: bool, drain: () -> ()) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Unix, std.sys.Threads, std.sys.Stdio } {
+priv fn serve_run(move listener: tsnet.Listener, spec: PortSpec, chunk: u64, verbose: bool, drain: () -> ()) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Unix, std.sys.Threads, std.sys.Stdio, std.sys.Fs } {
     let reaper: Reaper = reaper_new()
     let code: u8 = 0u8
     loop {

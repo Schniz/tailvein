@@ -24,6 +24,8 @@ Rules for everyone who changes the `tailvein` repository.
    workspace. `blood lint` must report zero findings.
 4. `python3 interop/live_checks.py` must pass (exit 0) for any change to `tsnet`, `control`,
    `magicsock`, `derp`, `wg`, `ipstack`, `tailcfg` or `pktfilter`. It is part of the merge gate.
+5. `python3 interop/tailcat_checks.py` must pass (exit 0) for any change to `tailcat`, `cmd/tailcat` or
+   `tsnet`. It is part of the merge gate.
 
 Use `blood map --sig 'pkg.*'` or `blood show --docs` when you need the real signature.
 

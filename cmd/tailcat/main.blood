@@ -303,7 +303,8 @@ priv fn run() -> u8 needs {
     std.sys.TlsRoots,
     std.sys.Threads,
     std.sys.Net,
-    std.tasks.Tasks,
+    std.sys.Unix,
+    std.sys.Process,
     http.Client,
 } {
     let args: Vec<str> = std.os.args()

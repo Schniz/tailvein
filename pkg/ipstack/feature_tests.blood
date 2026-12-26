@@ -1707,3 +1707,53 @@ test "receiver keeps the advertised window constant across out-of-order duplicat
     assert wins.len() == 3u64
     assert wins[0] == wins[1] && wins[1] == wins[2]
 }
+
+test "tcp_drained stays false until a delayed final ACK arrives (loss/delay drain proof)" {
+    // This is the predicate behind tsnet Server.drain_tcp: the process must not exit while a
+    // FIN or sent data is still waiting for its ACK, even if the ACK is delayed or lost.
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 9660)?
+    let _ = ln
+    assert !a.tcp_drained()
+    assert !b.tcp_drained()
+    let out = std.bytes.Bytes.new()
+    let _ = a.tcp_send(10, c, b"drain me") ?? 0
+    let _ = a.tcp_shutdown_write(10, c) ?? ()
+    let ar = OutArena.new()
+    // Client's data+FIN reaches the server; hold the server's ACKs (simulate delay/loss).
+    let _ = a.poll(11, mut ar)
+    for span in ar.packets {
+        let bytes = ar.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(11, bytes)
+    }
+    ar.clear()
+    let _ = b.poll(12, mut ar)
+    ar.clear() // drop the first ACK: client stays in FIN-WAIT-1
+    assert b.tcp_recv(13, srv, mut out, 100)? == 8
+    let _ = b.tcp_shutdown_write(13, srv) ?? ()
+    // Server queues its FIN in LAST-ACK; it is not drained while that FIN is unacked.
+    let _ = b.poll(14, mut ar)
+    for span in ar.packets {
+        let bytes = ar.buf.view_range(span.off, span.off + span.len)
+        a.on_packet(14, bytes)
+    }
+    ar.clear()
+    assert !b.tcp_drained()
+    // Client emits the final ACK of the server's FIN. Hold it back; the server retransmits its
+    // FIN after the RTO and must still report busy.
+    let _ = a.poll(15, mut ar)
+    let ack_pkt: Vec<u8> = []
+    for span in ar.packets {
+        let bytes = ar.buf.view_range(span.off, span.off + span.len)
+        if ack_pkt.len() == 0u64 { ack_pkt.push_bytes(bytes) }
+    }
+    ar.clear()
+    assert ack_pkt.len() > 0u64
+    let _ = b.poll(200, mut ar)
+    ar.clear() // drop the server's FIN retransmission
+    assert !b.tcp_drained()
+    // Now deliver the delayed final ACK; only now is the server drained.
+    b.on_packet(210, ack_pkt.view_of())
+    let _ = b.poll(211, mut ar)
+    assert b.tcp_drained()
+}
