@@ -411,6 +411,8 @@ priv struct StallLink {
     pub limit: u64
     pub rate_bpm: u64
     pub dropped: u64
+    pub drop_every: u64
+    pub pure_acks: u64
 }
 
 priv struct StallSim {
@@ -425,6 +427,7 @@ priv struct StallSim {
     pub dropped: u64
     pub ev_read_a: bool
     pub ev_read_b: bool
+    pub read_cap: u64
 }
 
 priv fn stall_seed(seed: u64, salt: u64) -> [u8; 16] {
@@ -437,12 +440,29 @@ priv fn stall_seed(seed: u64, salt: u64) -> [u8; 16] {
     out
 }
 
-priv fn stall_link_new(limit: u64, rate_bpm: u64) -> StallLink {
-    StallLink { queue: [], bytes: 0u64, limit, rate_bpm, dropped: 0u64 }
+priv fn stall_link_new(limit: u64, rate_bpm: u64, drop_every: u64) -> StallLink {
+    StallLink { queue: [], bytes: 0u64, limit, rate_bpm, dropped: 0u64, drop_every, pure_acks: 0u64 }
+}
+
+priv fn stall_is_pure_ack(data: [u8]) -> bool {
+    if data.len() < 40u64 || data[9] != 6u8 { return false }
+    let ihl: u64 = (data[0] & 15u8).to_u64() * 4u64
+    if ihl < 20u64 || data.len() < ihl + 20u64 { return false }
+    let thl: u64 = (data[ihl + 12u64] >> 4u8).to_u64() * 4u64
+    if thl < 20u64 || data.len() < ihl + thl { return false }
+    let payload: u64 = data.len() - ihl - thl
+    (data[ihl + 13u64] & 0x10u8) != 0u8 && payload == 0u64
 }
 
 priv fn stall_link_enqueue(mut l: StallLink, to_b: bool, move data: Vec<u8>) -> bool {
     if data.len() == 0u64 { return true }
+    if stall_is_pure_ack(data.view_of()) {
+        l.pure_acks += 1u64
+        if l.drop_every > 0u64 && l.pure_acks % l.drop_every == 0u64 {
+            l.dropped += 1u64
+            return false
+        }
+    }
     if l.bytes + data.len() > l.limit {
         l.dropped += 1u64
         return false
@@ -482,18 +502,21 @@ priv fn stall_sim_new(seed: u64) -> StallSim fails { std.Malformed } {
     b.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?))
     let limit: u64 = 56u64 * 1024u64 + (seed % 17u64) * 1024u64
     let rate_bpm: u64 = 5_000u64
+    let drop_every: u64 = 2u64 + (seed % 4u64)
+    let read_cap: u64 = 8192u64 + (seed % 3u64) * 2048u64
     StallSim {
         a
         b
-        to_b: stall_link_new(limit, rate_bpm)
-        to_a: stall_link_new(limit, rate_bpm)
+        to_b: stall_link_new(limit, rate_bpm, drop_every)
+        to_a: stall_link_new(limit, rate_bpm, drop_every)
         arena_a: OutArena.new()
         arena_b: OutArena.new()
         now: 0u64
-        step_ms: 2u64
+        step_ms: 4u64
         dropped: 0u64
         ev_read_a: false
         ev_read_b: false
+        read_cap
     }
 }
 
@@ -659,16 +682,17 @@ priv fn stall_run_seed(seed: u64, verbose: bool) -> bool needs { std.sys.Stdio }
             sim.ev_read_b = false
             let rb: u64 = 0u64
             let got_b: bool = false
-            while rb < 4u64 {
-                let out_b = std.bytes.Bytes.with_capacity(8192u64)
-                let nb = sim.b.tcp_recv(sim.now, srv, mut out_b, 8192u64) ?? 0u64
+            while rb < sim.read_cap {
+                let want: u64 = if sim.read_cap - rb < 8192u64 { sim.read_cap - rb } else { 8192u64 }
+                let out_b = std.bytes.Bytes.with_capacity(want)
+                let nb = sim.b.tcp_recv(sim.now, srv, mut out_b, want) ?? 0u64
                 if nb == 0u64 { break }
                 got_b = true
                 if !stall_check_pattern(pat, b_got, out_b.view_of()) { data_ok = false }
                 b_got += nb
                 echo_buf.push_bytes(out_b.view_of())
                 last_progress = sim.now
-                rb += 1u64
+                rb += nb
             }
             b_waiting = !got_b
         }
@@ -677,15 +701,16 @@ priv fn stall_run_seed(seed: u64, verbose: bool) -> bool needs { std.sys.Stdio }
             sim.ev_read_a = false
             let ra_cnt: u64 = 0u64
             let got_a: bool = false
-            while ra_cnt < 4u64 {
-                let out_a = std.bytes.Bytes.with_capacity(8192u64)
-                let na = sim.a.tcp_recv(sim.now, c, mut out_a, 8192u64) ?? 0u64
+            while ra_cnt < sim.read_cap {
+                let want: u64 = if sim.read_cap - ra_cnt < 8192u64 { sim.read_cap - ra_cnt } else { 8192u64 }
+                let out_a = std.bytes.Bytes.with_capacity(want)
+                let na = sim.a.tcp_recv(sim.now, c, mut out_a, want) ?? 0u64
                 if na == 0u64 { break }
                 got_a = true
                 if !stall_check_pattern(pat, a_got, out_a.view_of()) { data_ok = false }
                 a_got += na
                 last_progress = sim.now
-                ra_cnt += 1u64
+                ra_cnt += na
             }
             a_waiting = !got_a
         }
