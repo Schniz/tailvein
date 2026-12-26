@@ -3,12 +3,13 @@ Package {
     version: "0.1.0"
     entry: "tailcatcli.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
     deps: [
         Dep { name: "tailcat", caps: [.Random] }
         Dep { name: "disco", caps: [.Random] }
         Dep { name: "tskey", caps: [.Random] }
         Dep { name: "tailcfg", caps: [.Random] }
-        Dep { name: "tsnet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "tsnet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "netcheck", caps: [.Random] }
         Dep { name: "stun", caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

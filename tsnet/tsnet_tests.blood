@@ -387,7 +387,7 @@ test "corrupt file store fails StoreCorrupt and is never overwritten" {
 }
 
 test "file store uses 0700 directory and 0600 file modes on the host" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let td = std.r#test.TempDir.with_prefix("tsnet-store")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.join(td, "state")?
@@ -508,7 +508,7 @@ test "dns worker resolves off the engine thread, posts a reply and wakes the pol
 }
 
 test "engine identity persists in Go state format across restart" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let td = std.r#test.TempDir.with_prefix("tsnet-ident")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.join(td, "state")?
@@ -552,7 +552,7 @@ test "engine identity persists in Go state format across restart" {
 }
 
 test "corrupt stored identity fails StoreCorrupt and is not overwritten" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let td = std.r#test.TempDir.with_prefix("tsnet-badident")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.join(td, "state")?
@@ -656,4 +656,67 @@ test "persist_node_key updates profile prefs and reloads the rotated identity" {
         assert id1.machine_key.equal(id2.machine_key)
         assert newk.equal(id2.node_key)
     }
+}
+
+priv fn outbox_test_send(
+    attempts: std.sync.Shared<std.sync.Atomic<u64>>,
+    release: std.sync.Shared<std.sync.Atomic<u64>>,
+    expected: std.sync.Shared<std.sync.Atomic<u64>>,
+    order_ok: std.sync.Shared<std.sync.Atomic<u64>>,
+    data: [u8],
+) -> UdpSendOutcome {
+    let n = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(attempts, |a: std.sync.Atomic<u64>| -> u64 {
+        let v = a.load(std.sync.Ordering.Acquire) + 1u64
+        a.store(v, std.sync.Ordering.Release)
+        v
+    })
+    let rel = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(release, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Acquire)
+    })
+    if rel == 0u64 && n > 10u64 {
+        return UdpSendOutcome.Full
+    }
+    let exp = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(expected, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Acquire)
+    })
+    if data.len() != 1u64 || data[0] != (exp % 256u64).to_u8() {
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(order_ok, |a: std.sync.Atomic<u64>| {
+            a.store(0u64, std.sync.Ordering.Release)
+        })
+    }
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(expected, |a: std.sync.Atomic<u64>| {
+        a.store(exp + 1u64, std.sync.Ordering.Release)
+    })
+    UdpSendOutcome.Sent
+}
+
+test "UDP outbox keeps every packet across a full send buffer and preserves order" {
+    let outbox: UdpOutbox = udp_outbox_new()
+    for i in 0..300u64 {
+        let one: [u8; 1] = [(i % 256u64).to_u8()]
+        udp_outbox_push(mut outbox, std.sys.SocketAddr.localhost(1u16), one)
+    }
+    assert outbox.count4 == 300u64
+    assert outbox.count6 == 0u64
+    let attempts = std.sync.Shared.new_atomic<u64>(0u64)
+    let release = std.sync.Shared.new_atomic<u64>(0u64)
+    let expected = std.sync.Shared.new_atomic<u64>(0u64)
+    let order_ok = std.sync.Shared.new_atomic<u64>(1u64)
+    assert udp_outbox_flush(mut outbox, { _to, data => outbox_test_send(attempts, release, expected, order_ok, data) })
+    assert outbox.count4 == 290u64
+    assert !udp_outbox_flush(mut outbox, { _to, data => outbox_test_send(attempts, release, expected, order_ok, data) })
+    assert outbox.count4 == 290u64
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(release, |a: std.sync.Atomic<u64>| {
+        a.store(1u64, std.sync.Ordering.Release)
+    })
+    assert udp_outbox_flush(mut outbox, { _to, data => outbox_test_send(attempts, release, expected, order_ok, data) })
+    assert outbox.count4 == 0u64
+    let ok = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(order_ok, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Acquire)
+    })
+    assert ok == 1u64
+    std.sync.Shared.release_atomic<u64>(move attempts)
+    std.sync.Shared.release_atomic<u64>(move release)
+    std.sync.Shared.release_atomic<u64>(move expected)
+    std.sync.Shared.release_atomic<u64>(move order_ok)
 }

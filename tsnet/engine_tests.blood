@@ -777,7 +777,7 @@ priv fn timeout_match(move r: Result<Conn, Error>) -> bool {
 }
 
 test "engine stream echo, addresses, status, whois, tailscale_ips" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let node4 = test_node4()?
         let node6 = test_node6()?
         let backend = FakeBackend.new(node4, node6, true, "tailnet-1")
@@ -830,7 +830,7 @@ test "engine stream echo, addresses, status, whois, tailscale_ips" {
 }
 
 test "engine read, accept and dial timeouts clean up pending operations" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let node4 = test_node4()?
         let node6 = test_node6()?
         let backend = FakeBackend.new(node4, node6, true, "t")
@@ -922,7 +922,7 @@ priv fn client_echo(server: Server, port: u16, i: u64) -> u64 fails { Error } {
 }
 
 test "engine serves 8 concurrent blocking clients" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let node4 = test_node4()?
         let node6 = test_node6()?
         let backend = FakeBackend.new(node4, node6, true, "t")
@@ -987,7 +987,7 @@ priv fn echo_writer(conn: Conn, wrote: std.sync.Atomic<u64>, chunk: Vec<u8>) -> 
 }
 
 test "engine bounded write chunks block the writer until reads free space" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let node4 = test_node4()?
         let node6 = test_node6()?
         let backend = FakeBackend.new(node4, node6, true, "t")
@@ -1096,7 +1096,7 @@ priv fn pending_dial_run(server: Server, late: Server) -> Result<(u16, u16), Err
 }
 
 test "a pending dial completes when its listener appears" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
         let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
@@ -1154,7 +1154,7 @@ priv fn is_closed_u64(r: Result<u64, Error>) -> bool {
     }
 }
 
-priv fn close_wake_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } fails { Error } {
+priv fn close_wake_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc } fails { Error } {
     let backend = FakeBackend.new(node4, node6, false, "t")
     let started = Server.start_with_backend(mem_config(1024u64), move backend)?
     let (server, thread) = started
@@ -1185,12 +1185,12 @@ priv fn close_wake_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool nee
 }
 
 test "server close wakes blocked read, accept, dial and up with Closed and joins" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         assert close_wake_run(test_node4()?, test_node6()?)?
     }
 }
 
-priv fn up_wait_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } fails { Error } {
+priv fn up_wait_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs { std.tasks.Tasks, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.os.Libc } fails { Error } {
     let backend = FakeBackend.new(node4, node6, false, "tailnet-1")
     let ctl = FakeBackend.share(backend)
     defer FakeBackend.release(move ctl)
@@ -1220,7 +1220,7 @@ priv fn up_wait_run(node4: std.sys.IpAddr, node6: std.sys.IpAddr) -> bool needs 
 }
 
 test "up times out then completes on UpReady; tailnet is checked" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         assert up_wait_run(test_node4()?, test_node6()?)?
         // Tailnet mismatch: fake reports tailnet-1, config requires another.
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "tailnet-1")
@@ -1256,7 +1256,7 @@ priv fn is_timeout_pc(r: Result<PacketInfo, Error>) -> bool {
 }
 
 test "PacketConn UDP read_from, write_to, timeout and UDP dial" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
         let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
@@ -1305,7 +1305,7 @@ test "PacketConn UDP read_from, write_to, timeout and UDP dial" {
 }
 
 test "Server.start surfaces a corrupt state file as StoreCorrupt" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let td = std.r#test.TempDir.with_prefix("tsnet-corrupt")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir = std.r#test.TempDir.join(td, "state")?
@@ -1330,7 +1330,7 @@ test "Server.start surfaces a corrupt state file as StoreCorrupt" {
 }
 
 test "stale shared Conn handle stays Closed after id reuse" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
         let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
@@ -1370,7 +1370,7 @@ test "stale shared Conn handle stays Closed after id reuse" {
 }
 
 test "stale shared Listener handle stays Closed after id reuse" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
         let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
@@ -1406,7 +1406,7 @@ test "stale shared Listener handle stays Closed after id reuse" {
 }
 
 test "stale shared PacketConn handle stays Closed after id reuse" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
         let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
@@ -1437,7 +1437,7 @@ test "stale shared PacketConn handle stays Closed after id reuse" {
 }
 
 test "closing a listener with queued connections releases them without touching others" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
         let ctl = FakeBackend.share(backend)
         defer FakeBackend.release(move ctl)
@@ -1468,7 +1468,7 @@ test "closing a listener with queued connections releases them without touching 
 }
 
 test "many pending up calls complete and reuse their slots" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, false, "t")
         let ctl = FakeBackend.share(backend)
         defer FakeBackend.release(move ctl)
@@ -1506,7 +1506,7 @@ priv fn blocked_up_number(server: Server) -> u64 {
 }
 
 test "command budget does not starve timers: 200 queued commands with a read timeout" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
         let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
@@ -1575,7 +1575,7 @@ test "command budget does not starve timers: 200 queued commands with a read tim
 }
 
 test "pending UDP dial keeps its kind and completes when the packet socket appears" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
         let started = Server.start_with_backend(mem_config(1024u64), move backend)?
         let (server, thread) = started
@@ -1606,7 +1606,7 @@ test "pending UDP dial keeps its kind and completes when the packet socket appea
 }
 
 test "backend loop contract: next_deadline triggers on_timer with a wall clock and does not spin" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc } {
         let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "tailnet-1")
         let ctl = FakeBackend.share(backend)
         defer FakeBackend.release(move ctl)

@@ -678,7 +678,7 @@ priv fn close_poll_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
     let _ = std.sys.Poll.close(mut p) ?? ()
 }
 
-priv fn engine_thread_entry<B: Backend + ?Discard + std.Portable>(move a: EngineArgs<B>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+priv fn engine_thread_entry<B: Backend + ?Discard + std.Portable>(move a: EngineArgs<B>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
     let EngineArgs { cmds, startup, resolved, backend, store } = move a
     engine_main(move cmds, move startup, resolved, move backend, move store)
 }
@@ -698,7 +698,7 @@ priv const COMMAND_BUDGET: u64 = 64u64
 priv const EVENT_BUDGET: u64 = 64u64
 
 priv fn engine_main<B: Backend + ?Discard + std.Portable>(move cmds: std.sync.Channel<Cmd>, move startup: std.sync.Sink<Startup>, resolved: Resolved, move backend: EngineBackend<B>, move store: EngineStore)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
     let poll_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
     let .Ok(poll0) = poll_res else {
         startup_send(move startup, Startup.Failed { err: Error.Io })
@@ -2109,7 +2109,7 @@ priv fn submit(sink: std.sync.Sink<Cmd>, waker: std.sys.Waker, move cmd: Cmd, mo
 }
 
 priv fn start_engine<B: Backend + ?Discard + std.Portable>(move resolved: Resolved, move backend: EngineBackend<B>, move store: EngineStore) -> (Server, std.sys.Thread<()>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads } fails { Error } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { Error } {
     let cmds = std.sync.Channel.unbounded<Cmd>()
     let sink = cmds.sink()
     let startup = std.sync.Channel.new<Startup>(1)
@@ -2154,7 +2154,7 @@ priv fn start_engine<B: Backend + ?Discard + std.Portable>(move resolved: Resolv
 
 /// Test seam: starts the engine with an explicit fake `Backend` implementation.
 pub fn Server.start_with_backend<B: Backend + ?Discard + std.Portable>(config: Config, move backend: B) -> (Server, std.sys.Thread<()>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.sys.Threads } fails { Error } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { Error } {
     let env = EnvValues.from_env()
     let resolved = match try { config.resolve(env)? } {
         .Ok(r) => r
@@ -2186,7 +2186,7 @@ pub fn Server.start_with_backend<B: Backend + ?Discard + std.Portable>(config: C
 
 /// Public entry point: starts a real node with no backend argument.
 pub fn Server.start(config: Config) -> (Server, std.sys.Thread<()>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.sys.Threads } fails { Error } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { Error } {
     let env = EnvValues.from_env()
     let resolved = match try { config.resolve(env)? } {
         .Ok(r) => r
