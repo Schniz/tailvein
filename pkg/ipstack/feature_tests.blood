@@ -2036,3 +2036,163 @@ test "segment fully below rcv_nxt gets an ACK" {
     let _ = b.poll(t, mut arena)
     assert ffirst_ack_window(arena)? is .Some(_)
 }
+
+priv fn finject_seg(
+    mut target: Stack,
+    src_ip: str,
+    dst_ip: str,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    payload: [u8],
+    now_ms: u64,
+) fails { std.Malformed, Error } {
+    let seg = fdata_seg(src_port, dst_port, seq, ack, payload)
+    let slen = tcp_segment_len(seg, payload.len())
+    let pkt = std.bytes.Bytes.new()
+    let sip = std.sys.Ipv4Addr.parse(src_ip)?
+    let dip = std.sys.Ipv4Addr.parse(dst_ip)?
+    ipv4_header(mut pkt, sip, dip, PROTO_TCP, 64, 62, slen)?
+    let st = tcp_write_header(mut pkt, seg)?
+    pkt.push_bytes(payload)
+    tcp_finish_checksum(mut pkt, .V4(sip), .V4(dip), st)
+    target.on_packet(now_ms, pkt.view_of())
+}
+
+priv fn fadvertised_right_edge(sock: Socket) -> u32 {
+    let tcp = sock.tcp
+    let win = if tcp.adv_valid && tcp.rcv_nxt == tcp.adv_nxt { tcp.adv_win_bytes } else { tcp_rcv_free(tcp) }
+    sadd(tcp.rcv_nxt, win)
+}
+
+priv fn fmark_inflight(mut a: Stack, mut b: Stack, c: u64, srv: u64, total: u64) {
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let base_a = a.sockets[cidx].tcp.snd_una
+    let base_b = b.sockets[sidx].tcp.snd_una
+    a.sockets[cidx].tcp.snd_una = base_a
+    a.sockets[cidx].tcp.snd_nxt = sadd(base_a, total)
+    a.sockets[cidx].tcp.snd_max = sadd(base_a, total)
+    a.sockets[cidx].tcp.snd_wnd = 1_000_000u32
+    b.sockets[sidx].tcp.snd_una = base_b
+    b.sockets[sidx].tcp.snd_nxt = sadd(base_b, total)
+    b.sockets[sidx].tcp.snd_max = sadd(base_b, total)
+    b.sockets[sidx].tcp.snd_wnd = 1_000_000u32
+    // Both peers promise a right edge exactly `total` bytes past rcv_nxt.
+    b.sockets[sidx].tcp.adv_valid = true
+    b.sockets[sidx].tcp.adv_nxt = b.sockets[sidx].tcp.rcv_nxt
+    b.sockets[sidx].tcp.adv_win_bytes = total
+    b.sockets[sidx].tcp.adv_allow_grow = false
+    a.sockets[cidx].tcp.adv_valid = true
+    a.sockets[cidx].tcp.adv_nxt = a.sockets[cidx].tcp.rcv_nxt
+    a.sockets[cidx].tcp.adv_win_bytes = total
+    a.sockets[cidx].tcp.adv_allow_grow = false
+    assert a.sockets[cidx].tcp.snd_nxt == fadvertised_right_edge(b.sockets[sidx])
+    assert b.sockets[sidx].tcp.snd_nxt == fadvertised_right_edge(a.sockets[cidx])
+    a.sockets[cidx].tcp.need_flush = true
+    b.sockets[sidx].tcp.need_flush = true
+    mark_if_active(mut a, cidx)
+    mark_if_active(mut b, sidx)
+}
+
+test "pure ACKs at the advertised right edge advance snd_una without an ACK loop" {
+    let (a, b) = fpair()?
+    let (_ln, c, srv) = fconnect(mut a, mut b, 9670)?
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let cport = a.sockets[cidx].local.port()
+    let sport = b.sockets[sidx].local.port()
+    let t: u64 = 200u64
+    fmark_inflight(mut a, mut b, c, srv, 8192u64)
+    let a_right = fadvertised_right_edge(b.sockets[sidx])
+    let b_right = fadvertised_right_edge(a.sockets[cidx])
+    finject_seg(mut b, "10.0.0.1", "10.0.0.2", cport, sport, a_right, b.sockets[sidx].tcp.snd_max, b"", t)?
+    finject_seg(mut a, "10.0.0.2", "10.0.0.1", sport, cport, b_right, a.sockets[cidx].tcp.snd_max, b"", t)?
+    assert a.sockets[cidx].tcp.snd_una == a.sockets[cidx].tcp.snd_max
+    assert b.sockets[sidx].tcp.snd_una == b.sockets[sidx].tcp.snd_max
+    let arena = OutArena.new()
+    let packets: u64 = 0u64
+    let tick: u64 = 300u64
+    while tick < 1300u64 {
+        let _ = a.poll(tick, mut arena)
+        for span in arena.packets {
+            packets += 1u64
+            b.on_packet(tick, arena.buf.view_range(span.off, span.off + span.len))
+        }
+        arena.clear()
+        let _ = b.poll(tick, mut arena)
+        for span in arena.packets {
+            packets += 1u64
+            a.on_packet(tick, arena.buf.view_range(span.off, span.off + span.len))
+        }
+        arena.clear()
+        tick += 10u64
+    }
+    assert packets <= 10u64
+}
+
+test "pure ACK at the advertised right edge advances after RTO and carries snd_max" {
+    let (a, b) = fpair()?
+    let (_ln, c, srv) = fconnect(mut a, mut b, 9671)?
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let cport = a.sockets[cidx].local.port()
+    let sport = b.sockets[sidx].local.port()
+    let t: u64 = 200u64
+    fmark_inflight(mut a, mut b, c, srv, 8192u64)
+    a.sockets[cidx].tcp.rto_ms = 5000u64
+    b.sockets[sidx].tcp.rto_ms = 5000u64
+    a.sockets[cidx].tcp.rto_deadline = .Some(t)
+    b.sockets[sidx].tcp.rto_deadline = .Some(t)
+    a.sockets[cidx].tcp.ack_now = false
+    b.sockets[sidx].tcp.ack_now = false
+    a.sockets[cidx].tcp.ack_deadline = .None
+    b.sockets[sidx].tcp.ack_deadline = .None
+    let arena = OutArena.new()
+    let _ = a.poll(t, mut arena)
+    arena.clear()
+    let _ = b.poll(t, mut arena)
+    arena.clear()
+    assert a.sockets[cidx].tcp.snd_nxt != a.sockets[cidx].tcp.snd_max
+    assert b.sockets[sidx].tcp.snd_nxt != b.sockets[sidx].tcp.snd_max
+    // A pure ACK after the rewind must use snd_max, not the rewound snd_nxt.
+    a.sockets[cidx].tcp.ack_now = true
+    let _ = a.poll(t + 1u64, mut arena)
+    let saw_ack_seq = false
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        let pinfo = parse_ip(bytes)?
+        let tseg = bytes[pinfo.payload_off..pinfo.payload_off + pinfo.payload_len]
+        let th = parse_tcp(tseg, pinfo.src, pinfo.dst)?
+        if th.payload_len == 0u64 && (th.flags & TCP_ACK) != 0 {
+            assert th.seq == a.sockets[cidx].tcp.snd_max
+            saw_ack_seq = true
+        }
+    }
+    assert saw_ack_seq
+    arena.clear()
+    a.sockets[cidx].tcp.ack_now = false
+    finject_seg(mut b, "10.0.0.1", "10.0.0.2", cport, sport, a.sockets[cidx].tcp.snd_max, b.sockets[sidx].tcp.snd_max, b"", t + 2u64)?
+    finject_seg(mut a, "10.0.0.2", "10.0.0.1", sport, cport, b.sockets[sidx].tcp.snd_max, a.sockets[cidx].tcp.snd_max, b"", t + 2u64)?
+    assert a.sockets[cidx].tcp.snd_una == a.sockets[cidx].tcp.snd_max
+    assert b.sockets[sidx].tcp.snd_una == b.sockets[sidx].tcp.snd_max
+    let packets: u64 = 0u64
+    let tick: u64 = 400u64
+    while tick < 1400u64 {
+        let _ = a.poll(tick, mut arena)
+        for span in arena.packets {
+            packets += 1u64
+            b.on_packet(tick, arena.buf.view_range(span.off, span.off + span.len))
+        }
+        arena.clear()
+        let _ = b.poll(tick, mut arena)
+        for span in arena.packets {
+            packets += 1u64
+            a.on_packet(tick, arena.buf.view_range(span.off, span.off + span.len))
+        }
+        arena.clear()
+        tick += 10u64
+    }
+    assert packets <= 10u64
+}

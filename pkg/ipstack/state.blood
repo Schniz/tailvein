@@ -348,6 +348,7 @@ pub struct TcpConn {
     pub keepalive_probes: u64 = 0
     pub last_rx_ms: u64 = 0
     pub last_tx_ms: u64 = 0
+    pub last_ack_reply_ms: Option<u64> = .None
     pub send_blocked: bool = false
     pub writable_sent: bool = false
     pub established_reported: bool = false
