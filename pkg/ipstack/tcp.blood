@@ -2210,24 +2210,20 @@ priv fn tcp_poll_socket(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
     }
 
     // RACK-like recovery probe: retransmitted holes still unsacked after a reorder window.
+    // Retransmit one segment per probe interval so a lost retransmission is recovered without
+    // re-sending every known hole. Re-scanning from snd_una here restarts the whole recovery
+    // each RACK interval and sends duplicate retransmissions.
     if s.sockets[idx].tcp.in_recovery && s.sockets[idx].tcp.recovery_probe_deadline is .Some(rd) && now_ms >= rd {
         s.sockets[idx].tcp.recovery_probe_deadline = .None
         s.stats.recovery_probes += 1
-        let before = s.stats.sack_retransmits
-        s.sockets[idx].tcp.high_rxt = s.sockets[idx].tcp.snd_una
-        tcp_sack_recover(mut s, idx, now_ms)
-        if s.sockets[idx].tcp.in_recovery && s.stats.sack_retransmits == before && seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) {
-            // Only the tail above the highest SACK is unacked: probe the last segment.
-            let mss = effective_mss(s.sockets[idx])
-            let span = (s.sockets[idx].tcp.snd_max.wrapping_sub(s.sockets[idx].tcp.snd_una)).to_u64()
-            let start: u32 = if span > mss { s.sockets[idx].tcp.snd_max.wrapping_sub(mss.to_u32()) } else { s.sockets[idx].tcp.snd_una }
-            let got = s.tcp_send_retransmit_len(idx, now_ms, start, mss)
-            if got > 0 {
-                s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
-            }
-            if s.sockets[idx].tcp.in_recovery && seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) {
-                s.sockets[idx].tcp.recovery_probe_deadline = .Some(now_ms + tcp_rack_ms(s.sockets[idx].tcp))
-            }
+        let mss = effective_mss(s.sockets[idx])
+        let got = s.tcp_send_retransmit_len(idx, now_ms, s.sockets[idx].tcp.snd_una, mss)
+        if got > 0 {
+            s.sockets[idx].tcp.recovery_retx += got
+            s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
+        }
+        if s.sockets[idx].tcp.in_recovery && seq_lt(s.sockets[idx].tcp.snd_una, s.sockets[idx].tcp.snd_max) {
+            s.sockets[idx].tcp.recovery_probe_deadline = .Some(now_ms + tcp_rack_ms(s.sockets[idx].tcp))
         }
     }
 
