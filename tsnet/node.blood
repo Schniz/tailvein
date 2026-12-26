@@ -1847,6 +1847,7 @@ priv enum UdpSendOutcome {
 priv const UDP_OUTBOX_LIMIT: u64 = 1024
 priv const UDP_OUTBOX_RESERVE: u64 = 64
 priv const UDP_OUTBOX_STACK_MARGIN: u64 = 8
+priv const UDP_OUTBOX_FREE_LIMIT: u64 = 64
 
 /// FIFO of outbound UDP datagrams whose destination socket had no send-buffer space.
 /// `queue.len()` stays at or below [[UDP_OUTBOX_LIMIT]] for waitable packets. Disco and
@@ -1862,6 +1863,7 @@ priv struct UdpOutbox {
     gso_buf: std.bytes.Bytes
     gso_disabled: bool
     resource_blocked: bool
+    free_bufs: Vec<Vec<u8>>
 }
 
 priv fn udp_outbox_new() -> UdpOutbox {
@@ -1876,6 +1878,26 @@ priv fn udp_outbox_new() -> UdpOutbox {
         gso_buf: std.bytes.Bytes.with_capacity(0u64),
         gso_disabled: false,
         resource_blocked: false,
+        free_bufs: [],
+    }
+}
+
+priv fn udp_outbox_recycle(mut o: UdpOutbox, move b: Vec<u8>) {
+    if o.free_bufs.len() >= UDP_OUTBOX_FREE_LIMIT { return }
+    b.clear()
+    o.free_bufs.push(move b)
+}
+
+priv fn udp_outbox_recycle_batch(mut o: UdpOutbox, move batch: Vec<PendingUdp>) {
+    loop {
+        let popped = batch.try_pop()
+        match move popped {
+            .Some(item) => {
+                let PendingUdp { data, .. } = move item
+                udp_outbox_recycle(mut o, move data)
+            }
+            .None => break,
+        }
     }
 }
 
@@ -1897,7 +1919,14 @@ priv fn udp_outbox_push(mut o: UdpOutbox, to: std.sys.SocketAddr, data: [u8], ur
         o.dropped += 1u64
         return false
     }
-    let copy: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let popped = o.free_bufs.try_pop()
+    let copy: Vec<u8> = match move popped {
+        .Some(b) => {
+            b.clear()
+            b
+        }
+        .None => Vec.with_capacity<u8>(data.len()),
+    }
     copy.push_bytes(data)
     if std.sys.SocketAddr.family(to) is .V4 {
         o.count4 += 1u64
@@ -1932,6 +1961,8 @@ priv fn udp_outbox_flush(mut o: UdpOutbox, send: (std.sys.SocketAddr, [u8]) -> U
                 did = true
                 if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
                 if was_urgent { o.urgent -= 1u64 }
+                let PendingUdp { data, .. } = move pkt
+                udp_outbox_recycle(mut o, move data)
             }
             .Full | .ResourceBlocked => {
                 o.queue.push_front(move pkt)
@@ -1941,6 +1972,8 @@ priv fn udp_outbox_flush(mut o: UdpOutbox, send: (std.sys.SocketAddr, [u8]) -> U
                 did = true
                 if v4 { o.count4 -= 1u64 } else { o.count6 -= 1u64 }
                 if was_urgent { o.urgent -= 1u64 }
+                let PendingUdp { data, .. } = move pkt
+                udp_outbox_recycle(mut o, move data)
             }
         }
     }
@@ -2147,6 +2180,8 @@ priv fn udp_outbox_flush_offload(mut o: UdpOutbox, raw4: Option<i32>, raw6: Opti
                 .Full => {}
                 .ResourceBlocked => {}
             }
+            let PendingUdp { data, .. } = move pkt
+            udp_outbox_recycle(mut o, move data)
             continue
         }
         let seg: u64 = pkt.data.len()
@@ -2193,6 +2228,8 @@ priv fn udp_outbox_flush_offload(mut o: UdpOutbox, raw4: Option<i32>, raw6: Opti
                 .Full => {}
                 .ResourceBlocked => {}
             }
+            let PendingUdp { data, .. } = move item
+            udp_outbox_recycle(mut o, move data)
             continue
         }
         o.gso_buf.clear()
@@ -2214,6 +2251,7 @@ priv fn udp_outbox_flush_offload(mut o: UdpOutbox, raw4: Option<i32>, raw6: Opti
         if sent_bytes == total.to_i64() {
             did = true
             if v4 { o.count4 -= batch.len() } else { o.count6 -= batch.len() }
+            udp_outbox_recycle_batch(mut o, move batch)
             continue
         }
         let code: i64 = 0i64 - sent_bytes
