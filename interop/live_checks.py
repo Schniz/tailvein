@@ -741,6 +741,7 @@ def check_item7(t, live_bin, ready, tmp):
     t_global[0] = t
     results = []
     nbytes = 100 * 1024 * 1024
+    min_rate = 20.0
     phases = [
         ("direct", False, lambda: t.cmd("block-udp off")),
         ("DERP", True, lambda: t.cmd("block-udp on")),
@@ -774,12 +775,13 @@ def check_item7(t, live_bin, ready, tmp):
                 saw_direct = any((p.get("cur_addr") or "") != "" for p in observed)
                 path_ok = saw_direct
                 path_detail = "observed=%d direct=%s" % (len(observed), saw_direct)
-            ok = ok_bytes and path_ok
+            rate_ok = mbps >= min_rate
+            ok = ok_bytes and path_ok and rate_ok
             results.append((
-                "item7 100MB %s %s sha256 + path" % (phase_name, dir_name),
+                "item7 100MB %s %s sha256 + path + rate>=%.0fMB/s" % (phase_name, dir_name, min_rate),
                 ok,
-                "%s mb/s=%.1f ms=%d sha_ok=%s path[%s] %s%s" % (
-                    flow, mbps, ms, tp.get("sha_ok"), path_detail,
+                "%s mb/s=%.1f ms=%d sha_ok=%s rate_ok=%s path[%s] %s%s" % (
+                    flow, mbps, ms, tp.get("sha_ok"), rate_ok, path_detail,
                     json.dumps(tp)[:160],
                     (" err=" + r["stderr"][-200:]) if r["stderr"] else ""),
             ))

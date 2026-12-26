@@ -186,6 +186,7 @@ pub struct DerpConn {
     priv interest_readable: bool = false
     priv interest_writable: bool = false
     priv waiting_dns: bool = false
+    priv read_pending: bool = false
 }
 
 priv fn make_server_name(n: DerpNode) -> str {
@@ -655,6 +656,7 @@ priv fn conn_fail(
     c.note_preferred_sent = .None
     c.waiting_dns = false
     c.connect_deadline_ms = .None
+    c.read_pending = false
     c.phase = .Backoff
     c.retry_at_ms = .Some(now_ms + c.backoff_ms)
     c.backoff_ms = std.num.min(c.backoff_ms * 2, c.backoff_max_ms)
@@ -1049,6 +1051,7 @@ priv fn conn_read(
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.read_pending = false
     let iterations: u64 = 0
     while iterations < 64 {
         iterations += 1
@@ -1147,6 +1150,11 @@ priv fn conn_read(
         } else {
             return
         }
+    }
+    // More records may still be buffered in the TLS session or the socket. Do not wait for
+    // another socket readiness event: the engine reschedules an immediate timer turn.
+    if iterations >= 64u64 {
+        c.read_pending = true
     }
 }
 
@@ -1863,6 +1871,9 @@ pub fn DerpManager.on_socket_ready(
 pub fn DerpManager.next_deadline(m: DerpManager, now_ms: u64) -> Option<u64> {
     let next: Option<u64> = .None
     for i in 0..m.conns.len_linear() {
+        if m.conns[i].read_pending { next = min_opt(next, .Some(now_ms)) }
+    }
+    for i in 0..m.conns.len_linear() {
         let phase = m.conns[i].phase
         match phase {
             .Backoff => {
@@ -1893,7 +1904,7 @@ priv fn conn_on_timer(
     is_home: bool,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     match c.phase {
         .Resolving | .Connecting | .Handshake | .Upgrade => {
             let deadline = match c.connect_deadline_ms {
@@ -1905,6 +1916,11 @@ priv fn conn_on_timer(
             }
         }
         .Running => {
+            if c.read_pending {
+                c.read_pending = false
+                conn_read(mut c, now_ms, mut poll, mut out)
+                if c.phase != ConnPhase.Running { return }
+            }
             if !is_home && now_ms >= c.last_write_ms + idle_ms {
                 conn_close_resources(mut c, mut poll)
                 if c.connected_emitted {
@@ -2021,6 +2037,7 @@ pub fn DerpManager.close_region(
                 out.events.push(DerpOutputEvent.Disconnected { derp_region: derp_region })
             }
             m.conns[idx].client = .None
+            m.conns[idx].read_pending = false
             m.conns[idx].phase = .Idle
             m.conns[idx].retry_at_ms = .None
             m.conns[idx].connect_deadline_ms = .None

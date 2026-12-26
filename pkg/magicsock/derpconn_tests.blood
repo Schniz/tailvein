@@ -128,3 +128,209 @@ test "DERP ensure_region rejects a region with no DERP nodes" {
         m.close(0, mut p, mut out2)
     }
 }
+
+// Non-clock test vectors for a self-signed TLS chain (example.test), from the TLS stream tests.
+priv const RX_TLS_LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const RX_TLS_ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const RX_TLS_KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+// Go vector frames from pkg/derp: client_priv matches the sealed ServerInfo.
+priv const RX_CLIENT_PRIV: str = "7877cbfc753339cbc07f89d72a4ca20bea875e6114045e40cec5ec7de024025a"
+priv const RX_SERVER_KEY_FRAME: str = "010000002844455250f09f94917ae2b05d20106ccc3a5d9a9a255fc3badb467d7ffdde12c0900e3301c5781712"
+priv const RX_SERVER_INFO_FRAME: str = "0300000035d819590d3e3635156ff20739e63158b0298151f10517dcc5997142f5921b6dbb0676dc5af927f094f09bf2d18881e6c25c70e71884"
+
+priv fn rx_hex(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+priv fn rx_tls_server() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let leaf = rx_hex(RX_TLS_LEAF)
+    let keyraw = rx_hex(RX_TLS_KEY)
+    let key = tls.ServerKey.ed25519(tls.array32(keyraw.view_of()))
+    std.crypto.Wipe.wipe_in_place(mut keyraw)
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [leaf], key, names: ["example.test"] }]
+        alpn: ["http/1.1"]
+    })?
+}
+
+priv fn rx_root_pem() -> Vec<u8> {
+    let der = rx_hex(RX_TLS_ROOT)
+    let b = std.bytes.Bytes.new()
+    b.push_str("-----BEGIN CERTIFICATE-----\n")
+    b.push_str(std.enc.base64_str(der.view_of(), .Standard))
+    b.push_str("\n-----END CERTIFICATE-----\n")
+    b.into_vec()
+}
+
+priv fn rx_must_stream(move opt: Option<tls.io.Stream>) -> tls.io.Stream {
+    match move opt {
+        .Some(s) => s,
+        .None => {
+            let none: Option<tls.io.Stream> = Option.None
+            rx_must_stream(move none)
+        }
+    }
+}
+
+priv fn rx_server_write(move stream: tls.io.Stream, data: [u8]) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock } {
+    loop (cur: tls.io.Stream = stream, left: u64 = 5000) {
+        let (next, flow) = cur.write(data)
+        match move flow {
+            .Moved { .. } => break next,
+            .Blocked => {
+                if left == 0u64 { break next }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, left - 1u64)
+            }
+            .Ended | .Failed { .. } => break next,
+        }
+    }
+}
+
+test "DERP conn_read reschedules buffered TLS records after the per-turn cap" {
+    provide { std.sys.Host } {
+        let client_priv = tskey.NodePrivate.from_raw32({
+            let raw = rx_hex(RX_CLIENT_PRIV)
+            let a: [u8; 32] = [0; 32]
+            for i in 0..32 { a[i] = raw[i] }
+            a
+        })
+        let _ = client_priv.public()?
+        let identity = rx_tls_server()?
+        defer identity.close()
+        let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move ln)
+        let port = std.sys.Net.local_port(ln)?
+        let node = DerpNode.new(1, "t1", "example.test")
+        node.ipv4 = "127.0.0.1"
+        node.ipv6 = "none"
+        node.derp_port = port
+        let dm = dm_with_node(move node)
+        let cfg = DerpManagerConfig {
+            node_private: client_priv
+            derp_map: dm
+            extra_roots_pem: Option.Some(rx_root_pem())
+            use_system_roots: false
+        }
+        let poll: std.sys.Poller = std.sys.Poll.open()?
+        defer {
+            let _ = try {
+                std.sys.Poll.close(mut poll)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        }
+        let out = DerpOutput.new()
+        let now: u64 = 1000u64
+        let m = DerpManager.new(move cfg)?
+        defer DerpManager.close(move m, now, mut poll, mut out)
+        DerpManager.ensure_region(mut m, now, 1, mut poll, mut out)
+        let accepted_fd = std.sys.Net.accept(ln)?
+        let _ = std.sys.Net.set_nonblocking(accepted_fd, true) ?? ()
+        let seed: [u8; 32] = [7u8; 32]
+        let server_hs: Option<tls.io.Handshake> = Option.Some(tls.io.Handshake.server_manual(identity, move accepted_fd, seed))
+        let server_stream: Option<tls.io.Stream> = Option.None
+        let spins: u64 = 0u64
+        while server_stream is .None && spins < 1_000_000u64 {
+            spins += 1u64
+            if server_hs is .Some(_) {
+                let hs_opt = std.mem.replace(mut server_hs, Option.None)
+                match move hs_opt {
+                    .Some(h) => {
+                        let drive_opt: Option<tls.io.Drive> = try {
+                            Option.Some(h.advance()?)
+                        } catch {
+                            tls.Error.Cert { .. } => Option.None,
+                            tls.Error.Alert { .. } => Option.None,
+                            tls.Error.Protocol { .. } => Option.None,
+                            tls.Error.Truncated { .. } => Option.None,
+                            tls.Error.Io { .. } => Option.None,
+                        }
+                        match move drive_opt {
+                            .Some(d) => match move d {
+                                .Waiting { hs: nxt } => {
+                                    let old = std.mem.replace(mut server_hs, Option.Some(nxt))
+                                    match move old {
+                                        .Some(o) => o.close(),
+                                        .None => {}
+                                    }
+                                }
+                                .Open { stream: st } => {
+                                    let old = std.mem.replace(mut server_stream, Option.Some(st))
+                                    match move old {
+                                        .Some(o) => o.close(),
+                                        .None => {}
+                                    }
+                                }
+                            }
+                            .None => { assert false }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            DerpManager.on_socket_ready(mut m, now, 1, PollReady { readable: true, writable: true }, mut poll, mut out)
+        }
+        assert server_stream is .Some(_)
+        let s0 = std.mem.replace(mut server_stream, Option.None)
+        let mut_stream = rx_must_stream(move s0)
+        out.clear()
+        // 101 response, server key and ServerInfo in one TLS record.
+        let head = std.bytes.Bytes.new()
+        head.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n")
+        head.push_bytes(rx_hex(RX_SERVER_KEY_FRAME).view_of())
+        head.push_bytes(rx_hex(RX_SERVER_INFO_FRAME).view_of())
+        mut_stream = rx_server_write(move mut_stream, head.view_of())
+        let saw_connected: bool = false
+        let spins2: u64 = 0u64
+        while !saw_connected && spins2 < 100_000u64 {
+            spins2 += 1u64
+            DerpManager.on_socket_ready(mut m, now, 1, PollReady { readable: true, writable: true }, mut poll, mut out)
+            for i in 0..out.events.len() {
+                match out.events[i] {
+                    .Connected { derp_region: r } => if r == 1 { saw_connected = true }
+                    _ => {}
+                }
+            }
+        }
+        assert saw_connected
+        DerpManager.on_socket_ready(mut m, now, 1, PollReady { readable: true, writable: false }, mut poll, mut out)
+        out.clear()
+        // Send 70 individual TLS records (more than the 64-record per-turn cap). The bytes fit
+        // in the socket buffers, so the last read leaves records buffered in the TLS session
+        // with an empty socket: waiting for socket readiness would stall forever.
+        let src = tskey.NodePublic.from_raw32([9u8; 32])
+        let payload: Vec<u8> = Vec.filled<u8>(1000, 0x5au8)
+        let frames: u64 = 70u64
+        let i: u64 = 0u64
+        while i < frames {
+            let trading = Vec.with_capacity<u8>(32u64 + payload.len())
+            trading.push_bytes(src.raw32()[..])
+            trading.push_bytes(payload.view_of())
+            let frame = std.bytes.Bytes.new()
+            derp.encode_frame_header(derp.FRAME_RECV_PACKET, trading.len().to_u32(), mut frame)
+            frame.push_bytes(trading.view_of())
+            mut_stream = rx_server_write(move mut_stream, frame.view_of())
+            i += 1u64
+        }
+        DerpManager.on_socket_ready(mut m, now, 1, PollReady { readable: true, writable: false }, mut poll, mut out)
+        let got_first = out.events.len()
+        assert got_first == 64u64
+        // Buffered records are immediately due, not waiting for a future socket event.
+        assert DerpManager.next_deadline(m, now) == .Some(now)
+        let out2 = DerpOutput.new()
+        DerpManager.on_timer(mut m, now, mut poll, mut out2)
+        assert out2.events.len() == 6u64
+        assert DerpManager.next_deadline(m, now) != .Some(now)
+        mut_stream.close()
+        match move server_hs {
+            .Some(h) => h.close(),
+            .None => {}
+        }
+        match move server_stream {
+            .Some(st) => st.close(),
+            .None => {}
+        }
+    }
+}

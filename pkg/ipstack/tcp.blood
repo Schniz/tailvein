@@ -60,7 +60,13 @@ priv fn tcp_rcv_free(tcp: TcpConn) -> u64 {
 
 priv fn advertised_window(sock: Socket) -> u16 {
     let free = tcp_rcv_free(sock.tcp)
-    let raw: u64 = if sock.tcp.ws_ok { free >> sock.tcp.rcv_wscale.to_u64() } else { free }
+    // Never shrink the right edge of the receive window for out-of-order data. A duplicate
+    // ACK that carries a different window is not a duplicate ACK for RFC 5681 senders
+    // (gVisor checks the window is unchanged), so losses would otherwise recover only by RTO.
+    let win = if sock.tcp.adv_valid && sock.tcp.rcv_nxt == sock.tcp.adv_nxt {
+        if sock.tcp.adv_allow_grow && free > sock.tcp.adv_win_bytes { free } else { sock.tcp.adv_win_bytes }
+    } else { free }
+    let raw: u64 = if sock.tcp.ws_ok { win >> sock.tcp.rcv_wscale.to_u64() } else { win }
     if raw > 65535 { 65535 } else { raw.to_u16() }
 }
 
@@ -497,6 +503,7 @@ pub fn Stack.tcp_recv(
     let st = s.sockets[idx].tcp.state
     if copied > 0 && (last_adv == 0 || grew >= threshold) && !(st is .TimeWait) && !(st is .Closed) {
         s.sockets[idx].tcp.ack_now = true
+        s.sockets[idx].tcp.adv_allow_grow = true
         s.sockets[idx].tcp.last_rx_ms = now_ms
     }
     mark_if_active(mut s, idx)
@@ -2030,6 +2037,9 @@ priv fn emit_tcp_arena(
             seg.window.to_u64() << s.sockets[idx].tcp.rcv_wscale.to_u64()
         } else { seg.window.to_u64() }
         s.sockets[idx].tcp.adv_win_bytes = actual
+        s.sockets[idx].tcp.adv_nxt = s.sockets[idx].tcp.rcv_nxt
+        s.sockets[idx].tcp.adv_valid = true
+        s.sockets[idx].tcp.adv_allow_grow = false
     }
     out.packets.push(PacketSpan { off: start, len: out.buf.len() - start })
     true

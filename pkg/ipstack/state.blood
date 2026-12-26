@@ -306,6 +306,9 @@ pub struct TcpConn {
     pub pto_deadline: Option<u64> = .None
     pub limited: u64 = 0
     pub adv_win_bytes: u64 = 0
+    pub adv_nxt: u32 = 0
+    pub adv_valid: bool = false
+    pub adv_allow_grow: bool = false
     pub finwait2_deadline: Option<u64> = .None
     pub cubic_wmax: u64 = 0
     pub cubic_epoch_start_ms: u64 = 0

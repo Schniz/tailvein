@@ -1663,3 +1663,47 @@ test "hostile sack blocks are filtered, merged, sorted and bounded" {
         assert seq_lt(blocks[k - 1].r, blocks[k].l)
     }
 }
+
+test "receiver keeps the advertised window constant across out-of-order duplicate ACKs" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 94)?
+    let _ = ln
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let aip = a.sockets[cidx].local
+    let bip = b.sockets[sidx].local
+    let rcv_nxt = b.sockets[sidx].tcp.rcv_nxt
+    let ack = b.sockets[sidx].tcp.snd_nxt
+    let arena = OutArena.new()
+    let wins: Vec<u16> = []
+    for k in 0..3u64 {
+        let seq = sadd(rcv_nxt, (k + 1u64) * 8u64)
+        let seg = TcpSegment {
+            src_port: aip.port()
+            dst_port: bip.port()
+            seq
+            ack
+            flags: TCP_ACK | TCP_PSH
+            window: 4096
+        }
+        let seg_len = tcp_segment_len(seg, 4)
+        let pkt = std.bytes.Bytes.new()
+        ipv4_header(mut pkt, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_TCP, 64, (20 + k).to_u16(), seg_len)?
+        let st = tcp_write_header(mut pkt, seg)?
+        pkt.push_bytes(b"BBBB")
+        tcp_finish_checksum(mut pkt, .V4(std.sys.Ipv4Addr.parse("10.0.0.1")?), .V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), st)
+        b.on_packet(40 + k, pkt.view_of())
+        arena.clear()
+        let n = b.poll(41 + k, mut arena)
+        assert n == 1
+        for span in arena.packets {
+            let bytes = arena.buf.view_range(span.off, span.off + span.len)
+            let info = parse_ip(bytes)?
+            let tcpseg = bytes[info.payload_off..info.payload_off + info.payload_len]
+            let th = parse_tcp(tcpseg, info.src, info.dst)?
+            wins.push(th.window)
+        }
+    }
+    assert wins.len() == 3u64
+    assert wins[0] == wins[1] && wins[1] == wins[2]
+}

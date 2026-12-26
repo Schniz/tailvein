@@ -42,6 +42,7 @@ type peerConfig struct {
 	ControlURL     string
 	RequireAuthKey string
 	Verbose        bool
+	Hostname       string
 }
 
 func startPeer(ctx context.Context, cfg peerConfig) (*peer, error) {
@@ -53,17 +54,21 @@ func startPeer(ctx context.Context, cfg peerConfig) (*peer, error) {
 	if cfg.Verbose {
 		logf = log.Printf
 	}
+	hostname := cfg.Hostname
+	if hostname == "" {
+		hostname = "go-peer"
+	}
 	s := &tsnet.Server{
 		Dir:        dir,
 		ControlURL: cfg.ControlURL,
-		Hostname:   "go-peer",
+		Hostname:   hostname,
 		AuthKey:    cfg.RequireAuthKey,
 		Ephemeral:  true,
 		Store:      new(mem.Store),
 		Logf:       logf,
 		UserLogf:   logf,
 	}
-	p := &peer{s: s, stateDir: dir, hostname: "go-peer"}
+	p := &peer{s: s, stateDir: dir, hostname: hostname}
 
 	upCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -83,9 +88,8 @@ func startPeer(ctx context.Context, cfg peerConfig) (*peer, error) {
 	if status.Self != nil {
 		p.nodeKeyPub = status.Self.PublicKey
 		p.nodeKey = status.Self.PublicKey.String()
-		p.hostname = status.Self.HostName
-		if p.hostname == "" {
-			p.hostname = "go-peer"
+		if status.Self.HostName != "" {
+			p.hostname = status.Self.HostName
 		}
 	}
 

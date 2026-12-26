@@ -6,8 +6,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"expvar"
 	"fmt"
 	"io"
 	"net"
@@ -25,8 +28,9 @@ import (
 )
 
 type cmdHandler struct {
-	ln *localNet
-	p  *peer
+	ln  *localNet
+	p   *peer
+	go2 *peer
 }
 
 type baseResp struct {
@@ -450,6 +454,167 @@ func (h *cmdHandler) cmdStatus() any {
 	return out
 }
 
+type goBaselineResp struct {
+	baseResp
+	Direction string  `json:"direction"`
+	Bytes     int64   `json:"bytes"`
+	Total     int64   `json:"total"`
+	MS        int64   `json:"ms"`
+	MBS       float64 `json:"mb_s"`
+	SHAOK     bool    `json:"sha_ok"`
+	PeerIP    string  `json:"peer_ip"`
+	Derp      bool    `json:"derp"`
+}
+
+// cmdGoBaseline runs the same :9/:10 100 MB pattern transfer as the Blood live
+// driver, but between the two Go tsnet peers (go-peer and go-peer-2), to give a
+// Go-Go baseline over the local DERP server.
+func (h *cmdHandler) cmdGoBaseline(args []string) any {
+	if len(args) < 2 {
+		return goBaselineResp{baseResp: failResp(errors.New("usage: gobaseline <up|down> <bytes> [derp|direct]"))}
+	}
+	dir := args[0]
+	nbytes, err := strconv.ParseInt(args[1], 10, 64)
+	if err != nil || nbytes <= 0 || nbytes > sinkMaxBytes {
+		return goBaselineResp{baseResp: failResp(fmt.Errorf("bad bytes %q", args[1]))}
+	}
+	useDerp := true
+	if len(args) > 2 && args[2] == "direct" {
+		useDerp = false
+	}
+	if h.go2 == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		p2, err := startPeer(ctx, peerConfig{
+			ControlURL:     h.ln.controlURL,
+			RequireAuthKey: h.ln.control.RequireAuthKey,
+			Hostname:       "go-peer-2",
+		})
+		if err != nil {
+			return goBaselineResp{baseResp: failResp(fmt.Errorf("start go-peer-2: %w", err))}
+		}
+		h.go2 = p2
+	}
+	if useDerp {
+		h.cmdBlockUDP("on")
+		time.Sleep(800 * time.Millisecond)
+	} else {
+		h.cmdBlockUDP("off")
+		time.Sleep(300 * time.Millisecond)
+	}
+	target := h.go2.ip4
+	// Wait until go-peer has the peer in its netmap.
+	lc, err := h.p.s.LocalClient()
+	if err != nil {
+		return goBaselineResp{baseResp: failResp(err)}
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		st, err := lc.Status(ctx)
+		cancel()
+		found := false
+		if err == nil {
+			for _, ps := range st.Peer {
+				for _, ip := range ps.TailscaleIPs {
+					if ip.String() == target {
+						found = true
+					}
+				}
+			}
+		}
+		if found || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	port := "9"
+	if dir == "up" {
+		port = "10"
+	}
+	conn, err := h.p.s.Dial(ctx, "tcp", net.JoinHostPort(target, port))
+	if err != nil {
+		return goBaselineResp{baseResp: failResp(fmt.Errorf("dial %s:%s: %w", target, port, err)), Direction: dir, Bytes: nbytes, PeerIP: target, Derp: useDerp}
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(170 * time.Second))
+	start := time.Now()
+	var total int64
+	var shaOK bool
+	if dir == "down" {
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], uint32(nbytes))
+		if _, err := conn.Write(hdr[:]); err != nil {
+			return goBaselineResp{baseResp: failResp(fmt.Errorf("write hdr: %w", err)), Direction: dir, Bytes: nbytes, PeerIP: target, Derp: useDerp}
+		}
+		h := sha256.New()
+		buf := make([]byte, 64<<10)
+		for total < nbytes {
+			want := int64(len(buf))
+			if nbytes-total < want {
+				want = nbytes - total
+			}
+			n, err := io.ReadFull(conn, buf[:want])
+			if n > 0 {
+				h.Write(buf[:n])
+				total += int64(n)
+			}
+			if err != nil {
+				return goBaselineResp{baseResp: failResp(fmt.Errorf("read: %w", err)), Direction: dir, Bytes: nbytes, Total: total, PeerIP: target, Derp: useDerp}
+			}
+		}
+		got := make([]byte, 32)
+		if _, err := io.ReadFull(conn, got); err != nil {
+			return goBaselineResp{baseResp: failResp(fmt.Errorf("read digest: %w", err)), Direction: dir, Bytes: nbytes, Total: total, PeerIP: target, Derp: useDerp}
+		}
+		shaOK = bytes.Equal(got, h.Sum(nil))
+	} else {
+		h := sha256.New()
+		buf := make([]byte, 64<<10)
+		for total < nbytes {
+			size := int64(len(buf))
+			if nbytes-total < size {
+				size = nbytes - total
+			}
+			b := buf[:size]
+			for j := range b {
+				i := total + int64(j)
+				b[j] = byte((i*131 + 17) & 0xff)
+			}
+			if _, err := conn.Write(b); err != nil {
+				return goBaselineResp{baseResp: failResp(fmt.Errorf("write: %w", err)), Direction: dir, Bytes: nbytes, Total: total, PeerIP: target, Derp: useDerp}
+			}
+			h.Write(b)
+			total += size
+		}
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			if err := cw.CloseWrite(); err != nil {
+				return goBaselineResp{baseResp: failResp(fmt.Errorf("close write: %w", err)), Direction: dir, Bytes: nbytes, Total: total, PeerIP: target, Derp: useDerp}
+			}
+		}
+		got := make([]byte, 32)
+		if _, err := io.ReadFull(conn, got); err != nil {
+			return goBaselineResp{baseResp: failResp(fmt.Errorf("read digest: %w", err)), Direction: dir, Bytes: nbytes, Total: total, PeerIP: target, Derp: useDerp}
+		}
+		shaOK = bytes.Equal(got, h.Sum(nil))
+	}
+	elapsed := time.Since(start)
+	ms := elapsed.Milliseconds()
+	return goBaselineResp{
+		baseResp:  baseResp{OK: shaOK && total == nbytes},
+		Direction: dir,
+		Bytes:     nbytes,
+		Total:     total,
+		MS:        ms,
+		MBS:       float64(nbytes) / elapsed.Seconds() / 1e6,
+		SHAOK:     shaOK,
+		PeerIP:    target,
+		Derp:      useDerp,
+	}
+}
+
 type blockUDPResp struct {
 	baseResp
 	BlockUDP bool `json:"block_udp"`
@@ -480,6 +645,48 @@ func (h *cmdHandler) cmdBlockUDP(arg string) any {
 		}
 	}
 	return blockUDPResp{baseResp: baseResp{OK: true}, BlockUDP: on}
+}
+
+type goStatsResp struct {
+	baseResp
+	Stats string `json:"stats"`
+}
+
+func (h *cmdHandler) cmdGoStats() any {
+	sys := h.p.s.Sys()
+	if sys == nil {
+		return goStatsResp{baseResp: failResp(errors.New("no sys"))}
+	}
+	ns, ok := sys.Netstack.GetOK()
+	if !ok {
+		return goStatsResp{baseResp: failResp(errors.New("no netstack"))}
+	}
+	ev, ok := ns.(interface{ ExpVar() expvar.Var })
+	if !ok {
+		return goStatsResp{baseResp: failResp(errors.New("netstack has no ExpVar"))}
+	}
+	return goStatsResp{baseResp: baseResp{OK: true}, Stats: ev.ExpVar().String()}
+}
+
+type derpDropsResp struct {
+	baseResp
+	Metrics string `json:"metrics"`
+}
+
+func (h *cmdHandler) cmdDerpDrops() any {
+	var sb strings.Builder
+	for _, name := range []string{"derp_packets_dropped", "derp_bytes_dropped"} {
+		v := expvar.Get(name)
+		if v == nil {
+			continue
+		}
+		if w, ok := v.(interface {
+			WritePrometheus(io.Writer, string)
+		}); ok {
+			w.WritePrometheus(&sb, name)
+		}
+	}
+	return derpDropsResp{baseResp: baseResp{OK: true}, Metrics: sb.String()}
 }
 
 type expireResp struct {
@@ -617,6 +824,12 @@ func (h *cmdHandler) runLine(line string) (answer any, quit bool) {
 			return completeAuthResp{baseResp: failResp(errors.New("usage: complete-auth <url>"))}, false
 		}
 		return h.cmdCompleteAuth(parts[1]), false
+	case "gobaseline":
+		return h.cmdGoBaseline(parts[1:]), false
+	case "derp-drops":
+		return h.cmdDerpDrops(), false
+	case "go-stats":
+		return h.cmdGoStats(), false
 	case "quit":
 		return baseResp{OK: true}, true
 	default:
