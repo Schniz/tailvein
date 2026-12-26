@@ -63,3 +63,16 @@ The default output is generated. Never edit `RESULTS.md` by hand.
 - `direct` may start on DERP and upgrade on loopback; `relay` is DERP-only.
 - `run.py` uses temporary directories for state and build output and removes them on exit or
   Ctrl-C. No output depends on `.tmp.dontcommit`.
+
+## Delay benchmark
+
+`python3 benchmark/delay.py` measures 64-byte round-trip latency: 200 warm-up exchanges, then
+5,000 counted exchanges (p50, p99 and max in microseconds, nearest rank). Idle runs alone;
+loaded runs a second connection client->server until the latency client finishes and reports its
+MB/s. Options: `--only idle/direct` (or `loaded/relay`, etc.), `--pairs go/go,blood/blood`.
+
+Default full run: 4 cases x 4 pairings x 5 counted runs = 80 runs. Measured here: idle/relay
+10 runs = 68 s including build; loaded/direct 10 runs = about 300 s on this loaded host.
+Estimated full run: about 23-30 minutes; loaded relay is the main uncertainty. If it exceeds
+25 minutes, cut loaded counted runs from 5 to 3 (saves about 8-10 minutes), or reduce loaded
+relay to go/go and blood/blood (saves about half of loaded relay time).

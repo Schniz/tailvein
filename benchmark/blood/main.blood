@@ -7,6 +7,9 @@ priv const UP_B: u64 = 17u64
 priv const DN_A: u64 = 73u64
 priv const DN_B: u64 = 5u64
 priv const READ_WAIT_NS: u64 = 120_000_000_000u64
+priv const LAT_WARMUP: u64 = 200u64
+priv const LAT_COUNT: u64 = 5000u64
+priv const LAT_MSG: u64 = 64u64
 
 priv struct Opts {
     priv mode: str
@@ -19,6 +22,7 @@ priv struct Opts {
     priv op: str
     priv port: u16
     priv n: u64
+    priv load: bool
 }
 
 pub fn main() -> u8 {
@@ -59,6 +63,7 @@ priv fn parse_opts(args: Vec<str>) -> Option<Opts> {
     let op: str = "up"
     let port: u16 = 18080u16
     let n: u64 = 256_000_000u64
+    let load: bool = false
     let i: u64 = 1u64
     while i < args.len() {
         let a = args[i]
@@ -78,6 +83,8 @@ priv fn parse_opts(args: Vec<str>) -> Option<Opts> {
             let bv_opt = parse_u64_opt(a[8u64..])
             let .Some(bv) = bv_opt else { return Option.None }
             n = bv
+        } else if std.text.starts_with(a, "--load=") {
+            load = a[7u64..] == "1"
         } else {
             return Option.None
         }
@@ -86,7 +93,7 @@ priv fn parse_opts(args: Vec<str>) -> Option<Opts> {
     if control_url.len == 0u64 || auth_key.len == 0u64 || dir.len == 0u64 || hostname.len == 0u64 {
         return Option.None
     }
-    Option.Some(Opts { mode, control_url, auth_key, ca, dir, hostname, target, op, port, n })
+    Option.Some(Opts { mode, control_url, auth_key, ca, dir, hostname, target, op, port, n, load })
 }
 
 priv fn pattern(a: u64, b: u64) -> Vec<u8> {
@@ -197,7 +204,101 @@ priv fn wait_start() -> bool needs { std.sys.Stdio } {
     }
 }
 
-priv fn do_serve(server: tsnet.Server, ip: str, port: u16) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.HostTelemetry } fails { tsnet.Error } {
+priv fn thread_opts() -> std.sys.Thread.Options {
+    std.sys.Thread.Options { name: Option.None, stack_bytes: Option.Some(524_288u64) }
+}
+
+priv fn print_latency(p50: f64, p99: f64, max_us: f64) needs { std.sys.Stdio } {
+    let s: str = "{\"event\":\"result\",\"op\":\"latency\",\"role\":\"client\",\"p50_us\":"
+    std.text.push_f64(mut s, p50, 3u8)
+    s.push(",\"p99_us\":")
+    std.text.push_f64(mut s, p99, 3u8)
+    s.push(",\"max_us\":")
+    std.text.push_f64(mut s, max_us, 3u8)
+    s.push("}")
+    out_line(s)
+}
+
+priv fn print_load(n: u64, secs: f64) needs { std.sys.Stdio } {
+    let s: str = "{\"event\":\"load\",\"bytes\":"
+    std.text.push_u64(mut s, n)
+    s.push(",\"seconds\":")
+    std.text.push_f64(mut s, secs, 6u8)
+    s.push(",\"mbps\":")
+    std.text.push_f64(mut s, (n.to_f64() / 1_000_000.0) / secs, 2u8)
+    s.push("}")
+    out_line(s)
+}
+
+priv fn percentile_us(samples: Vec<u64>, p: u64) -> f64 {
+    let n: u64 = samples.len()
+    let mut_idx: u64 = (p * n + 99u64) / 100u64
+    let idx: u64 = if mut_idx == 0u64 { 0u64 } else { mut_idx - 1u64 }
+    let bounded: u64 = if idx >= n { n - 1u64 } else { idx }
+    samples[bounded].to_f64() / 1000.0
+}
+
+priv fn handle_load_server(move conn: tsnet.Conn) needs { std.sys.Stdio, std.sys.Clock } {
+    let buf = std.bytes.Bytes.with_capacity(CHUNK)
+    let first: u64 = 0u64
+    let last: u64 = 0u64
+    let total: u64 = 0u64
+    loop {
+        buf.clear()
+        let r: Result<u64, tsnet.Error> = try { tsnet.Conn.read(conn, mut buf, CHUNK)? }
+        match move r {
+            .Ok(n) => {
+                if n > 0u64 {
+                    let now = std.sys.Clock.now()
+                    if first == 0u64 { first = now }
+                    last = now
+                    total += n
+                } else { break }
+            }
+            .Err(_) => break,
+        }
+    }
+    tsnet.Conn.close(move conn)
+    if first != 0u64 && last > first {
+        print_load(total, (last - first).to_f64() / 1_000_000_000.0)
+    } else if total > 0u64 {
+        print_load(total, 0.000001)
+    }
+}
+
+priv fn flag_get(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(s, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn load_client_entry(move arg: (tsnet.Conn, std.sync.Shared<std.sync.Atomic<u64>>)) {
+    let (conn, stop) = move arg
+    defer std.sync.Shared.release_atomic<u64>(move stop)
+    let pat = pattern(UP_A, UP_B)
+    let running: bool = true
+    while running && flag_get(stop) == 0u64 {
+        let r: Result<(), tsnet.Error> = try { tsnet.Conn.write(conn, pat.view_of())? }
+        match move r {
+            .Ok(()) => {}
+            .Err(_) => break,
+        }
+    }
+    tsnet.Conn.close(move conn)
+}
+
+priv fn serve_latency_rounds(conn: tsnet.Conn) -> bool fails { tsnet.Error } {
+    let buf = std.bytes.Bytes.with_capacity(LAT_MSG)
+    let i: u64 = 0u64
+    while i < LAT_WARMUP + LAT_COUNT {
+        buf.clear()
+        if !read_exact(conn, mut buf, LAT_MSG)? { return false }
+        tsnet.Conn.write(conn, buf.view_of())?
+        i += 1u64
+    }
+    let done = std.bytes.Bytes.with_capacity(1u64)
+    read_exact(conn, mut done, 1u64)?
+}
+
+priv fn do_serve(server: tsnet.Server, ip: str, port: u16, op: str, load: bool) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.HostTelemetry, std.sys.Threads } fails { tsnet.Error } {
     let addr: str = ":"
     std.text.push_u64(mut addr, port.to_u64())
     let listener = tsnet.Server.listen(server, "tcp", addr)?
@@ -205,6 +306,31 @@ priv fn do_serve(server: tsnet.Server, ip: str, port: u16) -> u8 needs { std.sys
     print_ready(ip, port)
     let conn = tsnet.Listener.accept(listener)?
     defer tsnet.Conn.close(move conn)
+    if op == "latency" {
+        let load_thread: Option<std.sys.Thread<()>> = if load {
+            let lconn = tsnet.Listener.accept(listener)?
+            let spawned = std.sys.Thread.spawn<tsnet.Conn, ()>(lconn, thread_opts(), { move c => handle_load_server(move c) })
+            match spawned {
+                .Ok(t) => Option.Some(t),
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg: bad, error: _ } = move err
+                    tsnet.Conn.close(move bad)
+                    fail tsnet.Error.ThreadSpawn
+                },
+            }
+        } else { Option.None }
+        let rounds: Result<bool, tsnet.Error> = try { serve_latency_rounds(conn)? }
+        match move load_thread {
+            .Some(t) => { let _ = std.sys.Thread.join(move t) },
+            .None => {}
+        }
+        let ok = match move rounds {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        if !ok { fail tsnet.Error.Closed }
+        return 0u8
+    }
     let hdr = std.bytes.Bytes.with_capacity(9u64)
     if !read_exact(conn, mut hdr, 9u64)? { fail tsnet.Error.Closed }
     let op = hdr.byte(0u64)
@@ -243,7 +369,65 @@ priv fn wait_stdin_eof() needs { std.sys.Stdio } {
     }
 }
 
-priv fn do_client(server: tsnet.Server, target: str, port: u16, op: str, n: u64) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.HostTelemetry } fails { tsnet.Error } {
+priv fn run_latency_rounds(conn: tsnet.Conn) -> Vec<u64> needs { std.sys.Clock } fails { tsnet.Error } {
+    let msg = std.bytes.Bytes.with_capacity(LAT_MSG)
+    let j: u64 = 0u64
+    while j < LAT_MSG { msg.push_byte(((j * 131u64 + 17u64) & 255u64).to_u8()); j += 1u64 }
+    let buf = std.bytes.Bytes.with_capacity(LAT_MSG)
+    let samples = Vec.with_capacity<u64>(LAT_COUNT)
+    let k: u64 = 0u64
+    while k < LAT_WARMUP + LAT_COUNT {
+        let t0 = std.sys.Clock.now()
+        tsnet.Conn.write(conn, msg.view_of())?
+        buf.clear()
+        if !read_exact(conn, mut buf, LAT_MSG)? { fail tsnet.Error.Closed }
+        let dt = std.sys.Clock.now() - t0
+        if k >= LAT_WARMUP { samples.push(dt) }
+        k += 1u64
+    }
+    samples.sort_u64()
+    samples
+}
+
+priv fn do_latency_client(conn: tsnet.Conn, server: tsnet.Server, target: str, port: u16, load: bool) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Threads } fails { tsnet.Error } {
+    if load {
+        let laddr: str = target.clone()
+        laddr.push(":")
+        std.text.push_u64(mut laddr, port.to_u64())
+        let lconn = tsnet.Server.dial(server, "tcp", laddr, 60_000_000_000u64)?
+        let stop = std.sync.Shared.new_atomic<u64>(0u64)
+        let spawned = std.sys.Thread.spawn<(tsnet.Conn, std.sync.Shared<std.sync.Atomic<u64>>), ()>((lconn, stop.share()), thread_opts(), { move a => load_client_entry(move a) })
+        match spawned {
+            .Ok(thr) => {
+                let rounds: Result<Vec<u64>, tsnet.Error> = try { run_latency_rounds(conn)? }
+                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(stop, |a: std.sync.Atomic<u64>| { a.store(1u64, std.sync.Ordering.Release) })
+                std.sync.Shared.release_atomic<u64>(move stop)
+                let _ = std.sys.Thread.join(move thr)
+                let samples = match move rounds {
+                    .Ok(v) => v,
+                    .Err(e) => fail e,
+                }
+                tsnet.Conn.write(conn, ['A'])?
+                print_latency(percentile_us(samples, 50u64), percentile_us(samples, 99u64), samples[samples.len() - 1u64].to_f64() / 1000.0)
+                return 0u8
+            },
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: bad, error: _ } = move err
+                let (bad_conn, bad_stop) = move bad
+                tsnet.Conn.close(move bad_conn)
+                std.sync.Shared.release_atomic<u64>(move bad_stop)
+                std.sync.Shared.release_atomic<u64>(move stop)
+                fail tsnet.Error.ThreadSpawn
+            },
+        }
+    }
+    let samples = run_latency_rounds(conn)?
+    tsnet.Conn.write(conn, ['A'])?
+    print_latency(percentile_us(samples, 50u64), percentile_us(samples, 99u64), samples[samples.len() - 1u64].to_f64() / 1000.0)
+    0u8
+}
+
+priv fn do_client(server: tsnet.Server, target: str, port: u16, op: str, n: u64, load: bool) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.HostTelemetry, std.sys.Threads } fails { tsnet.Error } {
     let addr: str = target.clone()
     addr.push(":")
     std.text.push_u64(mut addr, port.to_u64())
@@ -251,6 +435,15 @@ priv fn do_client(server: tsnet.Server, target: str, port: u16, op: str, n: u64)
     defer tsnet.Conn.close(move conn)
     print_ready_client()
     if !wait_start() { fail tsnet.Error.Closed }
+    if op == "latency" {
+        let res: Result<u8, tsnet.Error> = try { do_latency_client(conn, server, target, port, load)? }
+        match move res {
+            .Ok(c) => c,
+            .Err(e) => fail e,
+        }
+        wait_stdin_eof()
+        return 0u8
+    }
     let hdr = std.bytes.Bytes.with_capacity(9u64)
     if op == "up" {
         hdr.push_byte('U')
@@ -324,13 +517,13 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
     let code: u8 = if opts.mode == "serve" {
         let ip: str = ""
         for addr in st.tailscale_ips { if addr is .V4(_) { ip = addr.text() } }
-        let res: Result<u8, tsnet.Error> = try { do_serve(server, ip, opts.port)? }
+        let res: Result<u8, tsnet.Error> = try { do_serve(server, ip, opts.port, opts.op, opts.load)? }
         match move res {
             .Ok(c) => c,
             .Err(e) => die("bench-blood: serve: ${std.text.show(e)}"),
         }
     } else {
-        let res: Result<u8, tsnet.Error> = try { do_client(server, opts.target, opts.port, opts.op, opts.n)? }
+        let res: Result<u8, tsnet.Error> = try { do_client(server, opts.target, opts.port, opts.op, opts.n, opts.load)? }
         match move res {
             .Ok(c) => c,
             .Err(e) => die("bench-blood: client: ${std.text.show(e)}"),

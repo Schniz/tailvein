@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sort"
 	"syscall"
 	"time"
 
@@ -22,12 +23,16 @@ const (
 	upA, upB  = 131, 17
 	dnA, dnB  = 73, 5
 	readWait  = 120 * time.Second
+	latWarmup = 200
+	latCount  = 5000
+	latMsg    = 64
 )
 
 type cfg struct {
 	controlURL, authKey, ca, dir, hostname, target, op string
 	port                                               int
 	n                                                  uint64
+	load                                               bool
 }
 
 func die(format string, args ...any) {
@@ -51,6 +56,7 @@ func parse() (string, cfg) {
 	fs.StringVar(&c.op, "op", "up", "")
 	fs.IntVar(&c.port, "port", 18080, "")
 	fs.Uint64Var(&c.n, "bytes", 256_000_000, "")
+	fs.BoolVar(&c.load, "load", false, "")
 	if err := fs.Parse(os.Args[2:]); err != nil || fs.NArg() != 0 || c.controlURL == "" || c.authKey == "" || c.dir == "" || c.hostname == "" || c.port <= 0 || c.port > 65535 {
 		die("bad flags")
 	}
@@ -184,6 +190,136 @@ func startNode(c cfg) (*tsnet.Server, string) {
 	return s, ip
 }
 
+func printLatency(p50, p99, max float64) {
+	fmt.Printf("{\"event\":\"result\",\"op\":\"latency\",\"role\":\"client\",\"p50_us\":%.3f,\"p99_us\":%.3f,\"max_us\":%.3f}\n", p50, p99, max)
+}
+
+func printLoad(n uint64, secs float64) {
+	fmt.Printf("{\"event\":\"load\",\"bytes\":%d,\"seconds\":%.6f,\"mbps\":%.2f}\n", n, secs, (float64(n)/1e6)/secs)
+}
+
+func percentile(samples []int64, p int) float64 {
+	idx := (p*len(samples)+99)/100 - 1
+	if idx < 0 {
+		idx = 0
+	}
+	return float64(samples[idx]) / 1000.0
+}
+
+func serveLoad(conn net.Conn) {
+	defer conn.Close()
+	buf := make([]byte, chunkSize)
+	var first, last time.Time
+	var total uint64
+	for {
+		n, err := conn.Read(buf)
+		if n > 0 {
+			now := time.Now()
+			if first.IsZero() {
+				first = now
+			}
+			last = now
+			total += uint64(n)
+		}
+		if err != nil {
+			break
+		}
+	}
+	if !first.IsZero() && last.After(first) {
+		printLoad(total, last.Sub(first).Seconds())
+	} else if total > 0 {
+		printLoad(total, 0.000001)
+	}
+}
+
+func serveLatency(c cfg, ln net.Listener) {
+	conn, err := ln.Accept()
+	if err != nil {
+		die("accept latency: %v", err)
+	}
+	defer conn.Close()
+	loadDone := make(chan struct{})
+	if c.load {
+		lconn, err := ln.Accept()
+		if err != nil {
+			die("accept load: %v", err)
+		}
+		go func() {
+			serveLoad(lconn)
+			close(loadDone)
+		}()
+	}
+	buf := make([]byte, latMsg)
+	for i := 0; i < latWarmup+latCount; i++ {
+		if err := readFull(conn, buf); err != nil {
+			die("latency read: %v", err)
+		}
+		if err := writeAll(conn, buf); err != nil {
+			die("latency write: %v", err)
+		}
+	}
+	var done [1]byte
+	if err := readFull(conn, done[:]); err != nil {
+		die("latency done: %v", err)
+	}
+	if c.load {
+		<-loadDone
+	}
+}
+
+func clientLatency(c cfg, server *tsnet.Server, conn net.Conn) {
+	msg := make([]byte, latMsg)
+	for i := range msg {
+		msg[i] = byte((i*131 + 17) & 0xff)
+	}
+	buf := make([]byte, latMsg)
+	loadDone := make(chan struct{})
+	if c.load {
+		addr := net.JoinHostPort(c.target, fmt.Sprintf("%d", c.port))
+		lconn, err := server.Dial(context.Background(), "tcp", addr)
+		if err != nil {
+			die("dial load: %v", err)
+		}
+		go func() {
+			pat := pattern(upA, upB)
+			for {
+				select {
+				case <-loadDone:
+					lconn.Close()
+					return
+				default:
+				}
+				if err := writeAll(lconn, pat); err != nil {
+					lconn.Close()
+					return
+				}
+			}
+		}()
+	}
+	samples := make([]int64, 0, latCount)
+	for i := 0; i < latWarmup+latCount; i++ {
+		t0 := time.Now()
+		if err := writeAll(conn, msg); err != nil {
+			die("latency write: %v", err)
+		}
+		if err := readFull(conn, buf); err != nil {
+			die("latency read: %v", err)
+		}
+		dt := time.Since(t0).Nanoseconds()
+		if i >= latWarmup {
+			samples = append(samples, dt)
+		}
+	}
+	if c.load {
+		close(loadDone)
+	}
+	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+	if err := writeAll(conn, []byte{'A'}); err != nil {
+		die("latency done: %v", err)
+	}
+	printLatency(percentile(samples, 50), percentile(samples, 99), float64(samples[len(samples)-1])/1000.0)
+}
+
 func serve(c cfg) {
 	s, ip := startNode(c)
 	defer s.Close()
@@ -193,6 +329,10 @@ func serve(c cfg) {
 	}
 	defer ln.Close()
 	printReady(ip, c.port)
+	if c.op == "latency" {
+		serveLatency(c, ln)
+		return
+	}
 	conn, err := ln.Accept()
 	if err != nil {
 		die("accept: %v", err)
@@ -254,6 +394,11 @@ func client(c cfg) {
 	defer conn.Close()
 	printReadyClient()
 	waitForStart()
+	if c.op == "latency" {
+		clientLatency(c, s, conn)
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
+	}
 	var hdr [9]byte
 	switch c.op {
 	case "up":
