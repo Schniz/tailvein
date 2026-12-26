@@ -1183,9 +1183,9 @@ func (s *Server) serveRegister(w http.ResponseWriter, r *http.Request, mkey key.
 			s.users[req.NodeKey] = s.users[req.OldNodeKey]
 			s.logins[req.NodeKey] = s.logins[req.OldNodeKey]
 		}
-		if isFollowup {
-			// The user has completed the auth URL, the new key
-			// is now authoritative. Retire the old key's entry.
+		if isFollowup || (req.Auth != nil && req.Auth.AuthKey != "") {
+			// The new key is authoritative (interactive followup completed or auth key
+			// accepted). Retire the old key's entry immediately, as production control does.
 			delete(s.nodes, req.OldNodeKey)
 			delete(s.users, req.OldNodeKey)
 			delete(s.logins, req.OldNodeKey)
