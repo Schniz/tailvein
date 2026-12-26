@@ -175,6 +175,7 @@ priv fn tcp_init_state(
     s.sockets[idx].tcp.ack_now = false
     s.sockets[idx].tcp.ack_segments = 0
     s.sockets[idx].tcp.ack_guard_segs = 64
+    s.sockets[idx].tcp.rx_prev_full = false
 }
 
 priv fn base_segment(sock: Socket, now_ms: u64, flags: u16) -> TcpSegment {
@@ -1157,6 +1158,7 @@ priv fn process_receive(
     payload: [u8],
 ) -> () {
     let orig_len = payload.len()
+    let prev_full = s.sockets[idx].tcp.rx_prev_full
     let rcv_before = s.sockets[idx].tcp.rcv_nxt
     let had_ooo = s.sockets[idx].tcp.ooo.len() > 0u64
     let outcome = DataOutcome { advanced: false, ooo: false, duplicate: false }
@@ -1192,7 +1194,7 @@ priv fn process_receive(
         let sock = s.sockets[idx]
         let is_full = orig_len > 0u64 && rx_is_full_size(sock, orig_len)
         let steady = !guarded && !loss_seen
-        let short_tail = steady && orig_len > 0u64 && !is_full
+        let short_tail = steady && orig_len > 0u64 && !is_full && prev_full
         if short_tail {
             // A short segment at the end of a bulk burst is ACKed at once for latency.
             s.sockets[idx].tcp.ack_now = true
@@ -1226,6 +1228,10 @@ priv fn process_receive(
         process_peer_fin(mut s, idx, now_ms);
     }
     // Current segment's FIN.
+    if orig_len > 0u64 {
+        let sock2 = s.sockets[idx]
+        s.sockets[idx].tcp.rx_prev_full = rx_is_full_size(sock2, orig_len)
+    }
     if (hdr.flags & TCP_FIN) != 0 {
         let fin_seq = sadd(hdr.seq, orig_len)
         let rcv_nxt = s.sockets[idx].tcp.rcv_nxt
