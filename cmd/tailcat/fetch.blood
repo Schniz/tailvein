@@ -1,24 +1,45 @@
 // Ported from github.com/tailscale/tailcat cmd/tailcat fetchDERPMap and tailcat.go
 // fetchDERPMap (BSD-3-Clause)
-/// HTTP DERP map fetching through pkg/http's single-hop client.
+/// HTTP DERP map fetching through pkg/http's single-hop client, with the built-in snapshot
+/// fallback only for the built-in default URL.
 namespace tailcatcli
 
-pub fn fetch_derp_map(url: str, mode: str) -> tailcfg.DERPMap needs { http.Client } fails { CliError } {
+priv fn rt_fetch_derp_once(url: str, mode: str) -> Result<tailcfg.DERPMap, str> needs { http.Client } {
     let base: http.ClientRequest = http.ClientRequest.get(url)
-    let req: http.ClientRequest = base.with_header("Tailcat-Mode", mode) catch {
-        http.InvalidHeader.EmptyName => fail CliError.Failed { message: "invalid DERP map request header" },
-        http.InvalidHeader.BadNameByte { name: _, at: _, byte: _ } => fail CliError.Failed { message: "invalid DERP map request header" },
-        http.InvalidHeader.BadValueByte { name: _, at: _, byte: _ } => fail CliError.Failed { message: "invalid DERP map request header" },
-        http.InvalidHeader.EmptyBearerToken => fail CliError.Failed { message: "invalid DERP map request header" },
+    let hdr: Result<http.ClientRequest, http.InvalidHeader> = try { base.with_header("Tailcat-Mode", mode)? }
+    let req: http.ClientRequest = match move hdr {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err("invalid DERP map request header: ${e}"),
     }
-    let resp: http.ClientResponse = http.Client.execute(req) catch {
-        e => fail CliError.Failed { message: "fetching ${url}: ${e}" },
+    let exec_res: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req)? }
+    let resp: http.ClientResponse = match move exec_res {
+        .Ok(v) => v,
+        .Err(e) => return Result.Err("fetching ${url}: ${e}"),
     }
     if resp.status != 200u16 {
-        fail CliError.Failed { message: "fetching ${url}: HTTP ${resp.status}" }
+        return Result.Err("fetching ${url}: HTTP ${resp.status}")
     }
     match tailcat.decode_derp_map(resp.body.view_of()) {
-        .Some(dm) => dm,
-        .None => fail CliError.Failed { message: "invalid DERP map JSON from ${url}" },
+        .Some(dm) => Result.Ok(dm),
+        .None => Result.Err("invalid DERP map JSON from ${url}"),
+    }
+}
+
+pub fn fetch_derp_map(url: str, mode: str) -> tailcfg.DERPMap needs { http.Client, std.sys.Stdio } fails { CliError } {
+    let r: Result<tailcfg.DERPMap, str> = rt_fetch_derp_once(url, mode)
+    match move r {
+        .Ok(dm) => dm,
+        .Err(reason) => {
+            if url == tailcat.DEFAULT_DERPMAP_URL {
+                eprint_line("# tailcat: could not fetch ${url} (${reason}); using built-in DERP map snapshot dated ${DERPMAP_SNAPSHOT_DATE}")
+                let snapshot: Vec<u8> = std.bytes.of_str(DERPMAP_SNAPSHOT_JSON)
+                match tailcat.decode_derp_map(snapshot.view_of()) {
+                    .Some(dm) => dm,
+                    .None => fail CliError.Failed { message: "built-in DERP map snapshot is invalid" },
+                }
+            } else {
+                fail CliError.Failed { message: reason }
+            }
+        }
     }
 }

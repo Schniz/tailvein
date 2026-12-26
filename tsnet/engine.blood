@@ -43,6 +43,7 @@ pub enum Reply {
     WhoIs(Option<PeerIdentity>)
     Pong { latency_ms: u64 }
     Count(u64)
+    PeerAddrs(Vec<std.sys.IpAddr>)
     Err(Error)
 }
 
@@ -70,6 +71,7 @@ priv enum Cmd {
     SendRawDerp { derp_region: u32, to: tskey.NodePublic, data: Vec<u8>, reply: std.sync.Sink<Reply> }
     StaticDropped { reply: std.sync.Sink<Reply> }
     ListenAny { reply: std.sync.Sink<Reply> }
+    BusyPeers { reply: std.sync.Sink<Reply> }
     Shutdown { reply: std.sync.Sink<Reply> }
 }
 
@@ -115,6 +117,7 @@ priv fn reject_cmd(move cmd: Cmd) {
         .SendRawDerp { derp_region: _, to: _, data: _, reply } => reply_err(move reply, Error.Closed)
         .StaticDropped { reply } => reply_err(move reply, Error.Closed)
         .ListenAny { reply } => reply_err(move reply, Error.Closed)
+        .BusyPeers { reply } => reply_err(move reply, Error.Closed)
         .Shutdown { reply } => reply_err(move reply, Error.Closed)
     }
 }
@@ -991,6 +994,10 @@ priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
         }
         .ListenAny { reply } => {
             handle_listen_any(mut st, backend, move reply)
+            Option.None
+        }
+        .BusyPeers { reply } => {
+            reply_msg(move reply, Reply.PeerAddrs(EngineBackend.busy_peers(backend)))
             Option.None
         }
         .Shutdown { reply } => Option.Some(reply)

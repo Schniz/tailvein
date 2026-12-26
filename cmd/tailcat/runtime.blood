@@ -1,11 +1,13 @@
 // Ported from github.com/tailscale/tailcat tailcat.go (Server, Client) and cmd/tailcat
-// (clientMode, server one-shot) (BSD-3-Clause)
+// (clientMode, clientPingMode, forward.go, server one-shot) (BSD-3-Clause)
 /// Phase B runtime for the tailcat CLI, built on the tsnet static node seam.
 namespace tailcatcli
 
 priv const ALL_IPV6: str = "::/0"
 priv const TCP: i64 = 6i64
 priv const UDP: i64 = 17i64
+priv const SERVE_WORKERS: u64 = 4u64
+priv const FORWARD_WORKERS: u64 = 4u64
 
 priv fn rt_now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000u64
@@ -19,10 +21,22 @@ priv fn rt_show_tsnet(e: tsnet.Error) -> str {
     std.text.show(e)
 }
 
+priv fn rt_fail(e: CliError) -> u8 needs { std.sys.Stdio } {
+    fail_cli(e)
+}
+
+priv fn rt_io_err(e: std.sys.IoError) -> str {
+    std.text.show(e)
+}
+
+priv fn rt_err_tsnet(e: tsnet.Error) -> str {
+    rt_show_tsnet(e)
+}
+
 priv fn rt_load_ca() -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
     match std.sys.Env.var_non_empty("SSL_CERT_FILE") {
         .Some(path) => {
-            let r: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(path.clone())? }
+            let r: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(path)? }
             match move r {
                 .Ok(v) => v,
                 .Err(_) => [],
@@ -74,6 +88,12 @@ priv fn rt_id_text(id: i64) -> str {
     s
 }
 
+priv fn rt_u64_text(v: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, v)
+    s
+}
+
 priv fn rt_make_node(
     id: i64,
     name: str,
@@ -84,7 +104,7 @@ priv fn rt_make_node(
     home_derp: i64,
 ) -> tailcfg.Node {
     let p: tailcfg.Prefix = rt_prefix(addr)
-    let allowed: Vec<tailcfg.Prefix> = [p.clone()]
+    let allowed: Vec<tailcfg.Prefix> = [p]
     if allowed_all { allowed.push(rt_all_v6()) }
     tailcfg.Node {
         id
@@ -177,11 +197,6 @@ priv fn rt_clone_peers(peers: Map<i64, tailcfg.Node>) -> Map<i64, tailcfg.Node> 
     out
 }
 
-priv fn rt_single_region(ci: tailcat.ConnInfo) -> tailcfg.DERPRegion {
-    let r: tailcfg.DERPRegion = ci.regions[0].clone()
-    r
-}
-
 priv fn rt_disco_of(k: tskey.NodePrivate) -> tskey.DiscoPrivate {
     tailcat.disco_private_for_node(k)
 }
@@ -190,19 +205,60 @@ priv fn rt_psk_opt(ci: tailcat.ConnInfo) -> Option<[u8; 32]> {
     if ci.preshared_key.is_zero() { Option.None } else { Option.Some(ci.preshared_key.raw32()) }
 }
 
+priv fn rt_disco_pub(k: tskey.DiscoPrivate) -> tskey.DiscoPublic {
+    let p = k.public() catch {
+        tskey.Error.ZeroKey => tskey.DiscoPublic.from_raw32([0u8; 32]),
+        tskey.Error.LowOrderPoint => tskey.DiscoPublic.from_raw32([0u8; 32]),
+        tskey.Error.TooShort => tskey.DiscoPublic.from_raw32([0u8; 32]),
+        tskey.Error.BadTag => tskey.DiscoPublic.from_raw32([0u8; 32]),
+        tskey.Error.BadPrefix => tskey.DiscoPublic.from_raw32([0u8; 32]),
+        tskey.Error.BadLength => tskey.DiscoPublic.from_raw32([0u8; 32]),
+        tskey.Error.BadHex => tskey.DiscoPublic.from_raw32([0u8; 32]),
+    }
+    p
+}
+
+/// Sends a disco CallMeMaybe with `eps` to one peer over DERP.
+priv fn rt_advertise_peer(
+    server: tsnet.Server,
+    region_id: u32,
+    disco_priv: tskey.DiscoPrivate,
+    disco_pub: tskey.DiscoPublic,
+    peer_key: tskey.NodePublic,
+    peer_disco: tskey.DiscoPublic,
+    eps: Vec<std.sys.SocketAddr>,
+) needs { std.sys.Random } {
+    if eps.len() == 0u64 || peer_disco.is_zero() { return }
+    let shared = disco_priv.shared(peer_disco) catch {
+        tskey.Error.ZeroKey => return,
+        tskey.Error.LowOrderPoint => return,
+        tskey.Error.TooShort => return,
+        tskey.Error.BadTag => return,
+        tskey.Error.BadPrefix => return,
+        tskey.Error.BadLength => return,
+        tskey.Error.BadHex => return,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let msg: disco.Message = .CallMeMaybe(disco.CallMeMaybe { my_number: eps.clone() })
+    let sealed_ok: bool = try { let _ = disco.seal_envelope(shared, disco_pub, msg, mut out)?; true } catch {
+        tskey.Error.ZeroKey => false,
+        tskey.Error.LowOrderPoint => false,
+        tskey.Error.TooShort => false,
+        tskey.Error.BadTag => false,
+        tskey.Error.BadPrefix => false,
+        tskey.Error.BadLength => false,
+        tskey.Error.BadHex => false,
+        std.os.Errno { .. } => false,
+    }
+    if !sealed_ok { return }
+    let sent: Result<(), tsnet.Error> = try { server.send_raw_derp(region_id, peer_key, out.view_of())? }
+    let _ = sent
+}
+
 priv fn rt_build_server_addr(pk: tailcat.PrivateKey, reg: tailcfg.DERPRegion, full_address: bool) -> tailcat.Addr {
     let ci: tailcat.ConnInfo = tailcat.ConnInfo.new()
     ci.server_public = pk.public.server_public
-    let disco = tailcat.disco_public_for_node(pk.private) catch {
-        tskey.Error.ZeroKey => pk.public.server_disco_public,
-        tskey.Error.LowOrderPoint => pk.public.server_disco_public,
-        tskey.Error.TooShort => pk.public.server_disco_public,
-        tskey.Error.BadTag => pk.public.server_disco_public,
-        tskey.Error.BadPrefix => pk.public.server_disco_public,
-        tskey.Error.BadLength => pk.public.server_disco_public,
-        tskey.Error.BadHex => pk.public.server_disco_public,
-    }
-    ci.server_disco_public = disco
+    ci.server_disco_public = rt_disco_pub(rt_disco_of(pk.private))
     ci.preshared_key = pk.public.preshared_key
     ci.hybrid = false
     if full_address || pk.public.regions.len() > 0u64 {
@@ -213,7 +269,7 @@ priv fn rt_build_server_addr(pk: tailcat.PrivateKey, reg: tailcfg.DERPRegion, fu
     ci.addr()
 }
 
-priv fn rt_expand_server(pk: tailcat.PrivateKey, derpmap_url: str) -> tailcat.ConnInfo needs { http.Client, std.sys.Random } fails { CliError } {
+priv fn rt_expand_server(pk: tailcat.PrivateKey, derpmap_url: str) -> tailcat.ConnInfo needs { http.Client, std.sys.Random, std.sys.Stdio } fails { CliError } {
     let ci: tailcat.ConnInfo = pk.public.clone()
     let needs_map: bool = ci.regions.len() == 0u64
     let dm_opt: Option<tailcfg.DERPMap> = Option.None
@@ -228,7 +284,7 @@ priv fn rt_expand_server(pk: tailcat.PrivateKey, derpmap_url: str) -> tailcat.Co
     ci
 }
 
-priv fn rt_expand_client(addr: tailcat.Addr, derpmap_url: str) -> (tailcat.ConnInfo, tailcfg.DERPMap) needs { http.Client, std.sys.Random } fails { CliError } {
+priv fn rt_expand_client(addr: tailcat.Addr, derpmap_url: str) -> (tailcat.ConnInfo, tailcfg.DERPMap) needs { http.Client, std.sys.Random, std.sys.Stdio } fails { CliError } {
     let ci: tailcat.ConnInfo = tailcat.parse_addr(addr) catch {
         e => fail CliError.Failed { message: tailcat.Error.message(e) },
     }
@@ -251,37 +307,414 @@ priv fn rt_expand_client(addr: tailcat.Addr, derpmap_url: str) -> (tailcat.ConnI
     if ci.regions.len() == 0u64 {
         fail CliError.Failed { message: "no DERP regions in tailcat address" }
     }
-    let reg: tailcfg.DERPRegion = rt_single_region(ci)
+    let reg: tailcfg.DERPRegion = ci.regions[0].clone()
     (ci, rt_region_map(reg))
 }
 
-priv fn rt_stream_conn_to_stdout(move conn: tsnet.Conn) -> u8 needs { std.sys.Stdio } {
+priv fn rt_split_host_port(s: str) -> Option<(str, str)> {
+    if s.len() == 0u64 { return Option.None }
+    if s.byte(0) == 91u8 {
+        let close: u64 = for i in 1..s.len() {
+            if s.byte(i) == 93u8 { break i }
+        } else {
+            0u64
+        }
+        if close == 0u64 || close + 1u64 >= s.len() || s.byte(close + 1u64) != 58u8 { return Option.None }
+        return Option.Some((s[1..close].clone(), s[close + 2u64..].clone()))
+    }
+    let colon: Option<u64> = Option.None
+    for i in 0..s.len() {
+        if s.byte(i) == 58u8 {
+            if colon.is_some() { return Option.None }
+            colon = Option.Some(i)
+        }
+    }
+    match colon {
+        .Some(c) => Option.Some((s[0..c].clone(), s[c + 1u64..].clone())),
+        .None => Option.None,
+    }
+}
+
+priv fn rt_parse_port_u16(s: str) -> Option<u16> {
+    let v: u64 = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    if v > 65535u64 { return Option.None }
+    Option.Some(v.to_u16())
+}
+
+priv fn rt_resolve_tcp(text: str) -> Option<std.sys.SocketAddr> {
+    let hp = rt_split_host_port(text) ?? return Option.None
+    let host: str = hp.0
+    let port: u16 = rt_parse_port_u16(hp.1) ?? return Option.None
+    if host == "localhost" || host.len() == 0u64 {
+        return Option.Some(std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("127.0.0.1") ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST), port))
+    }
+    let ip_opt: Option<std.sys.IpAddr> = try { Option.Some(std.sys.IpAddr.parse(host)?) } catch { std.Malformed { .. } => Option.None }
+    match ip_opt {
+        .Some(ip) => return Option.Some(std.sys.SocketAddr.from_ip(ip, port)),
+        .None => {}
+    }
+    let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns([host], port) catch {
+        std.Malformed { .. } => [],
+    }
+    if addrs.len() == 0u64 { Option.None } else { Option.Some(addrs[0]) }
+}
+
+// ---------------------------------------------------------------------------
+// Full-duplex proxy between a tsnet.Conn and an OS socket
+// ---------------------------------------------------------------------------
+
+/// Shared descriptor number for worker tasks. The parent still owns the descriptor and closes
+/// it after the workers are joined; workers only borrow it with from_raw/into_raw.
+@derive(Copy, Eq)
+priv struct FdRaw {
+    raw: i32
+}
+
+priv fn rt_fd_send(fd_raw: FdRaw, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd_raw.raw)
+    let r: Result<(), std.sys.IoError> = try { std.sys.Net.send(f, bytes)? }
+    let _ = std.os.into_raw(move f)
+    match move r {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn rt_fd_shutdown_write(fd_raw: FdRaw) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd_raw.raw)
+    let r: Result<(), std.sys.IoError> = try { std.sys.Net.shutdown_write(f)? }
+    let _ = std.os.into_raw(move f)
+    let _ = r
+}
+
+priv fn rt_fd_recv(fd_raw: FdRaw, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Net } {
+    let f = std.os.from_raw(fd_raw.raw)
+    let r: Result<u64, std.sys.IoError> = try { std.sys.Net.recv_upto(f, mut buf, 65536u64)? }
+    let _ = std.os.into_raw(move f)
+    match move r {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn rt_copy_conn_to_fd(conn: tsnet.Conn, fd_raw: FdRaw) needs { std.sys.Net } {
     let buf = std.bytes.Bytes.with_capacity(65536u64)
     loop {
         buf.clear()
         let r: Result<u64, tsnet.Error> = try { conn.read(mut buf, 65536u64)? }
         match move r {
             .Ok(n) => {
-                if n == 0u64 { break }
-                let data = buf.view_range(0, n)
-                let w: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(data)? }
-                match move w {
-                    .Ok(()) => {}
-                    .Err(_) => break,
+                if n == 0u64 {
+                    rt_fd_shutdown_write(fd_raw)
+                    break
                 }
+                if !rt_fd_send(fd_raw, buf.view_range(0, n)) { break }
             }
             .Err(_) => break,
         }
     }
+}
+
+priv fn rt_copy_fd_to_conn(fd_raw: FdRaw, conn: tsnet.Conn) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        buf.clear()
+        let n: u64 = rt_fd_recv(fd_raw, mut buf)
+        if n == 0u64 {
+            let cw: Result<(), tsnet.Error> = try { conn.close_write()? }
+            let _ = cw
+            break
+        }
+        let w: Result<(), tsnet.Error> = try { conn.write(buf.view_range(0, n))? }
+        match move w {
+            .Ok(()) => {}
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn rt_proxy_fd_conn(fd_raw: FdRaw, move conn: tsnet.Conn) needs { std.sys.Net, std.tasks.Tasks } {
+    scope {
+        let t1 = fork { rt_copy_conn_to_fd(conn, fd_raw) }
+        let t2 = fork { rt_copy_fd_to_conn(fd_raw, conn) }
+        let _ = std.tasks.Task.join_ok(move t1)
+        let _ = std.tasks.Task.join_ok(move t2)
+    }
     tsnet.Conn.close(move conn)
-    0u8
+}
+
+priv fn rt_proxy_conn_to_target(move conn: tsnet.Conn, target: str) needs { std.sys.Net, std.tasks.Tasks } {
+    let sa_opt = rt_resolve_tcp(target)
+    match sa_opt {
+        .None => {
+            tsnet.Conn.close(move conn)
+        }
+        .Some(sa) => {
+            let cr: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.connect(sa, Option.None)? }
+            match move cr {
+                .Ok(fd) => {
+                    let raw = std.os.into_raw(move fd)
+                    let fd_raw = FdRaw { raw }
+                    rt_proxy_fd_conn(fd_raw, move conn)
+                    let f2 = std.os.from_raw(raw)
+                    std.sys.Net.close_quiet(move f2)
+                }
+                .Err(_) => {
+                    tsnet.Conn.close(move conn)
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
 
-pub fn run_serve(
+priv fn rt_server_worker(
+    listener: tsnet.Listener,
+    ports: Set<u16>,
+    targets: Map<u16, str>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let acc: Result<tsnet.Conn, tsnet.Error> = try { listener.accept_timeout(100_000_000u64)? }
+        match move acc {
+            .Ok(conn) => {
+                let local = tsnet.Conn.local_addr(conn)
+                let port: u16 = local.port()
+                let target_opt: Option<str> = match targets.lookup(port) {
+                    .Some(t) => Option.Some(t.clone()),
+                    .None => if ports.contains(port) { Option.Some("localhost:${port}") } else { Option.None },
+                }
+                match target_opt {
+                    .Some(t) => rt_proxy_conn_to_target(move conn, t),
+                    .None => tsnet.Conn.close(move conn),
+                }
+            }
+            .Err(tsnet.Error.Timeout) => {}
+            .Err(_) => break,
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct DormantRec {
+    disco_key: tskey.DiscoPublic
+}
+
+priv fn rt_client_idle_timeout_ms() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("TAILCAT_CLIENT_IDLE_TIMEOUT_MS") {
+        .Some(v) => {
+            let n: u64 = try { std.num.parse_u64(v)? } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            if n > 0u64 { n } else { 900_000u64 }
+        }
+        .None => 900_000u64,
+    }
+}
+
+priv fn rt_parse_allow(allow: str) -> (bool, Set<tskey.NodePublic>) {
+    let has: bool = allow.len() > 0u64
+    let set: Set<tskey.NodePublic> = Set.new<tskey.NodePublic>()
+    if has {
+        for raw in allow.split(",") {
+            let ks: str = raw.clone()
+            if ks == "none" { continue }
+            let k_opt: Option<tskey.NodePublic> = try { Option.Some(tskey.NodePublic.from_text(ks)?) } catch {
+                tskey.Error.ZeroKey => Option.None,
+                tskey.Error.LowOrderPoint => Option.None,
+                tskey.Error.TooShort => Option.None,
+                tskey.Error.BadTag => Option.None,
+                tskey.Error.BadPrefix => Option.None,
+                tskey.Error.BadLength => Option.None,
+                tskey.Error.BadHex => Option.None,
+            }
+            match k_opt {
+                .Some(k) => { let _ = set.insert(k) },
+                .None => {}
+            }
+        }
+    }
+    (has, set)
+}
+
+priv fn rt_on_meow_ping(
+    mut peers: Map<i64, tailcfg.Node>,
+    mut peer_keys: Set<tskey.NodePublic>,
+    mut next_id: i64,
+    from: tskey.NodePublic,
+    disco_key: tskey.DiscoPublic,
+    server: tsnet.Server,
+    region_id: u32,
+    reg: tailcfg.DERPRegion,
+    dm: tailcfg.DERPMap,
+    server_pub: tskey.NodePublic,
+    server_disco: tskey.DiscoPublic,
+    server_addr_ip: std.sys.IpAddr,
+    my_eps: Vec<std.sys.SocketAddr>,
+    disco_priv: tskey.DiscoPrivate,
+    has_allow: bool,
+    allow_set: Set<tskey.NodePublic>,
+    send_pong: bool,
+    mut last_busy: Map<tskey.NodePublic, u64>,
+    mut dormant: Map<tskey.NodePublic, DormantRec>,
+) needs { std.sys.Clock, std.sys.Random } {
+    let added: bool = false
+    let now: u64 = rt_now_ms()
+    if !peer_keys.contains(from) {
+        if has_allow && !allow_set.contains(from) { return }
+        let _ = dormant.remove(from)
+        let id = next_id
+        next_id += 1i64
+        let caddr: std.sys.IpAddr = tailcat.tc_addr_for_key(from)
+        let node: tailcfg.Node = rt_make_node(id, "client${id}.tailcat.", from, disco_key, caddr, false, reg.region_id)
+        let _ = peer_keys.insert(from)
+        last_busy.insert(from, now)
+        peers.insert(id, node)
+        added = true
+        let self_n: tailcfg.Node = rt_make_node(1i64, "server.tailcat.", server_pub, server_disco, server_addr_ip, true, reg.region_id)
+        let nm: tailcfg.NetmapState = rt_netmap(move self_n, rt_clone_peers(peers), dm.clone(), rt_server_rules(server_addr_ip, true))
+        let r: Result<(), tsnet.Error> = try { server.set_netmap(move nm)? }
+        let _ = r
+    }
+    if send_pong {
+        let meowed: Vec<u8> = tailcat.encode_meowed()
+        let sent: Result<(), tsnet.Error> = try { server.send_raw_derp(region_id, from, meowed.view_of())? }
+        let _ = sent
+    }
+    if added || my_eps.len() > 0u64 {
+        rt_advertise_peer(server, region_id, disco_priv, server_disco, from, disco_key, my_eps)
+    }
+}
+
+priv fn rt_server_drain_events(
+    mut peers: Map<i64, tailcfg.Node>,
+    mut peer_keys: Set<tskey.NodePublic>,
+    mut next_id: i64,
+    server: tsnet.Server,
+    events: std.sync.Channel<tsnet.StaticEvent>,
+    region_id: u32,
+    reg: tailcfg.DERPRegion,
+    dm: tailcfg.DERPMap,
+    server_pub: tskey.NodePublic,
+    server_disco: tskey.DiscoPublic,
+    server_addr_ip: std.sys.IpAddr,
+    mut my_eps: Vec<std.sys.SocketAddr>,
+    disco_priv: tskey.DiscoPrivate,
+    has_allow: bool,
+    allow_set: Set<tskey.NodePublic>,
+    mut last_busy: Map<tskey.NodePublic, u64>,
+    mut dormant: Map<tskey.NodePublic, DormantRec>,
+) needs { std.sys.Clock, std.sys.Random } {
+    let draining = true
+    while draining {
+        let got: Result<tsnet.StaticEvent, std.sync.TryRecvError> = events.try_recv()
+        match move got {
+            .Ok(ev) => {
+                match move ev {
+                    .RawDerpPacket { derp_region: _, from, data } => {
+                        match tailcat.parse_meow_ping(data.view_of()) {
+                            .Some(ping) => {
+                                rt_on_meow_ping(mut peers, mut peer_keys, mut next_id, from, ping.disco_key, server, region_id, reg, dm, server_pub, server_disco, server_addr_ip, my_eps, disco_priv, has_allow, allow_set, true, mut last_busy, mut dormant)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .EndpointsChanged { endpoints } => {
+                        my_eps = endpoints.clone()
+                        for (_, node) in peers.entries() {
+                            rt_advertise_peer(server, region_id, disco_priv, server_disco, node.key, node.disco_key, my_eps)
+                        }
+                    }
+                    .HomeDerpChanged { derp_region: _ } => {}
+                    .PathChanged { peer: _, direct: _, addr: _, derp_region: _, trusted: _ } => {}
+                    .UnknownPeerPacket { from } => {
+                        match dormant.remove(from) {
+                            .Some(rec) => {
+                                rt_on_meow_ping(mut peers, mut peer_keys, mut next_id, from, rec.disco_key, server, region_id, reg, dm, server_pub, server_disco, server_addr_ip, my_eps, disco_priv, has_allow, allow_set, false, mut last_busy, mut dormant)
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            .Err(_) => draining = false,
+        }
+    }
+}
+
+priv fn rt_server_sweep(
+    mut peers: Map<i64, tailcfg.Node>,
+    mut peer_keys: Set<tskey.NodePublic>,
+    mut last_busy: Map<tskey.NodePublic, u64>,
+    mut dormant: Map<tskey.NodePublic, DormantRec>,
+    server: tsnet.Server,
+    dm: tailcfg.DERPMap,
+    server_pub: tskey.NodePublic,
+    server_disco: tskey.DiscoPublic,
+    server_addr_ip: std.sys.IpAddr,
+    reg_id: i64,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    let now: u64 = rt_now_ms()
+    let busy_res: Result<Vec<std.sys.IpAddr>, tsnet.Error> = try { server.busy_peers()? }
+    let busy: Vec<std.sys.IpAddr> = match move busy_res {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let keys: Vec<tskey.NodePublic> = last_busy.keys()
+    let changed: bool = false
+    for k in keys {
+        let peer_addr: std.sys.IpAddr = tailcat.tc_addr_for_key(k)
+        let peer_text: str = peer_addr.text()
+        let is_busy: bool = for b in busy {
+            if b.text() == peer_text { break true }
+        } else { false }
+        if is_busy {
+            last_busy.insert(k, now)
+            continue
+        }
+        let last: u64 = last_busy.lookup(k) ?? now
+        if now >= last && now - last < timeout_ms { continue }
+        let _ = last_busy.remove(k)
+        if peer_keys.contains(k) {
+            let _ = peer_keys.remove(k)
+            let _ = dormant.insert(k, DormantRec { disco_key: find_disco(peers, k) })
+            let ids: Vec<i64> = peers.keys()
+            for id in ids {
+                match peers.lookup(id) {
+                    .Some(n) => if n.key == k {
+                        let _ = peers.remove(id)
+                    },
+                    .None => {}
+                }
+            }
+            changed = true
+        }
+    }
+    if changed {
+        let self_n: tailcfg.Node = rt_make_node(1i64, "server.tailcat.", server_pub, server_disco, server_addr_ip, true, reg_id)
+        let nm: tailcfg.NetmapState = rt_netmap(move self_n, rt_clone_peers(peers), dm.clone(), rt_server_rules(server_addr_ip, true))
+        let r: Result<(), tsnet.Error> = try { server.set_netmap(move nm)? }
+        let _ = r
+    }
+    changed
+}
+
+priv fn find_disco(peers: Map<i64, tailcfg.Node>, k: tskey.NodePublic) -> tskey.DiscoPublic {
+    for (_, n) in peers.entries() {
+        if n.key == k { return n.disco_key }
+    }
+    tskey.DiscoPublic.from_raw32([0u8; 32])
+}
+
+priv fn run_serve(
     parsed: Parsed,
     spec: str,
     allow: str,
@@ -297,6 +730,7 @@ pub fn run_serve(
     std.sys.Poll,
     std.sys.Clock,
     std.sys.Dns,
+    std.sys.Signals,
     std.sys.TlsRoots,
     std.sys.Threads,
     std.sys.Net,
@@ -308,25 +742,35 @@ pub fn run_serve(
         eprint_line("tailcat: not supported: hybrid post-quantum WireGuard handshake")
         return 1u8
     }
-    let _ = allow
-    // Resolve the server key (saved default, --key name/path, or new).
-    let key_name: str = parsed.key.clone()
-    let pk: tailcat.PrivateKey = server_private_key(key_name) catch { e => return fail_cli(e) }
-    if !psk {
-        pk.public.preshared_key = tailcat.PresharedKey.zero()
+    let ps_res: Result<PortSpec, CliError> = try { parse_port_set(spec)? }
+    let ps: PortSpec = match move ps_res {
+        .Ok(v) => v,
+        .Err(e) => return fail_cli(e),
     }
-    let ci_res: Result<tailcat.ConnInfo, CliError> = try { rt_expand_server(pk, parsed.derpmap_url.clone())? }
+    if ps.catch_all_socket.len() > 0u64 {
+        eprint_line("tailcat: not supported: Unix-domain socket targets")
+        return 1u8
+    }
+    let one_shot: bool = spec.len() == 0u64
+    let allow_parsed = rt_parse_allow(allow)
+    let has_allow: bool = allow_parsed.0
+    let allow_set: Set<tskey.NodePublic> = allow_parsed.1
+    let key_name: str = parsed.key
+    let pk: tailcat.PrivateKey = server_private_key(key_name) catch { e => return fail_cli(e) }
+    if !psk { pk.public.preshared_key = tailcat.PresharedKey.zero() }
+    let ci_res: Result<tailcat.ConnInfo, CliError> = try { rt_expand_server(pk, parsed.derpmap_url)? }
     let ci: tailcat.ConnInfo = match move ci_res {
         .Ok(v) => v,
         .Err(e) => return fail_cli(e),
     }
-    let reg: tailcfg.DERPRegion = rt_single_region(ci)
+    let reg: tailcfg.DERPRegion = ci.regions[0].clone()
     let dm: tailcfg.DERPMap = rt_region_map(reg)
     let region_id: u32 = if reg.region_id > 0i64 { reg.region_id.to_u32() } else { 1u32 }
     let full: bool = full_address || pk.public.regions.len() > 0u64
-    let addr: tailcat.Addr = rt_build_server_addr(pk, reg.clone(), full)
-    let reg_line: str = "# Selected bootstrap relay region ${reg.region_id}, ${reg.region_name}"
-    eprint_line(reg_line)
+    let addr: tailcat.Addr = rt_build_server_addr(pk, reg, full)
+    let disco_priv: tskey.DiscoPrivate = rt_disco_of(pk.private)
+    let disco_pub: tskey.DiscoPublic = ci.server_disco_public
+    eprint_line("# Selected bootstrap relay region ${reg.region_id}, ${reg.region_name}")
     if pk.public.preshared_key.is_zero() {
         if key_name == "new" || key_name.len() == 0u64 {
             eprint_line("# ⚠️ WARNING: serving without a WireGuard PSK")
@@ -334,13 +778,19 @@ pub fn run_serve(
             eprint_line("# ⚠️ WARNING: saved key ${qstr(key_name)} is not using a WireGuard PSK")
         }
     }
+    if !one_shot {
+        let ids: Vec<u16> = ps.targets.keys()
+        ids.sort()
+        for port in ids {
+            match ps.targets.lookup(port) {
+                .Some(t) => eprint_line("# Proxying port ${port} to ${t}"),
+                .None => {}
+            }
+        }
+    }
     let ca: Vec<u8> = rt_load_ca()
     let cfg: tsnet.Config = rt_config(move ca)
-    let ident = tsnet.StaticIdentity {
-        node_key: pk.private
-        disco_key: rt_disco_of(pk.private)
-        preshared_key: rt_psk_opt(ci)
-    }
+    let ident = tsnet.StaticIdentity { node_key: pk.private, disco_key: disco_priv, preshared_key: rt_psk_opt(ci) }
     let started: Result<(tsnet.Server, std.sync.Channel<tsnet.StaticEvent>, std.sys.Thread<()>), tsnet.Error> = try { tsnet.Server.start_static(cfg, move ident)? }
     let .Ok((server, events, thread)) = move started else {
         eprint_line("Server.Start: failed")
@@ -349,36 +799,17 @@ pub fn run_serve(
     let server_addr_ip: std.sys.IpAddr = tailcat.tc_addr_for_key(ci.server_public)
     let self_node: tailcfg.Node = rt_make_node(1i64, "server.tailcat.", ci.server_public, ci.server_disco_public, server_addr_ip, true, reg.region_id)
     let peers: Map<i64, tailcfg.Node> = Map.new<i64, tailcfg.Node>()
-    let rules: Vec<tailcfg.FilterRule> = rt_server_rules(server_addr_ip, true)
-    let nm: tailcfg.NetmapState = rt_netmap(move self_node, rt_clone_peers(peers), dm.clone(), move rules)
-    server.set_netmap(move nm) catch {
-        tsnet.Error.Closed => {
+    let peer_keys: Set<tskey.NodePublic> = Set.new<tskey.NodePublic>()
+    let nm: tailcfg.NetmapState = rt_netmap(move self_node, rt_clone_peers(peers), dm.clone(), rt_server_rules(server_addr_ip, true))
+    let set_r: Result<(), tsnet.Error> = try { server.set_netmap(move nm)? }
+    match move set_r {
+        .Ok(()) => {}
+        .Err(e) => {
             rt_stop_node(move server, move events, move thread)
-            eprint_line("Server.Start: closed")
+            eprint_line("Server.Start: ${rt_err_tsnet(e)}")
             return 1u8
         }
-        tsnet.Error.Timeout => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: timeout"); return 1u8 }
-        tsnet.Error.BadNetwork => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: bad network"); return 1u8 }
-        tsnet.Error.BadAddress => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: bad address"); return 1u8 }
-        tsnet.Error.BadPort => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: bad port"); return 1u8 }
-        tsnet.Error.ListenerExists => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: listener exists"); return 1u8 }
-        tsnet.Error.NoFreePort => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: no free port"); return 1u8 }
-        tsnet.Error.ConnectionRefused => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: connection refused"); return 1u8 }
-        tsnet.Error.NotRunning => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: not running"); return 1u8 }
-        tsnet.Error.Busy => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: busy"); return 1u8 }
-        tsnet.Error.BadConfig => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: bad config"); return 1u8 }
-        tsnet.Error.MemoryStoreNeedsEphemeral => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: memory store"); return 1u8 }
-        tsnet.Error.OAuthUnsupported => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: oauth unsupported"); return 1u8 }
-        tsnet.Error.IdentityFederationUnsupported => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: identity federation unsupported"); return 1u8 }
-        tsnet.Error.StoreCorrupt => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: store corrupt"); return 1u8 }
-        tsnet.Error.StoreIo => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: store io"); return 1u8 }
-        tsnet.Error.TailnetMismatch => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: tailnet mismatch"); return 1u8 }
-        tsnet.Error.Unsupported => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: unsupported"); return 1u8 }
-        tsnet.Error.WouldBlock => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: would block"); return 1u8 }
-        tsnet.Error.Io => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: io"); return 1u8 }
-        tsnet.Error.ThreadSpawn => { rt_stop_node(move server, move events, move thread); eprint_line("Server.Start: thread spawn"); return 1u8 }
     }
-    let _ = spec
     let start_line: str = if key_name == "new" || key_name.len() == 0u64 {
         "# 🐈 Server listening with new address: ${addr.text()}"
     } else {
@@ -390,132 +821,212 @@ pub fn run_serve(
         .Ok(l) => l,
         .Err(e) => {
             rt_stop_node(move server, move events, move thread)
-            eprint_line("Server.listen: ${rt_show_tsnet(e)}")
+            eprint_line("Server.listen: ${rt_err_tsnet(e)}")
             return 1u8
         }
     }
-    let mut_next_id: i64 = 2i64
-    let mut_peers: Map<i64, tailcfg.Node> = peers
-    let peer_keys: Set<tskey.NodePublic> = Set.new<tskey.NodePublic>()
-    let fatal: str = ""
-    loop {
-        // Drain pending raw DERP packets (meow).
-        let draining = true
-        while draining {
-            let got: Result<tsnet.StaticEvent, std.sync.TryRecvError> = events.try_recv()
-            match move got {
-                .Ok(ev) => {
-                    match move ev {
-                        .RawDerpPacket { derp_region: _, from, data } => {
-                            match tailcat.parse_meow_ping(data.view_of()) {
-                                .Some(ping) => {
-                                    if !peer_keys.contains(from) {
-                                        let id = mut_next_id
-                                        mut_next_id += 1i64
-                                        let caddr: std.sys.IpAddr = tailcat.tc_addr_for_key(from)
-                                        let nm_name: str = "client${id}.tailcat."
-                                        let node: tailcfg.Node = rt_make_node(id, nm_name, from, ping.disco_key, caddr, false, reg.region_id)
-                                        let _ = peer_keys.insert(from)
-                                        mut_peers.insert(id, node)
-                                        let self_n: tailcfg.Node = rt_make_node(1i64, "server.tailcat.", ci.server_public, ci.server_disco_public, server_addr_ip, true, reg.region_id)
-                                        let nm2: tailcfg.NetmapState = rt_netmap(move self_n, rt_clone_peers(mut_peers), dm.clone(), rt_server_rules(server_addr_ip, true))
-                                        server.set_netmap(move nm2) catch {
-                                            tsnet.Error.Closed => { let _ = tailcat.is_meowed_packet([]); }
-                                            tsnet.Error.Timeout => {}
-                                            tsnet.Error.BadNetwork => {}
-                                            tsnet.Error.BadAddress => {}
-                                            tsnet.Error.BadPort => {}
-                                            tsnet.Error.ListenerExists => {}
-                                            tsnet.Error.NoFreePort => {}
-                                            tsnet.Error.ConnectionRefused => {}
-                                            tsnet.Error.NotRunning => {}
-                                            tsnet.Error.Busy => {}
-                                            tsnet.Error.BadConfig => {}
-                                            tsnet.Error.MemoryStoreNeedsEphemeral => {}
-                                            tsnet.Error.OAuthUnsupported => {}
-                                            tsnet.Error.IdentityFederationUnsupported => {}
-                                            tsnet.Error.StoreCorrupt => {}
-                                            tsnet.Error.StoreIo => {}
-                                            tsnet.Error.TailnetMismatch => {}
-                                            tsnet.Error.Unsupported => {}
-                                            tsnet.Error.WouldBlock => {}
-                                            tsnet.Error.Io => {}
-                                            tsnet.Error.ThreadSpawn => {}
-                                        }
+    let my_eps: Vec<std.sys.SocketAddr> = []
+    let next_id: i64 = 2i64
+    let last_busy: Map<tskey.NodePublic, u64> = Map.new<tskey.NodePublic, u64>()
+    let dormant: Map<tskey.NodePublic, DormantRec> = Map.new<tskey.NodePublic, DormantRec>()
+    let idle_timeout_ms: u64 = rt_client_idle_timeout_ms()
+    if one_shot {
+        loop {
+            let accepted = false
+            let draining = true
+            while draining {
+                let got: Result<tsnet.StaticEvent, std.sync.TryRecvError> = events.try_recv()
+                match move got {
+                    .Ok(ev) => {
+                        match move ev {
+                            .RawDerpPacket { derp_region: _, from, data } => {
+                                match tailcat.parse_meow_ping(data.view_of()) {
+                                    .Some(ping) => {
+                                        rt_on_meow_ping(mut peers, mut peer_keys, mut next_id, from, ping.disco_key, server, region_id, reg, dm, ci.server_public, disco_pub, server_addr_ip, my_eps, disco_priv, has_allow, allow_set, true, mut last_busy, mut dormant)
                                     }
-                                    let meowed: Vec<u8> = tailcat.encode_meowed()
-                                    server.send_raw_derp(region_id, from, meowed.view_of()) catch {
-                                        tsnet.Error.Closed => {}
-                                        tsnet.Error.Timeout => {}
-                                        tsnet.Error.BadNetwork => {}
-                                        tsnet.Error.BadAddress => {}
-                                        tsnet.Error.BadPort => {}
-                                        tsnet.Error.ListenerExists => {}
-                                        tsnet.Error.NoFreePort => {}
-                                        tsnet.Error.ConnectionRefused => {}
-                                        tsnet.Error.NotRunning => {}
-                                        tsnet.Error.Busy => {}
-                                        tsnet.Error.BadConfig => {}
-                                        tsnet.Error.MemoryStoreNeedsEphemeral => {}
-                                        tsnet.Error.OAuthUnsupported => {}
-                                        tsnet.Error.IdentityFederationUnsupported => {}
-                                        tsnet.Error.StoreCorrupt => {}
-                                        tsnet.Error.StoreIo => {}
-                                        tsnet.Error.TailnetMismatch => {}
-                                        tsnet.Error.Unsupported => {}
-                                        tsnet.Error.WouldBlock => {}
-                                        tsnet.Error.Io => {}
-                                        tsnet.Error.ThreadSpawn => {}
-                                    }
+                                    .None => {}
                                 }
-                                .None => {}
                             }
+                            .EndpointsChanged { endpoints } => { my_eps = endpoints }
+                            .HomeDerpChanged { derp_region: _ } => {}
+                            .PathChanged { peer: _, direct: _, addr: _, derp_region: _, trusted: _ } => {}
+                            .UnknownPeerPacket { from: _ } => {}
                         }
-                        .EndpointsChanged { endpoints: _ } => {}
-                        .HomeDerpChanged { derp_region: _ } => {}
                     }
+                    .Err(_) => draining = false,
                 }
-                .Err(_) => draining = false,
             }
-        }
-        let acc: Result<tsnet.Conn, tsnet.Error> = try { listener.accept_timeout(20_000_000u64)? }
-        match move acc {
-            .Ok(conn) => {
-                // Accept returned the connection: finish the one-shot server.
-                tsnet.Listener.close(move listener)
-                let code: u8 = rt_stream_conn_to_stdout(move conn)
-                rt_sleep_ms(100u64)
-                rt_stop_node(move server, move events, move thread)
-                return code
+            let acc: Result<tsnet.Conn, tsnet.Error> = try { listener.accept_timeout(20_000_000u64)? }
+            match move acc {
+                .Ok(conn) => {
+                    tsnet.Listener.close(move listener)
+                    let buf = std.bytes.Bytes.with_capacity(65536u64)
+                    loop {
+                        buf.clear()
+                        let r: Result<u64, tsnet.Error> = try { conn.read(mut buf, 65536u64)? }
+                        match move r {
+                            .Ok(n) => {
+                                if n == 0u64 { break }
+                                let w: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(buf.view_range(0, n))? }
+                                match move w {
+                                    .Ok(()) => {}
+                                    .Err(_) => break,
+                                }
+                            }
+                            .Err(_) => break,
+                        }
+                    }
+                    tsnet.Conn.close(move conn)
+                    rt_sleep_ms(150u64)
+                    rt_stop_node(move server, move events, move thread)
+                    return 0u8
+                }
+                .Err(tsnet.Error.Timeout) => {}
+                .Err(e) => {
+                    tsnet.Listener.close(move listener)
+                    rt_stop_node(move server, move events, move thread)
+                    eprint_line("Listener.accept: ${rt_err_tsnet(e)}")
+                    return 1u8
+                }
             }
-            .Err(tsnet.Error.Timeout) => {}
-            .Err(tsnet.Error.Closed) => {
-                let _ = fatal
-                tsnet.Listener.close(move listener)
-                rt_stop_node(move server, move events, move thread)
-                return 1u8
-            }
-            .Err(e) => {
-                tsnet.Listener.close(move listener)
-                rt_stop_node(move server, move events, move thread)
-                eprint_line("Listener.accept: ${rt_show_tsnet(e)}")
-                return 1u8
-            }
+            let _ = accepted
         }
     }
+    // Long-running serve: worker tasks accept and proxy; parent services the meow
+    // handshake, endpoint advertisement and signals.
+    let sig_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? }
+    let watcher: std.sys.SignalWatcher = match move sig_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            tsnet.Listener.close(move listener)
+            rt_stop_node(move server, move events, move thread)
+            eprint_line("Signals.open: ${rt_io_err(e)}")
+            return 1u8
+        }
+    }
+    let stop = std.sync.Atomic.new<bool>(false)
+    scope {
+        let ts: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let w: u64 = 0u64
+        while w < SERVE_WORKERS {
+            w += 1u64
+            let t = fork { rt_server_worker(listener, ps.ports, ps.targets, stop) }
+            ts.push_linear(move t)
+        }
+        let running = true
+        let next_sweep_ms: u64 = rt_now_ms() + 500u64
+        while running {
+            rt_server_drain_events(mut peers, mut peer_keys, mut next_id, server, events, region_id, reg, dm, ci.server_public, disco_pub, server_addr_ip, mut my_eps, disco_priv, has_allow, allow_set, mut last_busy, mut dormant)
+            let now_s: u64 = rt_now_ms()
+            if now_s >= next_sweep_ms {
+                next_sweep_ms = now_s + 500u64
+                let _ = rt_server_sweep(mut peers, mut peer_keys, mut last_busy, mut dormant, server, dm, ci.server_public, disco_pub, server_addr_ip, reg.region_id, idle_timeout_ms)
+            }
+            let sr: Result<Option<std.sys.Signal>, std.sys.IoError> = try { std.sys.Signals.wait(watcher, Option.Some(20_000_000u64))? }
+            match move sr {
+                .Ok(.Some(_)) => {
+                    stop.store(true, std.sync.Ordering.Release)
+                    running = false
+                }
+                .Ok(.None) => {}
+                .Err(_) => running = false,
+            }
+        }
+        std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move ts) { move t =>
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+    }
+    let cl: Result<(), std.sys.IoError> = try { std.sys.Signals.close(move watcher)? }
+    let _ = cl
+    tsnet.Listener.close(move listener)
+    rt_sleep_ms(50u64)
+    rt_stop_node(move server, move events, move thread)
+    0u8
 }
 
 // ---------------------------------------------------------------------------
-// Client
+// Client bring-up
 // ---------------------------------------------------------------------------
 
-priv fn rt_send_client_ping(mc: tailcat.MeowClient, server: tsnet.Server, region_id: u32, server_key: tskey.NodePublic) {
+priv struct ClientCtx {
+    server: tsnet.Server
+    events: std.sync.Channel<tsnet.StaticEvent>
+    thread: std.sys.Thread<()>
+    ci: tailcat.ConnInfo
+    node_key: tskey.NodePrivate
+    node_pub: tskey.NodePublic
+    disco_priv: tskey.DiscoPrivate
+    disco_pub: tskey.DiscoPublic
+    reg: tailcfg.DERPRegion
+    region_id: u32
+    server_addr_ip: std.sys.IpAddr
+    my_eps: Vec<std.sys.SocketAddr>
+    direct: bool
+    path_addr: Option<std.sys.SocketAddr>
+    trusted: bool
+    path_derp: u32
+}
+
+priv fn rt_stop_ctx(move c: ClientCtx) {
+    let ClientCtx { server, events, thread, .. } = move c
+    rt_stop_node(move server, move events, move thread)
+}
+
+priv fn rt_client_send_ping(mc: tailcat.MeowClient, server: tsnet.Server, region_id: u32, server_key: tskey.NodePublic) {
     let pkt: Vec<u8> = tailcat.MeowClient.encode_current_ping(mc)
     let r: Result<(), tsnet.Error> = try { server.send_raw_derp(region_id, server_key, pkt.view_of())? }
     let _ = r
 }
 
-pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str) -> u8 needs {
+/// Processes a StaticEvent for a client context. Returns true when it changed endpoints or path.
+priv fn rt_client_apply_event(mut c: ClientCtx, ev: tsnet.StaticEvent) -> bool needs { std.sys.Random } {
+    match ev {
+        .EndpointsChanged { endpoints } => {
+            c.my_eps = endpoints.clone()
+            rt_advertise_peer(c.server, c.region_id, c.disco_priv, c.disco_pub, c.ci.server_public, c.ci.server_disco_public, c.my_eps)
+            true
+        }
+        .PathChanged { peer, direct, addr, derp_region, trusted } => {
+            if peer == c.ci.server_public {
+                c.direct = direct
+                c.path_addr = addr
+                c.trusted = trusted
+                c.path_derp = derp_region
+                true
+            } else {
+                false
+            }
+        }
+        .HomeDerpChanged { derp_region } => {
+            c.region_id = derp_region
+            true
+        }
+        .RawDerpPacket { derp_region: _, from: _, data: _ } => false,
+        .UnknownPeerPacket { from: _ } => false,
+    }
+}
+
+priv fn rt_client_poll(mut c: ClientCtx, wait_ns: u64) -> u8 needs { std.sys.Random } {
+    let got: Result<tsnet.StaticEvent, std.sync.RecvTimeoutError> = c.events.recv_timeout(wait_ns)
+    match move got {
+        .Ok(ev) => {
+            let _ = rt_client_apply_event(mut c, ev)
+            1u8
+        }
+        .Err(std.sync.RecvTimeoutError.Timeout) => 0u8,
+        .Err(std.sync.RecvTimeoutError.Closed) => 2u8,
+    }
+}
+
+priv fn rt_client_drain(mut c: ClientCtx) needs { std.sys.Random } {
+    let more = true
+    while more {
+        let n = rt_client_poll(mut c, 0u64)
+        if n != 1u8 { more = false }
+    }
+}
+
+priv fn rt_client_start(parsed: Parsed, addr: tailcat.Addr) -> ClientCtx needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
@@ -526,101 +1037,74 @@ pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str) -> u8 needs {
     std.sys.TlsRoots,
     std.sys.Threads,
     std.sys.Net,
-    std.tasks.Tasks,
     http.Client,
-} {
-    let expanded: Result<(tailcat.ConnInfo, tailcfg.DERPMap), CliError> = try {
-        rt_expand_client(addr, parsed.derpmap_url.clone())?
-    }
+} fails { CliError } {
+    let expanded: Result<(tailcat.ConnInfo, tailcfg.DERPMap), CliError> = try { rt_expand_client(addr, parsed.derpmap_url)? }
     let (ci, dm) = match move expanded {
         .Ok(v) => v,
-        .Err(e) => return fail_cli(e),
+        .Err(e) => fail e,
     }
     if ci.hybrid {
-        eprint_line("tailcat: not supported: hybrid post-quantum WireGuard handshake")
-        return 1u8
+        fail CliError.Failed { message: "tailcat: not supported: hybrid post-quantum WireGuard handshake" }
     }
-    let node_key: tskey.NodePrivate = client_node_key(parsed.key.clone()) catch { e => return fail_cli(e) }
+    let node_key: tskey.NodePrivate = client_node_key(parsed.key) catch { e => fail e }
     let node_pub = node_key.public() catch {
-        tskey.Error.ZeroKey => { eprint_line("invalid client key"); return 1u8 }
-        tskey.Error.LowOrderPoint => { eprint_line("invalid client key"); return 1u8 }
-        tskey.Error.TooShort => { eprint_line("invalid client key"); return 1u8 }
-        tskey.Error.BadTag => { eprint_line("invalid client key"); return 1u8 }
-        tskey.Error.BadPrefix => { eprint_line("invalid client key"); return 1u8 }
-        tskey.Error.BadLength => { eprint_line("invalid client key"); return 1u8 }
-        tskey.Error.BadHex => { eprint_line("invalid client key"); return 1u8 }
+        tskey.Error.ZeroKey => fail CliError.Failed { message: "invalid client key" },
+        tskey.Error.LowOrderPoint => fail CliError.Failed { message: "invalid client key" },
+        tskey.Error.TooShort => fail CliError.Failed { message: "invalid client key" },
+        tskey.Error.BadTag => fail CliError.Failed { message: "invalid client key" },
+        tskey.Error.BadPrefix => fail CliError.Failed { message: "invalid client key" },
+        tskey.Error.BadLength => fail CliError.Failed { message: "invalid client key" },
+        tskey.Error.BadHex => fail CliError.Failed { message: "invalid client key" },
     }
     let reg: tailcfg.DERPRegion = ci.regions[0].clone()
     let region_id: u32 = if reg.region_id > 0i64 { reg.region_id.to_u32() } else { 1u32 }
+    let disco_priv: tskey.DiscoPrivate = rt_disco_of(node_key)
+    let disco_pub: tskey.DiscoPublic = rt_disco_pub(disco_priv)
     let ca: Vec<u8> = rt_load_ca()
     let cfg: tsnet.Config = rt_config(move ca)
-    let ident = tsnet.StaticIdentity {
-        node_key
-        disco_key: rt_disco_of(node_key)
-        preshared_key: rt_psk_opt(ci)
-    }
+    let ident = tsnet.StaticIdentity { node_key, disco_key: disco_priv, preshared_key: rt_psk_opt(ci) }
     let started: Result<(tsnet.Server, std.sync.Channel<tsnet.StaticEvent>, std.sys.Thread<()>), tsnet.Error> = try { tsnet.Server.start_static(cfg, move ident)? }
     let .Ok((server, events, thread)) = move started else {
-        eprint_line("Client.Start: failed")
-        return 1u8
+        fail CliError.Failed { message: "Client.Start: failed" }
     }
     let client_addr_ip: std.sys.IpAddr = tailcat.tc_addr_for_key(node_pub)
     let server_addr_ip: std.sys.IpAddr = tailcat.tc_addr_for_key(ci.server_public)
-    let disco_pub = rt_disco_of(node_key).public() catch { tskey.Error.ZeroKey => ci.server_disco_public, tskey.Error.LowOrderPoint => ci.server_disco_public, tskey.Error.TooShort => ci.server_disco_public, tskey.Error.BadTag => ci.server_disco_public, tskey.Error.BadPrefix => ci.server_disco_public, tskey.Error.BadLength => ci.server_disco_public, tskey.Error.BadHex => ci.server_disco_public }
     let self_node: tailcfg.Node = rt_make_node(2i64, "client.tailcat.", node_pub, disco_pub, client_addr_ip, false, reg.region_id)
     let peers: Map<i64, tailcfg.Node> = Map.new<i64, tailcfg.Node>()
     let srv_node: tailcfg.Node = rt_make_node(1i64, "server.tailcat.", ci.server_public, ci.server_disco_public, server_addr_ip, true, reg.region_id)
     peers.insert(1i64, srv_node)
     let nm: tailcfg.NetmapState = rt_netmap(move self_node, rt_clone_peers(peers), dm.clone(), [])
-    server.set_netmap(move nm) catch {
-        tsnet.Error.Closed => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: closed"); return 1u8 }
-        tsnet.Error.Timeout => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: timeout"); return 1u8 }
-        tsnet.Error.BadNetwork => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: bad network"); return 1u8 }
-        tsnet.Error.BadAddress => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: bad address"); return 1u8 }
-        tsnet.Error.BadPort => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: bad port"); return 1u8 }
-        tsnet.Error.ListenerExists => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: listener exists"); return 1u8 }
-        tsnet.Error.NoFreePort => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: no free port"); return 1u8 }
-        tsnet.Error.ConnectionRefused => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: connection refused"); return 1u8 }
-        tsnet.Error.NotRunning => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: not running"); return 1u8 }
-        tsnet.Error.Busy => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: busy"); return 1u8 }
-        tsnet.Error.BadConfig => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: bad config"); return 1u8 }
-        tsnet.Error.MemoryStoreNeedsEphemeral => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: memory store"); return 1u8 }
-        tsnet.Error.OAuthUnsupported => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: oauth unsupported"); return 1u8 }
-        tsnet.Error.IdentityFederationUnsupported => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: identity federation unsupported"); return 1u8 }
-        tsnet.Error.StoreCorrupt => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: store corrupt"); return 1u8 }
-        tsnet.Error.StoreIo => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: store io"); return 1u8 }
-        tsnet.Error.TailnetMismatch => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: tailnet mismatch"); return 1u8 }
-        tsnet.Error.Unsupported => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: unsupported"); return 1u8 }
-        tsnet.Error.WouldBlock => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: would block"); return 1u8 }
-        tsnet.Error.Io => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: io"); return 1u8 }
-        tsnet.Error.ThreadSpawn => { rt_stop_node(move server, move events, move thread); eprint_line("Client.Start: thread spawn"); return 1u8 }
+    let set_r: Result<(), tsnet.Error> = try { server.set_netmap(move nm)? }
+    match move set_r {
+        .Ok(()) => {}
+        .Err(e) => {
+            rt_stop_node(move server, move events, move thread)
+            fail CliError.Failed { message: "Client.Start: ${rt_err_tsnet(e)}" }
+        }
     }
-    // Meow ping handshake.
     let instance: [u8; 8] = tailcat.meow_instance_new() catch {
         std.os.Errno { .. } => {
             rt_stop_node(move server, move events, move thread)
-            eprint_line("tailcat Ping: could not generate instance ID")
-            return 1u8
+            fail CliError.Failed { message: "tailcat Ping: could not generate instance ID" }
         }
     }
     let mc_cfg: tailcat.MeowClientConfig = tailcat.MeowClientConfig.new(ci.server_public, node_pub, disco_pub, instance, region_id)
     let mc: tailcat.MeowClient = tailcat.MeowClient.new(mc_cfg)
     let acked: bool = false
-    let ping_deadline_ms: u64 = 0u64
-    let meow_start: u64 = rt_now_ms()
-    ping_deadline_ms = meow_start + 10_000u64
+    let my_eps: Vec<std.sys.SocketAddr> = []
+    let start_ms: u64 = rt_now_ms()
+    let deadline_ms: u64 = start_ms + 10_000u64
     let evs: Vec<tailcat.MeowClientEvent> = []
-    let _ = mc.start_ping(meow_start, mut evs)
-    rt_send_client_ping(mc, server, region_id, ci.server_public)
+    let _ = mc.start_ping(start_ms, mut evs)
+    rt_client_send_ping(mc, server, region_id, ci.server_public)
     while !acked {
         let now: u64 = rt_now_ms()
-        if now >= ping_deadline_ms {
-            eprint_line("tailcat Ping: context deadline exceeded")
+        if now >= deadline_ms {
             rt_stop_node(move server, move events, move thread)
-            return 1u8
+            fail CliError.Failed { message: "tailcat Ping: context deadline exceeded" }
         }
-        let wait_ns: u64 = 20_000_000u64
-        let got: Result<tsnet.StaticEvent, std.sync.RecvTimeoutError> = events.recv_timeout(wait_ns)
+        let got: Result<tsnet.StaticEvent, std.sync.RecvTimeoutError> = events.recv_timeout(20_000_000u64)
         match move got {
             .Ok(ev) => {
                 match move ev {
@@ -634,15 +1118,16 @@ pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str) -> u8 needs {
                             }
                         }
                     }
-                    .EndpointsChanged { endpoints: _ } => {}
+                    .EndpointsChanged { endpoints } => { my_eps = endpoints.clone() }
                     .HomeDerpChanged { derp_region: _ } => {}
+                    .PathChanged { peer: _, direct: _, addr: _, derp_region: _, trusted: _ } => {}
+                    .UnknownPeerPacket { from: _ } => {}
                 }
             }
             .Err(std.sync.RecvTimeoutError.Timeout) => {}
             .Err(std.sync.RecvTimeoutError.Closed) => {
                 rt_stop_node(move server, move events, move thread)
-                eprint_line("tailcat Ping: node closed")
-                return 1u8
+                fail CliError.Failed { message: "tailcat Ping: node closed" }
             }
         }
         if !acked {
@@ -655,17 +1140,57 @@ pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str) -> u8 needs {
                     .SendPing { to: _, derp_region: _ } => {}
                     .TimedOut { last_send_failed: _ } => {
                         rt_stop_node(move server, move events, move thread)
-                        eprint_line("tailcat Ping: context deadline exceeded")
-                        return 1u8
+                        fail CliError.Failed { message: "tailcat Ping: context deadline exceeded" }
                     }
                     .Acked { latency_ms: _ } => {}
                 }
             }
-            if send_now { rt_send_client_ping(mc, server, region_id, ci.server_public) }
+            if send_now { rt_client_send_ping(mc, server, region_id, ci.server_public) }
         }
     }
-    // Dial the chosen target through the tunnel.
-    let server_text: str = server_addr_ip.text()
+    if my_eps.len() > 0u64 {
+        rt_advertise_peer(server, region_id, disco_priv, disco_pub, ci.server_public, ci.server_disco_public, my_eps)
+    }
+    let ctx = ClientCtx {
+        server
+        events
+        thread
+        ci
+        node_key
+        node_pub
+        disco_priv
+        disco_pub
+        reg
+        region_id
+        server_addr_ip
+        my_eps
+        direct: false
+        path_addr: Option.None
+        trusted: false
+        path_derp: region_id
+    }
+    ctx
+}
+
+pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Threads,
+    std.sys.Net,
+    http.Client,
+} {
+    let cr: Result<ClientCtx, CliError> = try { rt_client_start(parsed, addr)? }
+    let ctx: ClientCtx = match move cr {
+        .Ok(c) => c,
+        .Err(e) => return fail_cli(e),
+    }
+    let server_text: str = ctx.server_addr_ip.text()
     let target: str = if dest.len() == 0u64 {
         "[${server_text}]:1"
     } else if dest.contains(":") {
@@ -673,19 +1198,20 @@ pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str) -> u8 needs {
     } else {
         "[${server_text}]:${dest}"
     }
-    let dial_res: Result<tsnet.Conn, tsnet.Error> = try { server.dial("tcp", target, 10_000_000_000u64)? }
+    let dial_res: Result<tsnet.Conn, tsnet.Error> = try { ctx.server.dial("tcp", target, 10_000_000_000u64)? }
     let conn: tsnet.Conn = match move dial_res {
         .Ok(c) => c,
         .Err(e) => {
-            rt_stop_node(move server, move events, move thread)
-            eprint_line("Dial: ${rt_show_tsnet(e)}")
+            rt_stop_ctx(move ctx)
+            eprint_line("Dial: ${rt_err_tsnet(e)}")
             return 1u8
         }
     }
-    // stdin -> conn, then half-close.
     let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let mut_ctx = ctx
     let send_ok: bool = true
     while send_ok {
+        rt_client_drain(mut mut_ctx)
         buf.clear()
         let rr: Result<u64, std.sys.IoError> = try { std.sys.Stdio.read_in_max(mut buf, 65536u64)? }
         let n: u64 = match move rr {
@@ -693,46 +1219,22 @@ pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str) -> u8 needs {
             .Err(_) => 0u64,
         }
         if n == 0u64 { break }
-        let data = buf.view_range(0, n)
-        let wr: Result<(), tsnet.Error> = try { conn.write(data)? }
+        let wr: Result<(), tsnet.Error> = try { conn.write(buf.view_range(0, n))? }
         match move wr {
             .Ok(()) => {}
             .Err(_) => send_ok = false,
         }
     }
-    let _ = send_ok
-    conn.close_write() catch {
-        tsnet.Error.Closed => {}
-        tsnet.Error.Timeout => {}
-        tsnet.Error.BadNetwork => {}
-        tsnet.Error.BadAddress => {}
-        tsnet.Error.BadPort => {}
-        tsnet.Error.ListenerExists => {}
-        tsnet.Error.NoFreePort => {}
-        tsnet.Error.ConnectionRefused => {}
-        tsnet.Error.NotRunning => {}
-        tsnet.Error.Busy => {}
-        tsnet.Error.BadConfig => {}
-        tsnet.Error.MemoryStoreNeedsEphemeral => {}
-        tsnet.Error.OAuthUnsupported => {}
-        tsnet.Error.IdentityFederationUnsupported => {}
-        tsnet.Error.StoreCorrupt => {}
-        tsnet.Error.StoreIo => {}
-        tsnet.Error.TailnetMismatch => {}
-        tsnet.Error.Unsupported => {}
-        tsnet.Error.WouldBlock => {}
-        tsnet.Error.Io => {}
-        tsnet.Error.ThreadSpawn => {}
-    }
-    // conn -> stdout until EOF.
+    let cw: Result<(), tsnet.Error> = try { conn.close_write()? }
+    let _ = cw
     loop {
+        rt_client_drain(mut mut_ctx)
         buf.clear()
         let rr: Result<u64, tsnet.Error> = try { conn.read(mut buf, 65536u64)? }
         match move rr {
             .Ok(n) => {
                 if n == 0u64 { break }
-                let data = buf.view_range(0, n)
-                let wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(data)? }
+                let wr: Result<(), std.sys.IoError> = try { std.sys.Stdio.write_out(buf.view_range(0, n))? }
                 match move wr {
                     .Ok(()) => {}
                     .Err(_) => break,
@@ -743,6 +1245,270 @@ pub fn run_connect(parsed: Parsed, addr: tailcat.Addr, dest: str) -> u8 needs {
     }
     tsnet.Conn.close(move conn)
     rt_sleep_ms(150u64)
-    rt_stop_node(move server, move events, move thread)
+    rt_stop_ctx(move mut_ctx)
+    0u8
+}
+
+pub fn run_ping(parsed: Parsed, addr: tailcat.Addr, until_direct: bool, timeout_ms: u64) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Threads,
+    std.sys.Net,
+    http.Client,
+} {
+    let cr: Result<ClientCtx, CliError> = try { rt_client_start(parsed, addr)? }
+    let ctx: ClientCtx = match move cr {
+        .Ok(c) => c,
+        .Err(e) => return fail_cli(e),
+    }
+    let deadline_ms: u64 = rt_now_ms() + timeout_ms
+    let done_direct: bool = false
+    loop {
+        rt_client_drain(mut ctx)
+        let t0: u64 = rt_now_ms()
+        let pr: Result<u64, tsnet.Error> = try { tsnet.Server.ping(ctx.server, ctx.server_addr_ip, 3_000_000_000u64)? }
+        let latency: u64 = match move pr {
+            .Ok(v) => v,
+            .Err(e) => {
+                rt_stop_ctx(move ctx)
+                eprint_line("ping: ${rt_err_tsnet(e)}")
+                return 1u8
+            }
+        }
+        rt_client_drain(mut ctx)
+        let via: str = if ctx.direct {
+            match ctx.path_addr {
+                .Some(a) => a.text(),
+                .None => "direct",
+            }
+        } else {
+            let code: str = if ctx.reg.region_code.len() > 0u64 { ctx.reg.region_code.clone() } else { rt_id_text(ctx.reg.region_id) }
+            "DERP(${code})"
+        }
+        let line: str = "pong in ${latency}ms via ${via}"
+        out_line(line)
+        if !until_direct {
+            rt_stop_ctx(move ctx)
+            return 0u8
+        }
+        if ctx.direct {
+            done_direct = true
+        }
+        let now: u64 = rt_now_ms()
+        if done_direct {
+            rt_stop_ctx(move ctx)
+            return 0u8
+        }
+        if now >= deadline_ms || deadline_ms - now < 500u64 {
+            rt_stop_ctx(move ctx)
+            eprint_line("no direct path to the server after ${timeout_ms}ms")
+            return 1u8
+        }
+        // Wait until roughly one second after the ping started, polling events.
+        let target_next: u64 = t0 + 1_000u64
+        let waiting = true
+        while waiting {
+            rt_client_drain(mut ctx)
+            if ctx.direct {
+                waiting = false
+            } else {
+                let n: u64 = rt_now_ms()
+                if n >= target_next || n >= deadline_ms {
+                    waiting = false
+                } else {
+                    let rem = target_next - n
+                    let wait_ms: u64 = if rem < 20u64 { rem } else { 20u64 }
+                    let _ = rt_client_poll(mut ctx, wait_ms * 1_000_000u64)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forward
+// ---------------------------------------------------------------------------
+
+priv fn rt_forward_worker(
+    listener: FdRaw,
+    server: tsnet.Server,
+    remote: str,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let lfd = std.os.from_raw(listener.raw)
+        let acc: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(lfd)? }
+        let _ = std.os.into_raw(move lfd)
+        match move acc {
+            .Ok(local_fd) => {
+                let local_raw = std.os.into_raw(move local_fd)
+                let dr: Result<tsnet.Conn, tsnet.Error> = try { server.dial("tcp", remote, 10_000_000_000u64)? }
+                match move dr {
+                    .Ok(conn) => {
+                        rt_proxy_fd_conn(FdRaw { raw: local_raw }, move conn)
+                    }
+                    .Err(_) => {}
+                }
+                let f2 = std.os.from_raw(local_raw)
+                std.sys.Net.close_quiet(move f2)
+            }
+            .Err(std.sys.IoError { kind, path: _ }) => {
+                match kind {
+                    std.sys.IoKind.WouldBlock => rt_sleep_ms(5u64),
+                    _ => break,
+                }
+            }
+        }
+    }
+}
+
+pub fn run_forward(parsed: Parsed, bind: str, addr_arg: str, specs: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Random,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Signals,
+    std.sys.TlsRoots,
+    std.sys.Threads,
+    std.sys.Net,
+    std.tasks.Tasks,
+    http.Client,
+} {
+    let classified = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
+    let addr: tailcat.Addr = match classified {
+        .Addr { addr } => addr,
+        .DnsName { name: _ } => {
+            eprint_line("DNS TXT address lookup is not supported")
+            return 1u8
+        }
+    }
+    let cr: Result<ClientCtx, CliError> = try { rt_client_start(parsed, addr)? }
+    let ctx: ClientCtx = match move cr {
+        .Ok(c) => c,
+        .Err(e) => return fail_cli(e),
+    }
+    let server_text: str = ctx.server_addr_ip.text()
+    let listeners: Vec<FdRaw> = []
+    let parsed_specs: Vec<(FdRaw, ForwardSpec)> = []
+    for i in 0..specs.len() {
+        let fs_res: Result<ForwardSpec, CliError> = try { parse_forward_spec(bind, specs[i])? }
+        let fs: ForwardSpec = match move fs_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                for l in listeners {
+                    let f = std.os.from_raw(l.raw)
+                    std.sys.Net.close_quiet(move f)
+                }
+                rt_stop_ctx(move ctx)
+                return fail_cli(e)
+            }
+        }
+        let sa_opt = rt_resolve_tcp(fs.listen_addr.clone())
+        let sa: std.sys.SocketAddr = match sa_opt {
+            .Some(v) => v,
+            .None => {
+                for l in listeners {
+                    let f = std.os.from_raw(l.raw)
+                    std.sys.Net.close_quiet(move f)
+                }
+                rt_stop_ctx(move ctx)
+                eprint_line("listen: invalid address ${qstr(fs.listen_addr)}")
+                return 1u8
+            }
+        }
+        let lr: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.listen(sa, std.sys.ListenOptions {})? }
+        let lfd: std.os.Fd = match move lr {
+            .Ok(fd) => fd,
+            .Err(e) => {
+                for l in listeners {
+                    let f = std.os.from_raw(l.raw)
+                    std.sys.Net.close_quiet(move f)
+                }
+                rt_stop_ctx(move ctx)
+                eprint_line("listen on ${fs.listen_addr}: ${rt_io_err(e)}")
+                return 1u8
+            }
+        }
+        let nbr: Result<(), std.sys.IoError> = try { std.sys.Net.set_nonblocking(lfd, true)? }
+        match move nbr {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+        let actual_port: u16 = std.sys.Net.local_port(lfd) catch { std.sys.IoError { .. } => fs.port }
+        let bound_sa = std.sys.SocketAddr.from_ip(sa.ip(), actual_port)
+        let remote_text: str = if fs.has_target_addr { fs.target_addr.clone() } else { "localhost:${fs.port}" }
+        eprint_line("# forwarding ${bound_sa.text()} -> remote ${remote_text}")
+        let raw = std.os.into_raw(move lfd)
+        let fd_raw = FdRaw { raw }
+        listeners.push(fd_raw)
+        parsed_specs.push((fd_raw, fs))
+    }
+    let sig_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? }
+    let watcher: std.sys.SignalWatcher = match move sig_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            for l in listeners {
+                let f = std.os.from_raw(l.raw)
+                std.sys.Net.close_quiet(move f)
+            }
+            rt_stop_ctx(move ctx)
+            eprint_line("Signals.open: ${rt_io_err(e)}")
+            return 1u8
+        }
+    }
+    let running: bool = true
+    while running {
+        rt_client_drain(mut ctx)
+        for i in 0..parsed_specs.len() {
+            let fd_raw = parsed_specs[i].0
+            let fs = parsed_specs[i].1
+            let lfd = std.os.from_raw(fd_raw.raw)
+            let acc: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(lfd)? }
+            let _ = std.os.into_raw(move lfd)
+            match move acc {
+                .Ok(local_fd) => {
+                    let local_raw = std.os.into_raw(move local_fd)
+                    let remote_owned: str = if fs.has_target_addr { fs.target_addr.clone() } else { "[${server_text}]:${fs.port}" }
+                    let dr: Result<tsnet.Conn, tsnet.Error> = try { ctx.server.dial("tcp", remote_owned, 10_000_000_000u64)? }
+                    match move dr {
+                        .Ok(conn) => {
+                            rt_proxy_fd_conn(FdRaw { raw: local_raw }, move conn)
+                        }
+                        .Err(_) => {}
+                    }
+                    let f2 = std.os.from_raw(local_raw)
+                    std.sys.Net.close_quiet(move f2)
+                }
+                .Err(std.sys.IoError { kind, path: _ }) => {
+                    match kind {
+                        std.sys.IoKind.WouldBlock => {}
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let sr: Result<Option<std.sys.Signal>, std.sys.IoError> = try { std.sys.Signals.wait(watcher, Option.Some(10_000_000u64))? }
+        match move sr {
+            .Ok(.Some(_)) => { running = false }
+            .Ok(.None) => {}
+            .Err(_) => running = false,
+        }
+    }
+    let cl: Result<(), std.sys.IoError> = try { std.sys.Signals.close(move watcher)? }
+    let _ = cl
+    for l in listeners {
+        let f = std.os.from_raw(l.raw)
+        std.sys.Net.close_quiet(move f)
+    }
+    rt_stop_ctx(move ctx)
     0u8
 }

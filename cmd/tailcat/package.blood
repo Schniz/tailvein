@@ -5,6 +5,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "tailcat", caps: [.Random] }
+        Dep { name: "disco", caps: [.Random] }
         Dep { name: "tskey", caps: [.Random] }
         Dep { name: "tailcfg", caps: [.Random] }
         Dep { name: "tsnet", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
