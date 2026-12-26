@@ -45,6 +45,16 @@ blood build interop/live -o .tmp.dontcommit/live
 blood build cmd/tailcat -o .tmp.dontcommit/tailcat
 ```
 
+To cross-build `cmd/tailcat` for Linux from macOS:
+
+```sh
+BLOOD_MUSL_SYSROOT=<sysroot> blood build cmd/tailcat --release --target x86_64-unknown-linux-musl -o <out>
+```
+
+The sysroot needs the Debian `musl-dev` files plus `crtbeginT.o`, `crtend.o`, `libgcc.a` and
+`libgcc_eh.a` (from `libgcc-12-dev`) copied into `usr/lib/x86_64-linux-musl`. This was the
+working recipe.
+
 Put temporary output under `.tmp.dontcommit/` (ignored by git). Do not write it in the root.
 
 ## Examples
@@ -97,9 +107,15 @@ lock so they can run in the same checkout.
 
 On 2026-12-25, `tsnet` was tested by hand against the real Tailscale service: interactive
 login, MagicDNS, TCP, UDP and ping from a macOS peer, `whois`, an HTTP server reached from a
-phone on a mobile network, and ephemeral node removal after close. `tailcat` was not tested
-over the public internet or public relays. Dialling out from Blood was not tested on the real
-service.
+phone on a mobile network, and ephemeral node removal after close. `tsnet` dialling out from
+Blood was not tested on the real service.
+
+Also on 2026-12-25, `tailcat` was tested by hand between a macOS arm64 host and a Linux
+x86_64 host on the same LAN: direct paths and paths forced through public DERP relays (New
+York and Tokyo), with Go/Blood in both roles and Blood/Blood, using a 20 MB echo with a
+byte-exact compare. `tailcat` was not tested between hosts behind two different NATs, nor on
+networks that block UDP (it has no HTTPS latency fallback, so region selection is random
+there). The login HTTP 410 recovery was tested on local servers only.
 
 ## Layout
 
