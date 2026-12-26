@@ -43,14 +43,141 @@ priv fn map_control_error(e: control.Error) -> Error {
     match e {
         .BadUrl | .BadConfig | .BadServerName | .MissingMachineKey | .MissingNodeKey
             | .MissingHostinfo | .AuthKeyNotSupported { .. } | .BadKeyResponse
-            | .ServerKeyMissing | .TlsConfig | .ResponseTooLarge | .BadJson
-            | .RegisterRejected { .. } => Error.BadConfig,
+            | .ServerKeyMissing | .TlsConfig | .ResponseTooLarge | .BadJson => Error.BadConfig,
+        .RegisterRejected { .. } => Error.LoginFailed,
         .RandomFailed => Error.Io,
         .Closed | .Io { .. } | .Timeout { .. } | .ConnectFailed { .. } | .TlsFailure
             | .NoiseFailure | .UpgradeStatus { .. } | .BadUpgradeResponse | .BadHttpResponse
             | .H2Failure { .. } | .RegisterStatus { .. } | .RateLimited { .. }
             | .MapRejected { .. } | .NodeRemoved | .MapWatchdog | .Protocol
             | .KeyFetchStatus { .. } | .AuthUrlUnchanged | .NodeKeyExpiredAgain => Error.Io
+    }
+}
+
+/// Redacted, bounded text for one control error, safe for the user log and `Status.last_error`.
+/// Server-provided text was already redacted by the control client; the final pass also hides any
+/// key or complete URL that a message might contain.
+priv fn control_error_message(e: control.Error) -> str {
+    let msg: str = ""
+    match e {
+        .BadUrl => msg.push("invalid control URL")
+        .BadConfig => msg.push("invalid configuration")
+        .BadServerName => msg.push("invalid server name")
+        .MissingMachineKey => msg.push("missing machine key")
+        .MissingNodeKey => msg.push("missing node key")
+        .MissingHostinfo => msg.push("missing hostinfo")
+        .AuthKeyNotSupported { kind: _ } => msg.push("unsupported auth key type")
+        .KeyFetchStatus { status } => {
+            msg.push("key fetch HTTP ")
+            std.text.push_u64(mut msg, status.to_u64())
+        }
+        .BadKeyResponse => msg.push("malformed /key response")
+        .ServerKeyMissing => msg.push("server key missing")
+        .TlsConfig => msg.push("TLS configuration failed")
+        .TlsFailure => msg.push("TLS failure")
+        .NoiseFailure => msg.push("Noise handshake failed")
+        .UpgradeStatus { status } => {
+            msg.push("upgrade HTTP ")
+            std.text.push_u64(mut msg, status.to_u64())
+        }
+        .BadUpgradeResponse => msg.push("malformed upgrade response")
+        .BadHttpResponse => msg.push("malformed HTTP response")
+        .H2Failure { stream, code } => {
+            msg.push("HTTP/2 stream ")
+            std.text.push_u64(mut msg, stream.to_u64())
+            msg.push(" failed with code ")
+            std.text.push_u64(mut msg, code.to_u64())
+        }
+        .ResponseTooLarge => msg.push("response too large")
+        .BadJson => msg.push("malformed JSON response")
+        .Io { stage, kind } => {
+            msg.push("I/O error during ")
+            msg.push(std.text.show(stage))
+            msg.push(": ")
+            msg.push(std.sys.IoKind.message(kind))
+        }
+        .Timeout { stage } => {
+            msg.push("timeout during ")
+            msg.push(std.text.show(stage))
+        }
+        .ConnectFailed { stage } => {
+            msg.push("connect failed during ")
+            msg.push(std.text.show(stage))
+        }
+        .RegisterRejected { message } => msg.push(message)
+        .AuthUrlUnchanged => msg.push("login URL unchanged")
+        .RegisterStatus { status } => {
+            msg.push("register HTTP ")
+            std.text.push_u64(mut msg, status.to_u64())
+        }
+        .RateLimited { retry_after_ms } => {
+            msg.push("rate limited; retry after ")
+            std.text.push_u64(mut msg, retry_after_ms)
+            msg.push(" ms")
+        }
+        .MapRejected { status, message } => {
+            msg.push("map HTTP ")
+            std.text.push_u64(mut msg, status.to_u64())
+            msg.push(": ")
+            msg.push(message)
+        }
+        .NodeRemoved => msg.push("node removed from tailnet")
+        .MapWatchdog => msg.push("map stream watchdog expired")
+        .RandomFailed => msg.push("randomness service failed")
+        .NodeKeyExpiredAgain => msg.push("node key expired again")
+        .Protocol => msg.push("protocol error")
+        .Closed => msg.push("client closed")
+    }
+    control.redact_server_text(msg)
+}
+
+/// Interactive login URL prompt state: prints one line at once, then every 5 s while the URL is
+/// needed. Cleared when the login completes or the URL no longer applies.
+priv const AUTH_PROMPT_INTERVAL_MS: u64 = 5_000u64
+
+priv struct AuthPrompt {
+    priv url: Option<str>
+    priv next_ms: Option<u64>
+}
+
+priv fn auth_prompt_new() -> AuthPrompt {
+    AuthPrompt { url: Option.None, next_ms: Option.None }
+}
+
+priv fn auth_prompt_set(mut p: AuthPrompt, url: str, now_ms: u64) {
+    p.url = Option.Some(url.clone())
+    p.next_ms = Option.Some(now_ms)
+}
+
+priv fn auth_prompt_clear(mut p: AuthPrompt) {
+    p.url = Option.None
+    p.next_ms = Option.None
+}
+
+priv fn auth_prompt_next(p: AuthPrompt) -> Option<u64> {
+    p.next_ms
+}
+
+priv fn auth_prompt_url(p: AuthPrompt) -> str {
+    match p.url {
+        .Some(u) => u.clone()
+        .None => ""
+    }
+}
+
+priv fn auth_prompt_take_due(mut p: AuthPrompt, now_ms: u64) -> Option<str> {
+    match p.next_ms {
+        .Some(t) => {
+            if now_ms < t { return Option.None }
+            match p.url.clone() {
+                .Some(u) => {
+                    p.next_ms = Option.Some(now_ms + AUTH_PROMPT_INTERVAL_MS)
+                    Option.Some(u)
+                }
+                .None => Option.None
+            }
+        }
+        .None => Option.None
     }
 }
 
@@ -232,7 +359,10 @@ priv struct NodeRuntime {
     pending_key: Option<tskey.NodePrivate>
     tailnet: str
     backend_state: str
-    auth_url: Option<str>
+    auth_prompt: AuthPrompt
+    last_error: str
+    last_logged_error: str
+    up_error: Option<Error>
     events_sink: Option<std.sync.Sink<StaticEvent>>
     static_dropped_raw: u64
     pending_raw_derp: Vec<PendingRawDerp>
@@ -285,7 +415,10 @@ priv fn empty_runtime(
         pending_key: Option.None
         tailnet: ""
         backend_state: "Starting"
-        auth_url: Option.None
+        auth_prompt: auth_prompt_new()
+        last_error: ""
+        last_logged_error: ""
+        up_error: Option.None
         events_sink: Option.None
         static_dropped_raw: 0u64
         pending_raw_derp: []
@@ -996,12 +1129,28 @@ priv fn handle_tsmp_inbound(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64
 // Runtime pump and operations (all operate on a taken NodeLive)
 // ---------------------------------------------------------------------------
 
-priv fn log_auth_url(rt: NodeRuntime, url: str) needs { std.sys.Stdio } {
+priv fn log_user_line(rt: NodeRuntime, line: str) needs { std.sys.Stdio } {
     if rt.resolved.user_log is LogChoice.Stderr {
-        let msg: str = "tsnet: To authenticate, visit: "
-        msg.push(url)
-        std.sys.Stdio.eprintln(msg)
+        std.sys.Stdio.eprintln(line)
     }
+}
+
+priv fn log_auth_prompt(rt: NodeRuntime, url: str) needs { std.sys.Stdio } {
+    let msg: str = "To start this tsnet server, restart with TS_AUTHKEY set, or go to: "
+    msg.push(url)
+    log_user_line(rt, msg)
+}
+
+/// Prints one user-log line per distinct error while retrying, and remembers the last error for
+/// `Status.last_error`.
+priv fn note_error(mut rt: NodeRuntime, text: str) needs { std.sys.Stdio } {
+    rt.last_error = text.clone()
+    if text.len() == 0u64 { return }
+    if text == rt.last_logged_error { return }
+    rt.last_logged_error = text.clone()
+    let line: str = "tsnet: "
+    line.push(text)
+    log_user_line(rt, line)
 }
 
 priv fn queue_dns(mut rt: NodeRuntime, mut live: NodeLive, kind: DnsKind, host: str) -> bool {
@@ -1057,32 +1206,52 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
             .StateChanged { state } => {
                 match state {
                     .NeedsLogin { url } => {
-                        rt.auth_url = Option.Some(url.clone())
+                        auth_prompt_set(mut rt.auth_prompt, url, now_ms)
                         rt.backend_state = "NeedsLogin"
-                        log_auth_url(rt, url)
                     }
                     .Running => {
                         rt.backend_state = "Running"
-                        rt.auth_url = Option.None
+                        auth_prompt_clear(mut rt.auth_prompt)
+                        rt.last_error = ""
+                        rt.last_logged_error = ""
                     }
                     .Registering => rt.backend_state = "Starting"
-                    .NeedsMachineAuth => rt.backend_state = "NeedsMachineAuth"
-                    .Expired => rt.backend_state = "NeedsLogin"
+                    .NeedsMachineAuth => {
+                        rt.backend_state = "NeedsMachineAuth"
+                        auth_prompt_clear(mut rt.auth_prompt)
+                    }
+                    .Expired => {
+                        rt.backend_state = "NeedsLogin"
+                        auth_prompt_clear(mut rt.auth_prompt)
+                    }
                     .RetryLater { retry_at_ms: _ } => rt.backend_state = "Starting"
-                    .LoggedOut => rt.backend_state = "Stopped"
-                    .Failed { error: _ } => rt.backend_state = "NeedsLogin"
-                    .Idle => rt.backend_state = "NoState"
+                    .LoggedOut => {
+                        rt.backend_state = "Stopped"
+                        auth_prompt_clear(mut rt.auth_prompt)
+                    }
+                    .Failed { error } => {
+                        rt.backend_state = "NeedsLogin"
+                        auth_prompt_clear(mut rt.auth_prompt)
+                        let text: str = control_error_message(error)
+                        note_error(mut rt, text)
+                    }
+                    .Idle => {
+                        rt.backend_state = "NoState"
+                        auth_prompt_clear(mut rt.auth_prompt)
+                    }
                 }
                 rt.control_state = state
             }
             .AuthURL { url } => {
-                rt.auth_url = Option.Some(url.clone())
-                log_auth_url(rt, url)
+                auth_prompt_set(mut rt.auth_prompt, url, now_ms)
             }
             .Netmap { changes } => {
                 on_netmap_event(mut rt, mut live, ctl, changes, now_ms, wall_ms)
             }
-            .Error { error: _, retry_at_ms: _ } => {}
+            .Error { error, retry_at_ms: _ } => {
+                let text: str = control_error_message(error)
+                note_error(mut rt, text)
+            }
             .PingRequest { kind: _, url: _, ip: _, payload: _, log: _ } => {}
             .PingHeadDone { ok: _, status: _ } => {}
             .EarlyNoise { node_key_challenge: _ } => {}
@@ -1106,7 +1275,6 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
             }
         }
     }
-    let _ = now_ms
     let _ = wall
     put_control(mut live, Option.Some(ctl))
     did
@@ -1843,6 +2011,16 @@ priv fn pump_stack_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64) 
 }
 
 priv fn update_up_state(mut rt: NodeRuntime, live: NodeLive) {
+    match rt.control_state {
+        .Failed { error } => {
+            if rt.up_error is .None {
+                let err: Error = map_control_error(error)
+                rt.up_error = Option.Some(err)
+                rt.events.push(BackendEvent.UpFailed { err })
+            }
+        }
+        _ => {}
+    }
     let running = match rt.control_state { .Running => true, _ => false }
     let want = running && live.dp.ready()
     if want && !rt.up_event_sent {
@@ -1949,6 +2127,10 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
         if pump_stack_events(mut rt, mut live, now_ms) { did = true }
         if flush_pending_udp(mut rt, mut live) { did = true }
         more = did
+    }
+    match auth_prompt_take_due(mut rt.auth_prompt, now_ms) {
+        .Some(url) => log_auth_prompt(rt, url)
+        .None => {}
     }
     update_up_state(mut rt, live)
 }
@@ -2110,20 +2292,22 @@ pub fn Node.on_timer(n: Node, mut poller: std.sys.Poller, now_ms: u64, wall_ms: 
 pub fn Node.next_deadline(n: Node, now_ms: u64) -> Option<u64> {
     Shared.with_mutex<NodeState, Option<u64>>(n.inner, |mut st: NodeState| -> Option<u64> {
         match st.rt {
-            .Some(rt) => match rt.live {
-                .Some(live) => {
-                    let best: Option<u64> = Option.None
-                    match live.control {
-                        .Some(ctl) => best = min_opt(best, ctl.next_deadline())
-                        .None => {}
+            .Some(rt) => {
+                let best: Option<u64> = auth_prompt_next(rt.auth_prompt)
+                match rt.live {
+                    .Some(live) => {
+                        match live.control {
+                            .Some(ctl) => best = min_opt(best, ctl.next_deadline())
+                            .None => {}
+                        }
+                        best = min_opt(best, magicsock.Magicsock.next_deadline(live.mc, now_ms))
+                        best = min_opt(best, magicsock.DerpManager.next_deadline(live.dermgr, now_ms))
+                        best = min_opt(best, live.dp.next_deadline(now_ms))
+                        best = min_opt(best, live.stack.next_deadline())
                     }
-                    best = min_opt(best, magicsock.Magicsock.next_deadline(live.mc, now_ms))
-                    best = min_opt(best, magicsock.DerpManager.next_deadline(live.dermgr, now_ms))
-                    best = min_opt(best, live.dp.next_deadline(now_ms))
-                    best = min_opt(best, live.stack.next_deadline())
-                    best
+                    .None => {}
                 }
-                .None => Option.None
+                best
             }
             .None => Option.None
         }
@@ -2740,6 +2924,8 @@ pub fn Node.status(n: Node) -> Status {
                     backend_state: rt.backend_state.clone()
                     tailscale_ips: ips
                     tailnet: rt.tailnet.clone()
+                    auth_url: auth_prompt_url(rt.auth_prompt)
+                    last_error: rt.last_error.clone()
                 }
             }
             .None => Status { running: false, backend_state: "Stopped", tailscale_ips: [], tailnet: "" }
@@ -2764,6 +2950,15 @@ pub fn Node.up_now(n: Node) -> bool {
         match st.rt {
             .Some(rt) => rt.up_now
             .None => false
+        }
+    })
+}
+
+pub fn Node.up_error(n: Node) -> Option<Error> {
+    Shared.with_mutex<NodeState, Option<Error>>(n.inner, |mut st: NodeState| -> Option<Error> {
+        match st.rt {
+            .Some(rt) => rt.up_error
+            .None => Option.None
         }
     })
 }

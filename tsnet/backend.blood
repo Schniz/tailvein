@@ -83,6 +83,8 @@ pub enum BackendEvent {
     UdpReadable { conn: u64 }
     /// Backend state became running (completes pending `Up` calls).
     UpReady
+    /// Login failed permanently; pending `Up` calls fail with `err`.
+    UpFailed { err: Error }
     /// A TSMP ping reply arrived for the pending `Server.ping`.
     PingReply
 }
@@ -100,6 +102,10 @@ pub struct Status {
     pub backend_state: str
     pub tailscale_ips: Vec<std.sys.IpAddr>
     pub tailnet: str
+    /// Interactive login URL while the server needs a login; empty otherwise.
+    pub auth_url: str = ""
+    /// Last control-plane error, redacted; empty when none or after login succeeds.
+    pub last_error: str = ""
 }
 
 /// Poller token ranges. `WAKE_TOKEN` (`u64::MAX`) and the wake channel (`u64::MAX - 255`)
@@ -182,6 +188,8 @@ pub trait Backend {
     fn tailscale_ips(b: Self) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>);
     /// True when the node is logged in and running.
     fn up_now(b: Self) -> bool;
+    /// Permanent failure that must fail `Up` immediately, or None.
+    fn up_error(b: Self) -> Option<Error>;
     /// Starts one TSMP ping to `ip`. The backend reports the reply with a PingReply event.
     fn ping(b: Self, ip: std.sys.IpAddr) -> bool;
     /// Resolves a MagicDNS name (short name or FQDN from the netmap) to an IP address.
@@ -310,6 +318,10 @@ impl Backend for NoBackend {
     fn up_now(b: NoBackend) -> bool {
         let _ = b
         false
+    }
+    fn up_error(b: NoBackend) -> Option<Error> {
+        let _ = b
+        Option.None
     }
     fn ping(b: NoBackend, ip: std.sys.IpAddr) -> bool {
         let _ = b
@@ -561,6 +573,13 @@ pub fn EngineBackend.up_now<F: Backend + ?Discard + std.Portable>(b: EngineBacke
     match b {
         .Real(n) => Node.up_now(n),
         .Fake(f) => f.up_now(),
+    }
+}
+
+pub fn EngineBackend.up_error<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> Option<Error> {
+    match b {
+        .Real(n) => Node.up_error(n),
+        .Fake(f) => f.up_error(),
     }
 }
 

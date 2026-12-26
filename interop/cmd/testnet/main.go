@@ -45,6 +45,7 @@ type readyInfo struct {
 
 func main() {
 	requireAuthKey := flag.String("require-auth-key", "", "if set, control requires this auth key for every node")
+	requireAuth := flag.Bool("require-auth", false, "if set, control requires interactive login for every node")
 	verbose := flag.Bool("verbose", false, "log verbose diagnostics to stderr")
 	derpHTTP := flag.Bool("derp-http", false, "serve DERP over plain HTTP instead of TLS")
 	flag.Parse()
@@ -66,6 +67,7 @@ func main() {
 
 	ln, err := startLocalNet(localNetConfig{
 		RequireAuthKey: *requireAuthKey,
+		RequireAuth:    *requireAuth,
 		Verbose:        *verbose,
 		DERPHTTP:       *derpHTTP,
 	})

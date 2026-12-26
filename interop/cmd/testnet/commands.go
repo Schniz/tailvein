@@ -501,6 +501,37 @@ func (h *cmdHandler) cmdExpire(arg string) any {
 	return expireResp{baseResp: baseResp{OK: true}, Expired: on}
 }
 
+type requireAuthResp struct {
+	baseResp
+	RequireAuth bool `json:"require_auth"`
+}
+
+func (h *cmdHandler) cmdRequireAuth(arg string) any {
+	var on bool
+	switch strings.ToLower(arg) {
+	case "on", "true", "1":
+		on = true
+	case "off", "false", "0":
+		on = false
+	default:
+		return requireAuthResp{baseResp: failResp(errors.New("usage: require-auth on|off"))}
+	}
+	h.ln.control.SetRequireAuth(on)
+	return requireAuthResp{baseResp: baseResp{OK: true}, RequireAuth: on}
+}
+
+type completeAuthResp struct {
+	baseResp
+	Completed bool `json:"completed"`
+}
+
+func (h *cmdHandler) cmdCompleteAuth(url string) any {
+	if ok := h.ln.control.CompleteAuth(url); ok {
+		return completeAuthResp{baseResp: baseResp{OK: true}, Completed: true}
+	}
+	return completeAuthResp{baseResp: failResp(errors.New("unknown auth path")), Completed: false}
+}
+
 // runLine executes one stdin command line and returns the JSON-serializable
 // answer and whether the server should quit.
 func (h *cmdHandler) runLine(line string) (answer any, quit bool) {
@@ -576,6 +607,16 @@ func (h *cmdHandler) runLine(line string) (answer any, quit bool) {
 			return expireResp{baseResp: failResp(errors.New("usage: expire on|off"))}, false
 		}
 		return h.cmdExpire(parts[1]), false
+	case "require-auth":
+		if len(parts) < 2 {
+			return requireAuthResp{baseResp: failResp(errors.New("usage: require-auth on|off"))}, false
+		}
+		return h.cmdRequireAuth(parts[1]), false
+	case "complete-auth":
+		if len(parts) < 2 {
+			return completeAuthResp{baseResp: failResp(errors.New("usage: complete-auth <url>"))}, false
+		}
+		return h.cmdCompleteAuth(parts[1]), false
 	case "quit":
 		return baseResp{OK: true}, true
 	default:

@@ -10,6 +10,12 @@ priv fn show_err(e: tsnet.Error) -> str {
     std.text.show(e)
 }
 
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(b.view_of()) ?? ()
+    std.sys.Stdio.write_out(b"\n") ?? ()
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         run()
@@ -71,18 +77,68 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
     }
     let (server, thread) = started
     defer tsnet.Server.close_join(move server, move thread)
+    if mode == "login" {
+        // Wait until the interactive login URL is visible in Status.
+        let seen: bool = false
+        let timer = std.time.Timer.start()
+        while std.time.Timer.elapsed_ms(timer) < 20_000u64 {
+            let sr: Result<tsnet.Status, tsnet.Error> = try { server.status()? }
+            match move sr {
+                .Ok(st) => {
+                    if st.auth_url.len > 0u64 {
+                        let line: str = "AUTH url="
+                        line.push(st.auth_url)
+                        line.push(" state=")
+                        line.push(clean(st.backend_state))
+                        line.push(" last_error=")
+                        line.push(clean(st.last_error))
+                        out_line(line)
+                        seen = true
+                        break
+                    }
+                }
+                .Err(_) => {}
+            }
+            std.sys.Clock.sleep(std.time.millis(50i64))
+        }
+        if !seen {
+            out_line("AUTH err=no-url")
+        }
+    }
     let up_res: Result<tsnet.Status, tsnet.Error> = try { server.up(30_000_000_000u64)? }
     let st = match move up_res {
         .Ok(v) => v
         .Err(e) => {
+            let s_after: Result<tsnet.Status, tsnet.Error> = try { server.status()? }
+            let last_error: str = match move s_after {
+                .Ok(x) => x.last_error
+                .Err(_) => ""
+            }
             let m: str = "UP err="
             m.push(show_err(e))
+            m.push(" last_error=")
+            m.push(clean(last_error))
             std.sys.Stdio.eprintln(m)
             return 1u8
         }
     }
     let ip4 = if st.tailscale_ips.len() > 0u64 { st.tailscale_ips[0].text() } else { "" }
     let ip6 = if st.tailscale_ips.len() > 1u64 { st.tailscale_ips[1].text() } else { "" }
+    if mode == "login" {
+        let sr2: Result<tsnet.Status, tsnet.Error> = try { server.status()? }
+        match move sr2 {
+            .Ok(s2) => {
+                let l: str = "LOGIN state="
+                l.push(clean(s2.backend_state))
+                l.push(" auth_url_empty=")
+                std.text.push_bool(mut l, s2.auth_url.len == 0u64)
+                l.push(" last_error=")
+                l.push(clean(s2.last_error))
+                out_line(l)
+            }
+            .Err(_) => out_line("LOGIN err=status")
+        }
+    }
     let ready: str = "READY ip4="
     ready.push(ip4)
     ready.push(" ip6=")
@@ -101,7 +157,7 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         std.sys.Stdio.write_out(line) ?? ()
         std.sys.Stdio.write_out("\n") ?? ()
         0u8
-    } else if mode == "serve" {
+    } else if mode == "serve" || mode == "login" {
         run_serve(server, ip4, ip6, args)
     } else if mode == "dial" {
         run_dial1(server, args)

@@ -99,6 +99,7 @@ priv fn listen_accepts_case(network: str, addr: str) -> bool {
         Error.WouldBlock => return false
         Error.Io => return false
         Error.ThreadSpawn => return false
+        Error.LoginFailed => return false
         Error.Closed => return false
         Error.Timeout => return false
     }
@@ -122,6 +123,7 @@ priv fn listen_accepts_case(network: str, addr: str) -> bool {
         Error.WouldBlock => return false
         Error.Io => return false
         Error.ThreadSpawn => return false
+        Error.LoginFailed => return false
         Error.Closed => return false
         Error.Timeout => return false
     }
@@ -187,6 +189,7 @@ test "TestResolveListenAddrUnspecified: wildcard hosts normalize to no host" {
         Error.WouldBlock => ListenAddr { host: Option.None, port: 0u16 }
         Error.Io => ListenAddr { host: Option.None, port: 0u16 }
         Error.ThreadSpawn => ListenAddr { host: Option.None, port: 0u16 }
+        Error.LoginFailed => ListenAddr { host: Option.None, port: 0u16 }
         Error.Closed => ListenAddr { host: Option.None, port: 0u16 }
         Error.Timeout => ListenAddr { host: Option.None, port: 0u16 }
     }

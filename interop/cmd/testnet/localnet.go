@@ -31,9 +31,9 @@ import (
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
-	"tailvein/interop/internal/testcontrol"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailvein/interop/internal/testcontrol"
 )
 
 type localNet struct {
@@ -56,6 +56,7 @@ type localNet struct {
 
 type localNetConfig struct {
 	RequireAuthKey string
+	RequireAuth    bool
 	Verbose        bool
 	DERPHTTP       bool
 }
@@ -163,6 +164,7 @@ func startLocalNet(cfg localNetConfig) (*localNet, error) {
 		MagicDNSDomain: "tail-scale.ts.net",
 		Logf:           logf,
 		RequireAuthKey: cfg.RequireAuthKey,
+		RequireAuth:    cfg.RequireAuth,
 		Verbose:        cfg.Verbose,
 	}
 	controlSrv := httptest.NewUnstartedServer(control)
@@ -175,6 +177,7 @@ func startLocalNet(cfg localNetConfig) (*localNet, error) {
 	}
 	controlSrv.Listener = cLn
 	controlSrv.Start()
+	control.ExplicitBaseURL = controlSrv.URL
 	ln.control = control
 	ln.controlSrv = controlSrv
 	ln.controlURL = controlSrv.URL

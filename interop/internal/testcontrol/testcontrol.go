@@ -1055,6 +1055,13 @@ func (s *Server) addAuthPath(authPath string, nodeKey key.NodePublic) {
 	}
 }
 
+// SetRequireAuth toggles interactive login for future registrations.
+func (s *Server) SetRequireAuth(v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.RequireAuth = v
+}
+
 // CompleteAuth marks the provided path or URL (containing
 // "/auth/...")  as successfully authenticated, unblocking any
 // requests blocked on that in serveRegister.

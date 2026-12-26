@@ -47,4 +47,7 @@ pub enum Error {
     Io
     /// The engine thread could not be spawned.
     ThreadSpawn
+    /// Login is permanently refused (control rejected registration, for example an invalid or
+    /// expired auth key). The server's message is in `Status.last_error`.
+    LoginFailed
 }

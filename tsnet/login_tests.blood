@@ -1,0 +1,106 @@
+// Ported from tailscale.com/tsnet/tsnet.go (printAuthURLLoop) and controlclient auth error
+// reporting tests (BSD-3-Clause)
+namespace tsnet
+
+test "login prompt prints once then repeats every five seconds while needed" {
+    let p = auth_prompt_new()
+    assert auth_prompt_next(p) is .None
+    assert auth_prompt_url(p) == ""
+    assert auth_prompt_take_due(mut p, 1_000u64) is .None
+
+    auth_prompt_set(mut p, "https://control.example/auth/abc", 1_000u64)
+    assert auth_prompt_url(p) == "https://control.example/auth/abc"
+    assert auth_prompt_next(p) == Option.Some(1_000u64)
+    assert auth_prompt_take_due(mut p, 999u64) is .None
+    assert (auth_prompt_take_due(mut p, 1_000u64) ?? "") == "https://control.example/auth/abc"
+    assert auth_prompt_next(p) == Option.Some(6_000u64)
+
+    assert auth_prompt_take_due(mut p, 5_999u64) is .None
+    assert (auth_prompt_take_due(mut p, 6_000u64) ?? "") == "https://control.example/auth/abc"
+    assert auth_prompt_next(p) == Option.Some(11_000u64)
+
+    // A late wake-up still prints once and schedules the next prompt five seconds from then.
+    assert (auth_prompt_take_due(mut p, 12_000u64) ?? "") == "https://control.example/auth/abc"
+    assert auth_prompt_next(p) == Option.Some(17_000u64)
+}
+
+test "login prompt clears on login and reappears immediately after key expiry" {
+    let p = auth_prompt_new()
+    auth_prompt_set(mut p, "https://control.example/auth/first", 1_000u64)
+    assert (auth_prompt_take_due(mut p, 1_000u64) ?? "") == "https://control.example/auth/first"
+    assert auth_prompt_next(p) == Option.Some(6_000u64)
+
+    auth_prompt_clear(mut p)
+    assert auth_prompt_next(p) is .None
+    assert auth_prompt_url(p) == ""
+    assert auth_prompt_take_due(mut p, 6_000u64) is .None
+
+    // Expiry makes control emit a new login URL: the prompt starts again at once.
+    auth_prompt_set(mut p, "https://control.example/auth/second", 20_000u64)
+    assert (auth_prompt_take_due(mut p, 19_999u64) is .None)
+    assert (auth_prompt_take_due(mut p, 20_000u64) ?? "") == "https://control.example/auth/second"
+    assert auth_prompt_next(p) == Option.Some(25_000u64)
+}
+
+test "login errors map to typed tsnet errors with redacted text" {
+    assert map_control_error(control.Error.RegisterRejected { message: "invalid authkey" }) == Error.LoginFailed
+    assert map_control_error(control.Error.TlsFailure) == Error.Io
+    assert map_control_error(control.Error.BadUrl) == Error.BadConfig
+
+    assert control_error_message(control.Error.RegisterRejected { message: "invalid authkey" }) == "invalid authkey"
+    let raw: str = "refused tskey-auth-secret123 at https://control.example/auth/abc?x=1"
+    let msg: str = control_error_message(control.Error.RegisterRejected { message: raw })
+    assert msg.contains("tskey-")
+    assert !msg.contains("secret123")
+    assert !msg.contains("/auth/abc")
+    assert control_error_message(control.Error.TlsFailure) == "TLS failure"
+    assert control_error_message(control.Error.BadUrl) == "invalid control URL"
+    let limited: str = control_error_message(control.Error.RateLimited { retry_after_ms: 2500u64 })
+    assert limited.contains("2500")
+}
+
+test "Status exposes auth_url and last_error; Up fails at once on LoginFailed" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let backend0 = FakeBackend.new(test_node4()?, test_node6()?, false, "t")
+        let ctl = FakeBackend.share(backend0)
+        defer FakeBackend.release(move ctl)
+        let started = Server.start_with_backend(mem_config(1024u64), move backend0)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+
+        FakeBackend.set_login_status(ctl, "https://control.example/auth/url", "TLS failure")
+        let st = server.status()?
+        assert !st.running
+        assert st.auth_url == "https://control.example/auth/url"
+        assert st.last_error == "TLS failure"
+
+        FakeBackend.fail_up(ctl, Error.LoginFailed)
+        let t = std.time.Timer.start()
+        let r: Result<Status, Error> = try { server.up(5_000_000_000u64)? }
+        let ms = std.time.Timer.elapsed_ms(t)
+        let typed = match r {
+            .Err(Error.LoginFailed) => true
+            .Ok(_) => false
+            .Err(_) => false
+        }
+        assert typed
+        assert ms < 1_000u64
+
+        // A pending Up is woken by the UpFailed event.
+        FakeBackend.set_ready(ctl, false)
+        FakeBackend.clear_up_error(ctl)
+        let pending = scope {
+            let t2 = fork { blocked_up(server) }
+            nap(20)
+            FakeBackend.fail_up(ctl, Error.LoginFailed)
+            let _wake: Result<Status, Error> = try { server.status()? }
+            let res: Result<u64, Error> = std.tasks.Task.join_ok(move t2)
+            match res {
+                .Ok(v) => v == 99u64
+                .Err(Error.LoginFailed) => true
+                .Err(_) => false
+            }
+        }
+        assert pending
+    }
+}

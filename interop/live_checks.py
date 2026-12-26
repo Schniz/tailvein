@@ -29,11 +29,12 @@ def log(msg):
 
 
 class Testnet:
-    def __init__(self, extra=()):
+    def __init__(self, extra=(), auth_key=AUTH_KEY):
         self.bin = None
         self.proc = None
         self.ready = None
         self.extra = list(extra)
+        self.auth_key = auth_key
 
     def start(self, tmpdir):
         self.bin = os.path.join(tmpdir, "testnet")
@@ -41,8 +42,12 @@ class Testnet:
             ["go", "build", "-o", self.bin, "./cmd/testnet"],
             cwd=INTEROP, env=ENV, check=True,
         )
+        args = [self.bin]
+        if self.auth_key:
+            args.append("--require-auth-key=" + self.auth_key)
+        args += self.extra
         self.proc = subprocess.Popen(
-            [self.bin, "--require-auth-key=" + AUTH_KEY] + self.extra,
+            args,
             cwd=INTEROP, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, bufsize=1, env=ENV,
         )
@@ -115,10 +120,10 @@ def build_live(tmpdir, release=True):
 class Blood:
     """One Blood node process (live driver)."""
 
-    def __init__(self, live_bin, ready, state_dir, mode="serve", extra=(), ephemeral=False):
+    def __init__(self, live_bin, ready, state_dir, mode="serve", extra=(), ephemeral=False, auth_key=AUTH_KEY, wait_ready=True):
         ca = ready.get("ca_pem_path") or ""
         args = [
-            live_bin, ready["control_url"], ca, state_dir, AUTH_KEY, mode,
+            live_bin, ready["control_url"], ca, state_dir, auth_key, mode,
             "1" if ephemeral else "0",
         ] + list(extra)
         self.proc = subprocess.Popen(
@@ -128,6 +133,8 @@ class Blood:
         self.ready_line = None
         self.ip4 = ""
         self.ip6 = ""
+        if not wait_ready:
+            return
         deadline = time.time() + 45
         while time.time() < deadline:
             r, _, _ = select.select([self.proc.stdout], [], [], 1)
@@ -779,6 +786,160 @@ def check_item7(t, live_bin, ready, tmp):
     return results
 
 
+def check_item8(t, live_bin, ready, tmp):
+    """Interactive login with testcontrol RequireAuth and no auth key: AuthURL in Status and on
+    stderr (repeated), CompleteAuth makes the node Running, restart has no prompt, wrong auth key
+    fails fast with a typed error."""
+    results = []
+    tn = Testnet(auth_key="")
+    try:
+        tn.start(tmp)
+        tn_ready = tn.ready
+        ra = tn.cmd("require-auth on")
+        results.append(("item8 testnet requires interactive auth",
+                        bool(ra.get("ok")) and bool(ra.get("require_auth")), json.dumps(ra)[:200]))
+
+        state = os.path.join(tmp, "state-item8")
+        os.makedirs(state, exist_ok=True)
+        b = Blood(live_bin, tn_ready, state, mode="login", auth_key="", wait_ready=False)
+        url = ""
+        auth_line = ""
+        try:
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                line = b.line(timeout=2)
+                if line is None:
+                    if b.proc.poll() is not None:
+                        break
+                    continue
+                if line.startswith("AUTH "):
+                    auth_line = line
+                    for tok in line.split():
+                        if tok.startswith("url="):
+                            url = tok[4:]
+                    break
+                if line.startswith("READY "):
+                    break
+            results.append(("item8 login URL appears in Status",
+                            url.startswith("http") and "/auth/" in url, auth_line[:240]))
+            # Let the 5 s prompt timer repeat while still waiting for the login.
+            time.sleep(5.6)
+            ca = tn.cmd("complete-auth " + url, timeout=15) if url else {"ok": False}
+            results.append(("item8 testnet completes auth", bool(ca.get("ok")), json.dumps(ca)[:200]))
+            login_line = ""
+            ready_line = ""
+            ip = ""
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                line = b.line(timeout=2)
+                if line is None:
+                    if b.proc.poll() is not None:
+                        break
+                    continue
+                if line.startswith("LOGIN "):
+                    login_line = line
+                if line.startswith("READY "):
+                    ready_line = line
+                    for tok in line.split():
+                        if tok.startswith("ip4="):
+                            ip = tok[4:]
+                    break
+            results.append(("item8 node becomes Running after auth",
+                            ready_line != "" and "state=Running" in ready_line
+                            and login_line != "" and "auth_url_empty=true" in login_line,
+                            (ready_line + " " + login_line)[:260]))
+            servo = b.line(timeout=10)
+            while servo is not None and servo != "SERVE ok" and time.time() < deadline:
+                servo = b.line(timeout=1)
+            echo_ok = False
+            echo_detail = ""
+            if ip:
+                for _ in range(20):
+                    r = tn.cmd("dial %s 7 item8-echo" % ip, timeout=15)
+                    echo_detail = json.dumps(r)[:200]
+                    if r.get("ok") and r.get("reply") == "item8-echo":
+                        echo_ok = True
+                        break
+                    time.sleep(0.3)
+            results.append(("item8 TCP echo after login", echo_ok, echo_detail))
+        finally:
+            rc, out, err = b.stop()
+        prompt = "To start this tsnet server, restart with TS_AUTHKEY set, or go to: " + url
+        n_prompt = err.count("To start this tsnet server")
+        results.append(("item8 login URL printed on stderr and repeated",
+                        url != "" and prompt in err and n_prompt >= 2,
+                        "count=%d stderr=%r" % (n_prompt, err[-1200:])))
+
+        # Restart with the same state: no prompt and traffic works right away.
+        b2 = Blood(live_bin, tn_ready, state, mode="serve", auth_key="")
+        try:
+            sv = b2.line(timeout=10)
+            while sv is not None and sv != "SERVE ok" and time.time() < deadline:
+                sv = b2.line(timeout=1)
+            ip2 = b2.ip4
+            ok_dial = False
+            r2 = {}
+            if ip2 and sv == "SERVE ok":
+                wait_go_peer_known(tn, ip2, timeout=20.0)
+                ok_dial, r2 = retry_dial_echo(tn, ip2, "item8-restart")
+            results.append(("item8 restart with same state works without prompt",
+                            sv == "SERVE ok" and ok_dial,
+                            json.dumps(r2)[:200]))
+        finally:
+            rc2, out2, err2 = b2.stop()
+        results.append(("item8 restart stderr has no login prompt",
+                        "To start this tsnet server" not in err2, repr(err2[-400:])))
+
+        # Expiry with no auth key: the same prompt must appear again.
+        b3 = Blood(live_bin, tn_ready, state, mode="serve", auth_key="")
+        try:
+            sv3 = b3.line(timeout=10)
+            while sv3 is not None and sv3 != "SERVE ok" and time.time() < deadline:
+                sv3 = b3.line(timeout=1)
+            tcmd = tn.cmd("expire on")
+            results.append(("item8 expire on", bool(tcmd.get("ok")), json.dumps(tcmd)[:120]))
+            time.sleep(0.6)
+            tn.cmd("expire off")
+            time.sleep(4.0)
+        finally:
+            rc3, out3, err3 = b3.stop()
+        results.append(("item8 key expiry with no auth key prompts again",
+                        "To start this tsnet server, restart with TS_AUTHKEY set, or go to: " in err3,
+                        repr(err3[-900:])))
+    finally:
+        tn.close()
+
+    # Wrong auth key against the main testnet (RequireAuthKey=AUTH_KEY): fast typed LoginFailed.
+    state_bad = os.path.join(tmp, "state-item8-bad")
+    os.makedirs(state_bad, exist_ok=True)
+    t0 = time.time()
+    bad = Blood(live_bin, ready, state_bad, mode="status", auth_key="tskey-auth-wrong-key", wait_ready=False)
+    try:
+        try:
+            bad.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            bad.proc.kill()
+            bad.proc.wait()
+        elapsed = time.time() - t0
+        bad_err = bad.proc.stderr.read() if bad.proc.stderr else ""
+        bad_out = bad.proc.stdout.read() if bad.proc.stdout else ""
+        results.append(("item8 wrong auth key fails fast with typed LoginFailed",
+                        bad.proc.returncode != 0 and elapsed < 5.0
+                        and "UP err=Error.LoginFailed" in bad_err and "invalid authkey" in bad_err,
+                        "code=%r elapsed=%.2fs err=%r out=%r" % (
+                            bad.proc.returncode, elapsed, bad_err[-300:], bad_out[-120:])))
+    finally:
+        try:
+            bad.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            bad.proc.kill()
+        except Exception:
+            pass
+    return results
+
+
 CHECKS = [
     ("item1", check_item1),
     ("item2", check_item2),
@@ -787,6 +948,7 @@ CHECKS = [
     ("item5", check_item5),
     ("item6", check_item6),
     ("item7", check_item7),
+    ("item8", check_item8),
 ]
 
 

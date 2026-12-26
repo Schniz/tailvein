@@ -1553,19 +1553,34 @@ priv fn complete_up<B: Backend + ?Discard + std.Portable>(mut st: EngineState, b
             let slot = u
             disarm_timer(mut st, slot.timer)
             st.free_ups.push(up_id)
-            let status = backend.status()
-            if resolved.tailnet.len() > 0 && status.tailnet != resolved.tailnet {
-                let reply = slot.reply
-                reply_err(move reply, Error.TailnetMismatch)
-            } else {
-                let reply = slot.reply
-                reply_msg(move reply, Reply.Status(status))
+            match backend.up_error() {
+                .Some(err) => {
+                    let reply = slot.reply
+                    reply_err(move reply, err)
+                }
+                .None => {
+                    let status = backend.status()
+                    if resolved.tailnet.len() > 0 && status.tailnet != resolved.tailnet {
+                        let reply = slot.reply
+                        reply_err(move reply, Error.TailnetMismatch)
+                    } else {
+                        let reply = slot.reply
+                        reply_msg(move reply, Reply.Status(status))
+                    }
+                }
             }
         }
     }
 }
 
 priv fn handle_up<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Clock } {
+    match backend.up_error() {
+        .Some(err) => {
+            reply_err(move reply, err)
+            return
+        }
+        .None => {}
+    }
     if backend.up_now() {
         let status = backend.status()
         if resolved.tailnet.len() > 0 && status.tailnet != resolved.tailnet {
@@ -1705,6 +1720,22 @@ priv fn handle_event<B: Backend + ?Discard + std.Portable>(mut st: EngineState, 
                     .None => false
                 }
                 if has { complete_up(mut st, backend, resolved, i) }
+            }
+        }
+        .UpFailed { err } => {
+            let n = st.ups.len()
+            for i in 0..n {
+                let got = take_up(mut st, i)
+                match move got {
+                    .Some(u) => {
+                        let slot = u
+                        disarm_timer(mut st, slot.timer)
+                        st.free_ups.push(i)
+                        let reply = slot.reply
+                        reply_err(move reply, err)
+                    }
+                    .None => {}
+                }
             }
         }
         .PingReply => {

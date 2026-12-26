@@ -52,6 +52,9 @@ priv struct FakeState {
     machine_pub: Option<[u8; 32]> = Option.None
     node_pub: Option<[u8; 32]> = Option.None
     deadline_ms: Option<u64> = Option.None
+    up_error: Option<Error> = Option.None
+    auth_url: str = ""
+    last_error: str = ""
     timer_calls: u64 = 0u64
     last_timer_wall_ms: i64 = 0i64
     listeners: Map<u64, FakeListener>
@@ -115,6 +118,30 @@ pub fn FakeBackend.stats(b: FakeBackend) -> FakeStats {
 
 pub fn FakeBackend.conn_count(b: FakeBackend) -> u64 {
     FakeBackend.stats(b).conns
+}
+
+/// Test control: publish the login status fields the real backend reports.
+pub fn FakeBackend.set_login_status(b: FakeBackend, auth_url: str, last_error: str) {
+    Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+        s.auth_url = auth_url.clone()
+        s.last_error = last_error.clone()
+    })
+}
+
+/// Test control: forget a previous permanent failure so a later `Up` can pend.
+pub fn FakeBackend.clear_up_error(b: FakeBackend) {
+    Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+        s.up_error = Option.None
+    })
+}
+
+/// Test control: fail a pending or future `Up` permanently.
+pub fn FakeBackend.fail_up(b: FakeBackend, err: Error) {
+    Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+        s.ready = false
+        s.up_error = Option.Some(err)
+        s.events.push(BackendEvent.UpFailed { err })
+    })
 }
 
 priv fn fake_pair(mut s: FakeState, ip: std.sys.IpAddr, port: u16, local_port: u16) -> (u64, u64, std.sys.SocketAddr, std.sys.SocketAddr) {
@@ -625,7 +652,7 @@ impl Backend for FakeBackend {
         Shared.with_mutex<FakeState, Status>(b.state, |mut s: FakeState| -> Status {
             let ips: Vec<std.sys.IpAddr> = [s.node4, s.node6]
             let state_name: str = if s.ready { "Running" } else { "NeedsLogin" }
-            Status { running: s.ready, backend_state: state_name, tailscale_ips: ips, tailnet: s.tailnet.clone() }
+            Status { running: s.ready, backend_state: state_name, tailscale_ips: ips, tailnet: s.tailnet.clone(), auth_url: s.auth_url.clone(), last_error: s.last_error.clone() }
         })
     }
     fn tailscale_ips(b: FakeBackend) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>) {
@@ -646,6 +673,14 @@ impl Backend for FakeBackend {
     }
     fn up_now(b: FakeBackend) -> bool {
         Shared.with_mutex<FakeState, bool>(b.state, |mut s: FakeState| -> bool { s.ready })
+    }
+    fn up_error(b: FakeBackend) -> Option<Error> {
+        Shared.with_mutex<FakeState, Option<Error>>(b.state, |mut s: FakeState| -> Option<Error> {
+            match s.up_error {
+                .Some(e) => Option.Some(e)
+                .None => Option.None
+            }
+        })
     }
     fn shutdown(move b: FakeBackend) {
         Shared.release_mutex<FakeState>(move b.state)
