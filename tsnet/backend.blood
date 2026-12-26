@@ -83,6 +83,8 @@ pub enum BackendEvent {
     UdpReadable { conn: u64 }
     /// Backend state became running (completes pending `Up` calls).
     UpReady
+    /// A TSMP ping reply arrived for the pending `Server.ping`.
+    PingReply
 }
 
 /// Peer identity returned by WhoIs.
@@ -180,6 +182,8 @@ pub trait Backend {
     fn tailscale_ips(b: Self) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>);
     /// True when the node is logged in and running.
     fn up_now(b: Self) -> bool;
+    /// Starts one TSMP ping to `ip`. The backend reports the reply with a PingReply event.
+    fn ping(b: Self, ip: std.sys.IpAddr) -> bool;
     /// Consumes the backend when the engine thread exits.
     fn shutdown(move b: Self);
 }
@@ -303,6 +307,11 @@ impl Backend for NoBackend {
     }
     fn up_now(b: NoBackend) -> bool {
         let _ = b
+        false
+    }
+    fn ping(b: NoBackend, ip: std.sys.IpAddr) -> bool {
+        let _ = b
+        let _ = ip
         false
     }
     fn shutdown(move b: NoBackend) {
@@ -444,6 +453,14 @@ pub fn EngineBackend.udp_recv<F: Backend + ?Discard + std.Portable>(b: EngineBac
     match b {
         .Real(n) => Node.udp_recv(n, conn, max),
         .Fake(f) => f.udp_recv(conn, max),
+    }
+}
+
+pub fn EngineBackend.ping<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, ip: std.sys.IpAddr) -> bool
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    match b {
+        .Real(n) => Node.ping(n, ip),
+        .Fake(f) => f.ping(ip),
     }
 }
 

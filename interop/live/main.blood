@@ -111,6 +111,8 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         run_dial_many(server, args)
     } else if mode == "listen" {
         run_listen_echo(server, args)
+    } else if mode == "ping" {
+        run_ping1(server, args)
     } else {
         std.sys.Stdio.eprintln("ERR unknown mode")
         2u8
@@ -409,6 +411,45 @@ priv fn run_dial_many(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sy
     std.sys.Stdio.write_out(out) ?? ()
     std.sys.Stdio.write_out("\n") ?? ()
     if ok == count { 0u8 } else { 1u8 }
+}
+
+priv fn run_ping1(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 7u64 {
+        std.sys.Stdio.write_out("PING err=usage\n") ?? ()
+        return 2u8
+    }
+    let ip_str = args[6].clone()
+    let ip_res: Result<std.sys.IpAddr, std.Malformed> = try { std.sys.IpAddr.parse(ip_str)? }
+    let ip = match move ip_res {
+        .Ok(v) => v
+        .Err(_) => {
+            std.sys.Stdio.write_out("PING err=badip\n") ?? ()
+            return 2u8
+        }
+    }
+    let timer = std.time.Timer.start()
+    let r: Result<u64, tsnet.Error> = try { tsnet.Server.ping(server, ip, 5_000_000_000u64)? }
+    let ms = std.time.Timer.elapsed_ms(timer)
+    match move r {
+        .Ok(lat) => {
+            let out: str = "PING ok latency_ms="
+            std.text.push_u64(mut out, lat)
+            out.push(" elapsed_ms=")
+            std.text.push_u64(mut out, ms)
+            std.sys.Stdio.write_out(out) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            0u8
+        }
+        .Err(e) => {
+            let out: str = "PING err="
+            out.push(show_err(e))
+            out.push(" elapsed_ms=")
+            std.text.push_u64(mut out, ms)
+            std.sys.Stdio.write_out(out) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            1u8
+        }
+    }
 }
 
 priv fn run_listen_echo(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {

@@ -633,6 +633,11 @@ impl Backend for FakeBackend {
             (Option.Some(s.node4), Option.Some(s.node6))
         })
     }
+    fn ping(b: FakeBackend, ip: std.sys.IpAddr) -> bool {
+        let _ = b
+        let _ = ip
+        false
+    }
     fn up_now(b: FakeBackend) -> bool {
         Shared.with_mutex<FakeState, bool>(b.state, |mut s: FakeState| -> bool { s.ready })
     }

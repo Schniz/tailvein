@@ -255,8 +255,71 @@ def check_item1(t, live_bin, ready, tmp):
     return results
 
 
+def find_line(lines, prefix):
+    for l in lines:
+        if l.startswith(prefix):
+            return l
+    return ""
+
+
+def kv(line):
+    out = {}
+    for tok in line.split(" "):
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = v
+    return out
+
+
+def check_item2(t, live_bin, ready, tmp):
+    """UDP both ways and ping both ways."""
+    results = []
+    state = os.path.join(tmp, "state-item2")
+    os.makedirs(state, exist_ok=True)
+    b = Blood(live_bin, ready, state, mode="serve")
+    try:
+        assert b.line(timeout=10) == "SERVE ok"
+        ip = b.ip4
+        # Go -> Blood UDP echo.
+        payload = "udp-go-to-blood"
+        r = t.cmd("udp %s 7 %s" % (ip, payload))
+        ok = bool(r.get("ok")) and r.get("reply") == payload
+        results.append(("item2 UDP Go->Blood echo", ok, json.dumps(r)[:300]))
+
+        # Blood -> Go UDP echo.
+        payload = "udp-blood-to-go"
+        code, lines, err, _ = one_shot(
+            live_bin, ready, os.path.join(tmp, "state-item2b"), "udp",
+            ["100.64.0.1:7", payload], timeout=30)
+        line = find_line(lines, "UDP ok")
+        fields = kv(line)
+        ok = code == 0 and fields.get("reply_hex") == hexs(payload)
+        results.append(("item2 UDP Blood->Go echo", ok, "code=%d %r err=%s" % (code, line, err[-200:])))
+
+        # Go -> Blood ping: disco and TSMP.
+        r = t.cmd("ping %s" % ip, timeout=40)
+        disco = r.get("disco") or {}
+        tsmp = r.get("tsmp") or {}
+        ok = bool(r.get("ok")) and bool(disco.get("ok")) and bool(tsmp.get("ok"))
+        results.append(("item2 ping Go->Blood (disco+TSMP)", ok,
+                        "disco=%s tsmp=%s" % (json.dumps(disco)[:200], json.dumps(tsmp)[:200])))
+
+        # Blood -> Go ping (TSMP ping, Go peer answers pong).
+        code, lines, err, _ = one_shot(
+            live_bin, ready, os.path.join(tmp, "state-item2c"), "ping",
+            ["100.64.0.1"], timeout=30)
+        line = find_line(lines, "PING ok")
+        ok = code == 0 and line != ""
+        results.append(("item2 ping Blood->Go (TSMP)", ok,
+                        "code=%d %r err=%s" % (code, line, err[-200:])))
+    finally:
+        b.stop()
+    return results
+
+
 CHECKS = [
     ("item1", check_item1),
+    ("item2", check_item2),
 ]
 
 

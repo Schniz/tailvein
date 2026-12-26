@@ -13,6 +13,7 @@ pub enum TimerKind {
     Dial
     PacketRead
     Up
+    Ping
 }
 
 @derive(Copy, Eq)
@@ -40,6 +41,7 @@ pub enum Reply {
     Status(Status)
     IPs { v4: Option<std.sys.IpAddr>, v6: Option<std.sys.IpAddr> }
     WhoIs(Option<PeerIdentity>)
+    Pong { latency_ms: u64 }
     Err(Error)
 }
 
@@ -60,6 +62,7 @@ priv enum Cmd {
     Up { timeout_ns: u64, reply: std.sync.Sink<Reply> }
     TailscaleIPs { reply: std.sync.Sink<Reply> }
     WhoIs { ip: std.sys.IpAddr, reply: std.sync.Sink<Reply> }
+    Ping { ip: std.sys.IpAddr, timeout_ns: u64, reply: std.sync.Sink<Reply> }
     Shutdown { reply: std.sync.Sink<Reply> }
 }
 
@@ -98,6 +101,7 @@ priv fn reject_cmd(move cmd: Cmd) {
         .Up { timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
         .TailscaleIPs { reply } => reply_err(move reply, Error.Closed)
         .WhoIs { ip: _, reply } => reply_err(move reply, Error.Closed)
+        .Ping { ip: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
         .Shutdown { reply } => reply_err(move reply, Error.Closed)
     }
 }
@@ -205,6 +209,9 @@ priv struct EngineState {
     timers: std.sys.TimerHeap
     timer_owner: Map<u64, TimerOwner>
     next_timer: u64
+    ping_reply: Option<std.sync.Sink<Reply>>
+    ping_timer: u64
+    ping_start_ns: u64
 }
 
 priv fn EngineState.new() -> EngineState {
@@ -235,6 +242,9 @@ priv fn EngineState.new() -> EngineState {
         timers: std.sys.TimerHeap.new(),
         timer_owner: Map.new<u64, TimerOwner>(),
         next_timer: 0u64,
+        ping_reply: Option.None,
+        ping_timer: 0u64,
+        ping_start_ns: 0u64,
     }
 }
 
@@ -826,6 +836,11 @@ priv fn engine_main<B: Backend + ?Discard + std.Portable>(move cmds: std.sync.Ch
 
 /// Replies Closed to every pending operation and frees every slot, then shuts the backend down.
 priv fn shutdown_engine<B: Backend + ?Discard + std.Portable>(move st: EngineState, move backend: EngineBackend<B>, mut poll0: std.sys.Poller)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let pending_ping = move st.ping_reply
+    match move pending_ping {
+        .Some(reply) => reply_err(move reply, Error.Closed)
+        .None => {}
+    }
     std.Vec.drain_with<Option<ConnSlot>>(move st.conns) { move o =>
         free_conn_opt(move o)
     }
@@ -913,6 +928,10 @@ priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
         }
         .WhoIs { ip, reply } => {
             reply_msg(move reply, Reply.WhoIs(backend.whois(ip)))
+            Option.None
+        }
+        .Ping { ip, timeout_ns, reply } => {
+            handle_ping(mut st, backend, ip, timeout_ns, move reply)
             Option.None
         }
         .Shutdown { reply } => Option.Some(reply)
@@ -1465,6 +1484,35 @@ priv fn handle_up<B: Backend + ?Discard + std.Portable>(mut st: EngineState, bac
     put_up(mut st, id, PendingUpSlot { reply, timer })
 }
 
+priv fn handle_ping<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, ip: std.sys.IpAddr, timeout_ns: u64, move reply: std.sync.Sink<Reply>) needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let busy = match st.ping_reply {
+        .Some(_) => true
+        .None => false
+    }
+    if busy {
+        reply_err(move reply, Error.Busy)
+        return
+    }
+    if timeout_ns == 0u64 {
+        reply_err(move reply, Error.Timeout)
+        return
+    }
+    let ok = backend.ping(ip)
+    if !ok {
+        reply_err(move reply, Error.ConnectionRefused)
+        return
+    }
+    let now = std.sys.Clock.now()
+    let timer = arm_timer(mut st, TimerKind.Ping, 0u64, timeout_ns, now)
+    let old = std.mem.replace(mut st.ping_reply, Option.Some(reply))
+    match move old {
+        .Some(r) => reply_err(move r, Error.Closed)
+        .None => {}
+    }
+    st.ping_timer = timer
+    st.ping_start_ns = now
+}
+
 priv fn handle_event<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, resolved: Resolved, ev: BackendEvent)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     match ev {
         .Accepted { listener } => {
@@ -1560,6 +1608,20 @@ priv fn handle_event<B: Backend + ?Discard + std.Portable>(mut st: EngineState, 
                     .None => false
                 }
                 if has { complete_up(mut st, backend, resolved, i) }
+            }
+        }
+        .PingReply => {
+            let old = std.mem.replace(mut st.ping_reply, Option.None)
+            match move old {
+                .Some(reply) => {
+                    let timer = st.ping_timer
+                    disarm_timer(mut st, timer)
+                    st.ping_timer = 0u64
+                    let now = std.sys.Clock.now()
+                    let elapsed = if now > st.ping_start_ns { now - st.ping_start_ns } else { 0u64 }
+                    reply_msg(move reply, Reply.Pong { latency_ms: elapsed / 1_000_000u64 })
+                }
+                .None => {}
             }
         }
     }
@@ -1794,6 +1856,14 @@ priv fn expire_one<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
                     st.free_ups.push(o.id)
                     up_slot_err(move u, Error.Timeout)
                 }
+                .None => {}
+            }
+        }
+        .Ping => {
+            let old = std.mem.replace(mut st.ping_reply, Option.None)
+            st.ping_timer = 0u64
+            match move old {
+                .Some(reply) => reply_err(move reply, Error.Timeout)
                 .None => {}
             }
         }
@@ -2152,6 +2222,17 @@ pub fn Server.whois(server: Server, ip: std.sys.IpAddr) -> Option<PeerIdentity> 
     let rep = submit(server.sink, server.waker, Cmd.WhoIs { ip, reply }, move ch)?
     match rep {
         .WhoIs(id) => id
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn Server.ping(server: Server, ip: std.sys.IpAddr, timeout_ns: u64) -> u64 fails { Error } {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(server.sink, server.waker, Cmd.Ping { ip, timeout_ns, reply }, move ch)?
+    match rep {
+        .Pong { latency_ms } => latency_ms
         .Err(err) => fail err
         _ => fail Error.Unsupported
     }
