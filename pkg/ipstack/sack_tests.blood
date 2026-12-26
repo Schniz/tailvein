@@ -1,0 +1,299 @@
+namespace ipstack
+
+// --- Focused RFC 2018 SACK block selection test ---
+
+priv fn sack_send_data(mut b: Stack, src_port: u16, dst_port: u16, seq: u32, ack: u32, payload: [u8]) fails { std.Malformed, Error } {
+    let seg = TcpSegment {
+        src_port
+        dst_port
+        seq
+        ack
+        flags: TCP_ACK | TCP_PSH
+        window: 4096
+    }
+    let seg_len = tcp_segment_len(seg, payload.len())
+    let pkt = std.bytes.Bytes.new()
+    let _ = ipv4_header(mut pkt, p4("10.0.0.1")?, p4("10.0.0.2")?, PROTO_TCP, 64, 20, seg_len)?
+    let s = tcp_write_header(mut pkt, seg) ?? 0
+    pkt.push_bytes(payload)
+    tcp_finish_checksum(mut pkt, .V4(p4("10.0.0.1")?), .V4(p4("10.0.0.2")?), s)
+    b.on_packet(40, pkt.view_of())
+}
+
+priv fn sack_collect_ack(mut b: Stack, mut arena: OutArena) -> Option<TcpHeader> {
+    let _ = b.poll(41, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        let info = parse_ip(bytes) ?? return Option.None
+        let tcpseg = bytes[info.payload_off..info.payload_off + info.payload_len]
+        let th = parse_tcp(tcpseg, info.src, info.dst) ?? return Option.None
+        if (th.flags & TCP_ACK) != 0 { return Option.Some(th) }
+    }
+    Option.None
+}
+
+test "SACK reports the most recent merged contiguous block first" {
+    let (a, b) = fpair()?
+    let (ln, c, srv) = fconnect(mut a, mut b, 201)?
+    let _ = ln
+    let cidx = handle_index(c)
+    let sidx = handle_index(srv)
+    let sport = a.sockets[cidx].local.port()
+    let dport = b.sockets[sidx].local.port()
+    let rcv = b.sockets[sidx].tcp.rcv_nxt
+    let ack = b.sockets[sidx].tcp.snd_nxt
+    let arena = OutArena.new()
+    // Four disjoint out-of-order blocks.
+    let p: [u8; 4] = [0x41u8; 4]
+    sack_send_data(mut b, sport, dport, sadd(rcv, 16), ack, p)?
+    let _ = sack_collect_ack(mut b, mut arena); arena.clear()
+    sack_send_data(mut b, sport, dport, sadd(rcv, 32), ack, p)?
+    let _ = sack_collect_ack(mut b, mut arena); arena.clear()
+    sack_send_data(mut b, sport, dport, sadd(rcv, 48), ack, p)?
+    let _ = sack_collect_ack(mut b, mut arena); arena.clear()
+    sack_send_data(mut b, sport, dport, sadd(rcv, 64), ack, p)?
+    let _ = sack_collect_ack(mut b, mut arena); arena.clear()
+    // Receive a segment adjacent to the lowest block: it merges to [16,24), not cumulative advance.
+    sack_send_data(mut b, sport, dport, sadd(rcv, 20), ack, p)?
+    let th = sack_collect_ack(mut b, mut arena) ?? return
+    assert th.options.sack_count >= 1u8
+    assert th.options.sack[0][0] == sadd(rcv, 16)
+    assert th.options.sack[0][1] == sadd(rcv, 24)
+}
+
+// --- Deterministic scattered GRO-sized hole simulation (~0.125 ms link) ---
+
+priv struct ScatterPacket {
+    pub to_b: bool
+    pub data: Vec<u8>
+}
+
+priv struct ScatterSim {
+    pub a: Stack
+    pub b: Stack
+    pub queue: Vec<ScatterPacket>
+    pub arena_a: OutArena
+    pub arena_b: OutArena
+    pub now: u64
+    pub started: bool
+    pub base_seq: u32
+    pub max_off: u64
+    pub new_index: u64
+    pub dropped_new: u64
+    pub dropped_payload: u64
+    pub first_drop_ms: u64
+    pub last_drop_ms: u64
+    pub tail_dropped: u64
+    pub b_pending: u64
+}
+
+priv fn scatter_config() -> Config {
+    let c = Config.default()
+    c.mtu = 1280
+    c.rto_min_ms = 200
+    c.rto_max_ms = 1000
+    c.delayed_ack_ms = 40
+    c.timewait_ms = 100
+    c.initial_buf = 4096
+    c.max_send_buf = 4_000_000
+    c.max_recv_buf = 4_000_000
+    c.max_ooo_segments = 4096
+    c.max_ooo_bytes = 4_000_000
+    c.max_sockets = 64
+    c.max_syn_backlog = 16
+    c.max_accept_backlog = 16
+    c.max_fallback_syns = 8
+    c.max_timewait = 16
+    c
+}
+
+priv fn scatter_parse_tcp_data(bytes: [u8]) -> Option<(u32, u64)> {
+    if bytes.len() < 40u64 { return Option.None }
+    if bytes[9] != PROTO_TCP { return Option.None }
+    let ihl: u64 = (bytes[0] & 15u8).to_u64() * 4u64
+    if ihl < 20u64 || bytes.len() < ihl + 20u64 { return Option.None }
+    let thl: u64 = (bytes[ihl + 12u64] >> 4u8).to_u64() * 4u64
+    if thl < 20u64 || bytes.len() < ihl + thl { return Option.None }
+    let payload: u64 = bytes.len() - ihl - thl
+    if payload == 0u64 { return Option.None }
+    let seq = std.bytes.load_u32_be(bytes, ihl + 4u64)
+    Option.Some((seq, payload))
+}
+
+priv fn scatter_hole_index(idx: u64) -> bool {
+    // 64 warm-up segments, then 7 scattered holes of 24 segments separated by 32 received segments.
+    if idx >= 64u64 && idx < 88u64 { return true }
+    if idx >= 120u64 && idx < 144u64 { return true }
+    if idx >= 176u64 && idx < 200u64 { return true }
+    if idx >= 232u64 && idx < 256u64 { return true }
+    if idx >= 288u64 && idx < 312u64 { return true }
+    if idx >= 344u64 && idx < 368u64 { return true }
+    if idx >= 400u64 && idx < 424u64 { return true }
+    false
+}
+
+priv fn scatter_new(burst_unused: u64) -> ScatterSim fails { std.Malformed } {
+    let _ = burst_unused
+    let sa: [u8; 16] = [0x73; 16]
+    let sb: [u8; 16] = [0x74; 16]
+    let a = Stack.with_config(sa, scatter_config())
+    let b = Stack.with_config(sb, scatter_config())
+    a.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?))
+    b.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?))
+    ScatterSim { a, b, queue: [], arena_a: OutArena.new(), arena_b: OutArena.new(), now: 0,
+                 started: false, base_seq: 0u32, max_off: 0u64, new_index: 0u64,
+                 dropped_new: 0u64, dropped_payload: 0u64, first_drop_ms: 0u64,
+                 last_drop_ms: 0u64, tail_dropped: 0u64, b_pending: 0u64 }
+}
+
+priv fn scatter_collect(arena: OutArena) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(arena.packets.len())
+    for span in arena.packets {
+        out.push(std.slice.to_vec(arena.buf.view_range(span.off, span.off + span.len)))
+    }
+    out
+}
+
+priv fn scatter_enqueue(mut s: ScatterSim, to_b: bool, bytes: [u8]) {
+    if bytes.len() == 0 { return }
+    if to_b {
+        let info = scatter_parse_tcp_data(bytes)
+        if info is .Some(v) {
+            let seq = v.0
+            let plen = v.1
+            if !s.started {
+                s.started = true
+                s.base_seq = seq
+                s.max_off = plen
+            } else {
+                let off = seq.wrapping_sub(s.base_seq).to_u64()
+                if off >= s.max_off {
+                    let end = off + plen
+                    if end > s.max_off { s.max_off = end }
+                    let idx = s.new_index
+                    s.new_index += 1u64
+                    if scatter_hole_index(idx) {
+                        s.dropped_new += 1u64
+                        s.dropped_payload += plen
+                        if s.first_drop_ms == 0u64 { s.first_drop_ms = s.now }
+                        s.last_drop_ms = s.now
+                        return
+                    }
+                }
+            }
+        }
+    }
+    if s.queue.len() >= 1024u64 {
+        s.tail_dropped += 1u64
+        return
+    }
+    s.queue.push(ScatterPacket { to_b, data: std.slice.to_vec(bytes) })
+}
+
+priv fn scatter_step(mut s: ScatterSim) {
+    s.now += 1u64
+    let sub: u64 = 0u64
+    while sub < 8u64 {
+        let drain: u64 = 0u64
+        while s.queue.len() > 0u64 && drain < 28u64 {
+            if s.queue.try_remove(0) is .Some(it) {
+                let b = it.data.view_of()
+                if it.to_b {
+                    s.b.on_packet(s.now, b)
+                    s.b_pending += 1u64
+                } else {
+                    s.a.on_packet(s.now, b)
+                }
+            }
+            drain += 1u64
+        }
+        let _ = s.a.poll(s.now, mut s.arena_a)
+        let pa = scatter_collect(s.arena_a)
+        s.arena_a.clear()
+        for p in move pa { scatter_enqueue(mut s, true, p.view_of()) }
+        // Receiver engine turn: process a GRO-sized batch before one poll/ACK.
+        if s.b_pending >= 200u64 || (s.queue.len() == 0u64 && s.b_pending > 0u64) {
+            let _ = s.b.poll(s.now, mut s.arena_b)
+            let pb = scatter_collect(s.arena_b)
+            s.arena_b.clear()
+            s.b_pending = 0u64
+            for p in move pb { scatter_enqueue(mut s, false, p.view_of()) }
+        }
+        sub += 1u64
+    }
+}
+
+test "scattered GRO-sized holes deterministic 0.125ms link" {
+    provide { std.sys.Host } {
+        let s = scatter_new(0u64)?
+        let ln = s.b.listen(f4("10.0.0.2", 80)?)?
+        let c = s.a.tcp_connect(0, f4("10.0.0.1", 0)?, f4("10.0.0.2", 80)?)?
+        let _ = s.a.tcp_set_nodelay(c, true)?
+        let srv: u64 = 0u64
+        let hs: u64 = 0u64
+        while hs < 40u64 && srv == 0u64 {
+            scatter_step(mut s)
+            if s.b.tcp_accept(ln)? is .Some(h) { srv = h }
+            hs += 1u64
+        }
+        if srv == 0u64 { assert false; return }
+        let cidx = handle_index(c)
+        let mss = s.a.sockets[cidx].tcp.our_mss.to_u64()
+        s.a.sockets[cidx].tcp.cwnd = mss * 512u64
+        s.a.sockets[cidx].tcp.ssthresh = mss * 512u64
+        let total: u64 = 480u64 * mss
+        let payload: Vec<u8> = Vec.filled(total, 0x5a)
+        let sent: u64 = 0u64
+        while sent < total {
+            let n = s.a.tcp_send(s.now, c, payload[sent..]) ?? 0u64
+            if n == 0u64 { break }
+            sent += n
+        }
+        if sent != total { assert false; return }
+        let got: u64 = 0u64
+        let steps: u64 = 0u64
+        let out = std.bytes.Bytes.new()
+        while got < total && steps < 5000u64 {
+            scatter_step(mut s)
+            out.clear()
+            let n = s.b.tcp_recv(s.now, srv, mut out, 200000u64) ?? 0u64
+            got += n
+            steps += 1u64
+        }
+        let st = s.a.stats
+        let dup_bytes = if st.retransmit_bytes > s.dropped_payload { st.retransmit_bytes - s.dropped_payload } else { 0u64 }
+        std.sys.Stdio.eprintln("SCATTER drops=${s.dropped_new} lost_bytes=${s.dropped_payload} tail_dropped=${s.tail_dropped} retx_bytes=${st.retransmit_bytes} dup_bytes=${dup_bytes} fast=${st.fast_retransmits} sack=${st.sack_retransmits} probes=${st.recovery_probes} pto=${st.pto_events} rto=${st.rto_events} first_drop=${s.first_drop_ms} last_drop=${s.last_drop_ms} done=${s.now}")
+        assert got == total
+        assert s.tail_dropped == 0u64
+    }
+}
+
+
+test "SACK recent block handles overlap, bounds and sequence wrap" {
+    let sa: [u8; 16] = [0x75; 16]
+    let s = Stack.new(sa)
+    let .Some(h) = alloc_socket(mut s, .Tcp) else { assert false; return }
+    let idx = handle_index(h)
+    let rcv: u32 = 0xffff_fff0u32
+    s.sockets[idx].tcp.rcv_nxt = rcv
+    s.sockets[idx].tcp.sack_ok = true
+    let p: [u8; 4] = [0x42u8; 4]
+    assert ooo_insert(mut s, idx, sadd(rcv, 16), p)
+    assert ooo_insert(mut s, idx, sadd(rcv, 24), p)
+    assert ooo_insert(mut s, idx, sadd(rcv, 40), p)
+    assert ooo_insert(mut s, idx, sadd(rcv, 56), p)
+    // Overlapping/adjacent lower segment merges the wrapped block and becomes the recent block.
+    assert ooo_insert(mut s, idx, sadd(rcv, 20), p)
+    let seg0 = TcpSegment {
+        src_port: 1
+        dst_port: 2
+        seq: 0
+        ack: rcv
+        flags: TCP_ACK
+        window: 4096
+    }
+    let seg = attach_sack(move seg0, s.sockets[idx].tcp)
+    assert seg.sack_count == 3u8
+    assert seg.sack[0][0] == sadd(rcv, 16)
+    assert seg.sack[0][1] == sadd(rcv, 28)
+}

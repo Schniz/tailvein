@@ -300,6 +300,8 @@ pub struct TcpConn {
     pub peer_sack_count: u8 = 0
     pub peer_sack: [[u32; 2]; 4] = [[0, 0], [0, 0], [0, 0], [0, 0]]
     pub sack_blocks: Vec<SackRange> = []
+    /// Start of the most recently received merged out-of-order block (RFC 2018 first SACK block).
+    pub sack_recent: Option<u32> = .None
     pub high_rxt: u32 = 0
     pub recovery_retx: u64 = 0
     pub recovery_probe_deadline: Option<u64> = .None

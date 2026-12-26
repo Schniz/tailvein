@@ -199,9 +199,29 @@ priv fn attach_sack(move seg: TcpSegment, tcp: TcpConn) -> TcpSegment {
     if !tcp.sack_ok || tcp.ooo.len() == 0 { return seg }
     let n = tcp.ooo.len()
     let k: u64 = 0
+    let recent: Option<u32> = tcp.sack_recent
+    // RFC 2018: the first SACK block reports the contiguous block that contains the segment
+    // that triggered this ACK (unless the ACK advanced the cumulative acknowledgment).
+    if recent is .Some(rs) {
+        let i: u64 = 0
+        while i < n && k < 3 {
+            if tcp.ooo[i].seq == rs {
+                seg.sack[k][0] = tcp.ooo[i].seq
+                seg.sack[k][1] = sadd(tcp.ooo[i].seq, tcp.ooo[i].data.len())
+                k += 1
+                break
+            }
+            i += 1
+        }
+    }
     let idx = n
     while idx > 0 && k < 3 {
         idx -= 1
+        let skip_recent: bool = match recent {
+            .Some(rs) => tcp.ooo[idx].seq == rs,
+            .None => false,
+        }
+        if skip_recent { continue }
         seg.sack[k][0] = tcp.ooo[idx].seq
         seg.sack[k][1] = sadd(tcp.ooo[idx].seq, tcp.ooo[idx].data.len())
         k += 1
@@ -775,6 +795,7 @@ priv fn ooo_insert(mut s: Stack, idx: u64, seq: u32, data: [u8]) -> bool {
     }
     s.sockets[idx].tcp.ooo.push(OooSeg { seq: mstart, data: buf })
     s.sockets[idx].tcp.ooo_bytes += merged_len
+    s.sockets[idx].tcp.sack_recent = .Some(mstart)
     // Insertion sort by sequence (at most max_ooo_segments entries).
     let n = s.sockets[idx].tcp.ooo.len()
     let i5: u64 = 1
@@ -831,6 +852,7 @@ priv fn tcp_accept_data(
         data = data[0..trim]
     }
     if seq == rcv_nxt {
+        s.sockets[idx].tcp.sack_recent = .None
         let initial = s.config.initial_buf
         let pushed = Ring.push_bytes_upto(mut s.sockets[idx].tcp.rcv_buf, data, initial)
         s.sockets[idx].tcp.rcv_nxt = sadd(s.sockets[idx].tcp.rcv_nxt, pushed)
@@ -2328,6 +2350,7 @@ priv fn tcp_poll_socket(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
             s.sockets[idx].tcp.pto_deadline = .None
             s.sockets[idx].tcp.limited = 0
             s.sockets[idx].tcp.sack_blocks.clear()
+            s.sockets[idx].tcp.sack_recent = .None
             let rto = s.sockets[idx].tcp.rto_ms * 2
             if rto > s.config.rto_max_ms { rto = s.config.rto_max_ms }
             s.sockets[idx].tcp.rto_ms = rto
