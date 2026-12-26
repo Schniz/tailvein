@@ -41,9 +41,16 @@ pub struct DataPlane {
     priv caps: pktfilter.CapIndex
     priv caps_dirty: bool
     priv users: Map<i64, tailcfg.UserProfile>
+    /// WireGuard pre-shared key applied to newly configured peers (tailcat static mode).
+    priv peer_preshared_key: Option<[u8; 32]>
 }
 
 pub fn DataPlane.new(node_key: tskey.NodePrivate) -> DataPlane needs { std.sys.Random } fails { Error } {
+    DataPlane.new_with_psk(node_key, Option.None)?
+}
+
+/// Creates a data plane whose WireGuard peers use `preshared_key` when set.
+pub fn DataPlane.new_with_psk(node_key: tskey.NodePrivate, preshared_key: Option<[u8; 32]>) -> DataPlane needs { std.sys.Random } fails { Error } {
     let dev = wg.Device.new() catch {
         std.os.Errno { code: _ } => fail Error.Io
     }
@@ -70,6 +77,7 @@ pub fn DataPlane.new(node_key: tskey.NodePrivate) -> DataPlane needs { std.sys.R
         caps: pktfilter.CapIndex.new(),
         caps_dirty: false,
         users: Map.new<i64, tailcfg.UserProfile>(),
+        peer_preshared_key: preshared_key,
     }
 }
 
@@ -616,7 +624,7 @@ priv fn sync_peers(mut dp: DataPlane, now_wall_ms: i64) -> Vec<DataEvent> fails 
                 let conf = wg.PeerConfig {
                     public_key: node.key,
                     allowed_ips: allowed.clone(),
-                    preshared_key: Option.None,
+                    preshared_key: dp.peer_preshared_key,
                     persistent_keepalive: 0u16,
                 }
                 dp.dev.upsert_peer(conf) catch {
@@ -638,7 +646,7 @@ priv fn sync_peers(mut dp: DataPlane, now_wall_ms: i64) -> Vec<DataEvent> fails 
                     let conf = wg.PeerConfig {
                         public_key: node.key,
                         allowed_ips: allowed.clone(),
-                        preshared_key: Option.None,
+                        preshared_key: dp.peer_preshared_key,
                         persistent_keepalive: 0u16,
                     }
                     dp.dev.upsert_peer(conf) catch {

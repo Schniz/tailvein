@@ -8,10 +8,12 @@ pub const VERSION: str = "0.1.0"
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        provide { http.DnsLookup } {
-            let cfg: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-            provide { http.ClientFetch(cfg) } {
-                run()
+        provide { std.sys.Threads.Live, std.tasks.PoolTasks } {
+            provide { http.DnsLookup } {
+                let cfg: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+                provide { http.ClientFetch(cfg) } {
+                    run()
+                }
             }
         }
     }
@@ -294,6 +296,13 @@ priv fn run() -> u8 needs {
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Random,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Threads,
+    std.sys.Net,
+    std.tasks.Tasks,
     http.Client,
 } {
     let args: Vec<str> = std.os.args()
@@ -388,14 +397,18 @@ priv fn run() -> u8 needs {
             psk
             psk_set: _
         } => run_genkey(key, client, force, delete, list, region_value, embed_derp_map, psk, parsed.derpmap_url),
-        .Connect { addr_arg, dest: _ } => {
-            let _ = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
-            eprint_line("tailcat connect needs the tsnet runtime (Phase B); Phase A parses arguments only")
-            1u8
+        .Connect { addr_arg, dest } => {
+            let classified = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }
+            match classified {
+                .Addr { addr } => run_connect(parsed, addr, dest),
+                .DnsName { name: _ } => {
+                    eprint_line("DNS TXT address lookup is not supported")
+                    1u8
+                }
+            }
         }
-        .Serve { spec: _, allow: _, full_address: _, hybrid: _, log: _, psk: _ } => {
-            eprint_line("tailcat serve needs the tsnet runtime (Phase B); Phase A parses arguments only")
-            1u8
+        .Serve { spec, allow, full_address, hybrid, log, psk } => {
+            run_serve(parsed, spec, allow, full_address, hybrid, psk, log)
         }
         .Forward { bind: _, addr_arg, specs: _ } => {
             let _ = classify_addr_arg(addr_arg) catch { e => return fail_cli(e) }

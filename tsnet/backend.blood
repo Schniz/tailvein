@@ -368,6 +368,53 @@ pub fn EngineBackend.next_deadline<F: Backend + ?Discard + std.Portable>(b: Engi
     }
 }
 
+pub fn EngineBackend.set_netmap<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, move nm: tailcfg.NetmapState)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
+    match b {
+        .Real(n) => Node.set_netmap(n, move nm),
+        .Fake(f) => {
+            let _ = f
+            let _ = nm
+            fail Error.Unsupported
+        }
+    }
+}
+
+pub fn EngineBackend.send_raw_derp<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, derp_region: u32, to: tskey.NodePublic, data: [u8])
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
+    match b {
+        .Real(n) => Node.send_raw_derp(n, derp_region, to, data)?,
+        .Fake(f) => {
+            let _ = f
+            let _ = derp_region
+            let _ = to
+            let _ = data
+            fail Error.Unsupported
+        }
+    }
+}
+
+pub fn EngineBackend.static_dropped<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> u64 {
+    match b {
+        .Real(n) => Node.static_dropped_raw(n),
+        .Fake(f) => {
+            let _ = f
+            0u64
+        }
+    }
+}
+
+pub fn EngineBackend.listen_any<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> u64
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
+    match b {
+        .Real(n) => Node.listen_any(n)?,
+        .Fake(f) => {
+            let _ = f
+            fail Error.Unsupported
+        }
+    }
+}
+
 pub fn EngineBackend.listen<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, kind: NetKind, ip: Option<std.sys.IpAddr>, port: u16) -> u64
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
     match b {
