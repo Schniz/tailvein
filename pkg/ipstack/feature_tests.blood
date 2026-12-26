@@ -1758,7 +1758,7 @@ test "tcp_drained stays false until a delayed final ACK arrives (loss/delay drai
     assert b.tcp_drained()
 }
 
-test "recovery probe retransmits one segment per RACK interval, not every hole" {
+test "recovery probe retransmits a paced batch per RACK interval" {
     let (a, b) = fpair()?
     let (_ln, c, srv) = fconnect(mut a, mut b, 9663)?
     let _ = srv
@@ -1801,17 +1801,18 @@ test "recovery probe retransmits one segment per RACK interval, not every hole" 
     let _ = a.poll(1000, mut arena)
     assert a.stats.recovery_probes == 1
     assert a.stats.sack_retransmits == 0
-    assert a.stats.retransmit_bytes == mss
-    assert arena.packets.len() == 1
-    // The next RACK interval probes one more segment, still without a SACK storm.
+    // Both missing holes in the small window are in one paced batch.
+    assert a.stats.retransmit_bytes == 2 * mss
+    assert arena.packets.len() == 2
+    // The next RACK interval repeats at most one bounded batch, not a storm.
     arena.clear()
     let _ = a.poll(1001, mut arena)
     assert arena.packets.len() == 0
     let _ = a.poll(1002, mut arena)
     assert a.stats.recovery_probes == 2
     assert a.stats.sack_retransmits == 0
-    assert a.stats.retransmit_bytes == 2 * mss
-    assert arena.packets.len() == 1
+    assert a.stats.retransmit_bytes == 4 * mss
+    assert arena.packets.len() == 2
 }
 
 test "recovery probes do not postpone RTO and RTO clears SACK recovery state" {

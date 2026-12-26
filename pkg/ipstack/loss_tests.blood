@@ -1,0 +1,171 @@
+namespace ipstack
+
+priv struct LossPacket {
+    pub to_b: bool
+    pub data: Vec<u8>
+}
+
+priv struct LossSim {
+    pub a: Stack
+    pub b: Stack
+    pub queue: Vec<LossPacket>
+    pub arena_a: OutArena
+    pub arena_b: OutArena
+    pub now: u64
+    pub burst_left: u64
+    pub burst_total: u64
+    pub burst_started: u64
+    pub burst_ended: u64
+    pub sent_data: u64
+    pub tail_dropped: u64
+    pub dropped_burst: u64
+}
+
+const LOSS_QUEUE: u64 = 160
+const LOSS_PAYLOAD: u64 = 3_000_000
+
+priv fn loss_config() -> Config {
+    let c = Config.default()
+    c.mtu = 1280
+    c.rto_min_ms = 200
+    c.rto_max_ms = 1000
+    c.delayed_ack_ms = 40
+    c.timewait_ms = 100
+    c.initial_buf = 4096
+    c.max_send_buf = 4_000_000
+    c.max_recv_buf = 4_000_000
+    c.max_ooo_segments = 4096
+    c.max_ooo_bytes = 4_000_000
+    c.max_sockets = 64
+    c.max_syn_backlog = 16
+    c.max_accept_backlog = 16
+    c.max_fallback_syns = 8
+    c.max_timewait = 16
+    c
+}
+
+priv fn loss_new(burst: u64) -> LossSim fails { std.Malformed } {
+    let sa: [u8; 16] = [0x71; 16]
+    let sb: [u8; 16] = [0x72; 16]
+    let a = Stack.with_config(sa, loss_config())
+    let b = Stack.with_config(sb, loss_config())
+    a.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?))
+    b.add_addr(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?))
+    LossSim { a, b, queue: [], arena_a: OutArena.new(), arena_b: OutArena.new(), now: 0,
+              burst_left: burst, burst_total: burst, burst_started: 0, burst_ended: 0,
+              sent_data: 0, tail_dropped: 0, dropped_burst: 0 }
+}
+
+priv fn loss_collect(arena: OutArena) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(arena.packets.len())
+    for span in arena.packets {
+        out.push(std.slice.to_vec(arena.buf.view_range(span.off, span.off + span.len)))
+    }
+    out
+}
+
+priv fn loss_enqueue(mut s: LossSim, to_b: bool, bytes: [u8]) -> () {
+    if bytes.len() == 0 { return }
+    if to_b {
+        s.sent_data += 1
+        // Arm the burst after the handshake and a short warm-up.
+        if s.burst_started == 0 && s.sent_data >= 64 && s.burst_left > 0 {
+            s.burst_started = s.now
+        }
+        if s.burst_left > 0 && s.burst_started != 0 {
+            s.burst_left -= 1
+            s.dropped_burst += 1
+            if s.burst_left == 0 { s.burst_ended = s.now }
+            return
+        }
+    }
+    if s.queue.len() >= LOSS_QUEUE {
+        s.tail_dropped += 1
+        return
+    }
+    s.queue.push(LossPacket { to_b, data: std.slice.to_vec(bytes) })
+}
+
+priv fn loss_step(mut s: LossSim) -> () {
+    s.now += 1
+    // 8 engine rounds per millisecond: RTT about 0.125 ms.
+    let sub: u64 = 0
+    while sub < 8 {
+        let drain: u64 = 0
+        while s.queue.len() > 0 && drain < 28 {
+            if s.queue.try_remove(0) is .Some(it) {
+                let b = it.data.view_of()
+                if it.to_b { s.b.on_packet(s.now, b) } else { s.a.on_packet(s.now, b) }
+            }
+            drain += 1
+        }
+        let _ = s.a.poll(s.now, mut s.arena_a)
+        let pa = loss_collect(s.arena_a)
+        s.arena_a.clear()
+        let _ = s.b.poll(s.now, mut s.arena_b)
+        let pb = loss_collect(s.arena_b)
+        s.arena_b.clear()
+        for p in pa { loss_enqueue(mut s, true, p.view_of()) }
+        for p in pb { loss_enqueue(mut s, false, p.view_of()) }
+        sub += 1
+    }
+}
+
+priv fn loss_connect(mut s: LossSim) -> (u64, u64) fails { std.Malformed, Error } {
+    let ln = s.b.listen(std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), 80))?
+    let c = s.a.tcp_connect(0, std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.1")?), 0), std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.parse("10.0.0.2")?), 80))?
+    let _ = s.a.tcp_set_nodelay(c, true)?
+    let srv: u64 = 0
+    let steps: u64 = 0
+    while steps < 40 && srv == 0 {
+        loss_step(mut s)
+        if s.b.tcp_accept(ln)? is .Some(h) { srv = h }
+        steps += 1
+    }
+    if srv == 0 { fail Error.InvalidState }
+    (c, srv)
+}
+
+// Runs one 3 MB transfer with a burst loss of `burst` A->B packets and returns
+// milliseconds from the first dropped packet until all payload is received.
+priv fn loss_recover_ms(burst: u64) -> u64 fails { std.Malformed, Error } {
+    let s = loss_new(burst)?
+    let (c, srv) = loss_connect(mut s)?
+    let cidx = handle_index(c)
+    // Let the connection use the full advertised window and a large cwnd so the
+    // sender can put a full burst into the 160-packet drop-tail queue.
+    s.a.sockets[cidx].tcp.cwnd = 4_000_000
+    s.a.sockets[cidx].tcp.ssthresh = 4_000_000
+    let payload: Vec<u8> = Vec.filled(LOSS_PAYLOAD, 0x5a)
+    let sent: u64 = 0
+    while sent < LOSS_PAYLOAD {
+        let n = s.a.tcp_send(s.now, c, payload[sent..]) ?? 0
+        if n == 0 { break }
+        sent += n
+    }
+    if sent != LOSS_PAYLOAD { fail Error.BufferFull }
+    let got: u64 = 0
+    let steps: u64 = 0
+    let out = std.bytes.Bytes.new()
+    while got < LOSS_PAYLOAD && steps < 5000 {
+        loss_step(mut s)
+        out.clear()
+        let n = s.b.tcp_recv(s.now, srv, mut out, 200000) ?? 0
+        got += n
+        steps += 1
+    }
+    if got != LOSS_PAYLOAD { fail Error.Truncated }
+    if s.burst_started == 0 { return 0 }
+    if s.now < s.burst_started { return 0 }
+    let elapsed = s.now - s.burst_started
+    elapsed
+}
+
+test "drop-tail queue 160: burst loss 50..1700 recovers within time limit" {
+    let limit_ms: u64 = 1000
+    let cases: [u64] = [50, 200, 500, 1000, 1700]
+    for burst in cases {
+        let ms = loss_recover_ms(burst)?
+        assert ms <= limit_ms
+    }
+}

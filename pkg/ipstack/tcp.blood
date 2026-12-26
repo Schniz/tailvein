@@ -1549,10 +1549,43 @@ priv fn rto_base_ms(config: Config, tcp: TcpConn) -> u64 {
     rto
 }
 
+priv const RECOVERY_BATCH: u64 = 32
+
+/// Retransmits up to `budget` unsacked segments starting at snd_una, skipping SACKed bytes.
+/// Used by the paced RACK probe so a lost retransmission is not stuck behind one-per-interval
+/// while keeping every RACK interval to a bounded burst.
+priv fn tcp_retransmit_unsacked(mut s: Stack, idx: u64, now_ms: u64, budget: u64) -> u64 {
+    let mss = effective_mss(s.sockets[idx])
+    let from = s.sockets[idx].tcp.snd_una
+    let to = s.sockets[idx].tcp.snd_max
+    if !seq_lt(from, to) { return 0 }
+    let cursor = from
+    let sent: u64 = 0
+    let guard: u64 = 0
+    let bytes: u64 = 0
+    while sent < budget && guard < 512 && seq_lt(cursor, to) {
+        guard += 1
+        let hole = sack_next_hole_start(s.sockets[idx].tcp, cursor, to)
+        let .Some(start) = hole else { break }
+        let hend = sack_hole_end(s.sockets[idx].tcp, start, to)
+        if !seq_lt(start, hend) { break }
+        let span = hend.wrapping_sub(start).to_u64()
+        let n = if span > mss { mss } else { span }
+        let got = s.tcp_send_retransmit_len(idx, now_ms, start, n)
+        if got == 0 { break }
+        cursor = sadd(start, got)
+        sent += 1
+        bytes += got
+        s.sockets[idx].tcp.recovery_retx += got
+    }
+    bytes
+}
+
 /// RFC 6675-style SACK recovery: retransmits lost holes up to cwnd based on pipe.
 /// Also used for classic fast retransmit when no SACK blocks are known.
 priv fn tcp_sack_recover(mut s: Stack, idx: u64, now_ms: u64) -> () {
     if !s.sockets[idx].tcp.in_recovery { return }
+    if s.sockets[idx].tcp.recovery_probe_deadline is .Some(rd) && now_ms < rd { return }
     let mss = effective_mss(s.sockets[idx])
     let rack = tcp_rack_ms(s.sockets[idx].tcp)
     let from0 = s.sockets[idx].tcp.snd_una
@@ -1580,7 +1613,7 @@ priv fn tcp_sack_recover(mut s: Stack, idx: u64, now_ms: u64) -> () {
     let highest_end = sack_highest_end(s.sockets[idx].tcp, from0, to0)
     let pipe = tcp_pipe_estimate(s.sockets[idx].tcp)
     let sent: u64 = 0
-    while sent < 64 && pipe < s.sockets[idx].tcp.cwnd {
+    while sent < RECOVERY_BATCH && pipe < s.sockets[idx].tcp.cwnd {
         let c = s.sockets[idx].tcp
         let probe = c.high_rxt
         if seq_lt(probe, c.snd_una) { probe = c.snd_una }
@@ -2317,10 +2350,8 @@ priv fn tcp_poll_socket(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
     if s.sockets[idx].tcp.in_recovery && s.sockets[idx].tcp.recovery_probe_deadline is .Some(rd) && now_ms >= rd {
         s.sockets[idx].tcp.recovery_probe_deadline = .None
         s.stats.recovery_probes += 1
-        let mss = effective_mss(s.sockets[idx])
-        let got = s.tcp_send_retransmit_len(idx, now_ms, s.sockets[idx].tcp.snd_una, mss)
+        let got = tcp_retransmit_unsacked(mut s, idx, now_ms, RECOVERY_BATCH)
         if got > 0 {
-            s.sockets[idx].tcp.recovery_retx += got
             if s.sockets[idx].tcp.rto_deadline is .None {
                 s.sockets[idx].tcp.rto_deadline = .Some(now_ms + s.sockets[idx].tcp.rto_ms)
             }
