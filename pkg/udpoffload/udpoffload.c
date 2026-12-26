@@ -54,23 +54,26 @@ static long send_gso_common(int fd, const struct sockaddr *sa, socklen_t salen, 
     struct iovec iov;
     iov.iov_base = (void *)data;
     iov.iov_len = len;
-    char control[CMSG_SPACE(sizeof(uint16_t))];
-    memset(control, 0, sizeof control);
+    union {
+        struct cmsghdr hdr;
+        unsigned char storage[64];
+    } control;
+    memset(&control, 0, sizeof control);
     struct msghdr m;
     memset(&m, 0, sizeof m);
     m.msg_name = (void *)sa;
     m.msg_namelen = salen;
     m.msg_iov = &iov;
     m.msg_iovlen = 1;
-    m.msg_control = control;
-    m.msg_controllen = sizeof control;
+    m.msg_control = control.storage;
+    m.msg_controllen = CMSG_SPACE(sizeof(uint16_t));
     struct cmsghdr *c = CMSG_FIRSTHDR(&m);
     c->cmsg_level = SOL_UDP;
     c->cmsg_type = UDP_SEGMENT;
     c->cmsg_len = CMSG_LEN(sizeof(uint16_t));
     memcpy(CMSG_DATA(c), &seg_size, sizeof seg_size);
     ssize_t n;
-    do { n = sendmsg(fd, &m, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+    do { n = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT); } while (n < 0 && errno == EINTR);
     if (n < 0) return -errno;
     return (long)n;
 }
@@ -100,29 +103,39 @@ static long recv_gro_common(int fd, uint8_t *buf, size_t cap, void *out, int wan
     struct iovec iov;
     iov.iov_base = buf;
     iov.iov_len = cap;
-    char control[256];
+    union {
+        struct cmsghdr hdr;
+        unsigned char storage[256];
+    } control;
     struct msghdr m;
     ssize_t n;
     for (;;) {
         memset(&src, 0, sizeof src);
-        memset(control, 0, sizeof control);
+        memset(&control, 0, sizeof control);
         memset(&m, 0, sizeof m);
         m.msg_name = &src;
         m.msg_namelen = sizeof src;
         m.msg_iov = &iov;
         m.msg_iovlen = 1;
-        m.msg_control = control;
-        m.msg_controllen = sizeof control;
+        m.msg_control = control.storage;
+        m.msg_controllen = sizeof control.storage;
         n = recvmsg(fd, &m, MSG_DONTWAIT);
         if (n < 0 && errno == EINTR) continue;
         break;
     }
     if (n < 0) return -errno;
     if (m.msg_flags & MSG_TRUNC) return -EMSGSIZE;
+    // MSG_CTRUNC or a malformed UDP_GRO cmsg means the aggregate metadata is unusable.
+    // Drop this aggregate instead of delivering it as one logical datagram.
+    if (m.msg_flags & MSG_CTRUNC) return -EMSGSIZE;
     uint16_t seg = 0;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c != NULL; c = CMSG_NXTHDR(&m, c)) {
-        if (c->cmsg_level == SOL_UDP && c->cmsg_type == UDP_GRO && c->cmsg_len >= CMSG_LEN(sizeof(uint16_t))) {
-            memcpy(&seg, CMSG_DATA(c), sizeof seg);
+        if (c->cmsg_level == SOL_UDP && c->cmsg_type == UDP_GRO) {
+            if (c->cmsg_len < CMSG_LEN(sizeof(int))) return -EMSGSIZE;
+            int gso_size = 0;
+            memcpy(&gso_size, CMSG_DATA(c), sizeof gso_size);
+            if (gso_size <= 0 || gso_size > 65535 || (size_t)gso_size > (size_t)n) return -EMSGSIZE;
+            seg = (uint16_t)gso_size;
         }
     }
     if (want_family == AF_INET) {
