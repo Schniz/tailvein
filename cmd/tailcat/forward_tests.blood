@@ -1,0 +1,232 @@
+// Ported from github.com/tailscale/tailcat cmd/tailcat/forward_test.go (BSD-3-Clause)
+namespace tailcatcli
+
+priv struct TestDialer {
+    priv obs: std.sync.Shared<std.sync.Mutex<FakeState>>
+    priv wake: std.sync.Shared<std.sync.WaitFlag>
+    priv refuse: bool
+    priv calls: std.sync.Shared<std.sync.Atomic<u64>>
+    priv last_port: std.sync.Shared<std.sync.Atomic<u64>>
+    priv last_has_target: std.sync.Shared<std.sync.Atomic<u64>>
+    priv last_target: std.sync.Shared<std.sync.Mutex<Vec<u8>>>
+}
+
+impl ForwardDial<FakePeer> for TestDialer {
+    fn dial_forward(d: TestDialer, port: u16, target_addr: str, has_target_addr: bool) -> Option<FakePeer> {
+        let _ = d.calls.with(|a: std.sync.Atomic<u64>| -> u64 { a.fetch_add(1u64, std.sync.Ordering.Acquire) })
+        d.last_port.with(|a: std.sync.Atomic<u64>| { a.store(port.to_u64(), std.sync.Ordering.Release) })
+        d.last_has_target.with(|a: std.sync.Atomic<u64>| { a.store(if has_target_addr { 1u64 } else { 0u64 }, std.sync.Ordering.Release) })
+        let tb: Vec<u8> = std.bytes.of_str(target_addr)
+        std.sync.Shared.with_mutex<Vec<u8>, ()>(d.last_target, |mut v: Vec<u8>| {
+            v.clear()
+            v.push_bytes(tb.view_of())
+        })
+        if d.refuse { return Option.None }
+        Option.Some(fake_peer_of(d.obs, d.wake))
+    }
+    fn close_forward(move d: TestDialer) {
+        let TestDialer { obs, wake, refuse: _, calls, last_port, last_has_target, last_target } = move d
+        std.sync.Shared.release_mutex<FakeState>(move obs)
+        std.sync.Shared.release<std.sync.WaitFlag>(move wake)
+        std.sync.Shared.release_atomic<u64>(move calls)
+        std.sync.Shared.release_atomic<u64>(move last_port)
+        std.sync.Shared.release_atomic<u64>(move last_has_target)
+        std.sync.Shared.release_mutex<Vec<u8>>(move last_target)
+    }
+}
+
+priv struct DialerObs {
+    priv obs: std.sync.Shared<std.sync.Mutex<FakeState>>
+    priv calls: std.sync.Shared<std.sync.Atomic<u64>>
+    priv last_port: std.sync.Shared<std.sync.Atomic<u64>>
+    priv last_has_target: std.sync.Shared<std.sync.Atomic<u64>>
+    priv last_target: std.sync.Shared<std.sync.Mutex<Vec<u8>>>
+}
+
+priv fn t_dialer_new(move from_peer: Vec<u8>, block_reads: bool, write_ok: bool, refuse: bool) -> (TestDialer, DialerObs) {
+    let (obs, wake) = fake_shared_new(move from_peer, block_reads, write_ok)
+    let calls = std.sync.Shared.new_atomic<u64>(0u64)
+    let last_port = std.sync.Shared.new_atomic<u64>(0u64)
+    let last_has_target = std.sync.Shared.new_atomic<u64>(0u64)
+    let last_target: std.sync.Shared<std.sync.Mutex<Vec<u8>>> = std.sync.Shared.new_mutex<Vec<u8>>(Vec.new<u8>())
+    let d = TestDialer {
+        obs: obs.share()
+        wake
+        refuse
+        calls: calls.share()
+        last_port: last_port.share()
+        last_has_target: last_has_target.share()
+        last_target: last_target.share()
+    }
+    let o = DialerObs {
+        obs
+        calls
+        last_port
+        last_has_target
+        last_target
+    }
+    (d, o)
+}
+
+priv fn t_obs_close(move o: DialerObs) -> FakeSnap {
+    let DialerObs { obs, calls, last_port, last_has_target, last_target } = move o
+    std.sync.Shared.release_atomic<u64>(move calls)
+    std.sync.Shared.release_atomic<u64>(move last_port)
+    std.sync.Shared.release_atomic<u64>(move last_has_target)
+    std.sync.Shared.release_mutex<Vec<u8>>(move last_target)
+    let snap = fake_snap(obs)
+    fake_release(move obs)
+    snap
+}
+
+priv fn t_atomic_get(s: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    s.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn t_connect_local(port: u16) -> i32 needs { std.sys.Net } {
+    let r: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)? }
+    match r {
+        .Ok(fd) => std.os.into_raw(move fd)
+        .Err(_) => -1i32
+    }
+}
+
+priv fn t_fwd_spec(bind: str, mapping: str) -> ForwardSpec {
+    parse_forward_spec(bind, mapping) ?? ForwardSpec { listen_addr: "", target_addr: "", has_target_addr: false, port: 0u16 }
+}
+
+test "forward: bind address rules and local listener ports" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let s1 = t_fwd_spec("127.0.0.1", "0:8080")
+        assert s1.listen_addr == "127.0.0.1:0"
+        let l1 = forward_listen(s1) catch { e => { let _ = e; assert false; ForwardListener { raw: -1i32, local_text: "", port: 0u16, remote_port: 0u16, target_addr: "", has_target_addr: false } } }
+        assert l1.local_text.starts_with("127.0.0.1:")
+        assert l1.port > 0u16
+        assert l1.remote_port == 8080u16
+        fd_close(l1.raw)
+
+        let s2 = t_fwd_spec("0.0.0.0", "0:8081")
+        let l2 = forward_listen(s2) catch { e => { let _ = e; assert false; ForwardListener { raw: -1i32, local_text: "", port: 0u16, remote_port: 0u16, target_addr: "", has_target_addr: false } } }
+        assert l2.local_text.starts_with("0.0.0.0:")
+        assert l2.port > 0u16
+        fd_close(l2.raw)
+
+        let s3 = t_fwd_spec("localhost", "0:8082")
+        let l3 = forward_listen(s3) catch { e => { let _ = e; assert false; ForwardListener { raw: -1i32, local_text: "", port: 0u16, remote_port: 0u16, target_addr: "", has_target_addr: false } } }
+        assert l3.local_text.starts_with("127.0.0.1:")
+        fd_close(l3.raw)
+
+        let s4 = t_fwd_spec("::1", "0:8083")
+        let l4 = forward_listen(s4) catch { e => { let _ = e; assert false; ForwardListener { raw: -1i32, local_text: "", port: 0u16, remote_port: 0u16, target_addr: "", has_target_addr: false } } }
+        assert l4.local_text.starts_with("[::1]:")
+        fd_close(l4.raw)
+
+        // An explicitly chosen fixed local port binds that port.
+        let s5 = t_fwd_spec("127.0.0.1", "0:8084")
+        let l5 = forward_listen(s5) catch { e => { let _ = e; assert false; ForwardListener { raw: -1i32, local_text: "", port: 0u16, remote_port: 0u16, target_addr: "", has_target_addr: false } } }
+        let fixed = l5.port
+        fd_close(l5.raw)
+        let s6 = t_fwd_spec("127.0.0.1", "${fixed}:8085")
+        let l6 = forward_listen(s6) catch { e => { let _ = e; assert false; ForwardListener { raw: -1i32, local_text: "", port: 0u16, remote_port: 0u16, target_addr: "", has_target_addr: false } } }
+        assert l6.port == fixed
+        fd_close(l6.raw)
+
+        // Unresolvable bind host fails with the Go "listen on ..." message prefix.
+        let sbad = t_fwd_spec("bad host", "0:8086")
+        let bad: Result<ForwardListener, CliError> = try {
+            let x = forward_listen(sbad)?
+            fd_close(x.raw)
+            x
+        }
+        match bad {
+            .Ok(x) => { fd_close(x.raw); assert false }
+            .Err(e) => assert CliError.message(e).contains("listen on"),
+        }
+    }
+}
+
+test "forward: local listener forwards bytes to the dialed remote peer" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let spec = t_fwd_spec("127.0.0.1", "0:8080")
+        let l = forward_listen(spec) catch { e => { let _ = e; assert false; return } }
+        let port = l.port
+        let (dialer, dobs) = t_dialer_new(std.bytes.of_str("reply-from-remote"), true, true, false)
+        let started = forward_loop_start([l], dialer, RELAY_CHUNK, false)
+        let fl = match started {
+            .Some(v) => v
+            .None => { let _ = t_obs_close(dobs); assert false; return }
+        }
+        let c = t_connect_local(port)
+        assert c >= 0i32
+        let msg: Vec<u8> = std.bytes.of_str("hello-forward")
+        assert fd_send_all(c, msg.view_of())
+        fd_shutdown_write(c)
+        let got = p_read_all(c)
+        fd_close(c)
+        assert p_vec_eq(got, std.bytes.of_str("reply-from-remote"))
+        forward_loop_stop_and_join(move fl)
+        let calls = t_atomic_get(dobs.calls)
+        let lp = t_atomic_get(dobs.last_port)
+        let lh = t_atomic_get(dobs.last_has_target)
+        assert calls == 1u64
+        assert lp == 8080u64
+        assert lh == 0u64
+        let snap = t_obs_close(dobs)
+        assert p_vec_eq(snap.written, std.bytes.of_str("hello-forward"))
+        assert snap.write_closed
+    }
+}
+
+test "forward: refused remote dial closes the local connection and records target selection" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let spec = t_fwd_spec("127.0.0.1", "0:10.2.3.4:3306")
+        assert spec.has_target_addr && spec.target_addr == "10.2.3.4:3306"
+        let l = forward_listen(spec) catch { e => { let _ = e; assert false; return } }
+        let port = l.port
+        let (dialer, dobs) = t_dialer_new(Vec.new<u8>(), false, true, true)
+        let started = forward_loop_start([l], dialer, RELAY_CHUNK, false)
+        let fl = match started {
+            .Some(v) => v
+            .None => { let _ = t_obs_close(dobs); assert false; return }
+        }
+        let c = t_connect_local(port)
+        assert c >= 0i32
+        let msg: Vec<u8> = std.bytes.of_str("nobody-listens")
+        let _ = fd_send_all(c, msg.view_of())
+        fd_shutdown_write(c)
+        let got = p_read_all(c)
+        fd_close(c)
+        assert got.len() == 0u64
+        forward_loop_stop_and_join(move fl)
+        let calls = t_atomic_get(dobs.calls)
+        let lp = t_atomic_get(dobs.last_port)
+        let lh = t_atomic_get(dobs.last_has_target)
+        assert calls == 1u64
+        assert lp == 3306u64
+        assert lh == 1u64
+        // Port-only mapping records has_target_addr = 0 and its port.
+        let _ = t_obs_close(dobs)
+
+        let spec2 = t_fwd_spec("127.0.0.1", "0:9090")
+        let l2 = forward_listen(spec2) catch { e => { let _ = e; assert false; return } }
+        let port2 = l2.port
+        let (d2, o2) = t_dialer_new(Vec.new<u8>(), false, true, true)
+        let st2 = forward_loop_start([l2], d2, RELAY_CHUNK, false)
+        let fl2 = match st2 {
+            .Some(v) => v
+            .None => { let _ = t_obs_close(o2); assert false; return }
+        }
+        let c2 = t_connect_local(port2)
+        assert c2 >= 0i32
+        let _ = fd_send_all(c2, b"x")
+        fd_shutdown_write(c2)
+        let got2 = p_read_all(c2)
+        fd_close(c2)
+        assert got2.len() == 0u64
+        forward_loop_stop_and_join(move fl2)
+        assert t_atomic_get(o2.calls) == 1u64
+        assert t_atomic_get(o2.last_port) == 9090u64
+        assert t_atomic_get(o2.last_has_target) == 0u64
+        let _ = t_obs_close(o2)
+    }
+}

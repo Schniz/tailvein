@@ -1,0 +1,273 @@
+// Ported from github.com/tailscale/tailcat cmd/tailcat/serve_test.go and cli_test.go
+// (TestParsePortSetTargets) (BSD-3-Clause)
+namespace tailcatcli
+
+priv fn s_opts() -> std.sys.Thread.Options {
+    std.sys.Thread.Options { name: Option.None, stack_bytes: Option.Some(262144u64) }
+}
+
+priv fn s_listen() -> (i32, u16) needs { std.sys.Net } {
+    let r: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16 }) ? }
+    match r {
+        .Ok(fd) => {
+            let pr: Result<u16, std.sys.IoError> = try { std.sys.Net.local_port(fd)? }
+            match pr {
+                .Ok(port) => (std.os.into_raw(move fd), port)
+                .Err(_) => {
+                    let raw = std.os.into_raw(move fd)
+                    fd_close(raw)
+                    (-1i32, 0u16)
+                }
+            }
+        }
+        .Err(_) => (-1i32, 0u16)
+    }
+}
+
+priv fn s_echo_accept(listener_raw: i32) needs { std.sys.Net } {
+    let l: std.os.Fd = std.os.from_raw(listener_raw)
+    let acc: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(l)? }
+    let _ = std.os.into_raw(move l)
+    fd_close(listener_raw)
+    match acc {
+        .Ok(cfd) => {
+            let raw = std.os.into_raw(move cfd)
+            loop {
+                match fd_recv_some(raw, 65536u64) {
+                    .Data(data) => {
+                        let _ = fd_send_all(raw, data.view_of())
+                    }
+                    .Eof => break,
+                    .Failed => break,
+                }
+            }
+            fd_shutdown_write(raw)
+            fd_close(raw)
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn s_tcp(t: ServeTarget, host: str, port: u16) -> bool {
+    match t {
+        .Tcp { host: h, port: p } => h == host && p == port,
+        _ => false,
+    }
+}
+
+priv fn s_unix(t: ServeTarget, path: str) -> bool {
+    match t {
+        .Unix { path: p } => p == path,
+        _ => false,
+    }
+}
+
+test "serve: target selection matches parse_port_set targets and Go tcpHandler order" {
+    let sp = parse_port_set("5555:10.2.200.213:5555") ?? PortSpec.new()
+    assert s_tcp(serve_target(sp, 5555u16), "10.2.200.213", 5555u16)
+    assert serve_target(sp, 5556u16) is .Reject
+
+    let sp2 = parse_port_set("8080:80,443") ?? PortSpec.new()
+    assert s_tcp(serve_target(sp2, 8080u16), "localhost", 80u16)
+    assert s_tcp(serve_target(sp2, 443u16), "localhost", 443u16)
+    assert serve_target(sp2, 80u16) is .Reject
+
+    let sp3 = parse_port_set("5555:[fd7a::1]:5555") ?? PortSpec.new()
+    assert s_tcp(serve_target(sp3, 5555u16), "fd7a::1", 5555u16)
+
+    let sp4 = parse_port_set("5555:android.lan:5555") ?? PortSpec.new()
+    assert s_tcp(serve_target(sp4, 5555u16), "android.lan", 5555u16)
+
+    let sp5 = parse_port_set("8022:/run/annex.sock") ?? PortSpec.new()
+    assert s_unix(serve_target(sp5, 8022u16), "/run/annex.sock")
+    assert serve_target(sp5, 8023u16) is .Reject
+
+    let sp6 = parse_port_set("8022:/run/a:b.sock") ?? PortSpec.new()
+    assert s_unix(serve_target(sp6, 8022u16), "/run/a:b.sock")
+
+    let sp7 = parse_port_set("8022:unix:rel.sock") ?? PortSpec.new()
+    assert s_unix(serve_target(sp7, 8022u16), "rel.sock")
+
+    let sp8 = parse_port_set("8022:unix:80") ?? PortSpec.new()
+    assert s_unix(serve_target(sp8, 8022u16), "80")
+
+    let sp9 = parse_port_set("/run/annex.sock") ?? PortSpec.new()
+    assert s_unix(serve_target(sp9, 1u16), "/run/annex.sock")
+    assert s_unix(serve_target(sp9, 65535u16), "/run/annex.sock")
+
+    let sp10 = parse_port_set("unix:rel.sock") ?? PortSpec.new()
+    assert s_unix(serve_target(sp10, 8080u16), "rel.sock")
+
+    let sp11 = parse_port_set("22, /run/a:b.sock ,8080:80") ?? PortSpec.new()
+    assert s_tcp(serve_target(sp11, 22u16), "localhost", 22u16)
+    assert s_tcp(serve_target(sp11, 8080u16), "localhost", 80u16)
+    assert s_unix(serve_target(sp11, 9999u16), "/run/a:b.sock")
+
+    // Empty spec is the one-shot stdout mode; any port maps to stdout.
+    let sp12 = parse_port_set("") ?? PortSpec.new()
+    assert serve_target(sp12, 1u16) is .Stdout
+    assert serve_target(sp12, 8080u16) is .Stdout
+
+    // Port ranges and all.
+    let sp13 = parse_port_set("8000-8002") ?? PortSpec.new()
+    assert s_tcp(serve_target(sp13, 8000u16), "localhost", 8000u16)
+    assert s_tcp(serve_target(sp13, 8001u16), "localhost", 8001u16)
+    assert s_tcp(serve_target(sp13, 8002u16), "localhost", 8002u16)
+    assert serve_target(sp13, 8003u16) is .Reject
+    assert serve_target(sp13, 7999u16) is .Reject
+
+    let sp14 = parse_port_set("all") ?? PortSpec.new()
+    assert s_tcp(serve_target(sp14, 1u16), "localhost", 1u16)
+    assert s_tcp(serve_target(sp14, 8080u16), "localhost", 8080u16)
+    assert s_tcp(serve_target(sp14, 65535u16), "localhost", 65535u16)
+
+    // An explicit mapping wins over "all".
+    let sp15 = parse_port_set("8080:80,all") ?? PortSpec.new()
+    assert s_tcp(serve_target(sp15, 8080u16), "localhost", 80u16)
+    assert s_tcp(serve_target(sp15, 443u16), "localhost", 443u16)
+
+    // A mapping wins over a catch-all socket.
+    let sp16 = parse_port_set("/tmp/a.sock,8022:unix:/tmp/b.sock") ?? PortSpec.new()
+    assert s_unix(serve_target(sp16, 8022u16), "/tmp/b.sock")
+    assert s_unix(serve_target(sp16, 8080u16), "/tmp/a.sock")
+}
+
+test "serve: refused target disposes the accepted peer" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (l, port) = s_listen()
+        fd_close(l)
+        assert serve_dial_tcp("127.0.0.1", port) is .None
+        let spec = parse_port_set("8080:127.0.0.1:${port}") ?? PortSpec.new()
+        let (a, b, obs) = fake_pair_new(Vec.new<u8>(), false, true)
+        let outcome = serve_dispatch(a, 8080u16, spec, 1i32, RELAY_CHUNK, false)
+        match outcome {
+            .DialFailed => {}
+            .Relayed { thread } => {
+                std.sys.Thread.join(move thread)
+                assert false
+            }
+            .Stdout { ok: _ } => assert false,
+            .SpawnFailed => assert false,
+            .Rejected => assert false,
+        }
+        let snap = fake_snap(obs)
+        assert snap.disposed
+        assert snap.dispose_calls >= 1u64
+        b.peer_dispose()
+        fake_release(move obs)
+    }
+}
+
+test "serve: relays to a real loopback TCP target and half-closes" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (l, port) = s_listen()
+        assert l >= 0i32
+        let echo = std.sys.Thread.spawn<i32, ()>(l, s_opts(), { move raw => s_echo_accept(raw) })
+        let eth = match echo {
+            .Ok(t) => t
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg: raw, error: _ } = move e
+                fd_close(raw)
+                assert false
+                return
+            }
+        }
+        let spec = parse_port_set("8080:127.0.0.1:${port}") ?? PortSpec.new()
+        let (a, b, obs) = fake_pair_new(std.bytes.of_str("from-fake-peer"), false, true)
+        let outcome = serve_dispatch(a, 8080u16, spec, 1i32, RELAY_CHUNK, false)
+        match outcome {
+            .Relayed { thread } => {
+                std.sys.Thread.join(move thread)
+            }
+            .DialFailed => { std.sys.Thread.join(move eth); b.peer_dispose(); fake_release(move obs); assert false; return }
+            .Stdout { ok: _ } => { std.sys.Thread.join(move eth); b.peer_dispose(); fake_release(move obs); assert false; return }
+            .SpawnFailed => { std.sys.Thread.join(move eth); b.peer_dispose(); fake_release(move obs); assert false; return }
+            .Rejected => { std.sys.Thread.join(move eth); b.peer_dispose(); fake_release(move obs); assert false; return }
+        }
+        std.sys.Thread.join(move eth)
+        b.peer_dispose()
+        let snap = fake_snap(obs)
+        assert p_vec_eq(snap.written, std.bytes.of_str("from-fake-peer"))
+        assert snap.write_closed
+        fake_release(move obs)
+    }
+}
+
+test "serve: one-shot stdout mode copies the connection to the output descriptor" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (out_w, out_r) = p_pair()
+        let spec = parse_port_set("") ?? PortSpec.new()
+        let (a, b, obs) = fake_pair_new(std.bytes.of_str("one-shot payload"), false, true)
+        let outcome = serve_dispatch(a, 1u16, spec, out_w, RELAY_CHUNK, false)
+        match outcome {
+            .Stdout { ok } => assert ok
+            .Relayed { thread } => { std.sys.Thread.join(move thread); assert false }
+            .DialFailed => assert false,
+            .SpawnFailed => assert false,
+            .Rejected => assert false,
+        }
+        fd_close(out_w)
+        let got = p_read_all(out_r)
+        assert p_vec_eq(got, std.bytes.of_str("one-shot payload"))
+        let snap = fake_snap(obs)
+        assert snap.disposed
+        b.peer_dispose()
+        fake_release(move obs)
+        fd_close(out_r)
+    }
+}
+
+test "serve: relays to a Unix-domain socket target" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "tcatsrv")?
+        let joined: Result<str, std.sys.IoError> = try { std.r#test.TempDir.join(td, "s")? }
+        let path: str = match joined {
+            .Ok(p) => p
+            .Err(_) => {
+                std.r#test.TempDir.close_quiet(move td)
+                assert false
+                return
+            }
+        }
+        let lr: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Unix.listen(path.clone(), 16i32)? }
+        let lfd = match lr {
+            .Ok(f) => f
+            .Err(_) => {
+                std.r#test.TempDir.close_quiet(move td)
+                assert false
+                return
+            }
+        }
+        let lraw = std.os.into_raw(move lfd)
+        let echo = std.sys.Thread.spawn<i32, ()>(lraw, s_opts(), { move raw => s_echo_accept(raw) })
+        let eth = match echo {
+            .Ok(t) => t
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg: raw, error: _ } = move e
+                fd_close(raw)
+                std.r#test.TempDir.close_quiet(move td)
+                assert false
+                return
+            }
+        }
+        let spec = parse_port_set("8022:unix:${path}") ?? PortSpec.new()
+        let (a, b, obs) = fake_pair_new(std.bytes.of_str("unix-hello"), false, true)
+        let outcome = serve_dispatch(a, 8022u16, spec, 1i32, RELAY_CHUNK, false)
+        match outcome {
+            .Relayed { thread } => {
+                std.sys.Thread.join(move thread)
+            }
+            .DialFailed => { std.sys.Thread.join(move eth); b.peer_dispose(); fake_release(move obs); std.r#test.TempDir.close_quiet(move td); assert false; return }
+            .Stdout { ok: _ } => { std.sys.Thread.join(move eth); b.peer_dispose(); fake_release(move obs); std.r#test.TempDir.close_quiet(move td); assert false; return }
+            .SpawnFailed => { std.sys.Thread.join(move eth); b.peer_dispose(); fake_release(move obs); std.r#test.TempDir.close_quiet(move td); assert false; return }
+            .Rejected => { std.sys.Thread.join(move eth); b.peer_dispose(); fake_release(move obs); std.r#test.TempDir.close_quiet(move td); assert false; return }
+        }
+        std.sys.Thread.join(move eth)
+        b.peer_dispose()
+        let snap = fake_snap(obs)
+        assert p_vec_eq(snap.written, std.bytes.of_str("unix-hello"))
+        assert snap.write_closed
+        fake_release(move obs)
+        std.r#test.TempDir.close_quiet(move td)
+    }
+}
