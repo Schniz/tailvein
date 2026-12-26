@@ -80,6 +80,14 @@ Use `blood map --sig 'pkg.*'` or `blood show --docs` when you need the real sign
   - Live interoperability lives in `interop/`.
 - **Do not add protocol logic to placeholders.** A placeholder is a doc comment and a namespace.
 
+## Building tools and benchmarks
+- Get one case working end to end first. Show it before adding cases.
+- Run new code within about 100 lines. Never write a whole script blind.
+- On a hang: 5 s timeout, then inspect both sides. Name the cause before changing code. A sleep is not a fix.
+- Use small inputs until the output is right. Do full runs last, on a quiet machine, never while another agent is working.
+- Delete only paths you created, by exact name. Ask before pruning shared caches.
+- If a helper script passes 300 lines, stop and cut scope.
+
 ## Blood notes
 
 Gotchas found while building this workspace. Other implementors must know them.
