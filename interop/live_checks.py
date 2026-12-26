@@ -147,9 +147,22 @@ class Blood:
                         self.ip6 = tok[4:]
                 return
             self.stderr_tail = line
-        err = self.stderr.read() if self.proc.stderr else ""
-        raise RuntimeError("blood node not ready: stdout=%r stderr=%s" % (
-            self.ready_line, err[-2000:]))
+        returncode = self.proc.poll()
+        err = ""
+        try:
+            if self.proc.stderr:
+                err = self.proc.stderr.read()
+        except Exception:
+            pass
+        try:
+            out_tail = ""
+            if self.proc.stdout:
+                out_tail = self.proc.stdout.read()
+        except Exception:
+            out_tail = ""
+        raise RuntimeError(
+            "blood node not ready: exit=%r stdout=%r extra_stdout=%r stderr=%s" % (
+                returncode, self.ready_line, out_tail[-1000:], err[-4000:]))
 
     def line(self, timeout=30):
         deadline = time.time() + timeout
@@ -206,6 +219,17 @@ def hexs(s):
     return s.encode().hex()
 
 
+def wait_go_peer_known(t, ip, timeout=20.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r = t.cmd("status")
+        for p in r.get("peers", []):
+            if ip in (p.get("tailscale_ips") or []):
+                return True
+        time.sleep(0.25)
+    return False
+
+
 def check_item1(t, live_bin, ready, tmp):
     """Go peer dials Blood Server.listen: echo, 50 concurrent, half-close, refused."""
     results = []
@@ -216,6 +240,7 @@ def check_item1(t, live_bin, ready, tmp):
         serve_line = b.line(timeout=10)
         assert serve_line == "SERVE ok", "serve not ready: %r" % (serve_line,)
         ip = b.ip4
+        assert wait_go_peer_known(t, ip), "go-peer did not learn blood-node in time"
         # single dial echo (Go peer -> Blood listener), with half-close on Go side.
         payload = "hello-blood"
         r = t.cmd("dial %s 7 %s" % (ip, payload))
@@ -280,6 +305,7 @@ def check_item2(t, live_bin, ready, tmp):
     try:
         assert b.line(timeout=10) == "SERVE ok"
         ip = b.ip4
+        assert wait_go_peer_known(t, ip), "go-peer did not learn blood-node in time"
         # Go -> Blood UDP echo.
         payload = "udp-go-to-blood"
         r = t.cmd("udp %s 7 %s" % (ip, payload))
@@ -317,19 +343,19 @@ def check_item2(t, live_bin, ready, tmp):
     return results
 
 
-def peer_status(t, hostname="blood-node"):
+def peer_status(t, ip):
     r = t.cmd("status")
     for p in r.get("peers", []):
-        if p.get("hostname") == hostname:
+        if ip in (p.get("tailscale_ips") or []):
             return p
     return {}
 
 
-def wait_path(t, hostname, want_direct, timeout=25.0, traffic=None):
+def wait_path(t, ip, want_direct, timeout=25.0, traffic=None):
     deadline = time.time() + timeout
     last = {}
     while time.time() < deadline:
-        last = peer_status(t, hostname)
+        last = peer_status(t, ip)
         cur = last.get("cur_addr") or ""
         if want_direct and cur:
             return True, last
@@ -350,17 +376,18 @@ def check_item3(t, live_bin, ready, tmp):
     try:
         assert b.line(timeout=10) == "SERVE ok"
         ip = b.ip4
+        assert wait_go_peer_known(t, ip), "go-peer did not learn blood-node in time"
         echo = lambda: t.cmd("dial %s 7 path-probe" % ip)
         r = echo()
         ok = bool(r.get("ok")) and r.get("reply") == "path-probe"
         results.append(("item3 initial TCP echo", ok, json.dumps(r)[:200]))
-        ok, p = wait_path(t, "blood-node", True, timeout=15, traffic=echo)
+        ok, p = wait_path(t, ip, True, timeout=15, traffic=echo)
         results.append(("item3 direct path before block-udp (cur_addr non-empty)", ok,
                         "cur_addr=%r relay=%r" % (p.get("cur_addr"), p.get("relay"))))
 
         # Force UDP off on the Go peer.
         t.cmd("block-udp on")
-        ok, p = wait_path(t, "blood-node", False, timeout=20, traffic=echo)
+        ok, p = wait_path(t, ip, False, timeout=20, traffic=echo)
         results.append(("item3 block-udp on: status cur_addr empty (DERP)",
                         ok and p.get("relay") == "test",
                         "cur_addr=%r relay=%r" % (p.get("cur_addr"), p.get("relay"))))
@@ -378,14 +405,20 @@ def check_item3(t, live_bin, ready, tmp):
         ok_ping = bool(r.get("ok")) and bool(d.get("ok")) and bool(ts.get("ok"))
         results.append(("item3 ping over DERP (disco+TSMP)", ok_ping,
                         "disco=%s tsmp=%s" % (json.dumps(d)[:160], json.dumps(ts)[:160])))
-        p = peer_status(t, "blood-node")
+        p = peer_status(t, ip)
         results.append(("item3 status stays DERP during traffic",
                         (p.get("cur_addr") or "") == "" and p.get("relay") == "test",
                         "cur_addr=%r relay=%r" % (p.get("cur_addr"), p.get("relay"))))
 
         # Allow UDP again; path must return to direct.
         t.cmd("block-udp off")
-        ok, p = wait_path(t, "blood-node", True, timeout=30, traffic=echo)
+        time.sleep(1.0)
+        def direct_traffic():
+            try:
+                echo()
+            except Exception:
+                pass
+        ok, p = wait_path(t, ip, True, timeout=40, traffic=direct_traffic)
         results.append(("item3 block-udp off returns to direct (cur_addr non-empty)", ok,
                         "cur_addr=%r relay=%r" % (p.get("cur_addr"), p.get("relay"))))
         r = echo()

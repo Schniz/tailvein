@@ -571,3 +571,47 @@ test "corrupt stored identity fails StoreCorrupt and is not overwritten" {
         assert std.sys.Fs.read_text(path)? == bad
     }
 }
+
+
+test "make_hostinfo sets a persisted logid backend_log_id for control" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.create_dir_mode("/logroot", 0o700)?
+        let c1_res: Result<LogConfig, Error> = try { load_log_config("/logroot")? }
+        let c1 = match move c1_res {
+            .Ok(v) => v
+            .Err(_) => LogConfig { private_id: [0u8; 32], public_id: [0u8; 32] }
+        }
+        let c2_res: Result<LogConfig, Error> = try { load_log_config("/logroot")? }
+        let c2 = match move c2_res {
+            .Ok(v) => v
+            .Err(_) => LogConfig { private_id: [0u8; 32], public_id: [0u8; 32] }
+        }
+        assert c1.public_id == c2.public_id
+        assert c1.private_id == c2.private_id
+        let hex = LogConfig.public_id_hex(c1)
+        assert hex.len() == 64u64 && std.enc.is_lower_hex(hex)
+        let expected = std.enc.hex_32(std.crypto.sha256(c1.private_id))
+        assert hex == expected
+        let resolved: Result<Resolved, Error> = try { Config.resolve(Config { dir: "/logroot", hostname: "n" }, EnvValues { prog: "p" }) ? }
+        let r = match move resolved {
+            .Ok(v) => v
+            .Err(_) => {
+                assert false
+                return
+            }
+        }
+        let hi = make_hostinfo(r, hex)
+        // This is exactly control's check: Hostinfo.BackendLogID must not be empty.
+        assert hi.backend_log_id.len > 0u64
+        assert hi.backend_log_id == hex
+        // A corrupt log config fails BadConfig and is not replaced.
+        std.sys.Fs.write("/logroot/tailscaled.log.conf", std.bytes.of_str("not json"))?
+        let bad: Result<LogConfig, Error> = try { load_log_config("/logroot")? }
+        match move bad {
+            .Ok(_) => assert false
+            .Err(e) => assert e == Error.BadConfig
+        }
+        let text = std.sys.Fs.read_text("/logroot/tailscaled.log.conf")?
+        assert text == "not json"
+    }
+}

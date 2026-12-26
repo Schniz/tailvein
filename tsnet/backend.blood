@@ -327,7 +327,7 @@ pub fn EngineBackend.set_identity<F: Backend + ?Discard + std.Portable>(b: Engin
 }
 
 pub fn EngineBackend.start<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>, mut poller: std.sys.Poller) -> Result<(), Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs } {
     match b {
         .Real(n) => Node.start(n, mut poller),
         .Fake(f) => {

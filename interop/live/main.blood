@@ -213,10 +213,10 @@ priv fn run_serve(server: tsnet.Server, ip4: str, ip6: str) -> u8 needs { std.sy
             return 1u8
         }
     }
-    std.sys.Stdio.write_out("SERVE ok\n") ?? ()
     scope {
         let tl = fork { tcp_echo_loop(listener, stop) }
         let ul = fork { udp_echo_loop(pc, stop) }
+        std.sys.Stdio.write_out("SERVE ok\n") ?? ()
         let input = read_stdin_all()
         stop.store(true, std.sync.Ordering.Release)
         let _ = std.tasks.Task.join_ok(move tl)

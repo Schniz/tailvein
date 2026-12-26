@@ -1,0 +1,156 @@
+// Ported from tailscale.com/types/logid/id.go, logpolicy/logpolicy.go and tsnet/tsnet.go
+// (BSD-3-Clause)
+/// Log-policy identity stored in the state directory (`tailscaled.log.conf`).
+///
+/// Go tsnet creates a `logid.PrivateID` once per state directory, stores it in
+/// `tailscaled.log.conf` together with the SHA-256 `PublicID`, and sends the public ID as
+/// `Hostinfo.BackendLogID` in control requests. This port does not upload logs (no logtail);
+/// the public ID is still derived and sent because control rejects an empty `BackendLogID`.
+namespace tsnet
+
+pub const LOG_CONF_FILE: str = "tailscaled.log.conf"
+pub const LOG_COLLECTION_NODE: str = "tailnode.log.tailscale.io"
+
+@derive(Copy, Eq)
+pub struct LogConfig {
+    pub private_id: [u8; 32]
+    pub public_id: [u8; 32]
+}
+
+pub fn LogConfig.public_id_hex(c: LogConfig) -> str {
+    std.enc.hex_32(c.public_id)
+}
+
+pub fn LogConfig.private_id_hex(c: LogConfig) -> str {
+    std.enc.hex_32(c.private_id)
+}
+
+priv fn log_id_public(id: [u8; 32]) -> [u8; 32] {
+    std.crypto.sha256(id)
+}
+
+priv fn log_id_is_zero(id: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if id[i] != 0u8 { return false }
+    }
+    true
+}
+
+priv fn log_conf_json(cfg: LogConfig) -> str {
+    let out: str = "{\"Collection\":\""
+    out.push(LOG_COLLECTION_NODE)
+    out.push("\",\"PrivateID\":\"")
+    out.push(LogConfig.private_id_hex(cfg))
+    out.push("\",\"PublicID\":\"")
+    out.push(LogConfig.public_id_hex(cfg))
+    out.push("\"}")
+    out
+}
+
+priv fn parse_log_id_hex(s: str) -> Option<[u8; 32]> {
+    if s.len != 64u64 { return Option.None }
+    let out: [u8; 32] = [0u8; 32]
+    let r: Result<u64, std.Malformed> = try { std.enc.hex_decode(s, mut out)? }
+    match move r {
+        .Ok(_) => Option.Some(out)
+        .Err(_) => Option.None
+    }
+}
+
+priv fn parse_log_conf(bytes: Vec<u8>) -> Option<LogConfig> {
+    let text: str = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => return Option.None
+    }
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return Option.None
+    }
+    let coll_opt = val.get_view("Collection")
+    let priv_opt = val.get_view("PrivateID")
+    let pub_opt = val.get_view("PublicID")
+    let coll = match coll_opt {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    let pv = match priv_opt {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    let ub = match pub_opt {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    let coll_s = match std.json.Value.as_str_view(coll) {
+        .Some(s) => s
+        .None => return Option.None
+    }
+    if coll_s != LOG_COLLECTION_NODE { return Option.None }
+    let priv_s = match std.json.Value.as_str_view(pv) {
+        .Some(s) => s
+        .None => return Option.None
+    }
+    let pub_s = match std.json.Value.as_str_view(ub) {
+        .Some(s) => s
+        .None => return Option.None
+    }
+    let priv_id_opt = parse_log_id_hex(priv_s)
+    let priv_id = match priv_id_opt {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    let pub_id_opt = parse_log_id_hex(pub_s)
+    let pub_id = match pub_id_opt {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    if log_id_is_zero(priv_id) { return Option.None }
+    let derived = log_id_public(priv_id)
+    for i in 0..32u64 {
+        if derived[i] != pub_id[i] { return Option.None }
+    }
+    Option.Some(LogConfig { private_id: priv_id, public_id: pub_id })
+}
+
+/// Loads `tailscaled.log.conf` from `root_path`, creating and persisting a new private ID on
+/// first run (clamped as Go `logid.NewPrivateID`). A corrupt file fails `Error.BadConfig`.
+pub fn load_log_config(root_path: str) -> LogConfig needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let path: str = root_path.clone()
+    path.push("/")
+    path.push(LOG_CONF_FILE)
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(path)? }
+    match move read_res {
+        .Ok(bytes) => {
+            let parsed_opt = parse_log_conf(bytes)
+            match parsed_opt {
+                .Some(cfg) => return cfg
+                .None => fail Error.BadConfig
+            }
+        }
+        .Err(err) => {
+            if !(err.kind is .NotFound) { fail Error.Io }
+        }
+    }
+    let rnd_res: Result<Vec<u8>, std.os.Errno> = try { std.sys.Random.bytes(32u64)? }
+    let rnd = match move rnd_res {
+        .Ok(v) => v
+        .Err(_) => fail Error.Io
+    }
+    let private_id: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { private_id[i] = rnd[i] }
+    // Same clamping as Go logid.NewPrivateID.
+    private_id[0] = private_id[0] & 248u8
+    private_id[31] = (private_id[31] & 127u8) | 64u8
+    let public_id = log_id_public(private_id)
+    let cfg = LogConfig { private_id, public_id }
+    let json = log_conf_json(cfg)
+    let root_ok: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(root_path)? }
+    match move root_ok {
+        .Ok(()) => {}
+        .Err(_) => fail Error.Io
+    }
+    let write_res: Result<(), std.sys.IoError> = try { std.sys.Fs.write(path, std.bytes.of_str(json))? }
+    match move write_res {
+        .Ok(()) => {}
+        .Err(_) => fail Error.Io
+    }
+    cfg
+}

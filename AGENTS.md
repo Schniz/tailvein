@@ -22,6 +22,8 @@ Rules for everyone who changes the `tailvein` repository.
 2. `blood test pkg/<name>` (or `blood test` for the workspace).
 3. When done: `blood check`, `blood lint` and `blood test` must all be clean for the whole
    workspace. `blood lint` must report zero findings.
+4. `python3 interop/live_checks.py` must pass (exit 0) for any change to `tsnet`, `control`,
+   `magicsock`, `derp`, `wg`, `ipstack`, `tailcfg` or `pktfilter`. It is part of the merge gate.
 
 Use `blood map --sig 'pkg.*'` or `blood show --docs` when you need the real signature.
 

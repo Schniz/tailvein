@@ -66,12 +66,15 @@ priv fn map_wg_error(e: wg.Error) -> Error {
     }
 }
 
-priv fn make_hostinfo(resolved: Resolved) -> tailcfg.Hostinfo {
+priv fn make_hostinfo(resolved: Resolved, backend_log_id: str) -> tailcfg.Hostinfo {
     let hi: tailcfg.Hostinfo = std.Default.default()
     hi.os = "linux"
     hi.hostname = resolved.hostname.clone()
     hi.userspace = Option.Some(true)
     hi.app = "tsnet"
+    // Control rejects an empty BackendLogID (Go Error.BadConfig). The ID is a logid.PublicID
+    // derived from the persisted private log ID; this port does not upload logs.
+    hi.backend_log_id = backend_log_id.clone()
     hi.request_tags = resolved.advertise_tags.clone()
     hi
 }
@@ -444,7 +447,7 @@ priv fn put_node_live(mut rt: NodeRuntime, move live: NodeLive, mut poller: std.
 }
 
 pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs } {
     let keys: Option<(tskey.MachinePrivate, tskey.NodePrivate)> = Shared.with_mutex<NodeState, Option<(tskey.MachinePrivate, tskey.NodePrivate)>>(n.inner, |mut st: NodeState| -> Option<(tskey.MachinePrivate, tskey.NodePrivate)> {
         match (st.machine_key, st.node_key) {
             (.Some(m), .Some(nd)) => Option.Some((m, nd))
@@ -477,7 +480,7 @@ priv fn build_runtime(
     machine_key: tskey.MachinePrivate,
     node_key: tskey.NodePrivate,
 ) -> Result<NodeRuntime, Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs } {
     let waker_res: Result<std.sys.Waker, std.sys.IoError> = try { poller.waker(std.sys.WAKE_TOKEN)? }
     let waker = match move waker_res {
         .Ok(w) => w
@@ -615,8 +618,21 @@ priv fn build_runtime(
             return Result.Err(Error.BadConfig)
         }
     }
+    let log_res: Result<LogConfig, Error> = try { load_log_config(resolved.root_path)? }
+    let log_cfg = match move log_res {
+        .Ok(c) => c
+        .Err(e) => {
+            let dout = magicsock.DerpOutput.new()
+            dermgr.close(now_ms_now(), mut poller, mut dout)
+            dout.clear()
+            cleanup_dns(move req_sink, move res_ch, move dns_thread)
+            cleanup_fds_waker(move waker, Option.Some(fd4), move fd6, mut poller)
+            return Result.Err(e)
+        }
+    }
+    let backend_log_id = LogConfig.public_id_hex(log_cfg)
     let ctl_url: str = if resolved.control_url.len() > 0u64 { resolved.control_url.clone() } else { "https://controlplane.tailscale.com" }
-    let hi = make_hostinfo(resolved)
+    let hi = make_hostinfo(resolved, backend_log_id)
     let eps = control_endpoints(leps)
     let ctl_cfg = control.Config {
         control_url: ctl_url
