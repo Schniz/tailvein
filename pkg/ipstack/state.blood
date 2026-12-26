@@ -310,6 +310,7 @@ pub struct TcpConn {
     pub cubic_wmax: u64 = 0
     pub cubic_epoch_start_ms: u64 = 0
     pub cubic_credit: f64 = 0.0
+    pub cubic_last_update_ms: u64 = 0
     pub min_rtt_ms: u64 = 0
 
     // Retransmission and congestion control.

@@ -140,6 +140,7 @@ priv fn tcp_init_state(
     s.sockets[idx].tcp.cubic_wmax = 0
     s.sockets[idx].tcp.cubic_epoch_start_ms = 0
     s.sockets[idx].tcp.cubic_credit = 0.0
+    s.sockets[idx].tcp.cubic_last_update_ms = 0
     s.sockets[idx].tcp.last_rx_ms = now_ms
 }
 
@@ -1354,6 +1355,16 @@ priv fn cubic_cbrt(x: f64) -> f64 {
     y
 }
 
+/// Initial/restart window (RFC 5681 section 3.1 / 4.1) in bytes for one SMSS.
+priv fn tcp_restart_window(mss: u64) -> u64 {
+    if mss > 2190 { return 2 * mss }
+    if mss > 1095 { return 3 * mss }
+    let lo = 2 * mss
+    let hi = 4 * mss
+    let flo = if lo > 4380 { lo } else { 4380 }
+    if flo < hi { flo } else { hi }
+}
+
 /// CUBIC loss response (RFC 8312): beta 0.7, fast convergence, new epoch.
 priv fn cubic_on_loss(mut s: Stack, idx: u64, now_ms: u64) -> () {
     let mss = s.sockets[idx].tcp.our_mss.to_u64()
@@ -1363,6 +1374,7 @@ priv fn cubic_on_loss(mut s: Stack, idx: u64, now_ms: u64) -> () {
     s.sockets[idx].tcp.cubic_wmax = wmax
     s.sockets[idx].tcp.cubic_epoch_start_ms = now_ms
     s.sockets[idx].tcp.cubic_credit = 0.0
+    s.sockets[idx].tcp.cubic_last_update_ms = now_ms
     let thr = (cwnd * 7) / 10
     let floor = 2 * mss
     s.sockets[idx].tcp.ssthresh = if thr < floor { floor } else { thr }
@@ -1376,6 +1388,24 @@ priv fn cubic_cwnd_update(mut s: Stack, idx: u64, now_ms: u64, acked_span: u64) 
     let cwnd_f = s.sockets[idx].tcp.cwnd.to_f64()
     if cwnd_f <= 0.0 { return }
     let mss_f = mss.to_f64()
+    // Start a fresh epoch on the first congestion-avoidance ACK (including the
+    // case with no earlier loss, where W_max is still zero).
+    if s.sockets[idx].tcp.cubic_epoch_start_ms == 0 {
+        s.sockets[idx].tcp.cubic_epoch_start_ms = now_ms
+        s.sockets[idx].tcp.cubic_credit = 0.0
+        if s.sockets[idx].tcp.cubic_wmax == 0 {
+            s.sockets[idx].tcp.cubic_wmax = s.sockets[idx].tcp.cwnd
+        }
+    } else {
+        // Shift the epoch across an application-limited idle gap so CUBIC does
+        // not treat the pause as elapsed cubic time.
+        let last = s.sockets[idx].tcp.cubic_last_update_ms
+        if last > 0 && now_ms > last + s.sockets[idx].tcp.rto_ms {
+            let gap = now_ms - last
+            s.sockets[idx].tcp.cubic_epoch_start_ms += gap
+        }
+    }
+    s.sockets[idx].tcp.cubic_last_update_ms = now_ms
     let wmax_seg = s.sockets[idx].tcp.cubic_wmax.to_f64() / mss_f
     let cwnd_seg = cwnd_f / mss_f
     let t_ms = if now_ms > s.sockets[idx].tcp.cubic_epoch_start_ms { now_ms - s.sockets[idx].tcp.cubic_epoch_start_ms } else { 0 }
@@ -1385,7 +1415,10 @@ priv fn cubic_cwnd_update(mut s: Stack, idx: u64, now_ms: u64, acked_span: u64) 
     let k = cubic_cbrt(wmax_seg * (1.0 - beta) / cc)
     let dt = t_s - k
     let w_cubic = cc * dt * dt * dt + wmax_seg
-    let target = w_cubic
+    // RFC 9438 section 4.2: target is clamped to [cwnd, 1.5 * cwnd].
+    let max_target = cwnd_seg * 1.5
+    let lower = if w_cubic < cwnd_seg { cwnd_seg } else { w_cubic }
+    let target = if lower > max_target { max_target } else { lower }
     let inc_f: f64 = 0.0
     if target <= cwnd_seg {
         // Reno-friendly region, byte-counted per ACK so sub-millisecond RTT
@@ -1403,7 +1436,9 @@ priv fn cubic_cwnd_update(mut s: Stack, idx: u64, now_ms: u64, acked_span: u64) 
     s.sockets[idx].tcp.cubic_credit = credit - add.to_f64()
     if add > 0 {
         let nc = s.sockets[idx].tcp.cwnd + add
-        s.sockets[idx].tcp.cwnd = if nc > (64 << 20) { 64 << 20 } else { nc }
+        let cap = if s.sockets[idx].tcp.cwnd < (32 << 20) { s.sockets[idx].tcp.cwnd * 2 } else { 64 << 20 }
+        let lim = if cap > (64 << 20) { 64 << 20 } else { cap }
+        s.sockets[idx].tcp.cwnd = if nc > lim { lim } else { nc }
     }
 }
 
@@ -1483,6 +1518,7 @@ priv fn process_ack(
     mut s: Stack,
     idx: u64,
     now_ms: u64,
+    rx_gap_ms: u64,
     hdr: TcpHeader,
     payload_len: u64,
     has_data_or_fin: bool,
@@ -1500,6 +1536,12 @@ priv fn process_ack(
         let ack = hdr.ack
         let acked_span = (ack.wrapping_sub(snd_una0)).to_u64()
         let mss = s.sockets[idx].tcp.our_mss.to_u64()
+        let flight_d = seq_diff(s.sockets[idx].tcp.snd_max, snd_una0)
+        let flight_pre: u64 = if flight_d > 0 { flight_d.to_u64() } else { 0 }
+        let buf_cap = s.sockets[idx].tcp.snd_buf.len + 1
+        if flight_pre > buf_cap { flight_pre = buf_cap }
+        let cwnd_pre = s.sockets[idx].tcp.cwnd
+        let cwnd_limited = flight_pre + mss >= cwnd_pre && s.sockets[idx].tcp.snd_wnd.to_u64() >= cwnd_pre
         // RTT sample (Karn: only while a segment was timed and not retransmitted).
         if s.sockets[idx].tcp.rtt_active && seq_ge(ack, s.sockets[idx].tcp.rtt_seq) && seq_le(ack, s.sockets[idx].tcp.snd_max) {
             let sample: u64 = if now_ms > s.sockets[idx].tcp.rtt_start_ms { now_ms - s.sockets[idx].tcp.rtt_start_ms } else { 1 }
@@ -1555,11 +1597,23 @@ priv fn process_ack(
                 s.sockets[idx].tcp.recovery_probe_deadline = .None
             }
         } else {
+            // RFC 5681 4.1: after an idle period longer than the RTO, restart
+            // from the restart window and start a new CUBIC epoch.
+            if rx_gap_ms > s.sockets[idx].tcp.rto_ms {
+                let rw = tcp_restart_window(mss)
+                if s.sockets[idx].tcp.cwnd > rw { s.sockets[idx].tcp.cwnd = rw }
+                if s.sockets[idx].tcp.ssthresh < s.sockets[idx].tcp.cwnd {
+                    s.sockets[idx].tcp.ssthresh = s.sockets[idx].tcp.cwnd
+                }
+                s.sockets[idx].tcp.cubic_epoch_start_ms = 0
+                s.sockets[idx].tcp.cubic_credit = 0.0
+                s.sockets[idx].tcp.cubic_last_update_ms = 0
+            }
             if s.sockets[idx].tcp.cwnd < s.sockets[idx].tcp.ssthresh {
                 let inc: u64 = if acked_span < mss { acked_span } else { mss }
                 let room = s.sockets[idx].tcp.ssthresh - s.sockets[idx].tcp.cwnd
                 s.sockets[idx].tcp.cwnd += if inc < room { inc } else { room }
-            } else {
+            } else if cwnd_limited {
                 cubic_cwnd_update(mut s, idx, now_ms, acked_span)
             }
         }
@@ -1686,6 +1740,7 @@ priv fn tcp_process(
     hdr: TcpHeader,
     payload: [u8],
 ) -> () {
+    let rx_gap_ms: u64 = if now_ms > s.sockets[idx].tcp.last_rx_ms { now_ms - s.sockets[idx].tcp.last_rx_ms } else { 0 }
     s.sockets[idx].tcp.last_rx_ms = now_ms
     if s.sockets[idx].tcp.keepalive_idle_ms > 0 {
         s.sockets[idx].tcp.keepalive_deadline = .Some(now_ms + s.sockets[idx].tcp.keepalive_idle_ms)
@@ -1877,7 +1932,7 @@ priv fn tcp_process(
 
     let payload_len = payload.len()
     let has_fin = (hdr.flags & TCP_FIN) != 0
-    let ok = process_ack(mut s, idx, now_ms, hdr, payload_len, payload_len > 0 || has_fin)
+    let ok = process_ack(mut s, idx, now_ms, rx_gap_ms, hdr, payload_len, payload_len > 0 || has_fin)
     if !ok { return }
     if s.lookup(handle) is .None { return }
     if process_payload_after_ack(mut s, idx, now_ms, hdr, payload) {
@@ -2102,6 +2157,10 @@ priv fn tcp_poll_socket(mut s: Stack, idx: u64, now_ms: u64, mut out: OutArena) 
             let mss = s.sockets[idx].tcp.our_mss.to_u64()
             cubic_on_loss(mut s, idx, now_ms)
             s.sockets[idx].tcp.cwnd = mss
+            s.sockets[idx].tcp.cubic_wmax = 0
+            s.sockets[idx].tcp.cubic_epoch_start_ms = 0
+            s.sockets[idx].tcp.cubic_credit = 0.0
+            s.sockets[idx].tcp.cubic_last_update_ms = 0
             s.sockets[idx].tcp.in_recovery = false
             s.sockets[idx].tcp.dup_acks = 0
             s.sockets[idx].tcp.rtt_active = false

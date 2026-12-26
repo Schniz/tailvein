@@ -1458,3 +1458,208 @@ test "data to a time-wait socket gets rst" {
     }
     assert saw_rst
 }
+
+test "cubic clamps target to 1.5 cwnd per rtt and starts an epoch without prior loss" {
+    let (a, b) = fpair()?
+    let (_ln, c, srv) = fconnect(mut a, mut b, 9660)?
+    let _ = srv
+    let cidx = handle_index(c)
+    let mss = a.sockets[cidx].tcp.our_mss.to_u64()
+    // One ACK after a very long elapsed cubic time: unclamped target would be huge.
+    a.sockets[cidx].tcp.cwnd = 10 * mss
+    a.sockets[cidx].tcp.ssthresh = 10 * mss
+    a.sockets[cidx].tcp.cubic_wmax = 10 * mss
+    a.sockets[cidx].tcp.cubic_epoch_start_ms = 1000
+    a.sockets[cidx].tcp.cubic_last_update_ms = 1_000_000
+    a.sockets[cidx].tcp.cubic_credit = 0.0
+    let before = a.sockets[cidx].tcp.cwnd
+    cubic_cwnd_update(mut a, cidx, 1_000_001, mss)
+    let grown = a.sockets[cidx].tcp.cwnd - before
+    // Clamped target 1.5 * cwnd, 1 MSS acked: at most half an MSS added.
+    assert grown <= mss
+    assert grown > 0
+    // Congestion avoidance with no earlier loss must start a fresh epoch.
+    a.sockets[cidx].tcp.cwnd = 10 * mss
+    a.sockets[cidx].tcp.ssthresh = 10 * mss
+    a.sockets[cidx].tcp.cubic_wmax = 0
+    a.sockets[cidx].tcp.cubic_epoch_start_ms = 0
+    a.sockets[cidx].tcp.cubic_last_update_ms = 0
+    a.sockets[cidx].tcp.cubic_credit = 0.0
+    cubic_cwnd_update(mut a, cidx, 5000, mss)
+    assert a.sockets[cidx].tcp.cubic_epoch_start_ms == 5000
+    assert a.sockets[cidx].tcp.cubic_wmax == 10 * mss
+    assert a.sockets[cidx].tcp.cwnd >= 10 * mss
+    assert a.sockets[cidx].tcp.cwnd <= 11 * mss
+}
+
+test "cubic applies restart window after 60s idle and resets on rto" {
+    let (a, b) = fpair()?
+    let (_ln, c, srv) = fconnect(mut a, mut b, 9661)?
+    let _ = srv
+    let cidx = handle_index(c)
+    let mss = a.sockets[cidx].tcp.our_mss.to_u64()
+    // Send a small amount and keep B's delayed ACK for later.
+    let payload: Vec<u8> = Vec.filled(400, 0x62)
+    let _ = a.tcp_send(100, c, payload) ?? 0
+    let arena = OutArena.new()
+    let _ = a.poll(100, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(100, bytes)
+    }
+    arena.clear()
+    let _ = b.poll(125, mut arena)
+    let ack_buf = std.bytes.Bytes.new()
+    let ack_off = ack_buf.len()
+    let ack_len: u64 = 0
+    for span in arena.packets {
+        ack_off = ack_buf.len()
+        ack_buf.push_bytes(arena.buf.view_range(span.off, span.off + span.len))
+        ack_len = span.len
+    }
+    arena.clear()
+    assert ack_len > 0
+    // Simulate a loss at t=100 that left cwnd at 70% of a 100 MSS window.
+    a.sockets[cidx].tcp.cwnd = 100 * mss
+    cubic_on_loss(mut a, cidx, 100)
+    assert a.sockets[cidx].tcp.cwnd == 70 * mss
+    assert a.sockets[cidx].tcp.cubic_wmax > 0
+    a.sockets[cidx].tcp.last_rx_ms = 100
+    a.sockets[cidx].tcp.rto_ms = 200
+    // Deliver one ACK 60 s later: restart window limits growth well below 70 MSS.
+    a.on_packet(60_100, ack_buf.view_range(ack_off, ack_off + ack_len))
+    let rw = tcp_restart_window(mss)
+    let after_idle = a.sockets[cidx].tcp.cwnd
+    assert after_idle <= rw + 400
+    assert after_idle < 70 * mss
+    // Now let an RTO fire and check that CUBIC state is reset.
+    let payload2: Vec<u8> = Vec.filled(400, 0x63)
+    let _ = a.tcp_send(60_200, c, payload2) ?? 0
+    let _ = a.poll(60_200, mut arena)
+    arena.clear()
+    a.sockets[cidx].tcp.cubic_wmax = 5 * mss
+    a.sockets[cidx].tcp.cubic_epoch_start_ms = 60_100
+    a.sockets[cidx].tcp.cubic_credit = 0.3
+    a.sockets[cidx].tcp.cubic_last_update_ms = 60_100
+    a.sockets[cidx].tcp.rto_deadline = .Some(60_300)
+    let _ = a.poll(60_300, mut arena)
+    assert a.sockets[cidx].tcp.cubic_wmax == 0
+    assert a.sockets[cidx].tcp.cubic_epoch_start_ms == 0
+    assert a.sockets[cidx].tcp.cubic_credit == 0.0
+    assert a.sockets[cidx].tcp.cubic_last_update_ms == 0
+}
+
+test "cubic does not grow cwnd when the flow is not cwnd-limited" {
+    let (a, b) = fpair()?
+    let (_ln, c, srv) = fconnect(mut a, mut b, 9662)?
+    let _ = srv
+    let cidx = handle_index(c)
+    let mss = a.sockets[cidx].tcp.our_mss.to_u64()
+    // Congestion avoidance with a window much larger than the one segment in flight.
+    a.sockets[cidx].tcp.cwnd = 100 * mss
+    a.sockets[cidx].tcp.ssthresh = 10 * mss
+    a.sockets[cidx].tcp.cubic_wmax = 100 * mss
+    a.sockets[cidx].tcp.cubic_epoch_start_ms = 50
+    a.sockets[cidx].tcp.cubic_last_update_ms = 50
+    let payload: Vec<u8> = Vec.filled(400, 0x64)
+    let _ = a.tcp_send(100, c, payload) ?? 0
+    let arena = OutArena.new()
+    let _ = a.poll(100, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        b.on_packet(100, bytes)
+    }
+    arena.clear()
+    let _ = b.poll(125, mut arena)
+    for span in arena.packets {
+        let bytes = arena.buf.view_range(span.off, span.off + span.len)
+        a.on_packet(125, bytes)
+    }
+    arena.clear()
+    assert a.sockets[cidx].tcp.cwnd == 100 * mss
+}
+
+test "hostile sack blocks are filtered, merged, sorted and bounded" {
+    let sa: [u8; 16] = [0x91; 16]
+    let a = Stack.new(sa)
+    let .Some(h) = alloc_socket(mut a, .Tcp) else { assert false; return }
+    let idx = handle_index(h)
+    a.sockets[idx].tcp.snd_una = 1000
+    a.sockets[idx].tcp.snd_max = 10000
+    let opts = TcpOptions {}
+    opts.sack_count = 4
+    opts.sack = [[5000, 4000], [0, 500], [10001, 11000], [500, 1500]]
+    let hdr1 = TcpHeader {
+        src_port: 0
+        dst_port: 0
+        seq: 0
+        ack: 1000
+        flags: TCP_ACK
+        window: 65535
+        checksum: 0
+        urgent: 0
+        options: opts
+        data_off: 20
+        payload_off: 20
+        payload_len: 0
+    }
+    store_peer_sack(mut a, idx, hdr1)
+    assert a.sockets[idx].tcp.sack_blocks.len() == 1
+    assert a.sockets[idx].tcp.sack_blocks[0].l == 1000
+    assert a.sockets[idx].tcp.sack_blocks[0].r == 1500
+    let opts2 = TcpOptions {}
+    opts2.sack_count = 4
+    opts2.sack = [[2000, 3000], [2500, 4000], [1000, 1500], [10001, 11000]]
+    let hdr2 = TcpHeader {
+        src_port: 0
+        dst_port: 0
+        seq: 0
+        ack: 1000
+        flags: TCP_ACK
+        window: 65535
+        checksum: 0
+        urgent: 0
+        options: opts2
+        data_off: 20
+        payload_off: 20
+        payload_len: 0
+    }
+    store_peer_sack(mut a, idx, hdr2)
+    assert a.sockets[idx].tcp.sack_blocks.len() == 2
+    assert a.sockets[idx].tcp.sack_blocks[0].l == 1000 && a.sockets[idx].tcp.sack_blocks[0].r == 1500
+    assert a.sockets[idx].tcp.sack_blocks[1].l == 2000 && a.sockets[idx].tcp.sack_blocks[1].r == 4000
+    // Flood the scoreboard with distinct blocks: it must stay bounded and ordered.
+    a.sockets[idx].tcp.snd_una = 0
+    a.sockets[idx].tcp.snd_max = 200000
+    a.sockets[idx].tcp.sack_blocks = []
+    for k in 0..40 {
+        let o = TcpOptions {}
+        o.sack_count = 4
+        for j in 0..4 {
+            let bi = k * 4 + j
+            o.sack[j][0] = (bi * 1000 + 1).to_u32()
+            o.sack[j][1] = (bi * 1000 + 500).to_u32()
+        }
+        let hdr = TcpHeader {
+            src_port: 0
+            dst_port: 0
+            seq: 0
+            ack: 0
+            flags: TCP_ACK
+            window: 65535
+            checksum: 0
+            urgent: 0
+            options: o
+            data_off: 20
+            payload_off: 20
+            payload_len: 0
+        }
+        store_peer_sack(mut a, idx, hdr)
+    }
+    let blocks = a.sockets[idx].tcp.sack_blocks
+    assert blocks.len() <= 128
+    assert blocks.len() == 128
+    for k in 1..blocks.len() {
+        assert seq_lt(blocks[k - 1].r, blocks[k].l)
+    }
+}
