@@ -6,6 +6,7 @@ Builds the Go testnet and the Blood live driver, starts the Go control/DERP/STUN
 servers plus a Go tsnet peer, and runs each live check. Prints PASS/FAIL per
 check and exits non-zero if any check fails.
 """
+import base64
 import json
 import os
 import select
@@ -430,10 +431,139 @@ def check_item3(t, live_bin, ready, tmp):
     return results
 
 
+def nodes_with_ip(t, ip):
+    r = t.cmd("nodes")
+    out = []
+    for n in r.get("nodes", []):
+        for addr in n.get("addresses") or []:
+            if addr == ip or addr == ip + "/32" or addr == ip + "/128":
+                out.append(n)
+                break
+    return out
+
+
+def nodes_by_ip(t, ip):
+    ns = nodes_with_ip(t, ip)
+    return ns[0] if ns else {}
+
+
+def wait_node_key_ip(t, ip, old_key, timeout=45.0, traffic=None):
+    deadline = time.time() + timeout
+    last = {}
+    while time.time() < deadline:
+        for n in nodes_with_ip(t, ip):
+            last = n
+            if n.get("node_key") and n.get("node_key") != old_key:
+                return True, n
+        if traffic:
+            try:
+                traffic()
+            except Exception:
+                pass
+        time.sleep(0.5)
+    return False, last
+
+
+def read_prefs_node_key(state_dir):
+    """Reads Config.PrivateNodeKey from the Go FileStore JSON profile prefs."""
+    for fn in sorted(os.listdir(state_dir)):
+        if fn != "tailscaled.state":
+            continue
+        try:
+            raw = json.load(open(os.path.join(state_dir, fn)))
+            for v in raw.values():
+                dec = base64.b64decode(v)
+                try:
+                    obj = json.loads(dec.decode("utf-8"))
+                except Exception:
+                    continue
+                cfg = obj.get("Config")
+                if isinstance(cfg, dict) and "PrivateNodeKey" in cfg:
+                    return cfg["PrivateNodeKey"]
+        except Exception:
+            return ""
+    return ""
+
+
+def check_item4(t, live_bin, ready, tmp):
+    """NodeKeyChanged: persist key first; wg/magicsock/DERP move to it; traffic works; restart uses it."""
+    results = []
+    state = os.path.join(tmp, "state-item4")
+    os.makedirs(state, exist_ok=True)
+    b = Blood(live_bin, ready, state, mode="serve")
+    try:
+        assert b.line(timeout=10) == "SERVE ok"
+        ip = b.ip4
+        assert wait_go_peer_known(t, ip), "go-peer did not learn blood-node in time"
+        r = t.cmd("dial %s 7 before-rotate" % ip)
+        results.append(("item4 traffic before rotation",
+                        bool(r.get("ok")) and r.get("reply") == "before-rotate", json.dumps(r)[:200]))
+        blood0 = nodes_by_ip(t, ip)
+        key0 = blood0.get("node_key", "")
+        count0 = len(nodes_by_ip(t, "0.0.0.0")) or len(t.cmd("nodes").get("nodes", []))
+        pre_key0 = read_prefs_node_key(state)
+        results.append(("item4 node registered at control with persisted prefs",
+                        key0 != "" and pre_key0.startswith("privkey:") and count0 >= 2,
+                        "key0=%s prefs=%s nodes=%d" % (key0[:24], pre_key0[:16], count0)))
+
+        # Expire all node keys (Go peer also rotates); turn the flag off so the
+        # re-registration with the new key is accepted.
+        t.cmd("expire on")
+        time.sleep(0.6)
+        t.cmd("expire off")
+        probe = lambda: t.cmd("dial %s 7 probe" % ip, timeout=10)
+        ok, blood1 = wait_node_key_ip(t, ip, key0, timeout=45, traffic=probe)
+        key1 = blood1.get("node_key", "")
+        count1 = len(t.cmd("nodes").get("nodes", []))
+        results.append(("item4 node key rotated at control", ok and key1 != key0,
+                        "key0=%s key1=%s" % (key0[:24], key1[:24])))
+
+        # Traffic works after the rotation (TCP and TSMP ping).
+        r = t.cmd("dial %s 7 after-rotate" % ip)
+        results.append(("item4 TCP echo after rotation",
+                        bool(r.get("ok")) and r.get("reply") == "after-rotate", json.dumps(r)[:200]))
+        r = t.cmd("ping %s" % ip, timeout=40)
+        d = r.get("disco") or {}
+        ts = r.get("tsmp") or {}
+        results.append(("item4 ping after rotation (disco+TSMP)",
+                        bool(r.get("ok")) and bool(d.get("ok")) and bool(ts.get("ok")),
+                        "disco=%s tsmp=%s" % (json.dumps(d)[:120], json.dumps(ts)[:120])))
+    finally:
+        b.stop()
+
+    pre_key1 = read_prefs_node_key(state)
+    results.append(("item4 persisted private key changed before switch",
+                    pre_key1.startswith("privkey:") and pre_key1 != pre_key0,
+                    "pre0=%s pre1=%s" % (pre_key0[:16], pre_key1[:16])))
+
+    # Restart with the same state dir: same (rotated) node key, no new node.
+    b2 = Blood(live_bin, ready, state, mode="serve", extra=[ip])
+    try:
+        assert b2.line(timeout=10) == "SERVE ok"
+        ip2 = b2.ip4
+        r = t.cmd("dial %s 7 after-restart" % ip2)
+        results.append(("item4 TCP echo after restart with rotated key",
+                        bool(r.get("ok")) and r.get("reply") == "after-restart" and ip2 == ip,
+                        "ip=%s/%s %s" % (ip, ip2, json.dumps(r)[:200])))
+        has_key1 = any(n.get("node_key") == key1 for n in nodes_with_ip(t, ip))
+        count2 = len(t.cmd("nodes").get("nodes", []))
+        results.append(("item4 restart reuses rotated key and no new node",
+                        has_key1 and count2 == count1,
+                        "key1=%s key2=%s nodes=%d/%d" % (key1[:24], key1[:24], count2, count1)))
+        pre_key2 = read_prefs_node_key(state)
+        results.append(("item4 restart keeps persisted rotated key",
+                        pre_key2 == pre_key1 and pre_key2.startswith("privkey:"),
+                        "pre1=%s pre2=%s" % (pre_key1[:16], pre_key2[:16])))
+    finally:
+        b2.stop()
+    return results
+
+
 CHECKS = [
     ("item1", check_item1),
     ("item2", check_item2),
     ("item3", check_item3),
+    ("item4", check_item4),
 ]
 
 

@@ -237,6 +237,8 @@ priv struct NodeRuntime {
     up_event_sent: bool
     ping_active: bool
     ping_data: [u8; 8]
+    store: Option<EngineStore>
+    pending_key: Option<tskey.NodePrivate>
     tailnet: str
     backend_state: str
     auth_url: Option<str>
@@ -283,6 +285,8 @@ priv fn empty_runtime(
         up_event_sent: false
         ping_active: false
         ping_data: [0u8; 8]
+        store: Option.None
+        pending_key: Option.None
         tailnet: ""
         backend_state: "Starting"
         auth_url: Option.None
@@ -462,15 +466,26 @@ pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
     let resolved: Resolved = Shared.with_mutex<NodeState, Resolved>(n.inner, |mut st: NodeState| -> Resolved {
         st.resolved.clone()
     })
+    let store_share: EngineStore = Shared.with_mutex<NodeState, EngineStore>(n.inner, |mut st: NodeState| -> EngineStore {
+        st.store.share()
+    })
     let built = build_runtime(mut poller, resolved, machine_key, node_key)
     match move built {
         .Ok(rt) => {
+            let old_store = std.mem.replace(mut rt.store, Option.Some(store_share))
+            match move old_store {
+                .Some(x) => EngineStore.release(move x)
+                .None => {}
+            }
             Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
                 restore_rt(mut st, move rt)
             })
             Result.Ok(())
         }
-        .Err(e) => Result.Err(e)
+        .Err(e) => {
+            EngineStore.release(move store_share)
+            Result.Err(e)
+        }
     }
 }
 
@@ -905,7 +920,7 @@ priv fn queue_dns(mut rt: NodeRuntime, mut live: NodeLive, kind: DnsKind, host: 
 }
 
 priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64) -> bool
-    needs { std.sys.Poll, std.sys.Stdio } {
+    needs { std.sys.Poll, std.sys.Stdio, std.sys.Fs } {
     let evs: Vec<control.Event> = []
     live.control.drain_events(mut evs)
     let did = evs.len() > 0u64
@@ -961,7 +976,24 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
             .PingRequest { kind: _, url: _, ip: _, payload: _, log: _ } => {}
             .PingHeadDone { ok: _, status: _ } => {}
             .EarlyNoise { node_key_challenge: _ } => {}
-            .NodeKeyChanged { public: _ } => {}
+            .NodeKeyChanged { public: _ } => {
+                let new_key = live.control.node_private()
+                let persisted = false
+                match rt.store {
+                    .Some(st) => {
+                        let r: Result<(), Error> = try { persist_node_key(st, new_key)? }
+                        match move r {
+                            .Ok(()) => persisted = true
+                            .Err(_) => persisted = false
+                        }
+                    }
+                    .None => persisted = false
+                }
+                if !persisted {
+                    std.sys.Stdio.eprintln("tsnet: cannot persist rotated node key")
+                }
+                rt.pending_key = Option.Some(new_key)
+            }
         }
     }
     let _ = now_ms
@@ -1105,6 +1137,77 @@ priv fn rebuild_derp(
     new_dm.set_home(now_ms, derp_first_region(mc_map), mut poller, mut rt.derp_out)
     let live2 = NodeLive { waker, udp4, udp6, control, mc: new_mc, dermgr: new_dm, dp, stack, dns_requests, dns_results, dns_thread }
     (live2, true)
+}
+
+priv fn rotate_key_transport(
+    move live: NodeLive,
+    mut rt: NodeRuntime,
+    mut poller: std.sys.Poller,
+    now_ms: u64,
+) -> NodeLive
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio } {
+    let pk_opt = std.mem.replace(mut rt.pending_key, Option.None)
+    let new_key = match move pk_opt {
+        .Some(k) => k
+        .None => return live
+    }
+    rt.node_key = new_key
+    let wr: Result<(), Error> = try { live.dp.rotate_node_key(new_key)? }
+    match move wr {
+        .Ok(()) => {}
+        .Err(_) => {
+            std.sys.Stdio.eprintln("tsnet: wg key rotation failed")
+        }
+    }
+    let mc_map = match rt.current_derp {
+        .Some(dm_tc) => to_mc_derp_map(dm_tc)
+        .None => magicsock.DerpMap.new()
+    }
+    let mc_cfg = magicsock.Config {
+        node_private: new_key
+        disco_private: rt.disco_key
+        derp_map: mc_map.clone()
+        local_endpoints: rt.local_endpoints.clone()
+        os_has_ipv6: live.udp6 is .Some(_)
+    }
+    let new_mc_res: Result<magicsock.Magicsock, magicsock.Error> = try { magicsock.Magicsock.new(mc_cfg)? }
+    let new_mc = match move new_mc_res {
+        .Ok(m) => m
+        .Err(_) => {
+            std.sys.Stdio.eprintln("tsnet: magicsock key rotation failed")
+            return live
+        }
+    }
+    let roots_pem = rt.resolved.extra_trust_roots_pem.clone()
+    let has_roots = roots_pem.len() > 0u64
+    let dm_cfg = magicsock.DerpManagerConfig {
+        node_private: new_key
+        derp_map: mc_map.clone()
+        extra_roots_pem: if has_roots { Option.Some(roots_pem) } else { Option.None }
+        use_system_roots: if has_roots { false } else { true }
+        plain_http: false
+        can_ack_pings: true
+        app_name: "tailscale"
+        token_base: TOKEN_MAGICSOCK_BASE
+    }
+    let new_dm_res: Result<magicsock.DerpManager, magicsock.Error> = try { magicsock.DerpManager.new(dm_cfg)? }
+    let new_dm = match move new_dm_res {
+        .Ok(m) => m
+        .Err(_) => {
+            let _ = new_mc
+            std.sys.Stdio.eprintln("tsnet: DERP key rotation failed")
+            return live
+        }
+    }
+    let NodeLive { waker, udp4, udp6, control, mc, dermgr, dp, stack, dns_requests, dns_results, dns_thread } = move live
+    let dout = magicsock.DerpOutput.new()
+    dermgr.close(now_ms, mut poller, mut dout)
+    dout.clear()
+    let _ = mc
+    new_mc.re_stun(now_ms, mut rt.mc_out)
+    new_dm.set_home(now_ms, derp_first_region(mc_map), mut poller, mut rt.derp_out)
+    let live2 = NodeLive { waker, udp4, udp6, control, mc: new_mc, dermgr: new_dm, dp, stack, dns_requests, dns_results, dns_thread }
+    live2
 }
 
 priv fn sync_netmap(
@@ -1514,13 +1617,17 @@ priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std
 }
 
 priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs } {
     let round = 0u64
     let more = true
     while more && round < 16u64 {
         round += 1u64
         let did = false
         if pump_control(mut rt, mut live, mut poller, now_ms, wall_ms) { did = true }
+        if rt.pending_key is .Some(_) {
+            live = rotate_key_transport(move live, mut rt, mut poller, now_ms)
+            did = true
+        }
         if rt.pending_nm is .Some(_) {
             live = sync_netmap(move live, mut rt, mut poller, now_ms, wall_ms)
             did = true
@@ -1552,7 +1659,11 @@ priv fn put_node_live_quiet(mut rt: NodeRuntime, move live: NodeLive)
 
 priv fn consume_rt(move rt: NodeRuntime, mut poller: std.sys.Poller, ephemeral: bool)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    let NodeRuntime { live, .. } = move rt
+    let NodeRuntime { live, store, .. } = move rt
+    match move store {
+        .Some(s) => EngineStore.release(move s)
+        .None => {}
+    }
     match move live {
         .Some(l) => release_live(move l, mut poller, ephemeral)
         .None => {}
@@ -1609,7 +1720,7 @@ pub fn Node.release(move n: Node, mut poller: std.sys.Poller)
 }
 
 pub fn Node.on_ready(n: Node, mut poller: std.sys.Poller, events: Vec<std.sys.PollEvent>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -1634,7 +1745,7 @@ pub fn Node.on_ready(n: Node, mut poller: std.sys.Poller, events: Vec<std.sys.Po
 }
 
 pub fn Node.on_timer(n: Node, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {

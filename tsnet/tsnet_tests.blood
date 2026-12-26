@@ -615,3 +615,42 @@ test "make_hostinfo sets a persisted logid backend_log_id for control" {
         assert text == "not json"
     }
 }
+
+test "persist_node_key updates profile prefs and reloads the rotated identity" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let store = EngineStore.memory()
+        let opened: Result<(), Error> = try { EngineStore.open(store)? }
+        match move opened {
+            .Ok(()) => {}
+            .Err(_) => assert false
+        }
+        let id1_res: Result<Identity, Error> = try { load_identity(store)? }
+        let id1 = match move id1_res {
+            .Ok(v) => v
+            .Err(_) => Identity { machine_key: tskey.MachinePrivate.from_raw32([0u8; 32]), node_key: tskey.NodePrivate.from_raw32([0u8; 32]) }
+        }
+        let newk_res: Result<tskey.NodePrivate, std.os.Errno> = try { tskey.NodePrivate.new()? }
+        let newk = match move newk_res {
+            .Ok(v) => v
+            .Err(_) => {
+                EngineStore.release(move store)
+                assert false
+                return
+            }
+        }
+        assert !newk.equal(id1.node_key)
+        let p: Result<(), Error> = try { persist_node_key(store, newk)? }
+        match move p {
+            .Ok(()) => {}
+            .Err(_) => assert false
+        }
+        let id2_res: Result<Identity, Error> = try { load_identity(store)? }
+        EngineStore.release(move store)
+        let id2 = match move id2_res {
+            .Ok(v) => v
+            .Err(_) => Identity { machine_key: tskey.MachinePrivate.from_raw32([0u8; 32]), node_key: tskey.NodePrivate.from_raw32([0u8; 32]) }
+        }
+        assert id1.machine_key.equal(id2.machine_key)
+        assert newk.equal(id2.node_key)
+    }
+}

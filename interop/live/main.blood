@@ -102,7 +102,7 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         std.sys.Stdio.write_out("\n") ?? ()
         0u8
     } else if mode == "serve" {
-        run_serve(server, ip4, ip6)
+        run_serve(server, ip4, ip6, args)
     } else if mode == "dial" {
         run_dial1(server, args)
     } else if mode == "udp" {
@@ -184,7 +184,7 @@ priv fn udp_echo_loop(pc: tsnet.PacketConn, stop: std.sync.Atomic<bool>) {
     }
 }
 
-priv fn run_serve(server: tsnet.Server, ip4: str, ip6: str) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+priv fn run_serve(server: tsnet.Server, ip4: str, ip6: str, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
     let _ = ip6
     let stop = std.sync.Atomic.new<bool>(false)
     let udp_addr: str = ""
@@ -216,6 +216,19 @@ priv fn run_serve(server: tsnet.Server, ip4: str, ip6: str) -> u8 needs { std.sy
     scope {
         let tl = fork { tcp_echo_loop(listener, stop) }
         let ul = fork { udp_echo_loop(pc, stop) }
+        if args.len() > 6u64 {
+            let ip_res: Result<std.sys.IpAddr, std.Malformed> = try { std.sys.IpAddr.parse(args[6].clone())? }
+            match move ip_res {
+                .Ok(ip) => {
+                    let pr: Result<u64, tsnet.Error> = try { tsnet.Server.ping(server, ip, 3_000_000_000u64)? }
+                    match move pr {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
         std.sys.Stdio.write_out("SERVE ok\n") ?? ()
         let input = read_stdin_all()
         stop.store(true, std.sync.Ordering.Release)

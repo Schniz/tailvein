@@ -482,6 +482,25 @@ func (h *cmdHandler) cmdBlockUDP(arg string) any {
 	return blockUDPResp{baseResp: baseResp{OK: true}, BlockUDP: on}
 }
 
+type expireResp struct {
+	baseResp
+	Expired bool `json:"expired"`
+}
+
+func (h *cmdHandler) cmdExpire(arg string) any {
+	var on bool
+	switch strings.ToLower(arg) {
+	case "on", "true", "1":
+		on = true
+	case "off", "false", "0":
+		on = false
+	default:
+		return expireResp{baseResp: failResp(errors.New("usage: expire on|off"))}
+	}
+	h.ln.control.SetExpireAllNodes(on)
+	return expireResp{baseResp: baseResp{OK: true}, Expired: on}
+}
+
 // runLine executes one stdin command line and returns the JSON-serializable
 // answer and whether the server should quit.
 func (h *cmdHandler) runLine(line string) (answer any, quit bool) {
@@ -552,6 +571,11 @@ func (h *cmdHandler) runLine(line string) (answer any, quit bool) {
 			return blockUDPResp{baseResp: failResp(errors.New("usage: block-udp on|off"))}, false
 		}
 		return h.cmdBlockUDP(parts[1]), false
+	case "expire":
+		if len(parts) < 2 {
+			return expireResp{baseResp: failResp(errors.New("usage: expire on|off"))}, false
+		}
+		return h.cmdExpire(parts[1]), false
 	case "quit":
 		return baseResp{OK: true}, true
 	default:

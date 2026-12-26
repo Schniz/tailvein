@@ -218,3 +218,57 @@ pub fn load_identity(store: EngineStore) -> Identity needs { std.sys.Fs, std.sys
     }
     Identity { machine_key, node_key }
 }
+
+
+/// Replaces `Config.PrivateNodeKey` in the current profile prefs JSON, keeping every other
+/// field. Returns the updated JSON, or None when the prefs JSON has no PrivateNodeKey field.
+priv fn replace_prefs_node_key(json: str, node_text: str) -> Option<str> {
+    let needle = "\"PrivateNodeKey\":"
+    let pos_opt = std.text.find_sub_in(json, 0u64, json.len, needle)
+    let pos = match pos_opt {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    let i = pos + needle.len()
+    while i < json.len && (json.byte(i) == 32u8 || json.byte(i) == 9u8) {
+        i += 1u64
+    }
+    if i >= json.len || json.byte(i) != 34u8 { return Option.None }
+    let start = i + 1u64
+    let end = std.text.find_sub_in(json, start, json.len, "\"")
+    let close = match end {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    let out: str = json[..start].clone()
+    out.push(node_text)
+    out.push(json[close..])
+    Option.Some(out)
+}
+
+/// Persists a rotated node private key into the current profile's prefs JSON. This is called
+/// before wg, magicsock and DERP switch to the new key.
+pub fn persist_node_key(store: EngineStore, node_key: tskey.NodePrivate) needs { std.sys.Fs } fails { Error } {
+    let profile_key: str = match store.read(KEY_CURRENT_PROFILE) {
+        .Some(b) => {
+            let text = std.text.from_utf8_slice(b.view_of()) catch {
+                std.Malformed { at: _ } => fail Error.StoreCorrupt
+            }
+            if text.len() == 0 { DEFAULT_PROFILE_KEY.clone() } else { text.clone() }
+        }
+        .None => DEFAULT_PROFILE_KEY.clone()
+    }
+    let existing: str = match store.read(profile_key) {
+        .Some(b) => std.text.from_utf8_slice(b.view_of()) catch {
+            std.Malformed { at: _ } => fail Error.StoreCorrupt
+        },
+        .None => profile_prefs_json(node_key.to_text())
+    }
+    let updated_opt = replace_prefs_node_key(existing, node_key.to_text())
+    let updated = match updated_opt {
+        .Some(v) => v
+        .None => fail Error.StoreCorrupt
+    }
+    let raw: Vec<u8> = std.bytes.of_str(updated)
+    store.write(profile_key, Option.Some(raw))?
+}

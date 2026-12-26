@@ -71,6 +71,17 @@ pub fn DataPlane.new(node_key: tskey.NodePrivate) -> DataPlane needs { std.sys.R
     }
 }
 
+/// Rotates the WireGuard static key. Existing peers stay configured (static-static shares are
+/// refreshed and sessions expire), so the next packet starts a fresh handshake with the new key.
+pub fn DataPlane.rotate_node_key(mut dp: DataPlane, node_key: tskey.NodePrivate) -> () fails { Error } {
+    dp.dev.set_private_key(node_key) catch {
+        wg.Error.NoPrivateKey => fail Error.BadConfig,
+        wg.Error.BadKey => fail Error.BadConfig,
+        wg.Error.TooManyPeers => fail Error.BadConfig,
+        wg.Error.UnknownPeer => fail Error.BadConfig
+    }
+}
+
 pub fn DataPlane.node_public_key(dp: DataPlane) -> tskey.NodePublic {
     dp.dev.public_key()
 }
