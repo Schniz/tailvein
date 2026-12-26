@@ -3,7 +3,9 @@
 Go tools for interoperability tests of the Blood `tsnet` port.
 
 This module uses the published `tailscale.com` module pinned to commit
-`b3c6c8175794`. It does not use the temporary reference checkout.
+`b3c6c8175794` and the published `github.com/tailscale/tailcat` module pinned
+to `v0.0.0-20261225025342-99a157626aa2`. It does not use the temporary
+reference checkout.
 
 Nothing here contacts `tailscale.com` or the internet at runtime. `testnet`
 sets `TS_NO_LOGS_NO_SUPPORT` before it starts any Tailscale package. The STUN,
@@ -89,6 +91,79 @@ DERP path. `status` then shows `relay: "test"` and an empty `cur_addr`.
 
 `testnet` exits cleanly on stdin EOF and on SIGTERM/SIGINT. It removes its
 temp directories.
+
+## tailcat interop checks
+
+`tailcat_checks.py` runs the Go `tailcat` CLI and the Blood `cmd/tailcat`
+binary against each other over a local DERP relay.
+
+```sh
+python3 interop/tailcat_checks.py --server go --client go
+python3 interop/tailcat_checks.py --server go --client blood
+python3 interop/tailcat_checks.py --server blood --client blood --only ping
+python3 interop/tailcat_checks.py --list
+```
+
+Flags:
+
+- `--server go|blood`, `--client go|blood`: kinds to test, repeatable. The
+  default runs all four combinations.
+- `--only CHECK`: run only checks whose name contains `CHECK`; repeatable.
+  `--list` prints the check names.
+- `--timeout SECONDS`: timeout per check (default 240).
+- `--keep-tmp`: keep the temporary directory.
+
+Each check prints `PASS` or `FAIL`. A failure prints the stderr and stdout tail
+of every process started for that check. The script stops all child processes
+before it exits and exits non-zero if any check fails.
+
+Builds:
+
+- Go `tailcat`: `github.com/tailscale/tailcat/cmd/tailcat` at the version
+  pinned by the `tool` line in `go.mod`, built with `GOPROXY=off` (Go module
+  cache only). If the cache is cold, run `go mod download` in `interop/` once.
+- Blood `tailcat`: `blood build cmd/tailcat -o ...` from the workspace root
+  with the 0.0.23 toolchain.
+- `cmd/derphelper`: local DERP relay + TLS CA + DERP-map HTTP server on
+  `127.0.0.1`, plus a STUN server unless `--no-stun` is set. It prints one
+  JSON ready line (`event`, `derpmap_url`, `ca_pem_path`, `derp_port`,
+  `stun_port`, `no_stun`, `region_id`, `derp_url`, `state_dir`). With
+  `--no-stun`, `stun_port` is 0 and the DERP map node has no `STUNPort`.
+
+To force DERP-only paths, the script starts the server and client with
+`TS_DEBUG_ALWAYS_USE_DERP=1` and `TS_DEBUG_NEVER_DIRECT_UDP=1` (the magicsock
+knobs Tailscale's integration tests use). Every tailcat process gets a fresh
+`HOME` per combination and `SSL_CERT_FILE` set to the helper's CA;
+`TAILCAT_DERPMAP_URL`, `TAILCAT_ADDR_FILE` and `TS_DEBUG_*` are cleared first.
+
+### Go tailcat behaviour
+
+The exact Go behaviour the Blood port must match. Messages from Go's `log`
+package start with `YYYY/MM/DD HH:MM:SS `. Usage errors print the selected
+command's help to stderr, a blank line, then the error line last. Unless noted,
+successful commands exit 0 with empty stderr.
+
+| Check | Go behaviour |
+|-------|-------------|
+| `small-text` | Server stderr has `# Selected bootstrap relay region 1, local test`, `# Proxying port 18080 to 127.0.0.1:<port>`, and `# 🐈 Server listening with saved key "<path>": <tc-addr>`. Client `tailcat --derpmap-url=<url> <addr> 18080` copies stdin and stdout; both directions arrive; exit 0. |
+| `empty-input` | Client with closed stdin exits 0, stdout and stderr empty. |
+| `half-close` | Client half-closes stdin and receives the full echo, exit 0. One-shot `tailcat serve` (no ports) copies the single connection to stdout, exits 0; the client (default port 1) exits 0 with empty stdout. |
+| `client-port` | `tailcat <addr> 18080` and `tailcat <addr>` (port 1, served by mapping `1:127.0.0.1:<port>`) both echo and exit 0. |
+| `serve-targets` | One serve spec accepts `P`, `P1-P2`, `HOST:PORT` mapping and `PORT:unix-socket` target. `serve <socket-path>` is a catch-all socket target; server stderr has `# Proxying all other ports to unix:<path>`; client on default port 1 reaches it. All exit 0. |
+| `forward` | Stderr prints `# forwarding 127.0.0.1:<local-port> -> remote localhost:18080`. SIGINT exits 0. |
+| `ping` | `ping <addr>` prints `pong in <duration> via DERP(1)` (full-address region has no code) and exits 0. `ping --until-direct --timeout=20s` prints `pong in <duration> via <ip>:<port>` (direct; may be 127.0.0.1 or a LAN address) and exits 0. |
+| `persistent-key` | `genkey --key=<path> --region=1` prints the short `<tc-addr>` to stdout and `# wrote file to <path>` to stderr, exit 0. A second genkey on the same path without `--force` exits 1 with `<ts> <path> already exists; use --force to overwrite`. `genkey --embed-derp-map` prints the same address as `serve --full-address`. Restarting the server with the same key prints the same address. Server SIGINT ends it by signal (wait status -SIGINT, shell 130). |
+| `psk-wrong` | Client given an address with the same server key but a different PSK fails at tunnel dial: exit 1 after about 10.0s, stdout empty, stderr `<ts> Dial: context deadline exceeded`. (`ping` still succeeds: meow/disco are not PSK-protected.) |
+| `allow-list` | Allowed client exits 0. With `--log`, server logs `<ts> [peer] allowed key=nodekey:<pub>`. A refused client fails at Ping: exit 1 after about 10.0s, stdout empty, stderr `<ts> tailcat Ping: context deadline exceeded`; server logs `<ts> [peer] refused key=nodekey:<pub> reason=not-in-allow`. |
+| `direct-path` | `ping --until-direct` reaches `via <ip>:<port>`. Server `--log` shows `[conn] open peer=nodekey:<pub> proto=tcp port=18080 service=forward via=direct:<ip>:<port>`. |
+| `derp-only` | With the no-STUN helper and the two env knobs: `ping` prints `pong in <duration> via DERP(1)`, exit 0. `ping --until-direct --timeout=2s` exits 1 after about 2s with DERP pongs on stdout and `<ts> no direct path to the server after 2s` on stderr. Data echo exits 0. Server `--log` shows `via=unknown` on `[conn] open` (not `derp:` and never `direct:`). |
+| `two-clients` | Two concurrent clients each get their own echo and exit 0. |
+| `client-restart` | SIGKILL client: wait status -SIGKILL. A new client connects and echoes, exit 0; the server stays up. |
+| `server-killed` | A connected client does **not** exit when the server is SIGKILLed (measured >170s: the userspace netstack gets no FIN/RST). A client started after the server is dead exits 1 after about 10.05s, stdout empty, stderr `<ts> tailcat Ping: context deadline exceeded`. |
+| `addr-errors` | All bad inputs exit 1 with empty stdout. Exact errors: `parse not-an-address` -> `tailcat address doesn't start with "tc"`; `parse tcAAAA` -> `CBOR unmarshal: cbor: 2 bytes of extraneous data starting at index 1`; `parse` (no arg) -> help + `parse requires one <tc-addr> argument`; `resolve not-an-address` -> `<ts> argument "not-an-address" is neither a valid tailcat address nor a DNS name`; `resolve <addr>.` -> `<ts> argument contains a valid tailcat address as a DNS label; refusing DNS lookup`; client `not-an-address` -> `<ts> argument ... neither a valid tailcat address nor a DNS name`; `server_name.example` -> `<ts> invalid DNS name "server_name.example": name contains invalid character '_'`; `server..example` -> `<ts> invalid DNS name "server..example": name contains an empty label`; `<addr> 99999` -> help + `invalid port number "99999"`; `<addr> 1.2.3:80` -> help + `invalid IP:port "1.2.3:80"`; `<addr> 80 extra` -> help + `too many arguments; client mode takes <tc-addr> [<port>]`; `ping` -> help + `ping requires one <tc-addr> argument`; `genkey --client --region=1 --key=...` -> help + `genkey --client does not take --region; client keys have no DERP region`. `parse <valid>` exits 0 and prints JSON containing `"ServerPublic": "nodekey:`. |
+| `ctrl-c` | Connected client on SIGINT exits 1 with empty stdout and stderr. Server has no SIGINT handler and dies by signal (wait status -SIGINT). `forward` cancels on SIGINT and exits 0. |
+| `bulk-100mb` | Client uploads 100 MiB and downloads 100 MiB in separate connections; both checksums match; exit 0. On this machine upload took about 2-3s and download about 2s. |
+| `full-duplex` | Client and server send and receive 16 MiB at the same time; both checksums match; exit 0 in under 1s. |
 
 ## Vector generator
 
