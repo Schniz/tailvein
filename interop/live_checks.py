@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -663,6 +664,120 @@ def check_item6(t, live_bin, ready, tmp):
     return results
 
 
+def run_throughput(live_bin, ready, state_dir, mode, addr, nbytes, timeout=180):
+    """Runs one throughput transfer and samples Go-peer path status for the Blood node."""
+    b = Blood(live_bin, ready, state_dir, mode=mode, extra=[str(nbytes), addr])
+    ip = b.ip4
+    captured = {}
+    def reader():
+        lines = []
+        try:
+            while True:
+                line = b.proc.stdout.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if line:
+                    lines.append(line)
+        except Exception:
+            pass
+        captured["lines"] = lines
+        try:
+            captured["stderr"] = b.proc.stderr.read() if b.proc.stderr else ""
+        except Exception:
+            captured["stderr"] = ""
+    th = threading.Thread(target=reader, daemon=True)
+    th.start()
+    observed = []
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if b.proc.poll() is not None:
+            break
+        try:
+            p = peer_status(t_global[0], ip)
+            if p:
+                observed.append(p)
+        except Exception:
+            pass
+        time.sleep(0.02)
+    th.join(timeout=10)
+    rc = b.proc.wait(timeout=10)
+    lines = captured.get("lines", [])
+    err = captured.get("stderr", "")
+    if not observed:
+        try:
+            p = peer_status(t_global[0], ip)
+            if p:
+                observed.append(p)
+        except Exception:
+            pass
+    tp = None
+    for l in lines:
+        if l.startswith("TP "):
+            tp = kv(l)
+    return {
+        "rc": rc,
+        "lines": lines,
+        "stderr": err,
+        "tp": tp or {},
+        "observed": observed,
+        "ip": ip,
+    }
+
+
+t_global = [None]
+
+
+def check_item7(t, live_bin, ready, tmp):
+    """100 MB each direction with SHA-256 checksum, release build, direct and DERP."""
+    t_global[0] = t
+    results = []
+    nbytes = 100 * 1024 * 1024
+    phases = [
+        ("direct", False, lambda: t.cmd("block-udp off")),
+        ("DERP", True, lambda: t.cmd("block-udp on")),
+    ]
+    directions = [
+        ("down", "throughput-down", "100.64.0.1:9", "go-peer->blood"),
+        ("up", "throughput-up", "100.64.0.1:10", "blood->go-peer"),
+    ]
+    for phase_name, want_derp, set_block in phases:
+        set_block()
+        time.sleep(1.2)
+        for dir_name, mode, addr, flow in directions:
+            state = os.path.join(tmp, "state-item7-%s-%s" % (phase_name, dir_name))
+            os.makedirs(state, exist_ok=True)
+            r = run_throughput(live_bin, ready, state, mode, addr, nbytes, timeout=240)
+            tp = r["tp"]
+            ok_bytes = tp.get("sha_ok") == "true" and tp.get("total") == str(nbytes) and r["rc"] == 0
+            try:
+                ms = int(tp.get("ms", "0"))
+                mbps = (nbytes / (ms / 1000.0) / 1e6) if ms > 0 else 0.0
+            except Exception:
+                ms = 0
+                mbps = 0.0
+            observed = r["observed"]
+            if want_derp:
+                saw_derp = any((p.get("cur_addr") or "") == "" and p.get("relay") == "test" for p in observed)
+                saw_direct = any((p.get("cur_addr") or "") != "" for p in observed)
+                path_ok = saw_derp and not saw_direct
+                path_detail = "observed=%d derp=%s direct=%s" % (len(observed), saw_derp, saw_direct)
+            else:
+                saw_direct = any((p.get("cur_addr") or "") != "" for p in observed)
+                path_ok = saw_direct
+                path_detail = "observed=%d direct=%s" % (len(observed), saw_direct)
+            ok = ok_bytes and path_ok
+            results.append((
+                "item7 100MB %s %s sha256 + path" % (phase_name, dir_name),
+                ok,
+                "%s mb/s=%.1f ms=%d sha_ok=%s path[%s] %s%s" % (
+                    flow, mbps, ms, tp.get("sha_ok"), path_detail,
+                    json.dumps(tp)[:160],
+                    (" err=" + r["stderr"][-200:]) if r["stderr"] else ""),
+            ))
+    return results
+
+
 CHECKS = [
     ("item1", check_item1),
     ("item2", check_item2),
@@ -670,6 +785,7 @@ CHECKS = [
     ("item4", check_item4),
     ("item5", check_item5),
     ("item6", check_item6),
+    ("item7", check_item7),
 ]
 
 

@@ -115,7 +115,10 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         run_ping1(server, args)
     } else if mode == "whois-name" {
         run_whois_name(server, args)
-
+    } else if mode == "throughput-down" {
+        run_throughput(server, args, true)
+    } else if mode == "throughput-up" {
+        run_throughput(server, args, false)
     } else {
         std.sys.Stdio.eprintln("ERR unknown mode")
         2u8
@@ -504,6 +507,175 @@ priv fn run_whois_name(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.s
             1u8
         }
     }
+}
+
+priv fn read_digest(conn: tsnet.Conn, mut dig: std.bytes.Bytes) -> bool {
+    while dig.len() < 32u64 {
+        let before = dig.len()
+        let r: Result<u64, tsnet.Error> = try { conn.read_timeout(mut dig, 32u64, 60_000_000_000u64)? }
+        match move r {
+            .Ok(n) => {
+                if n == 0u64 && dig.len() == before { break }
+            }
+            .Err(_) => break
+        }
+    }
+    dig.len() >= 32u64
+}
+
+priv fn run_throughput(server: tsnet.Server, args: Vec<str>, down: bool) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 8u64 {
+        std.sys.Stdio.write_out("TP err=usage\n") ?? ()
+        return 2u8
+    }
+    let nbytes: u64 = std.num.parse_u64(args[6].clone()) catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    let addr = args[7].clone()
+    if nbytes == 0u64 {
+        std.sys.Stdio.write_out("TP err=bytes\n") ?? ()
+        return 2u8
+    }
+    let dr: Result<tsnet.Conn, tsnet.Error> = try { server.dial("tcp", addr, 10_000_000_000u64)? }
+    let conn = match move dr {
+        .Ok(c) => c
+        .Err(e) => {
+            let m: str = "TP err=dial:"
+            m.push(show_err(e))
+            std.sys.Stdio.write_out(m) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            return 1u8
+        }
+    }
+    defer tsnet.Conn.close(move conn)
+    let timer = std.time.Timer.start()
+    let h = std.crypto.Sha256.new()
+    let rx = std.bytes.Bytes.with_capacity(65536u64)
+    let total: u64 = 0u64
+    let errmsg: str = ""
+    if down {
+        // 4-byte big-endian N to go-peer :9, then receive N bytes + SHA-256.
+        let hdr: Vec<u8> = Vec.with_capacity<u8>(4u64)
+        hdr.push_byte(((nbytes >> 24u64) & 0xFFu64).to_u8())
+        hdr.push_byte(((nbytes >> 16u64) & 0xFFu64).to_u8())
+        hdr.push_byte(((nbytes >> 8u64) & 0xFFu64).to_u8())
+        hdr.push_byte((nbytes & 0xFFu64).to_u8())
+        let w: Result<(), tsnet.Error> = try { conn.write(hdr.view_of())? }
+        match move w {
+            .Ok(()) => {}
+            .Err(e) => {
+                let m: str = "TP err=write:"
+                m.push(show_err(e))
+                errmsg = move m
+            }
+        }
+        let dig = std.bytes.Bytes.with_capacity(32u64)
+        let want_total: u64 = nbytes + 32u64
+        let received: u64 = 0u64
+        while received < want_total && errmsg.len == 0u64 {
+            rx.clear()
+            let rem = want_total - received
+            let max: u64 = if rem < 65536u64 { rem } else { 65536u64 }
+            let r: Result<u64, tsnet.Error> = try { conn.read_timeout(mut rx, max, 120_000_000_000u64)? }
+            match move r {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        errmsg = "short-read"
+                    } else {
+                        let data = rx.view_range(0, n)
+                        if received < nbytes {
+                            let take_data: u64 = if nbytes - received < n { nbytes - received } else { n }
+                            h.update(data[..take_data])
+                            total += take_data
+                            if n > take_data {
+                                dig.push_bytes(data[take_data..n])
+                            }
+                        } else {
+                            dig.push_bytes(data)
+                        }
+                        received += n
+                    }
+                }
+                .Err(e) => {
+                    let m: str = "TP err=read:"
+                    m.push(show_err(e))
+                    errmsg = move m
+                }
+            }
+        }
+        let ms = std.time.Timer.elapsed_ms(timer)
+        let digest: [u8; 32] = h.finish()
+        let want = std.enc.hex_32(digest)
+        let got = std.enc.hex_str(dig.view_range(0, 32u64))
+        let sha_ok = errmsg.len == 0u64 && total == nbytes && want == got
+        print_tp("down", nbytes, total, ms, sha_ok, errmsg)
+        if sha_ok { 0u8 } else { 1u8 }
+    } else {
+        // Send N bytes to go-peer :10, half-close, then read the 32-byte SHA-256.
+        let chunk: Vec<u8> = Vec.with_capacity<u8>(65536u64)
+        while total < nbytes && errmsg.len == 0u64 {
+            let rem = nbytes - total
+            let size: u64 = if rem < 65536u64 { rem } else { 65536u64 }
+            chunk.clear()
+            let j: u64 = 0u64
+            while j < size {
+                let idx = total + j
+                chunk.push_byte(((idx * 131u64 + 17u64) & 0xFFu64).to_u8())
+                j += 1u64
+            }
+            h.update(chunk.view_of())
+            let w: Result<(), tsnet.Error> = try { conn.write(chunk.view_of())? }
+            match move w {
+                .Ok(()) => total += size
+                .Err(e) => {
+                    let m: str = "TP err=write:"
+                    m.push(show_err(e))
+                    errmsg = move m
+                }
+            }
+        }
+        if errmsg.len == 0u64 {
+            let cw: Result<(), tsnet.Error> = try { conn.close_write()? }
+            match move cw {
+                .Ok(()) => {}
+                .Err(_) => errmsg = "close-write"
+            }
+        }
+        let dig = std.bytes.Bytes.with_capacity(32u64)
+        if errmsg.len == 0u64 && !read_digest(conn, mut dig) {
+            errmsg = "no-digest"
+        }
+        let ms = std.time.Timer.elapsed_ms(timer)
+        let digest: [u8; 32] = h.finish()
+        let want = std.enc.hex_32(digest)
+        let got = std.enc.hex_str(dig.view_range(0, 32u64))
+        let sha_ok = errmsg.len == 0u64 && total == nbytes && want == got
+        print_tp("up", nbytes, total, ms, sha_ok, errmsg)
+        if sha_ok { 0u8 } else { 1u8 }
+    }
+}
+
+priv fn print_tp(dir: str, nbytes: u64, total: u64, ms: u64, sha_ok: bool, errmsg: str) needs { std.sys.Stdio } {
+    let out: str = "TP dir="
+    out.push(dir)
+    out.push(" bytes=")
+    std.text.push_u64(mut out, nbytes)
+    out.push(" total=")
+    std.text.push_u64(mut out, total)
+    out.push(" ms=")
+    std.text.push_u64(mut out, ms)
+    out.push(" mb_s=")
+    let mbps: u64 = if ms > 0u64 { nbytes / (ms * 1000u64) } else { 0u64 }
+    std.text.push_u64(mut out, mbps)
+    out.push(" sha_ok=")
+    std.text.push_bool(mut out, sha_ok)
+    if errmsg.len > 0u64 {
+        out.push(" err=")
+        out.push(clean(errmsg))
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    std.sys.Stdio.write_out("\n") ?? ()
 }
 
 priv fn run_listen_echo(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {

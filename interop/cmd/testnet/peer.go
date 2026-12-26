@@ -25,7 +25,7 @@ import (
 	"tailscale.com/types/logger"
 )
 
-const sinkMaxBytes = 64 << 20
+const sinkMaxBytes = 512 << 20
 
 type peer struct {
 	s          *tsnet.Server
@@ -164,6 +164,13 @@ func (p *peer) startListeners() error {
 	}
 	go serveTCPAccept(sinkLn, handleSinkSource)
 
+	// TCP sink on :10: read until EOF, reply with the SHA-256 of the received stream.
+	recvLn, err := p.s.Listen("tcp", ":10")
+	if err != nil {
+		return fmt.Errorf("listen tcp :10: %w", err)
+	}
+	go serveTCPAccept(recvLn, handleSink)
+
 	// UDP echo on :7. tsnet.ListenPacket needs a concrete local IP.
 	if p.ip4 != "" {
 		udpPC, err := p.s.ListenPacket("udp", net.JoinHostPort(p.ip4, "7"))
@@ -249,6 +256,31 @@ func handleSinkSource(c net.Conn) {
 	if _, err := c.Write(h.Sum(nil)); err != nil {
 		return
 	}
+}
+
+// handleSink implements the :10 protocol: the client writes bytes and half-closes;
+// the server replies with the 32-byte SHA-256 of the received bytes and closes.
+func handleSink(c net.Conn) {
+	defer c.Close()
+	c.SetReadDeadline(time.Now().Add(120 * time.Second))
+	h := sha256.New()
+	buf := make([]byte, 64<<10)
+	var total uint64
+	for {
+		n, err := c.Read(buf)
+		if n > 0 {
+			total += uint64(n)
+			if total > sinkMaxBytes {
+				return
+			}
+			h.Write(buf[:n])
+		}
+		if err != nil {
+			break
+		}
+	}
+	c.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	_, _ = c.Write(h.Sum(nil))
 }
 
 func (p *peer) close() {
