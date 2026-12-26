@@ -29,6 +29,11 @@ Rules for everyone who changes the `tailvein` repository.
 
 Use `blood map --sig 'pkg.*'` or `blood show --docs` when you need the real signature.
 
+## Speed changes
+
+- Run `python3 benchmark/run.py --history "before"` and `--history "after"` on the same machine.
+- Do not merge if Blood/Blood is worse with ranges that do not overlap.
+
 ## Design rules
 
 - **SANS-I/O protocol packages.** `nacl`, `tskey`, `tsnoise`, `tailcfg`, `disco`, `stun`, `derp`,

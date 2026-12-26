@@ -1,11 +1,12 @@
-# tsnet throughput benchmark
+# tsnet benchmark
 
-`benchmark/run.py` compares Go `tailscale.com/tsnet` and tailvein's Blood `tsnet` on TCP
-throughput, up and down, direct and relay-only, for all four Go/Blood pairings. It builds release
-binaries, starts the local control/DERP/STUN testnet from `interop/`, verifies every payload
-byte-exact, and writes `benchmark/RESULTS.md` plus raw samples in `benchmark/results.json`.
-
-Nothing here contacts the real Tailscale service or public relays.
+`benchmark/run.py` compares Go `tailscale.com/tsnet` and tailvein's Blood `tsnet` on one machine:
+TCP throughput (up/down, direct/relay-only), resources (binary size, CPU s/GB, idle/peak memory)
+and 64-byte round-trip delay (idle/loaded, direct/relay-only), for all four Go/Blood pairings.
+It builds release binaries once, starts the local control/DERP/STUN testnet from `interop/`,
+verifies every payload byte-exact, and writes `benchmark/RESULTS.md` plus `benchmark/results.json`.
+`RESULTS.md` starts with a 12-line summary of Go/Go vs Blood/Blood winners. Nothing contacts the
+real Tailscale service or public relays.
 
 ## Requirements
 
@@ -14,65 +15,62 @@ Nothing here contacts the real Tailscale service or public relays.
   If a build says a module is missing, run `go mod download` in `benchmark/go` once.
 - Blood 0.0.23 on `PATH`.
 
-`run.py` checks these first and prints a clear message for each missing prerequisite.
-
 ## Run
 
 ```sh
-python3 benchmark/run.py                                  # 256 MB payload, 5 counted runs
-python3 benchmark/run.py --size 50MB --only tsnet/up/direct --out DIR
-python3 benchmark/run.py --size 1GB                       # more data per transfer
+python3 benchmark/run.py                                  # 256 MB payload, all workloads
+python3 benchmark/run.py --size 50MB --only tsnet/up/direct --only delay/idle/direct --out DIR
+python3 benchmark/run.py --size 1GB
+python3 benchmark/run.py --history "short note"           # append one history.csv row
 ```
 
 Options:
 
-- `--size N`: payload bytes, or decimal `KB`/`MB`/`GB` (default `256MB`).
-- `--only TEXT`: keep workloads whose label contains `TEXT` (repeatable). Labels are
-  `tsnet/up/direct`, `tsnet/down/direct`, `tsnet/up/relay`, `tsnet/down/relay`.
+- `--size N`: payload bytes, or decimal `KB`/`MB`/`GB` (default `256MB`). Used by throughput and history.
+- `--only TEXT`: keep workloads whose label contains `TEXT`; repeat the option to select several.
+  Labels: `tsnet/up/direct`, `tsnet/down/direct`, `tsnet/up/relay`, `tsnet/down/relay`,
+  `delay/idle/direct`, `delay/loaded/direct`, `delay/idle/relay`, `delay/loaded/relay`.
+  Throughput and delay labels can be mixed in one run.
 - `--out DIR`: output directory (default `benchmark/`).
+- `--history NOTE`: run only the direct cases needed for a history row (Blood/Blood direct up/down,
+  Go/Blood pairs direct up, CPU s/GB and idle RSS from Blood/Blood direct up, idle delay from
+  Blood/Blood direct) and append one row to `benchmark/history.csv`. It refuses to append when the
+  git tree is dirty. Columns: `date,commit,note,blood_bl_up_mbps,blood_bl_down_mbps,go_blood_up_mbps,
+  blood_go_up_mbps,sender_cpu_s_per_gb,receiver_cpu_s_per_gb,idle_rss_mib,idle_p50_us,idle_p99_us`.
+  Run it before and after a speed change on the same machine; do not merge if Blood/Blood is worse
+  with non-overlapping ranges.
+
+`python3 benchmark/delay.py` is a thin entry point that delegates to `run.py --only delay ...`.
 
 The default output is generated. Never edit `RESULTS.md` by hand.
 
 ## Method
 
-- One small Go program and one small Blood program share the same command line, protocol,
-  64 KiB buffer size and one-JSON-object-per-line output. Either can be server or client.
-- `direct` uses default path selection on the local testnet; `relay` sets
-  `TS_DEBUG_ALWAYS_USE_DERP=1` and `TS_DEBUG_NEVER_DIRECT_UDP=1` on both processes.
-- Throughput is measured at the receiver from the first to the last payload byte. Every chunk
-  is compared byte-exact (`std.bytes.eq` in Blood, `bytes.Equal` in Go).
-- Each workload has one warm-up per pairing (not counted), then 5 counted runs. Pairing order
-  rotates each round. Both sides are built in release mode.
-- Control clock: the client sends a done byte, the server waits for it before exiting, and the
-  client waits for the runner to close its stdin after the server has exited. This guarantees
-  both sides know the other is done without sleeping. See `benchmark/blood/main.blood`.
-- MB/s is decimal (1,000,000 bytes). A winner is named only when Go/Go and Blood/Blood min..max
-  ranges do not overlap; otherwise the verdict is "no clear difference".
-- `RESULTS.md` and `results.json` contain no host name, user name, home path, IP or tailnet
-  name; `run.py` rejects output that contains any of them.
+- One Go program and one Blood program share the same CLI, protocol, 64 KiB buffer size and
+  one-JSON-object-per-line output. Either can be server or client.
+- Throughput: one warm-up per pairing (not counted), then 5 counted runs, pairing order rotated.
+  `direct` uses default path selection; `relay` sets `TS_DEBUG_ALWAYS_USE_DERP=1` and
+  `TS_DEBUG_NEVER_DIRECT_UDP=1` on both processes. Measured at the receiver from first to last
+  payload byte; MB/s is decimal (1,000,000 bytes).
+- Resources: CPU seconds per GB come from each program's process CPU during the transfer; idle RSS
+  is sampled with `ps` 2 s after the client connects; peak RSS comes from `wait4`; binary size uses
+  stripped release builds.
+- Delay: 200 warm-up + 5,000 counted 64-byte round trips, p50/p99/max in microseconds (nearest
+  rank). Idle cases run 5 counted runs; loaded cases run 3 counted runs with a second connection
+  sending client->server and report load MB/s. The latency client waits for a start byte.
+- A winner is named only when Go/Go and Blood/Blood min..max ranges do not overlap; otherwise
+  "no clear difference". Every run prints one progress line `[n/total] ... (elapsed ...s)`.
+- A failed run names its case, keeps all other results, writes partial outputs and exits 1.
+- `RESULTS.md`, `results.json` and `history.csv` are checked to contain no host name, user name,
+  home path, IP, auth key, node key or tailnet name; delay output is included in the check.
 
 ## Limits
 
-- The host is shared. Load averages before and after are in the header; each raw sample records
-  `load1`. `run.py` warns when load is high. Repeat comparisons on a quiet host.
+- The host is shared. Load averages before and after are in the summary; each raw sample records
+  `load1` and high load triggers a warning. Repeat comparisons on a quiet host.
 - The testnet and DERP run on loopback on one machine. This does not measure WAN latency, loss,
-  public relays, round-trip latency, connection setup or node startup time. CPU seconds per GB
-  are measured inside each program only during the transfer; memory idle is sampled by the
-  runner with `ps` 2 s after the client connects, and peak RSS comes from `wait4` rusage.
-  Binary size uses stripped release builds; both flags and any strip difference are in RESULTS.md.
-- `direct` may start on DERP and upgrade on loopback; `relay` is DERP-only.
+  public relays, connection setup or node startup time.
+- Full default run: 4 throughput workloads x 4 pairings x (1 warm-up + 5) = 96 runs, plus
+  64 delay runs = 160 runs; expect roughly 20-30 minutes on a loaded host. `--only` selects a subset.
 - `run.py` uses temporary directories for state and build output and removes them on exit or
   Ctrl-C. No output depends on `.tmp.dontcommit`.
-
-## Delay benchmark
-
-`python3 benchmark/delay.py` measures 64-byte round-trip latency: 200 warm-up exchanges, then
-5,000 counted exchanges (p50, p99 and max in microseconds, nearest rank). Idle runs alone;
-loaded runs a second connection client->server until the latency client finishes and reports its
-MB/s. Options: `--only idle/direct` (or `loaded/relay`, etc.), `--pairs go/go,blood/blood`.
-
-Default full run: idle cases 5 counted runs and loaded cases 3 counted runs, all four pairings
-and both paths: 40 idle + 24 loaded = 64 runs. Measured here: idle/relay 10 runs = 68 s
-including build; loaded/direct 10 runs = about 300 s on this loaded host. Estimated full run:
-about 15-20 minutes. If it exceeds 25 minutes, reduce loaded relay to go/go and blood/blood
-(saves about half of loaded relay time).

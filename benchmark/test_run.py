@@ -59,16 +59,69 @@ class BenchTests(unittest.TestCase):
                                      "sender_cpu_s_per_gb": 1.0 + rnd, "receiver_cpu_s_per_gb": 2.0 + rnd,
                                      "server_idle_rss_bytes": 1000, "client_idle_rss_bytes": 1100,
                                      "server_peak_rss_bytes": 2000 + rnd, "client_peak_rss_bytes": 2100 + rnd})
-        md = run.build_markdown(meta, rows)
-        for heading in ("## Throughput", "## Binary size", "## CPU seconds per GB", "## Memory", "## Verdict summary"):
+        delay_rows = []
+        for mode in ("idle", "loaded"):
+            for tag in ("go/go", "go/blood", "blood/go", "blood/blood"):
+                for rnd in range(2):
+                    delay_rows.append({"kind": "delay", "case": mode + "/direct", "path": "direct",
+                                       "mode": mode, "pair": tag, "run": rnd, "p50_us": 100.0 + rnd,
+                                       "p99_us": 200.0 + rnd, "max_us": 300.0 + rnd,
+                                       "load_mbps": 50.0 + rnd if mode == "loaded" else None})
+        md = run.build_markdown(meta, rows, delay_rows)
+        self.assertLessEqual(len(run.report.summary_lines(meta, rows, delay_rows)), 12)
+        for heading in ("## Throughput", "## Binary size", "## CPU seconds per GB", "## Memory", "## Delay", "## Verdict summary"):
             self.assertIn(heading, md)
         self.assertIn("Go/Go vs Blood/Blood", md)
         self.assertIn("no clear difference", md)
+        self.assertIn("delay/idle/direct", md)
+        self.assertIn("Idle p50", md)
+        self.assertIn("Loaded p50", md)
         run.sanitize(md, "md")
-        run.sanitize(json.dumps({"meta": meta, "raw": rows}), "json")
-        for bad in ("address 100.64.0.9", "host " + run.socket.gethostname(), "tail-scale.ts.net", "tskey-auth-secret"):
+        js = json.dumps({"meta": meta, "raw": rows, "delay": delay_rows}, sort_keys=True)
+        run.sanitize(js, "json")
+        for bad in ("address 100.64.0.9", "host " + run.socket.gethostname(), "tail-scale.ts.net",
+                    "tskey-auth-secret", "delay/idle/direct p99 1.0 100.64.0.9"):
             with self.assertRaises(run.BenchError):
                 run.sanitize(bad, "test")
+
+    def test_history_row_and_append(self):
+        meta = {"date": "2026-01-01 00:00:00 UTC", "git_commit": "abc123"}
+        raw = [{"path": "direct", "op": "up", "pair": "blood/blood", "warmup": False, "mbps": 90.0,
+                "sender_cpu_s_per_gb": 9.0, "receiver_cpu_s_per_gb": 8.0,
+                "server_idle_rss_bytes": 1000, "client_idle_rss_bytes": 2000},
+               {"path": "direct", "op": "up", "pair": "go/blood", "warmup": False, "mbps": 70.0},
+               {"path": "direct", "op": "up", "pair": "blood/go", "warmup": False, "mbps": 75.0},
+               {"path": "direct", "op": "down", "pair": "blood/blood", "warmup": False, "mbps": 95.0}]
+        delay_rows = [{"case": "idle/direct", "pair": "blood/blood", "p50_us": 110.0, "p99_us": 190.0}]
+        row = run.history_row(meta, raw, delay_rows, "note, with comma")
+        self.assertIn("abc123", row)
+        self.assertIn("9.000", row)
+        self.assertIn("110.0", row)
+        self.assertIn("\"note, with comma\"", row)
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "history.csv")
+            run.append_history(path, row)
+            run.append_history(path, row)
+            with open(path) as f:
+                lines = f.read().splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertTrue(lines[1].startswith("2026-01-01 00:00:00 UTC,abc123,"))
+
+
+    def test_failed_run_keeps_case_name(self):
+        failures = []; ticks = []
+        class P:
+            def tick(self, label, pair, msg, ok=True):
+                ticks.append((label, pair, msg, ok))
+        def boom():
+            raise run.BenchError("tsnet/up/direct/go/go: boom")
+        rec = run._try_run(boom, "tsnet/up/direct", "go/go", failures, P(), lambda r: "")
+        self.assertIsNone(rec)
+        self.assertEqual(failures[0]["case"], "tsnet/up/direct")
+        self.assertEqual(failures[0]["pair"], "go/go")
+        self.assertIn("boom", failures[0]["error"])
+        self.assertIn("FAILED", ticks[0][2])
 
 
 if __name__ == "__main__":
