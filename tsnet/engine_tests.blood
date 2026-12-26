@@ -57,6 +57,7 @@ priv struct FakeState {
     last_error: str = ""
     timer_calls: u64 = 0u64
     last_timer_wall_ms: i64 = 0i64
+    timer_rx: Option<Vec<u8>> = Option.None
     listeners: Map<u64, FakeListener>
     conns: Map<u64, FakeConn>
     pending_dials: Vec<FakePendingDial>
@@ -253,6 +254,13 @@ pub fn FakeBackend.last_timer_wall_ms(b: FakeBackend) -> i64 {
     Shared.with_mutex<FakeState, i64>(b.state, |mut s: FakeState| -> i64 { s.last_timer_wall_ms })
 }
 
+pub fn FakeBackend.on_timer_deliver(b: FakeBackend, data: [u8]) {
+    Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+        let copy: Vec<u8> = std.slice.to_vec(data)
+        s.timer_rx = Option.Some(copy)
+    })
+}
+
 pub fn FakeBackend.machine_pub(b: FakeBackend) -> Option<[u8; 32]> {
     Shared.with_mutex<FakeState, Option<[u8; 32]>>(b.state, |mut s: FakeState| -> Option<[u8; 32]> {
         match s.machine_pub {
@@ -276,6 +284,24 @@ impl Backend for FakeBackend {
             s.last_timer_wall_ms = wall_ms.to_i64()
             match s.deadline_ms {
                 .Some(d) => if now_ms >= d { s.deadline_ms = Option.None }
+                .None => {}
+            }
+            let rx_opt = std.mem.replace(mut s.timer_rx, Option.None)
+            match move rx_opt {
+                .Some(data) => {
+                    let keys = s.conns.keys()
+                    for k in keys {
+                        match s.conns.remove(k) {
+                            .Some(c) => {
+                                let mut_c = c
+                                mut_c.rx.push_bytes(data.view_of())
+                                s.conns.insert(k, move mut_c)
+                                s.events.push(BackendEvent.Readable { conn: k })
+                            }
+                            .None => {}
+                        }
+                    }
+                }
                 .None => {}
             }
         })
@@ -1640,4 +1666,31 @@ test "engine hot-path state handles stay small" {
     assert std.mem.size_of<Option<Vec<NodeRuntime>>>() <= 256u64
     assert std.mem.size_of<Option<Vec<NodeLive>>>() <= 256u64
     assert std.mem.size_of<Option<Vec<control.Client>>>() <= 256u64
+}
+
+test "engine drains events produced by on_timer before waiting on the poller" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let node4 = test_node4()?
+        let node6 = test_node6()?
+        let backend = FakeBackend.new(node4, node6, true, "t")
+        let ctl = FakeBackend.share(backend)
+        defer FakeBackend.release(move ctl)
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let listener = server.listen("tcp", "100.64.0.1:8113")?
+        defer Listener.close(move listener)
+        let client = server.dial("tcp", "100.64.0.1:8113", 1_000_000_000u64)?
+        defer Conn.close(move client)
+        let sconn = listener.accept()?
+        defer Conn.close(move sconn)
+        ctl.on_timer_deliver(b"tick")
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        let t = std.time.Timer.start()
+        let n = client.read_timeout(mut buf, 4u64, 800_000_000u64)?
+        let ms = std.time.Timer.elapsed_ms(t)
+        assert n == 4u64
+        assert buf.view_of() == b"tick"
+        assert ms < 500u64
+    }
 }

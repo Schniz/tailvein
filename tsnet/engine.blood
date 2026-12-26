@@ -810,8 +810,11 @@ priv fn engine_main<B: Backend + ?Discard + std.Portable>(move cmds: std.sync.Ch
         let wall_ms: u64 = if wall_ns > 0i64 { (wall_ns / 1_000_000i64).to_u64() } else { 0u64 }
         backend.on_timer(mut poll0, now_ms, wall_ms)
         expire_timers(mut st, backend, resolved, now)
+        // Timer work (for example receiving a packet and making data readable) can produce
+        // backend events. Drain them before sleeping, or a pending read waits for the next wake.
+        backend.drain_events(mut events)
         // Do not sleep while a bounded turn left commands or events for the next one.
-        if commands_budget_hit || more_events { continue }
+        if events.len() > 0u64 || commands_budget_hit || more_events { continue }
         let own_timeout: Option<u64> = match std.sys.TimerHeap.next(st.timers) {
             .Some(due) => if due > now { Option.Some(due - now) } else { Option.Some(0u64) }
             .None => Option.None
