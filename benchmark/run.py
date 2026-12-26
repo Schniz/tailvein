@@ -119,7 +119,7 @@ def redact(text):
     for s in (socket.gethostname(), platform.node(), getpass.getuser(), os.environ.get("USER", ""),
               os.path.expanduser("~"), ROOT, tempfile.gettempdir()):
         if s and len(s) >= 4:
-            text = text.replace(s, "<redacted>")
+            text = re.sub(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(s), "<redacted>", text)
     text = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "<ip>", text)
     text = re.sub(r"fd7a:[0-9a-fA-F:]+", "<ipv6>", text)
     text = re.sub(r"tskey-auth-[A-Za-z0-9_-]+", "<auth-key>", text)
@@ -129,7 +129,7 @@ def sanitize(text, label):
     plain = [socket.gethostname(), platform.node(), getpass.getuser(), os.environ.get("USER", ""),
              os.path.expanduser("~"), ROOT, tempfile.gettempdir()]
     for s in plain:
-        if s and len(s) >= 4 and s in text:
+        if s and len(s) >= 4 and re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(s), text):
             raise BenchError("%s contains forbidden local identifier %r" % (label, s))
     for pat, what in [(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "IPv4 address"),
                       (r"fd7a:", "Tailscale IPv6 address"), (re.escape(TAILNET_NAME), "tailnet name"),
