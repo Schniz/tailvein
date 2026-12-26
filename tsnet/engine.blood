@@ -2234,6 +2234,8 @@ priv fn server_shutdown(move server: Server) {
     server.waker.release()
 }
 
+/// Stops the engine. Queued TCP bytes may not reach the peer; wait for the peer to observe
+/// them or call [[Server.drain_tcp]] before closing.
 pub fn Server.close(move server: Server) {
     server_shutdown(move server)
 }
@@ -2485,7 +2487,9 @@ priv fn conn_read(conn: Conn, mut buf: std.bytes.Bytes, max: u64, timeout_ns: u6
 }
 
 /// Writes every byte, splitting into chunks of at most the resolved `write_buffer_bytes` so the
-/// command and the engine's one pending write per connection carry bounded memory.
+/// command and the engine's one pending write per connection carry bounded memory. A successful
+/// return means the bytes are queued, not acknowledged by the peer. Before exiting or closing
+/// the server, wait for the peer to observe them or call [[Server.drain_tcp]].
 pub fn Conn.write(conn: Conn, data: [u8]) -> () fails { Error } {
     let len = data.len()
     if len == 0u64 { return () }

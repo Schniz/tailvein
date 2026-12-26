@@ -6,6 +6,8 @@ SANS-I/O state machines; `tsnet` is the only package that owns sockets, threads 
 > **Warning:** Blood's cryptography and TLS/HTTP stack are unaudited. This port is not for
 > production.
 
+`Conn.write` returning success means the bytes are queued, not acknowledged by the peer; before exiting or closing the server, wait for the peer or call `Server.drain_tcp`.
+
 The workspace pins Blood **0.0.23** in `workspace.blood`; commands in this folder select
 `~/.blood/toolchains/v0.0.23` automatically. Check with `blood --version`.
 
