@@ -1,3 +1,4 @@
 date,commit,note,blood_bl_up_mbps,blood_bl_down_mbps,go_blood_up_mbps,blood_go_up_mbps,sender_cpu_s_per_gb,receiver_cpu_s_per_gb,idle_rss_mib,idle_p50_us,idle_p99_us
 2026-12-26 07:46:13 UTC,dd02aceac35f607c9c2fa2503357cbb3a3c5244b,loss-recovery before,279.45,278.97,235.16,235.71,3.710,3.710,11.7,102.6,173.3
 2026-12-26 07:48:24 UTC,77aa6abaf1eb3687c500efb368f5a1157cc3e996,loss-recovery after,282.20,280.51,234.63,234.59,3.675,3.702,12.0,101.2,172.5
+2026-12-26 12:58:11 UTC,32ee90b83754a4a6d84f7ef32053cb4ae1bf9970,full baseline 32ee90b,274.77,280.89,234.90,233.61,3.767,3.740,12.0,102.2,172.8
