@@ -626,7 +626,7 @@ pub fn EngineBackend.up_error<F: Backend + ?Discard + std.Portable>(b: EngineBac
 }
 
 pub fn EngineBackend.shutdown<F: Backend + ?Discard + std.Portable>(move b: EngineBackend<F>, mut poller: std.sys.Poller)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } {
     match move b {
         .Real(n) => Node.release(move n, mut poller),
         .Fake(f) => f.shutdown(),

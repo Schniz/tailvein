@@ -81,8 +81,9 @@ pub struct EnvValues {
     pub prog: str = "tsnet"
     /// Tailscale debug knobs: `TS_DEBUG_ALWAYS_USE_DERP` or `TS_DEBUG_NEVER_DIRECT_UDP`.
     pub relay_only: bool = false
-    /// Opt-in Linux UDP_SEGMENT / UDP_GRO adapter (`TS_EXPERIMENTAL_UDP_OFFLOAD=1`).
-    pub udp_offload: bool = false
+    /// Opt-in Linux UDP_SEGMENT / UDP_GRO adapter (`TS_EXPERIMENTAL_UDP_OFFLOAD=off|gso|gro|both|1`).
+    pub udp_gso: bool = false
+    pub udp_gro: bool = false
 }
 
 /// Resolved configuration handed to the engine.
@@ -105,7 +106,8 @@ pub struct Resolved {
     pub udp_buffer_bytes: u64
     pub accept_backlog: u64
     pub relay_only: bool
-    pub udp_offload: bool
+    pub udp_gso: bool
+    pub udp_gro: bool
 }
 
 priv fn get_opt(opt: Option<str>) -> str {
@@ -133,6 +135,8 @@ pub fn EnvValues.from_env() -> EnvValues needs { std.sys.Env } {
         cfg_dir.push(home)
         cfg_dir.push("/.config")
     }
+    let off_mode = get_opt(std.sys.Env.var("TS_EXPERIMENTAL_UDP_OFFLOAD"))
+    let off_flags = parse_udp_offload_mode(off_mode)
     EnvValues {
         auth_key: get_opt(std.sys.Env.var("TS_AUTHKEY")),
         auth_key_alt: get_opt(std.sys.Env.var("TS_AUTH_KEY")),
@@ -145,8 +149,18 @@ pub fn EnvValues.from_env() -> EnvValues needs { std.sys.Env } {
         config_dir: cfg_dir,
         prog,
         relay_only: relay_only_from_env(),
-        udp_offload: parse_go_bool(get_opt(std.sys.Env.var("TS_EXPERIMENTAL_UDP_OFFLOAD"))),
+        udp_gso: off_flags.0,
+        udp_gro: off_flags.1,
     }
+}
+
+/// Parse `TS_EXPERIMENTAL_UDP_OFFLOAD`: `off`/`0`/empty, `gso`, `gro`, `both`/`1`.
+/// Returns `(gso, gro)`.
+pub fn parse_udp_offload_mode(v: str) -> (bool, bool) {
+    if v == "1" || v == "both" { return (true, true) }
+    if v == "gso" { return (true, false) }
+    if v == "gro" { return (false, true) }
+    (false, false)
 }
 
 /// Lowercase ASCII, strip directories and a trailing `.exe`: Go's default hostname rule.
@@ -272,7 +286,8 @@ pub fn Config.resolve(config: Config, env: EnvValues) -> Resolved fails { Error 
         udp_buffer_bytes: config.udp_buffer_bytes,
         accept_backlog: config.accept_backlog,
         relay_only: env.relay_only,
-        udp_offload: env.udp_offload,
+        udp_gso: env.udp_gso,
+        udp_gro: env.udp_gro,
     }
 }
 

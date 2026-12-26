@@ -861,7 +861,7 @@ priv fn engine_main<B: Backend + ?Discard + std.Portable>(move cmds: std.sync.Ch
 }
 
 /// Replies Closed to every pending operation and frees every slot, then shuts the backend down.
-priv fn shutdown_engine<B: Backend + ?Discard + std.Portable>(move st: EngineState, move backend: EngineBackend<B>, mut poll0: std.sys.Poller)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+priv fn shutdown_engine<B: Backend + ?Discard + std.Portable>(move st: EngineState, move backend: EngineBackend<B>, mut poll0: std.sys.Poller)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio } {
     let pending_ping = move st.ping_reply
     match move pending_ping {
         .Some(reply) => reply_err(move reply, Error.Closed)

@@ -157,6 +157,33 @@ def stop_proc(p):
             if f: f.close()
         except Exception:
             pass
+def proc_net_counters():
+    vals = {}
+    for path in ("/proc/net/snmp", "/proc/net/netstat"):
+        try:
+            lines = open(path, encoding="ascii").read().splitlines()
+        except OSError:
+            continue
+        for i in range(0, len(lines) - 1, 2):
+            heads = lines[i].split()
+            row = lines[i + 1].split()
+            if len(heads) < 2 or not heads[0].endswith(":") or len(row) != len(heads):
+                continue
+            prefix = heads[0][:-1]
+            for k, v in zip(heads[1:], row[1:]):
+                try:
+                    vals["%s.%s" % (prefix, k)] = int(v)
+                except ValueError:
+                    pass
+    return vals
+
+
+def counter_delta(before, after, key):
+    if key not in before or key not in after:
+        return None
+    return after[key] - before[key]
+
+
 def derp_bytes(info):
     p = info["testnet"]
     p.stdin.write("derp-bytes\n")
@@ -233,6 +260,7 @@ def run_once(bins, env, work, info, pairing, path, op, size, timeout):
         srv_idle = resources.ps_rss_bytes(srv.pid)
         cli_idle = resources.ps_rss_bytes(cli.pid)
         relayed_before = derp_bytes(info)
+        net_before = proc_net_counters()
         cli.stdin.write("g\n")
         cli.stdin.flush()
         try:
@@ -260,6 +288,7 @@ def run_once(bins, env, work, info, pairing, path, op, size, timeout):
         if sender.get("role") != "sender" or receiver.get("role") != "receiver" or "cpu_ns" not in sender or "cpu_ns" not in receiver:
             raise BenchError("%s: missing sender/receiver result fields" % tag)
         relayed = max(0, derp_bytes(info) - relayed_before)
+        net_after = proc_net_counters()
         problem = relayed_problem(path, relayed, size)
         if problem is not None:
             raise BenchError("%s: %s (server via %r, client via %r)" % (

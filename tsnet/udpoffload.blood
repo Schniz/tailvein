@@ -29,6 +29,7 @@ pub shareable extern service UdpOffloadSys {
 }
 
 pub shareable service UdpOffload {
+    fn available() -> bool;
     fn enable_gro(fd: i32) -> bool;
     fn send_gso_v4(fd: i32, addr_bits: u32, port_host: u16, data: [u8], seg_size: u16) -> i64;
     fn send_gso_v6(fd: i32, addr_hi: u64, addr_lo: u64, port_host: u16, scope_id: u32, data: [u8], seg_size: u16) -> i64;
@@ -38,6 +39,7 @@ pub shareable service UdpOffload {
 
 /// Default: normal sockets, no offload.
 pub layer UdpOffload.Disabled: UdpOffload {
+    fn available() -> bool { false }
     fn enable_gro(fd: i32) -> bool { let _ = fd; false }
     fn send_gso_v4(fd: i32, addr_bits: u32, port_host: u16, data: [u8], seg_size: u16) -> i64 {
         let _ = fd; let _ = addr_bits; let _ = port_host; let _ = data; let _ = seg_size
@@ -59,6 +61,7 @@ pub layer UdpOffload.Disabled: UdpOffload {
 
 /// Live Linux layer. A program root that opts in provides [[UdpOffloadSys]] and this layer.
 pub layer UdpOffload.Linux: UdpOffload needs { UdpOffloadSys } {
+    fn available() -> bool { true }
     fn enable_gro(fd: i32) -> bool { UdpOffloadSys.enable_gro(fd) == 0 }
     fn send_gso_v4(fd: i32, addr_bits: u32, port_host: u16, data: [u8], seg_size: u16) -> i64 {
         UdpOffloadSys.send_gso_v4(fd, addr_bits, port_host, data, seg_size)
