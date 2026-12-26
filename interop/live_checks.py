@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Live interoperability checks for the Blood tsnet node against the Go testnet.
+
+Usage: python3 interop/live_checks.py [check-name-substring ...]
+Builds the Go testnet and the Blood live driver, starts the Go control/DERP/STUN
+servers plus a Go tsnet peer, and runs each live check. Prints PASS/FAIL per
+check and exits non-zero if any check fails.
+"""
+import json
+import os
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+INTEROP = os.path.join(ROOT, "interop")
+AUTH_KEY = "tskey-auth-test-key-123"
+ENV = os.environ.copy()
+ENV["PATH"] = os.path.expanduser("~/.blood/toolchains/v0.0.23") + ":" + ENV.get("PATH", "")
+ENV["TS_NO_LOGS_NO_SUPPORT"] = "1"
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+class Testnet:
+    def __init__(self, extra=()):
+        self.bin = None
+        self.proc = None
+        self.ready = None
+        self.extra = list(extra)
+
+    def start(self, tmpdir):
+        self.bin = os.path.join(tmpdir, "testnet")
+        subprocess.run(
+            ["go", "build", "-o", self.bin, "./cmd/testnet"],
+            cwd=INTEROP, env=ENV, check=True,
+        )
+        self.proc = subprocess.Popen(
+            [self.bin, "--require-auth-key=" + AUTH_KEY] + self.extra,
+            cwd=INTEROP, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, bufsize=1, env=ENV,
+        )
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            r, _, _ = select.select([self.proc.stdout], [], [], 1)
+            if not r:
+                continue
+            line = self.proc.stdout.readline()
+            if not line:
+                break
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if obj.get("event") == "ready":
+                self.ready = obj
+                return
+        err = self.proc.stderr.read() if self.proc else ""
+        raise RuntimeError("testnet not ready: " + err[-2000:])
+
+    def cmd(self, line, timeout=30):
+        if self.proc.poll() is not None:
+            raise RuntimeError("testnet exited")
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            r, _, _ = select.select([self.proc.stdout], [], [], 1)
+            if not r:
+                continue
+            out = self.proc.stdout.readline()
+            if not out:
+                break
+            out = out.strip()
+            if not out.startswith("{"):
+                continue
+            try:
+                return json.loads(out)
+            except Exception:
+                continue
+        raise TimeoutError("testnet command timed out: " + line)
+
+    def close(self):
+        if not self.proc:
+            return
+        try:
+            self.proc.stdin.write("quit\n")
+            self.proc.stdin.flush()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:
+            self.proc.kill()
+
+
+def build_live(tmpdir):
+    out = os.path.join(tmpdir, "live")
+    subprocess.run(
+        ["blood", "build", "interop/live", "-o", out],
+        cwd=ROOT, env=ENV, check=True,
+    )
+    return out
+
+
+class Blood:
+    """One Blood node process (live driver)."""
+
+    def __init__(self, live_bin, ready, state_dir, mode="serve", extra=(), ephemeral=False):
+        ca = ready.get("ca_pem_path") or ""
+        args = [
+            live_bin, ready["control_url"], ca, state_dir, AUTH_KEY, mode,
+            "1" if ephemeral else "0",
+        ] + list(extra)
+        self.proc = subprocess.Popen(
+            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, bufsize=1, env=ENV,
+        )
+        self.ready_line = None
+        self.ip4 = ""
+        self.ip6 = ""
+        deadline = time.time() + 45
+        while time.time() < deadline:
+            r, _, _ = select.select([self.proc.stdout], [], [], 1)
+            if not r:
+                if self.proc.poll() is not None:
+                    break
+                continue
+            line = self.proc.stdout.readline()
+            if not line:
+                break
+            line = line.strip()
+            if line.startswith("READY "):
+                self.ready_line = line
+                for tok in line.split():
+                    if tok.startswith("ip4="):
+                        self.ip4 = tok[4:]
+                    if tok.startswith("ip6="):
+                        self.ip6 = tok[4:]
+                return
+            self.stderr_tail = line
+        err = self.stderr.read() if self.proc.stderr else ""
+        raise RuntimeError("blood node not ready: stdout=%r stderr=%s" % (
+            self.ready_line, err[-2000:]))
+
+    def line(self, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            r, _, _ = select.select([self.proc.stdout], [], [], 1)
+            if not r:
+                if self.proc.poll() is not None:
+                    return None
+                continue
+            out = self.proc.stdout.readline()
+            if not out:
+                return None
+            out = out.strip()
+            if out:
+                return out
+        return None
+
+    def stop(self, timeout=15):
+        try:
+            self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            out, err = self.proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            out, err = self.proc.communicate()
+        return self.proc.returncode, out, err
+
+
+def one_shot(live_bin, ready, state_dir, mode, extra=(), ephemeral=False, timeout=45):
+    b = Blood(live_bin, ready, state_dir, mode=mode, extra=extra, ephemeral=ephemeral)
+    lines = []
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        line = b.line(timeout=1)
+        if line is None:
+            if b.proc.poll() is not None:
+                break
+            continue
+        lines.append(line)
+        if b.proc.poll() is not None:
+            break
+    if b.proc.poll() is None:
+        try:
+            b.proc.wait(timeout=5)
+        except Exception:
+            pass
+    err = b.proc.stderr.read() if b.proc.stderr else ""
+    return b.proc.returncode, lines, err, b
+
+
+def hexs(s):
+    return s.encode().hex()
+
+
+def check_item1(t, live_bin, ready, tmp):
+    """Go peer dials Blood Server.listen: echo, 50 concurrent, half-close, refused."""
+    results = []
+    state = os.path.join(tmp, "state-item1")
+    os.makedirs(state, exist_ok=True)
+    b = Blood(live_bin, ready, state, mode="serve")
+    try:
+        serve_line = b.line(timeout=10)
+        assert serve_line == "SERVE ok", "serve not ready: %r" % (serve_line,)
+        ip = b.ip4
+        # single dial echo (Go peer -> Blood listener), with half-close on Go side.
+        payload = "hello-blood"
+        r = t.cmd("dial %s 7 %s" % (ip, payload))
+        ok = bool(r.get("ok")) and r.get("reply") == payload and r.get("reply_len") == len(payload)
+        results.append(("item1 single echo half-close", ok, json.dumps(r)))
+
+        # 50 concurrent dials.
+        n = 50
+        payload = "concurrent-payload-0123456789"
+        started = time.time()
+        r = t.cmd("dial-many %s 7 %d %s" % (ip, n, payload), timeout=60)
+        elapsed = time.time() - started
+        ok = bool(r.get("ok")) and r.get("count") == n and r.get("ok_count") == n
+        results.append(("item1 50 concurrent echoes", ok, "elapsed=%.2fs %s" % (elapsed, json.dumps(r)[:300])))
+
+        # Go -> Blood refused port (fast).
+        started = time.time()
+        r = t.cmd("dial %s 12345 x" % ip, timeout=20)
+        elapsed = time.time() - started
+        err = (r.get("error") or "").lower()
+        ok = (not r.get("ok")) and ("refused" in err or "reset" in err) and elapsed < 5.0
+        results.append(("item1 Go->Blood refused port is fast", ok,
+                        "elapsed=%.2fs %s" % (elapsed, json.dumps(r)[:300])))
+
+        # Blood -> Go refused port (fast).
+        started = time.time()
+        code, lines, errout, ob = one_shot(
+            live_bin, ready, os.path.join(tmp, "state-item1b"),
+            "dial", ["100.64.0.1:1", "x"], timeout=20)
+        elapsed = time.time() - started
+        joined = " ".join(lines)
+        ok = code != 0 and "ConnectionRefused" in joined and elapsed < 5.0
+        results.append(("item1 Blood->Go refused port is fast", ok,
+                        "elapsed=%.2fs code=%d out=%s" % (elapsed, code, joined[:200])))
+    finally:
+        b.stop()
+    return results
+
+
+CHECKS = [
+    ("item1", check_item1),
+]
+
+
+def main():
+    wanted = sys.argv[1:]
+    selected = [(name, fn) for name, fn in CHECKS if not wanted or any(w in name for w in wanted)]
+    tmp = tempfile.mkdtemp(prefix="tsnet-live-")
+    t = Testnet()
+    all_ok = True
+    try:
+        started = time.time()
+        t.start(tmp)
+        live_bin = build_live(tmp)
+        log("testnet ready in %.1fs; live binary at %s" % (time.time() - started, live_bin))
+        for name, fn in selected:
+            try:
+                results = fn(t, live_bin, t.ready, tmp)
+            except Exception as e:
+                log("FAIL %s: exception: %r" % (name, e))
+                all_ok = False
+                continue
+            for label, ok, detail in results:
+                log("%s %s%s" % ("PASS" if ok else "FAIL", label, "" if ok else " :: " + str(detail)))
+                if not ok:
+                    all_ok = False
+    finally:
+        t.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+    log("ALL PASS" if all_ok else "FAILURES")
+    sys.exit(0 if all_ok else 1)
+
+
+if __name__ == "__main__":
+    main()

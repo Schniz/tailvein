@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"tailscale.com/envknob"
@@ -97,6 +99,83 @@ func (h *cmdHandler) cmdDial(ipStr, portStr string, payload []byte) any {
 		ReplyHex: hex.EncodeToString(reply),
 		ReplyLen: len(reply),
 	}
+}
+
+type dialManyResp struct {
+	baseResp
+	Count    int      `json:"count"`
+	OKCount  int      `json:"ok_count"`
+	Failures []string `json:"failures,omitempty"`
+}
+
+func (h *cmdHandler) cmdDialMany(ipStr, portStr, countStr string, payload []byte) any {
+	ip, port, err := parseAddrPort(ipStr, portStr)
+	if err != nil {
+		return dialManyResp{baseResp: failResp(err)}
+	}
+	count, err := strconv.Atoi(countStr)
+	if err != nil || count < 1 || count > 200 {
+		return dialManyResp{baseResp: failResp(fmt.Errorf("bad count %q", countStr))}
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	okCount := 0
+	failures := []string{}
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			c, err := h.p.s.Dial(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
+			if err != nil {
+				mu.Lock()
+				failures = append(failures, fmt.Sprintf("%d: dial: %v", i, err))
+				mu.Unlock()
+				return
+			}
+			defer c.Close()
+			c.SetDeadline(time.Now().Add(20 * time.Second))
+			if _, err := c.Write(payload); err != nil {
+				mu.Lock()
+				failures = append(failures, fmt.Sprintf("%d: write: %v", i, err))
+				mu.Unlock()
+				return
+			}
+			if cw, ok := c.(interface{ CloseWrite() error }); ok {
+				if err := cw.CloseWrite(); err != nil {
+					mu.Lock()
+					failures = append(failures, fmt.Sprintf("%d: close write: %v", i, err))
+					mu.Unlock()
+					return
+				}
+			}
+			reply, err := io.ReadAll(io.LimitReader(c, 1<<20))
+			if err != nil {
+				mu.Lock()
+				failures = append(failures, fmt.Sprintf("%d: read: %v", i, err))
+				mu.Unlock()
+				return
+			}
+			if !bytes.Equal(reply, payload) {
+				mu.Lock()
+				failures = append(failures, fmt.Sprintf("%d: reply mismatch len=%d", i, len(reply)))
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			okCount++
+			mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+	resp := dialManyResp{Count: count, OKCount: okCount, Failures: failures}
+	if okCount == count {
+		resp.baseResp = baseResp{OK: true}
+	} else {
+		resp.baseResp = failResp(fmt.Errorf("%d/%d connections failed: %s", count-okCount, count, strings.Join(failures[:min(len(failures), 3)], "; ")))
+	}
+	return resp
 }
 
 type udpResp struct {
@@ -409,6 +488,21 @@ func (h *cmdHandler) runLine(line string) (answer any, quit bool) {
 	line = strings.TrimRight(line, "\r\n")
 	if line == "" {
 		return baseResp{OK: false, Error: "empty command"}, false
+	}
+	if strings.HasPrefix(line, "dial-many ") {
+		mp := strings.SplitN(line, " ", 5)
+		if len(mp) < 4 {
+			return dialManyResp{baseResp: failResp(errors.New("usage: dial-many <ip> <port> <count> <payload>"))}, false
+		}
+		payloadStr := ""
+		if len(mp) == 5 {
+			payloadStr = mp[4]
+		}
+		payload, err := parsePayload(payloadStr)
+		if err != nil {
+			return dialManyResp{baseResp: failResp(err)}, false
+		}
+		return h.cmdDialMany(mp[1], mp[2], mp[3], payload), false
 	}
 	parts := strings.SplitN(line, " ", 4)
 	cmd := parts[0]

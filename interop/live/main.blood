@@ -1,0 +1,449 @@
+// Live interop driver for the Blood tsnet node, used by interop/live_checks.py.
+namespace live
+
+priv fn clean(msg: str) -> str {
+    let a = std.text.replace_ascii_byte(msg, 10u8, 32u8)
+    std.text.replace_ascii_byte(a, 13u8, 32u8)
+}
+
+priv fn show_err(e: tsnet.Error) -> str {
+    std.text.show(e)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        run()
+    }
+}
+
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let r: Result<u64, std.sys.IoError> = try { std.sys.Stdio.read_in_max(mut buf, 4096u64)? }
+        match move r {
+            .Ok(n) => if n == 0u64 { break }
+            .Err(_) => break
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.tasks.Tasks } {
+    let args = std.os.args()
+    if args.len() < 5u64 {
+        std.sys.Stdio.eprintln("usage: live CONTROL_URL CA_PEM STATE_DIR AUTH_KEY MODE [ARGS...]")
+        return 2u8
+    }
+    let control_url = args[0].clone()
+    let ca_path = args[1].clone()
+    let state_dir = args[2].clone()
+    let auth_key = args[3].clone()
+    let mode = args[4].clone()
+    let ephemeral = args.len() > 5u64 && args[5] == "1"
+    let ca_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(ca_path)? }
+    let ca = match move ca_res {
+        .Ok(v) => v
+        .Err(_) => {
+            std.sys.Stdio.eprintln("ERR cannot read CA PEM")
+            return 2u8
+        }
+    }
+    let cfg = tsnet.Config {
+        dir: state_dir
+        hostname: "blood-node"
+        auth_key: auth_key
+        control_url: control_url
+        ephemeral: ephemeral
+        extra_trust_roots_pem: ca
+        port: 0u16
+        store: tsnet.StoreKind.File
+        user_log: tsnet.LogChoice.Stderr
+    }
+    let start_res: Result<(tsnet.Server, std.sys.Thread<()>), tsnet.Error> = try { tsnet.Server.start(cfg)? }
+    let started = match move start_res {
+        .Ok(v) => v
+        .Err(e) => {
+            let m: str = "START err="
+            m.push(show_err(e))
+            std.sys.Stdio.eprintln(m)
+            return 1u8
+        }
+    }
+    let (server, thread) = started
+    defer tsnet.Server.close_join(move server, move thread)
+    let up_res: Result<tsnet.Status, tsnet.Error> = try { server.up(30_000_000_000u64)? }
+    let st = match move up_res {
+        .Ok(v) => v
+        .Err(e) => {
+            let m: str = "UP err="
+            m.push(show_err(e))
+            std.sys.Stdio.eprintln(m)
+            return 1u8
+        }
+    }
+    let ip4 = if st.tailscale_ips.len() > 0u64 { st.tailscale_ips[0].text() } else { "" }
+    let ip6 = if st.tailscale_ips.len() > 1u64 { st.tailscale_ips[1].text() } else { "" }
+    let ready: str = "READY ip4="
+    ready.push(ip4)
+    ready.push(" ip6=")
+    ready.push(ip6)
+    ready.push(" state=")
+    ready.push(clean(st.backend_state))
+    std.sys.Stdio.write_out(ready) ?? ()
+    std.sys.Stdio.write_out("\n") ?? ()
+
+    if mode == "status" {
+        let s = server.status() ?? tsnet.Status { running: false, backend_state: "?", tailscale_ips: [], tailnet: "" }
+        let line: str = "STATUS running="
+        line.push(std.text.show(s.running))
+        line.push(" state=")
+        line.push(clean(s.backend_state))
+        std.sys.Stdio.write_out(line) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+        0u8
+    } else if mode == "serve" {
+        run_serve(server, ip4, ip6)
+    } else if mode == "dial" {
+        run_dial1(server, args)
+    } else if mode == "udp" {
+        run_udp1(server, args)
+    } else if mode == "dial-many" {
+        run_dial_many(server, args)
+    } else if mode == "listen" {
+        run_listen_echo(server, args)
+    } else {
+        std.sys.Stdio.eprintln("ERR unknown mode")
+        2u8
+    }
+}
+
+priv fn parse_port(s: str) -> u16 {
+    let v: u64 = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    if v > 65535u64 { 0u16 } else { v.to_u16() }
+}
+
+// --- server mode: TCP + UDP echo on ports, run until stdin EOF ---
+
+priv fn tcp_echo_conn(move conn: tsnet.Conn) {
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let open = true
+    while open {
+        buf.clear()
+        let r: Result<u64, tsnet.Error> = try { conn.read(mut buf, 65536u64)? }
+        match move r {
+            .Ok(n) => {
+                if n == 0u64 {
+                    open = false
+                } else {
+                    let data = buf.view_range(0, n)
+                    let w: Result<(), tsnet.Error> = try { conn.write(data)? }
+                    match move w {
+                        .Ok(()) => {}
+                        .Err(_) => open = false
+                    }
+                }
+            }
+            .Err(_) => open = false
+        }
+    }
+    tsnet.Conn.close(move conn)
+}
+
+priv fn tcp_echo_loop(listener: tsnet.Listener, stop: std.sync.Atomic<bool>) {
+    let running = true
+    while running && !stop.load(std.sync.Ordering.Acquire) {
+        let r: Result<tsnet.Conn, tsnet.Error> = try { listener.accept_timeout(100_000_000u64)? }
+        match move r {
+            .Ok(conn) => tcp_echo_conn(move conn)
+            .Err(tsnet.Error.Timeout) => {}
+            .Err(tsnet.Error.Closed) => running = false
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn udp_echo_loop(pc: tsnet.PacketConn, stop: std.sync.Atomic<bool>) {
+    let buf = std.bytes.Bytes.with_capacity(65535u64)
+    let running = true
+    while running && !stop.load(std.sync.Ordering.Acquire) {
+        buf.clear()
+        let r: Result<tsnet.PacketInfo, tsnet.Error> = try { pc.read_from_timeout(mut buf, 65535u64, 100_000_000u64)? }
+        match move r {
+            .Ok(info) => {
+                let data = buf.view_range(0, info.len)
+                let w: Result<u64, tsnet.Error> = try { pc.write_to(info.from, data)? }
+                let _ = w
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn run_serve(server: tsnet.Server, ip4: str, ip6: str) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let _ = ip6
+    let stop = std.sync.Atomic.new<bool>(false)
+    let udp_addr: str = ""
+    udp_addr.push(ip4)
+    udp_addr.push(":7")
+    let lr: Result<tsnet.Listener, tsnet.Error> = try { server.listen("tcp", ":7")? }
+    let listener = match move lr {
+        .Ok(l) => l
+        .Err(e) => {
+            let m: str = "ERR listen tcp "
+            m.push(show_err(e))
+            std.sys.Stdio.write_out(m) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            return 1u8
+        }
+    }
+    let pr: Result<tsnet.PacketConn, tsnet.Error> = try { server.listen_packet("udp", udp_addr)? }
+    let pc = match move pr {
+        .Ok(p) => p
+        .Err(e) => {
+            tsnet.Listener.close(move listener)
+            let m: str = "ERR listen udp "
+            m.push(show_err(e))
+            std.sys.Stdio.write_out(m) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            return 1u8
+        }
+    }
+    std.sys.Stdio.write_out("SERVE ok\n") ?? ()
+    scope {
+        let tl = fork { tcp_echo_loop(listener, stop) }
+        let ul = fork { udp_echo_loop(pc, stop) }
+        let input = read_stdin_all()
+        stop.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join_ok(move tl)
+        let _ = std.tasks.Task.join_ok(move ul)
+        let _ = input
+    }
+    tsnet.Listener.close(move listener)
+    tsnet.PacketConn.close(move pc)
+    std.sys.Stdio.write_out("STOP ok\n") ?? ()
+    0u8
+}
+
+// --- one-shot actions ---
+
+priv fn run_dial1(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 8u64 {
+        std.sys.Stdio.write_out("DIAL err=usage\n") ?? ()
+        return 2u8
+    }
+    let addr = args[6].clone()
+    let payload = args[7].clone()
+    let timer = std.time.Timer.start()
+    let dr: Result<tsnet.Conn, tsnet.Error> = try { server.dial("tcp", addr, 10_000_000_000u64)? }
+    let conn = match move dr {
+        .Ok(c) => c
+        .Err(e) => {
+            let ms = std.time.Timer.elapsed_ms(timer)
+            let m: str = "DIAL err="
+            m.push(show_err(e))
+            m.push(" ms=")
+            std.text.push_u64(mut m, ms)
+            std.sys.Stdio.write_out(m) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            return 1u8
+        }
+    }
+    defer tsnet.Conn.close(move conn)
+    let w: Result<(), tsnet.Error> = try { conn.write(std.bytes.of_str(payload))? }
+    match move w {
+        .Ok(()) => {}
+        .Err(e) => {
+            let m: str = "DIAL err=write:"
+            m.push(show_err(e))
+            std.sys.Stdio.write_out(m) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            return 1u8
+        }
+    }
+    let cw: Result<(), tsnet.Error> = try { conn.close_write()? }
+    match move cw {
+        .Ok(()) => {}
+        .Err(e) => {
+            let m: str = "DIAL err=closewrite:"
+            m.push(show_err(e))
+            std.sys.Stdio.write_out(m) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            return 1u8
+        }
+    }
+    let rx = std.bytes.Bytes.new()
+    let open = true
+    while open {
+        let r: Result<u64, tsnet.Error> = try { conn.read_timeout(mut rx, 65536u64, 10_000_000_000u64)? }
+        match move r {
+            .Ok(n) => if n == 0u64 { open = false }
+            .Err(_) => open = false
+        }
+    }
+    let ms = std.time.Timer.elapsed_ms(timer)
+    let out: str = "DIAL ok reply_hex="
+    std.enc.push_hex(mut out, rx.view_of(), rx.len())
+    out.push(" ms=")
+    std.text.push_u64(mut out, ms)
+    std.sys.Stdio.write_out(out) ?? ()
+    std.sys.Stdio.write_out("\n") ?? ()
+    0u8
+}
+
+priv fn run_udp1(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 8u64 {
+        std.sys.Stdio.write_out("UDP err=usage\n") ?? ()
+        return 2u8
+    }
+    let addr = args[6].clone()
+    let payload = args[7].clone()
+    let timer = std.time.Timer.start()
+    let dr: Result<tsnet.Conn, tsnet.Error> = try { server.dial("udp", addr, 5_000_000_000u64)? }
+    let conn = match move dr {
+        .Ok(c) => c
+        .Err(e) => {
+            let m: str = "UDP err="
+            m.push(show_err(e))
+            std.sys.Stdio.write_out(m) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            return 1u8
+        }
+    }
+    defer tsnet.Conn.close(move conn)
+    let w: Result<(), tsnet.Error> = try { conn.write(std.bytes.of_str(payload))? }
+    match move w {
+        .Ok(()) => {}
+        .Err(e) => {
+            let m: str = "UDP err=write:"
+            m.push(show_err(e))
+            std.sys.Stdio.write_out(m) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            return 1u8
+        }
+    }
+    let rx = std.bytes.Bytes.with_capacity(65535u64)
+    let r: Result<u64, tsnet.Error> = try { conn.read_timeout(mut rx, 65535u64, 5_000_000_000u64)? }
+    match move r {
+        .Ok(n) => {
+            let ms = std.time.Timer.elapsed_ms(timer)
+            let out: str = "UDP ok reply_hex="
+            std.enc.push_hex(mut out, rx.view_range(0, n), n)
+            out.push(" ms=")
+            std.text.push_u64(mut out, ms)
+            std.sys.Stdio.write_out(out) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            0u8
+        }
+        .Err(e) => {
+            let m: str = "UDP err=read:"
+            m.push(show_err(e))
+            std.sys.Stdio.write_out(m) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            1u8
+        }
+    }
+}
+
+priv fn echo_client(server: tsnet.Server, addr: str, payload: str) -> u64 {
+    let dr: Result<tsnet.Conn, tsnet.Error> = try { server.dial("tcp", addr, 10_000_000_000u64)? }
+    let conn = match move dr {
+        .Ok(c) => c
+        .Err(_) => return 0u64
+    }
+    let ok: u64 = 0u64
+    let w: Result<(), tsnet.Error> = try { conn.write(std.bytes.of_str(payload))? }
+    match move w {
+        .Ok(()) => {
+            let cw: Result<(), tsnet.Error> = try { conn.close_write()? }
+            match move cw {
+                .Ok(()) => {
+                    let rx = std.bytes.Bytes.new()
+                    let open = true
+                    while open {
+                        let r: Result<u64, tsnet.Error> = try { conn.read_timeout(mut rx, 65536u64, 10_000_000_000u64)? }
+                        match move r {
+                            .Ok(n) => if n == 0u64 { open = false }
+                            .Err(_) => open = false
+                        }
+                    }
+                    if std.enc.hex_str(rx.view_of()) == std.enc.hex_str(std.bytes.of_str(payload).view_of()) { ok = 1u64 }
+                }
+                .Err(_) => {}
+            }
+        }
+        .Err(_) => {}
+    }
+    tsnet.Conn.close(move conn)
+    ok
+}
+
+priv fn run_dial_many(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    if args.len() < 9u64 {
+        std.sys.Stdio.write_out("MANY err=usage\n") ?? ()
+        return 2u8
+    }
+    let addr = args[6].clone()
+    let count = parse_port(args[7].clone()).to_u64()
+    let payload = args[8].clone()
+    let ok = scope {
+        let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        let i: u64 = 0u64
+        while i < count {
+            i += 1u64
+            let t = fork { echo_client(server, addr, payload) }
+            tasks.push_linear(move t)
+        }
+        let oks: u64 = 0u64
+        std.Vec.drain_with<std.tasks.Task<u64, std.tasks.NoError>>(move tasks) { move t =>
+            oks += std.tasks.Task.join_ok(move t)
+        }
+        oks
+    }
+    let out: str = "MANY count="
+    std.text.push_u64(mut out, count)
+    out.push(" ok=")
+    std.text.push_u64(mut out, ok)
+    std.sys.Stdio.write_out(out) ?? ()
+    std.sys.Stdio.write_out("\n") ?? ()
+    if ok == count { 0u8 } else { 1u8 }
+}
+
+priv fn run_listen_echo(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    if args.len() < 8u64 {
+        std.sys.Stdio.write_out("LISTEN err=usage\n") ?? ()
+        return 2u8
+    }
+    let kind = args[6].clone()
+    let port = parse_port(args[7].clone())
+    let stop = std.sync.Atomic.new<bool>(false)
+    if kind == "tcp" {
+        let addr: str = ":"
+        std.text.push_u64(mut addr, port.to_u64())
+        let lr: Result<tsnet.Listener, tsnet.Error> = try { server.listen("tcp", addr)? }
+        let listener = match move lr {
+            .Ok(l) => l
+            .Err(e) => {
+                let m: str = "LISTEN err="
+                m.push(show_err(e))
+                std.sys.Stdio.write_out(m) ?? ()
+                std.sys.Stdio.write_out("\n") ?? ()
+                return 1u8
+            }
+        }
+        scope {
+            let tl = fork { tcp_echo_loop(listener, stop) }
+            let _ = read_stdin_all()
+            stop.store(true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join_ok(move tl)
+        }
+        tsnet.Listener.close(move listener)
+        std.sys.Stdio.write_out("LISTEN ok tcp\n") ?? ()
+        0u8
+    } else {
+        std.sys.Stdio.write_out("LISTEN err=kind\n") ?? ()
+        1u8
+    }
+}
