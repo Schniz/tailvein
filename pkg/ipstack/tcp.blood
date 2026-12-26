@@ -1754,6 +1754,8 @@ priv fn process_ack(
         // Continue SACK recovery immediately (partial ACK or newly SACKed data).
         if s.sockets[idx].tcp.in_recovery {
             if s.sockets[idx].tcp.sack_ok && s.sockets[idx].tcp.sack_blocks.len() > 0 {
+                // Partial ACK proves forward progress; do not stall behind the RACK probe timer.
+                s.sockets[idx].tcp.recovery_probe_deadline = .None
                 tcp_sack_recover(mut s, idx, now_ms)
             } else {
                 let n = s.tcp_send_retransmit_len(idx, now_ms, ack, 0)
