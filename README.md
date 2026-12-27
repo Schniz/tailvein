@@ -3,6 +3,11 @@
 A Blood port of Tailscale's `tsnet` library and `tailcat` CLI. The protocol packages are
 SANS-I/O state machines; `tsnet` is the only package that owns sockets, threads and clocks.
 
+> **This is a fun adventure. YMMV.** Tailscale is battle-tested and built by cryptography
+> experts; this port is neither. If you need something to rely on, use
+> [the real thing](https://github.com/tailscale/tailscale). This project is not affiliated
+> with or endorsed by Tailscale.
+>
 > **Warning:** Blood's cryptography and TLS/HTTP stack are unaudited. This port is not for
 > production.
 
@@ -157,5 +162,6 @@ there). The login HTTP 410 recovery was tested on local servers only.
 
 ## License
 
-BSD-3-Clause. See `LICENSE`. Ported files carry the header
-`// Ported from <upstream path> (BSD-3-Clause)`.
+BSD-3-Clause. See `LICENSE`. Ported files name their upstream path in a
+`// Ported from <upstream path>` header. `pkg/nacl/LICENSE` covers the code ported from
+`golang.org/x/crypto`, and `pkg/wg/LICENSE` (MIT) covers the WireGuard port.
