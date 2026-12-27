@@ -14,20 +14,20 @@ The workspace pins Blood **0.0.23** in `workspace.blood`; commands in this folde
 ## Benchmarks
 
 <!-- benchmark:start -->
-Local `tsnet` on AMD Ryzen 7 7735HS with Radeon Graphics (8 cores), Linux · `6a893ef`
+Local `tsnet` on AMD Ryzen 7 7735HS with Radeon Graphics (8 cores), Linux · `268b5e3`
 
 | Metric | Blood | Go | BLOOD🩸 IMPACT |
 |:---|---:|---:|---:|
-| Binary size | 3.98 MiB | 22.00 MiB | **81.9%** less |
-| CPU time | 3.51 s/GB | 5.36 s/GB | **34.5%** less |
-| Idle memory | 12.3 MiB | 82.4 MiB | **85.0%** less |
-| Peak memory | 37.4 MiB | 98.7 MiB | **62.1%** less |
-| Direct upload | 879.5 MB/s | 772.3 MB/s | **1.14×** throughput |
-| Direct download | 876.8 MB/s | 791.7 MB/s | **1.11×** throughput |
-| DERP upload | 170.2 MB/s | 93.8 MB/s | **1.81×** throughput |
-| DERP download | 170.8 MB/s | 95.4 MB/s | **1.79×** throughput |
-| Idle RTT (p50) | 100.8 µs | 117.0 µs | **13.8%** less |
-| Loaded RTT (p50) | 435.9 µs | 429.8 µs | No clear difference |
+| Binary size | 3.80 MiB | 22.00 MiB | **82.7%** less |
+| CPU time | 3.32 s/GB | 5.15 s/GB | **35.6%** less |
+| Idle memory | 11.9 MiB | 81.5 MiB | **85.3%** less |
+| Peak memory | 38.4 MiB | 97.9 MiB | **60.8%** less |
+| Direct upload | 929.8 MB/s | 803.2 MB/s | **1.16×** throughput |
+| Direct download | 922.6 MB/s | 825.0 MB/s | **1.12×** throughput |
+| DERP upload | 176.1 MB/s | 95.9 MB/s | **1.84×** throughput |
+| DERP download | 175.4 MB/s | 90.6 MB/s | **1.94×** throughput |
+| Idle RTT (p50) | 99.7 µs | 110.6 µs | **9.8%** less |
+| Loaded RTT (p50) | 460.6 µs | 461.0 µs | No clear difference |
 
 Both endpoints use the same implementation. Throughput is the median of 5 runs
 per direction (256 MB each). CPU and memory cover both endpoints during
