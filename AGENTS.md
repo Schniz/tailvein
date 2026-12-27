@@ -33,9 +33,10 @@ Use `blood map --sig 'pkg.*'` or `blood show --docs` when you need the real sign
 
 - Run `python3 benchmark/run.py --history "before"` and `--history "after"` on the same machine.
 - Do not merge if Blood/Blood is worse with ranges that do not overlap.
-- Keep the root README benchmark table in sync with `benchmark/results.json`. After publishing
-  a full run, run `python3 benchmark/readme.py` and commit the README with the generated
-  benchmark files. Verify with `python3 benchmark/readme.py --check`. Never hand-edit the table.
+- `python3 benchmark/run.py` refreshes the root README table with the published results.
+  Commit them together. Verify with `python3 benchmark/readme.py --check`. When importing
+  `benchmark/results.json` from another machine, run `python3 benchmark/readme.py`.
+  Never hand-edit the table.
 - For a group of optimization PRs, put individual results in the PR descriptions. Benchmark the
   selected changes together and refresh the files and README once in the superseding PR.
 
