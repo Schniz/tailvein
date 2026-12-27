@@ -11,6 +11,31 @@ SANS-I/O state machines; `tsnet` is the only package that owns sockets, threads 
 The workspace pins Blood **0.0.23** in `workspace.blood`; commands in this folder select
 `~/.blood/toolchains/v0.0.23` automatically. Check with `blood --version`.
 
+## Benchmarks
+
+<!-- benchmark:start -->
+Local `tsnet` on AMD Ryzen 7 7735HS with Radeon Graphics (8 cores), Linux · `6a893ef`
+
+| Metric | Blood | Go | Blood vs Go |
+|:---|---:|---:|---:|
+| Binary size | 3.98 MiB | 22.00 MiB | **81.9%** less |
+| CPU time | 3.51 s/GB | 5.36 s/GB | **34.5%** less |
+| Idle memory | 12.3 MiB | 82.4 MiB | **85.0%** less |
+| Peak memory | 37.4 MiB | 98.7 MiB | **62.1%** less |
+| Direct upload | 879.5 MB/s | 772.3 MB/s | **1.14×** throughput |
+| Direct download | 876.8 MB/s | 791.7 MB/s | **1.11×** throughput |
+| DERP upload | 170.2 MB/s | 93.8 MB/s | **1.81×** throughput |
+| DERP download | 170.8 MB/s | 95.4 MB/s | **1.79×** throughput |
+| Idle RTT (p50) | 100.8 µs | 117.0 µs | **13.8%** less |
+| Loaded RTT (p50) | 435.9 µs | 429.8 µs | No clear difference |
+
+Both endpoints use the same implementation. Throughput is the median of 5 runs
+per direction (256 MB each). CPU and memory cover both endpoints during
+the direct upload benchmark. Overlapping ranges mean no clear difference.
+<!-- benchmark:end -->
+
+[Full results and ranges](benchmark/RESULTS.md) · [Raw data](benchmark/results.json) · [Run the benchmark](benchmark/README.md)
+
 ## What works
 
 - **`tsnet`**: the Go-style public API — `Server.start` / `start_static`, `Server.listen`,
