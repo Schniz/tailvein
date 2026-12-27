@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import delay
+import readme
 import report
 import resources
 from report import append_history, build_markdown, fmt, history_row, stats, winner
@@ -406,6 +407,29 @@ def history_run(args, blood, go_ver, blood_ver, size, runs):
     finally:
         stop_proc(testnet)
         shutil.rmtree(tmp, ignore_errors=True)
+def write_results(out, data):
+    published = os.path.realpath(out) == os.path.realpath(HERE)
+    if published and (data["failures"] or data["meta"]["only"]):
+        out = os.path.join(ROOT, ".tmp.dontcommit", "benchmark-partial")
+        print("Partial run: keeping published results unchanged", flush=True)
+        published = False
+    if published:
+        current = readme.README.read_text(encoding="utf-8")
+        updated = readme.updated(current, data)
+    md = build_markdown(data["meta"], data["raw"], data["delay"], data["failures"])
+    js = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    sanitize(md, "RESULTS.md"); sanitize(js, "results.json")
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "RESULTS.md"), "w", encoding="utf-8") as f:
+        f.write(md)
+    with open(os.path.join(out, "results.json"), "w", encoding="utf-8") as f:
+        f.write(js)
+    if published and current != updated:
+        readme.README.write_text(updated, encoding="utf-8")
+        print("updated README.md", flush=True)
+    return out
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description="Go tsnet vs Blood tsnet throughput, resources and delay benchmark.")
@@ -460,14 +484,8 @@ def main(argv=None):
                 "load_after": " ".join("%.2f" % x for x in load_after),
                 "size": size, "runs": runs, "only": list(args.only),
                 "high_load_warning": high, "binary_sizes": sizes}
-        md = build_markdown(meta, raw, delay_raw, failures)
-        js = json.dumps({"meta": meta, "raw": raw, "delay": delay_raw, "failures": failures}, indent=2, sort_keys=True) + "\n"
-        sanitize(md, "RESULTS.md"); sanitize(js, "results.json")
-        out = os.path.abspath(args.out); os.makedirs(out, exist_ok=True)
-        with open(os.path.join(out, "RESULTS.md"), "w", encoding="utf-8") as f:
-            f.write(md)
-        with open(os.path.join(out, "results.json"), "w", encoding="utf-8") as f:
-            f.write(js)
+        out = os.path.abspath(args.out)
+        out = write_results(out, {"meta": meta, "raw": raw, "delay": delay_raw, "failures": failures})
         print("wrote %s and %s" % (os.path.join(out, "RESULTS.md"), os.path.join(out, "results.json")), flush=True)
         print("load average before: %s; after: %s" % (meta["load_before"], meta["load_after"]), flush=True)
         if failures:

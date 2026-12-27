@@ -47,7 +47,7 @@ def summary(data):
         f"Local `tsnet` on {meta['cpu_model']} ({meta['cpu_cores']} cores), "
         f"{meta['os'].split('-')[0]} · `{meta['git_commit'][:7]}`",
         "",
-        "| Metric | Blood | Go | Blood vs Go |",
+        "| Metric | Blood | Go | BLOOD🩸 IMPACT |",
         "|:---|---:|---:|---:|",
     ]
     for bl, go in zip(measurements(data, "blood/blood"), measurements(data, "go/go")):

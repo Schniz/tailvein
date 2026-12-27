@@ -16,7 +16,7 @@ The workspace pins Blood **0.0.23** in `workspace.blood`; commands in this folde
 <!-- benchmark:start -->
 Local `tsnet` on AMD Ryzen 7 7735HS with Radeon Graphics (8 cores), Linux · `6a893ef`
 
-| Metric | Blood | Go | Blood vs Go |
+| Metric | Blood | Go | BLOOD🩸 IMPACT |
 |:---|---:|---:|---:|
 | Binary size | 3.98 MiB | 22.00 MiB | **81.9%** less |
 | CPU time | 3.51 s/GB | 5.36 s/GB | **34.5%** less |

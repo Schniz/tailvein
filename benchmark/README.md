@@ -45,10 +45,13 @@ Options:
 
 `python3 benchmark/delay.py` is a thin entry point that delegates to `run.py --only delay ...`.
 
-After a full run, use `python3 benchmark/readme.py` to regenerate the root README table from
-`benchmark/results.json`. Run `python3 benchmark/readme.py --check` to check for drift without
-running benchmarks. Commit the table and generated results together. Use `--out` with a separate
-directory for partial runs. Never edit `RESULTS.md` or the table by hand.
+`python3 benchmark/run.py` updates the root README table automatically after a successful full
+run. Commit the table and generated results together. Filtered and failed runs write partial
+results to `.tmp.dontcommit/benchmark-partial/` by default. Runs with a separate `--out` directory
+and `--history` runs leave the table alone.
+
+After importing `benchmark/results.json` from another machine, run `python3 benchmark/readme.py`.
+Use `python3 benchmark/readme.py --check` to detect drift without running benchmarks.
 
 ## UDP GSO/GRO offload (Linux, opt-in)
 

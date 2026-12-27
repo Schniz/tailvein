@@ -3,8 +3,10 @@
 import importlib.util
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import readme
 
@@ -18,6 +20,27 @@ rspec.loader.exec_module(res)
 
 
 class BenchTests(unittest.TestCase):
+    def test_only_full_published_runs_refresh_readme(self):
+        data = json.loads((Path(HERE) / "results.json").read_text(encoding="utf-8"))
+        tmp = Path(HERE).parent / ".tmp.dontcommit" / "benchmark-tests"
+        tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=tmp) as directory:
+            root = Path(directory)
+            published = root / "benchmark"
+            doc = root / "README.md"
+            original = f"Intro\n{readme.START}\nstale\n{readme.END}\nOutro"
+            doc.write_text(original, encoding="utf-8")
+            with patch.object(run, "ROOT", directory), patch.object(run, "HERE", str(published)), \
+                    patch.object(readme, "README", doc):
+                run.write_results(root / "experiment", data)
+                run.write_results(published, dict(data, meta=dict(data["meta"], only=["delay"])))
+                run.write_results(published, dict(data, failures=[{"case": "direct", "pair": "go/go", "error": "failed"}]))
+                self.assertFalse(published.exists())
+                self.assertEqual(doc.read_text(encoding="utf-8"), original)
+                run.write_results(published, data)
+                saved = json.loads((published / "results.json").read_text(encoding="utf-8"))
+                self.assertEqual(doc.read_text(encoding="utf-8"), readme.updated(original, saved))
+
     def test_published_readme_matches_results(self):
         data = json.loads((Path(HERE) / "results.json").read_text(encoding="utf-8"))
         text = readme.README.read_text(encoding="utf-8")
