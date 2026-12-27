@@ -2387,12 +2387,12 @@ priv fn deliver_wg_accepted(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64
     for ai in 0..na {
         let it = rt.wg_acc.items[ai]
         let pb = wg.PacketArena.view(rt.wg_acc, it)
-        rt.scratch.clear()
-        rt.scratch.push_bytes(pb)
-        if tsmp_payload(rt.scratch.view_of()) is .Some(_) {
+        if tsmp_payload(pb) is .Some(_) {
+            rt.scratch.clear()
+            rt.scratch.push_bytes(pb)
             handle_tsmp_inbound(mut rt, mut live, now_ms, wall_ms)
         } else {
-            live.stack.on_packet(now_ms, rt.scratch.view_of())
+            live.stack.on_packet(now_ms, pb)
         }
     }
     rt.wg_pkts.clear()
