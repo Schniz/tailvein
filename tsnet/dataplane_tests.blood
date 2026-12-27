@@ -850,3 +850,48 @@ test "data plane: split inbound path keeps source-route, key and filter checks" 
         p.b.wipe()
     }
 }
+
+test "data plane: in-place inbound filtering keeps accepted packets in the packet arena" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let p = make_pair(now)?
+        let ping = icmp_echo([100, 64, 0, 1], [100, 64, 0, 2], false)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, ping.view_of(), 1000u64, now.to_u64())? == 1u64
+        let src_a = std.sys.SocketAddr.localhost(41641u16)
+
+        // Off-thread path: accepted UDP stays in pkts_b without an accepted-arena copy.
+        let udp_ok = udp_pkt([100, 64, 0, 1], [100, 64, 0, 2], 40000u16, 53u16)
+        let sealed_opt = split_seal(mut p.a, udp_ok.view_of(), 1010u64, now.to_u64() + 10u64, mut p.w.out_a)?
+        let .Some(sealed) = sealed_opt else { assert false; return }
+        p.w.pkts_b.clear()
+        p.w.out_b.clear()
+        let rx_opt = split_prepare(mut p.b, sealed.view_of(), src_a, 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
+        let .Some(rx) = rx_opt else { assert false; return }
+        let n = p.b.finish_inbound_in_place(rx.peer, rx.kid, rx.local_index, rx.counter, rx.plain.view_of(), 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b)?
+        assert n == 1u64 && p.w.pkts_b.items.len() == 1u64
+        assert std.bytes.eq(wg.PacketArena.view(p.w.pkts_b, p.w.pkts_b.items[0]), udp_ok.view_of())
+
+        // Denied UDP is removed from the compacted item list.
+        let udp_bad = udp_pkt([100, 64, 0, 1], [100, 64, 0, 2], 40001u16, 9999u16)
+        let sealed_bad_opt = split_seal(mut p.a, udp_bad.view_of(), 1020u64, now.to_u64() + 20u64, mut p.w.out_a)?
+        let .Some(sealed_bad) = sealed_bad_opt else { assert false; return }
+        p.w.pkts_b.clear()
+        p.w.out_b.clear()
+        let rx_bad_opt = split_prepare(mut p.b, sealed_bad.view_of(), src_a, 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
+        let .Some(rx_bad) = rx_bad_opt else { assert false; return }
+        let n_bad = p.b.finish_inbound_in_place(rx_bad.peer, rx_bad.kid, rx_bad.local_index, rx_bad.counter, rx_bad.plain.view_of(), 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b)?
+        assert n_bad == 0u64 && p.w.pkts_b.items.len() == 0u64
+
+        // Inline path filters the same way.
+        let sealed2_opt = split_seal(mut p.a, udp_ok.view_of(), 1030u64, now.to_u64() + 30u64, mut p.w.out_a)?
+        let .Some(sealed2) = sealed2_opt else { assert false; return }
+        p.w.pkts_b.clear()
+        p.w.out_b.clear()
+        let n2 = p.b.inbound_in_place(sealed2.view_of(), src_a, 1031u64, now.to_u64() + 31u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
+        assert n2 == 1u64 && p.w.pkts_b.items.len() == 1u64
+        assert std.bytes.eq(wg.PacketArena.view(p.w.pkts_b, p.w.pkts_b.items[0]), udp_ok.view_of())
+
+        p.a.wipe()
+        p.b.wipe()
+    }
+}

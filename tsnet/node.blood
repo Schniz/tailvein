@@ -342,7 +342,6 @@ priv struct NodeRuntime {
     derp_out: magicsock.DerpOutput
     wg_out: wg.DatagramArena
     wg_pkts: wg.PacketArena
-    wg_acc: wg.PacketArena
     wg_events: Vec<wg.Event>
     stack_out: ipstack.OutArena
     stack_out_next: u64
@@ -406,7 +405,6 @@ priv fn empty_runtime(
         derp_out: magicsock.DerpOutput.new()
         wg_out: wg.DatagramArena.new()
         wg_pkts: wg.PacketArena.new()
-        wg_acc: wg.PacketArena.new()
         wg_events: []
         stack_out: ipstack.OutArena.new()
         stack_out_next: 0u64
@@ -1194,11 +1192,9 @@ priv fn handle_tsmp_inbound(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64
             let nw = rt.wg_out.items.len()
             for wi in 0..nw {
                 let it = rt.wg_out.items[wi]
-                rt.scratch.clear()
                 let wb = rt.wg_out.view(it)
-                rt.scratch.push_bytes(wb)
                 if !it.is_reply_to_source() {
-                    live.mc.send(now_ms, it.peer, rt.scratch.view_of(), mut rt.mc_out)
+                    live.mc.send(now_ms, it.peer, wb, mut rt.mc_out)
                 }
             }
         }
@@ -1439,10 +1435,8 @@ priv fn pump_derp_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64) -
                 if rt.events_sink is .Some(_) && !rt.netmap_peer_keys.contains(source) {
                     let _ = static_emit(mut rt, .UnknownPeerPacket { from: source })
                 }
-                rt.scratch.clear()
                 let b = rt.derp_out.recv_bytes(off, len)
-                rt.scratch.push_bytes(b)
-                live.mc.on_derp(now_ms, derp_region, source, rt.scratch.view_of(), mut rt.mc_out)
+                live.mc.on_derp(now_ms, derp_region, source, b, mut rt.mc_out)
             }
             .Error { derp_region: _, error: _ } => {}
             .WriteDropped { derp_region: _ } => {}
@@ -1954,11 +1948,6 @@ priv fn udp_outbox_stack_room(o: UdpOutbox, pending: u64) -> bool {
     used + UDP_OUTBOX_STACK_MARGIN <= UDP_OUTBOX_LIMIT
 }
 
-priv fn queue_udp_packet(mut rt: NodeRuntime, to: std.sys.SocketAddr, data: [u8]) -> bool {
-    let urgent: bool = udp_packet_is_urgent(data)
-    udp_outbox_push(mut rt.udp_outbox, to, data, urgent)
-}
-
 priv fn rt_udp_send_raw(raw4: Option<i32>, raw6: Option<i32>, to: std.sys.SocketAddr, data: [u8]) -> UdpSendOutcome
     needs { std.sys.Net } {
     let raw: i32 = match std.sys.SocketAddr.family(to) {
@@ -2043,10 +2032,10 @@ priv fn udp_outbox_sync_interest(mut o: UdpOutbox, mut poller: std.sys.Poller, a
 /// Offload retry gate: a level-triggered writable UDP socket under persistent ENOBUFS must not
 /// spin the poller. EAGAIN waits for writable normally; ENOBUFS/ENOMEM stop watching writable
 /// and wake on a bounded backoff deadline instead. Progress does not clear a resource block.
-priv fn rt_flush_udp(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64) -> bool
+priv fn rt_flush_udp_ex(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, defer_flush: bool) -> bool
     needs { std.sys.Net, UdpOffload } {
     if rt.udp_retry_armed && now_ms < rt.udp_retry_at_ms { return false }
-    let did: bool = flush_udp_queue(mut rt, mut live)
+    let did: bool = if defer_flush { false } else { flush_udp_queue(mut rt, mut live) }
     let pending: bool = rt.udp_outbox.count4 > 0u64 || rt.udp_outbox.count6 > 0u64
     let blocked: bool = rt.udp_gso && rt.udp_outbox.resource_blocked && pending
     let (armed, at_ms, backoff) = next_offload_retry(blocked, now_ms, rt.udp_retry_backoff_ms)
@@ -2054,6 +2043,11 @@ priv fn rt_flush_udp(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64) -> bo
     rt.udp_retry_at_ms = at_ms
     rt.udp_retry_backoff_ms = backoff
     did
+}
+
+priv fn rt_flush_udp(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64) -> bool
+    needs { std.sys.Net, UdpOffload } {
+    rt_flush_udp_ex(mut rt, mut live, now_ms, false)
 }
 
 priv fn rt_update_udp_write_interest(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64)
@@ -2103,6 +2097,21 @@ priv fn next_offload_retry(blocked: bool, now_ms: u64, backoff_ms: u64) -> (bool
 /// Deadline for the poller wake while an offload retry is armed.
 priv fn offload_retry_deadline(armed: bool, at_ms: u64) -> Option<u64> {
     if armed { Option.Some(at_ms) } else { Option.None }
+}
+
+/// Sends one UDP_SEGMENT buffer to `dst`; returns bytes sent or the negative errno.
+priv fn offload_gso_send(raw4: Option<i32>, raw6: Option<i32>, dst: std.sys.SocketAddr, data: [u8], seg_size: u16) -> i64
+    needs { UdpOffload } {
+    match dst {
+        .V4 { ip, port } => match raw4 {
+            .Some(r4) => UdpOffload.send_gso_v4(r4, ip.bits(), port, data, seg_size),
+            .None => 0i64 - 38i64,
+        },
+        .V6 { ip, port, scope_id } => match raw6 {
+            .Some(r6) => UdpOffload.send_gso_v6(r6, ip.hi, ip.lo, port, scope_id, data, seg_size),
+            .None => 0i64 - 38i64,
+        },
+    }
 }
 
 /// Opt-in send path: batches consecutive equal-size IPv4 datagrams to the same destination into
@@ -2200,16 +2209,7 @@ priv fn udp_outbox_flush_offload(mut o: UdpOutbox, raw4: Option<i32>, raw6: Opti
             o.gso_buf.push_bytes(batch[i].data.view_of())
         }
         let dst = batch[0].to
-        let sent_bytes: i64 = match dst {
-            .V4 { ip, port } => match raw4 {
-                .Some(r4) => UdpOffload.send_gso_v4(r4, ip.bits(), port, o.gso_buf.view_of(), seg.to_u16()),
-                .None => 0i64 - 38i64,
-            },
-            .V6 { ip, port, scope_id } => match raw6 {
-                .Some(r6) => UdpOffload.send_gso_v6(r6, ip.hi, ip.lo, port, scope_id, o.gso_buf.view_of(), seg.to_u16()),
-                .None => 0i64 - 38i64,
-            },
-        }
+        let sent_bytes: i64 = offload_gso_send(raw4, raw6, dst, o.gso_buf.view_of(), seg.to_u16())
         o.gso_buf.clear()
         if sent_bytes == total.to_i64() {
             did = true
@@ -2265,29 +2265,103 @@ priv fn flush_udp_queue(mut rt: NodeRuntime, mut live: NodeLive) -> bool
     did
 }
 
-priv fn route_mc_out(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64) -> bool
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
-    let did = false
-    let nu = rt.mc_out.udp.len()
-    for i in 0..nu {
-        let p = rt.mc_out.udp[i]
-        let b = rt.mc_out.udp_bytes(p)
-        let _ = queue_udp_packet(mut rt, p.to, b)
-        did = true
+/// Routes queued magicsock UDP datagrams. While the outbox is empty and GSO is usable, a run of
+/// contiguous equal-size non-urgent datagrams goes straight to UDP_SEGMENT from the output arena.
+/// Every other datagram (and every error restore) goes through the outbox with the same urgency,
+/// FIFO, accounting and bounds rules. Direct GSO failures restore the whole run to the queue and
+/// keep the retry/fallback state of [[udp_outbox_flush_offload]].
+/// Returns `(did, defer_flush)`. `defer_flush` asks the pump to keep a would-block restored batch
+/// queued for poll writability or the retry deadline, as a normal offload flush failure does.
+priv fn route_mc_out_udp(mut o: UdpOutbox, out: magicsock.Output, gso_ready: bool, raw4: Option<i32>, raw6: Option<i32>) -> (bool, bool)
+    needs { UdpOffload } {
+    let nu = out.udp.len()
+    if nu == 0u64 { return (false, false) }
+    let defer = false
+    let i = 0u64
+    while i + 1u64 < nu && gso_ready && o.queue.len() == 0u64 && !o.gso_disabled {
+        let p = out.udp[i]
+        let b = out.udp_bytes(p)
+        let v4: bool = std.sys.SocketAddr.family(p.to) is .V4
+        let has_fd: bool = if v4 { raw4 is .Some(_) } else { raw6 is .Some(_) }
+        if !has_fd || udp_packet_is_urgent(b) || p.len == 0u64 || p.len > GSO_MAX_BYTES { break }
+        let seg: u64 = p.len
+        let n = 1u64
+        let expect_off: u64 = p.off + seg
+        while i + n < nu && n < GSO_MAX_SEGMENTS && seg * (n + 1u64) <= GSO_MAX_BYTES {
+            let q = out.udp[i + n]
+            if q.to != p.to || q.len != seg || q.off != expect_off { break }
+            let qb = out.udp_bytes(q)
+            if udp_packet_is_urgent(qb) { break }
+            n += 1u64
+            expect_off += seg
+        }
+        if n < 2u64 { break }
+        let total: u64 = seg * n
+        let data = out.bytes.view_range(p.off, p.off + total)
+        let sent_bytes: i64 = offload_gso_send(raw4, raw6, p.to, data, seg.to_u16())
+        if sent_bytes == total.to_i64() {
+            i += n
+            continue
+        }
+        let code: i64 = 0i64 - sent_bytes
+        let resource_blocked: bool = code == std.os.ENOBUFS.to_i64() || code == std.os.ENOMEM.to_i64()
+        o.resource_blocked = resource_blocked
+        defer = code == std.os.EAGAIN.to_i64() || resource_blocked
+        if !defer { o.gso_disabled = true }
+        // Leave i at the failed batch so the FIFO receives the entire unsent suffix.
+        break
     }
-    rt.mc_out.udp.clear()
+    while i < nu {
+        let p = out.udp[i]
+        let b = out.udp_bytes(p)
+        let _ = udp_outbox_push(mut o, p.to, b, udp_packet_is_urgent(b))
+        i += 1u64
+    }
+    (true, defer)
+}
+
+priv fn route_mc_out(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64) -> (bool, bool)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, UdpOffload } {
+    let did = false
+    let gso_ready: bool = rt.udp_gso && rt.mc_out.udp.len() >= 2u64 && rt.mc_out.udp.len() <= UDP_OUTBOX_LIMIT
+        && rt.udp_outbox.queue.len() == 0u64 && !rt.udp_outbox.gso_disabled
+        && (!rt.udp_retry_armed || now_ms >= rt.udp_retry_at_ms)
+    let raw4: Option<i32> = Option.None
+    let raw6: Option<i32> = Option.None
+    if gso_ready {
+        let f4 = take_fd(mut live, true)
+        match f4 {
+            .Some(fd) => { raw4 = Option.Some(std.os.into_raw(move fd)) }
+            .None => {}
+        }
+        let f6 = take_fd(mut live, false)
+        match f6 {
+            .Some(fd) => { raw6 = Option.Some(std.os.into_raw(move fd)) }
+            .None => {}
+        }
+    }
     let nd = rt.mc_out.derp.len()
     for i in 0..nd {
         let p = rt.mc_out.derp[i]
-        rt.scratch2.clear()
         let b = rt.mc_out.derp_bytes(p)
-        rt.scratch2.push_bytes(b)
-        let _ = live.dermgr.send_packet(now_ms, p.derp_region, p.to, rt.scratch2.view_of(), mut poller, mut rt.derp_out)
+        let _ = live.dermgr.send_packet(now_ms, p.derp_region, p.to, b, mut poller, mut rt.derp_out)
         did = true
     }
     rt.mc_out.derp.clear()
+    let (udp_did, defer) = route_mc_out_udp(mut rt.udp_outbox, rt.mc_out, gso_ready, raw4, raw6)
+    if gso_ready {
+        match raw4 {
+            .Some(raw) => put_fd(mut live, true, Option.Some(std.os.from_raw(raw))),
+            .None => {}
+        }
+        match raw6 {
+            .Some(raw) => put_fd(mut live, false, Option.Some(std.os.from_raw(raw))),
+            .None => {}
+        }
+    }
+    rt.mc_out.udp.clear()
     rt.mc_out.bytes.clear()
-    did
+    (did || udp_did, defer)
 }
 
 priv fn take_crypto_pool(mut live: NodeLive) -> Option<CryptoPool> {
@@ -2357,25 +2431,24 @@ priv fn route_wg_out_item(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, 
     let nw = rt.wg_out.items.len()
     for wi in 0..nw {
         let it = rt.wg_out.items[wi]
-        rt.scratch2.clear()
         let wb = rt.wg_out.view(it)
-        rt.scratch2.push_bytes(wb)
         if it.is_reply_to_source() {
             if via_derp {
                 match from {
-                    .Some(peer) => live.mc.send_raw_derp(derp_region, peer, rt.scratch2.view_of(), mut rt.mc_out)
+                    .Some(peer) => live.mc.send_raw_derp(derp_region, peer, wb, mut rt.mc_out)
                     .None => {}
                 }
             } else {
                 match src {
                     .Some(s) => {
-                        let _ = queue_udp_packet(mut rt, s, rt.scratch2.view_of())
+                        let urgent = udp_packet_is_urgent(wb)
+                        let _ = udp_outbox_push(mut rt.udp_outbox, s, wb, urgent)
                     }
                     .None => {}
                 }
             }
         } else {
-            live.mc.send(now_ms, it.peer, rt.scratch2.view_of(), mut rt.mc_out)
+            live.mc.send(now_ms, it.peer, wb, mut rt.mc_out)
         }
     }
     rt.wg_out.clear()
@@ -2383,10 +2456,10 @@ priv fn route_wg_out_item(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, 
 
 priv fn deliver_wg_accepted(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64)
     needs { std.sys.Random } {
-    let na = rt.wg_acc.items.len()
+    let na = rt.wg_pkts.items.len()
     for ai in 0..na {
-        let it = rt.wg_acc.items[ai]
-        let pb = wg.PacketArena.view(rt.wg_acc, it)
+        let it = rt.wg_pkts.items[ai]
+        let pb = wg.PacketArena.view(rt.wg_pkts, it)
         if tsmp_payload(pb) is .Some(_) {
             rt.scratch.clear()
             rt.scratch.push_bytes(pb)
@@ -2396,7 +2469,6 @@ priv fn deliver_wg_accepted(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64
         }
     }
     rt.wg_pkts.clear()
-    rt.wg_acc.clear()
 }
 
 priv fn pump_crypto_done(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) -> bool
@@ -2432,10 +2504,9 @@ priv fn pump_crypto_done(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, w
             if !it.ok { continue }
             let plain = batch.plain.view_range(it.off, it.off + it.len)
             rt.wg_pkts.clear()
-            rt.wg_acc.clear()
             rt.wg_out.clear()
             let r: Result<u64, Error> = try {
-                live.dp.finish_inbound(it.peer, it.kid, it.local_index, it.counter, plain, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out, mut rt.wg_acc)?
+                live.dp.finish_inbound_in_place(it.peer, it.kid, it.local_index, it.counter, plain, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out)?
             }
             let _ = match move r { .Ok(n) => n, .Err(_) => 0u64 }
             route_wg_out_item(mut rt, mut live, now_ms, it.via_derp, it.derp_region, Option.Some(it.peer), it.src)
@@ -2484,7 +2555,6 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
                 .None => std.sys.SocketAddr.from_ip(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 3u8, 3u8, 40u8])), 0u16)
             }
             rt.wg_pkts.clear()
-            rt.wg_acc.clear()
             rt.wg_out.clear()
             rt.wg_events.clear()
             let prx_res: Result<Option<wg.PreparedRx>, Error> = try {
@@ -2517,7 +2587,6 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
                 }
             }
             rt.wg_pkts.clear()
-            rt.wg_acc.clear()
         }
         if batch_jobs.len() > 0u64 {
             CryptoPool.submit_rx(mut pool, move batch_jobs, move batch_cipher)
@@ -2534,10 +2603,9 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
             .None => std.sys.SocketAddr.from_ip(std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127u8, 3u8, 3u8, 40u8])), 0u16)
         }
         rt.wg_pkts.clear()
-        rt.wg_acc.clear()
         rt.wg_out.clear()
         rt.wg_events.clear()
-        let r: Result<u64, Error> = try { live.dp.inbound(b, src, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out, mut rt.wg_events, mut rt.wg_acc)? }
+        let r: Result<u64, Error> = try { live.dp.inbound_in_place(b, src, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out, mut rt.wg_events)? }
         let _ = match move r { .Ok(n) => n, .Err(_) => 0u64 }
         route_wg_out_item(mut rt, mut live, now_ms, rv.via_derp, rv.derp_region, rv.from, rv.src)
         deliver_wg_accepted(mut rt, mut live, now_ms, wall_ms)
@@ -2586,11 +2654,9 @@ priv fn pump_stack_out(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
                 let nw = rt.wg_out.items.len()
                 for wi in 0..nw {
                     let it = rt.wg_out.items[wi]
-                    rt.scratch2.clear()
                     let wb = rt.wg_out.view(it)
-                    rt.scratch2.push_bytes(wb)
                     if !it.is_reply_to_source() {
-                        live.mc.send(now_ms, it.peer, rt.scratch2.view_of(), mut rt.mc_out)
+                        live.mc.send(now_ms, it.peer, wb, mut rt.mc_out)
                     }
                 }
                 match move ptx_opt {
@@ -2642,11 +2708,9 @@ priv fn pump_stack_out(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
             let nw = rt.wg_out.items.len()
             for wi in 0..nw {
                 let it = rt.wg_out.items[wi]
-                rt.scratch2.clear()
                 let wb = rt.wg_out.view(it)
-                rt.scratch2.push_bytes(wb)
                 if !it.is_reply_to_source() {
-                    live.mc.send(now_ms, it.peer, rt.scratch2.view_of(), mut rt.mc_out)
+                    live.mc.send(now_ms, it.peer, wb, mut rt.mc_out)
                 }
             }
         }
@@ -2816,17 +2880,13 @@ priv fn read_udp_fd(mut rt: NodeRuntime, mut live: NodeLive, is_v4: bool, now_ms
                         while off < got {
                             let rem: u64 = got - off
                             let len: u64 = if rem < seg { rem } else { seg }
-                            rt.scratch.clear()
                             let b = rt.gro_buf.view_range(off, off + len)
-                            rt.scratch.push_bytes(b)
-                            live.mc.on_udp(now_ms, src, rt.scratch.view_of(), mut rt.mc_out)
+                            live.mc.on_udp(now_ms, src, b, mut rt.mc_out)
                             off += len
                         }
                     } else {
-                        rt.scratch.clear()
                         let b = rt.gro_buf.view_range(0u64, got)
-                        rt.scratch.push_bytes(b)
-                        live.mc.on_udp(now_ms, src, rt.scratch.view_of(), mut rt.mc_out)
+                        live.mc.on_udp(now_ms, src, b, mut rt.mc_out)
                     }
                 }
                 put_fd(mut live, is_v4, Option.Some(std.os.from_raw(raw)))
@@ -2839,10 +2899,8 @@ priv fn read_udp_fd(mut rt: NodeRuntime, mut live: NodeLive, is_v4: bool, now_ms
                         .Ok(info) => {
                             count += 1u64
                             any = true
-                            rt.scratch.clear()
                             let b = rt.udp_rx.view_range(0, info.len)
-                            rt.scratch.push_bytes(b)
-                            live.mc.on_udp(now_ms, info.addr, rt.scratch.view_of(), mut rt.mc_out)
+                            live.mc.on_udp(now_ms, info.addr, b, mut rt.mc_out)
                         }
                         .Err(_) => break
                     }
@@ -2918,10 +2976,11 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
         if pump_mc_events(mut rt, mut live, now_ms, wall_ms) { did = true }
         if pump_mc_recv(mut rt, mut live, now_ms, wall_ms) { did = true }
         if flush_static_derp(mut rt, mut live, now_ms) { did = true }
-        if route_mc_out(mut rt, mut live, mut poller, now_ms) { did = true }
+        let (route_did, route_defer) = route_mc_out(mut rt, mut live, mut poller, now_ms)
+        if route_did { did = true }
         if pump_stack_out(mut rt, mut live, now_ms, wall_ms) { did = true }
         if pump_stack_events(mut rt, mut live, now_ms) { did = true }
-        if rt_flush_udp(mut rt, mut live, now_ms) { did = true }
+        if rt_flush_udp_ex(mut rt, mut live, now_ms, route_defer) { did = true }
         if did && live_pool_rx_can_submit(live) {
             if read_udp_fd(mut rt, mut live, true, now_ms) { did = true }
         }
@@ -3078,11 +3137,9 @@ pub fn Node.on_timer(n: Node, mut poller: std.sys.Poller, now_ms: u64, wall_ms: 
                         let nw = rt_box[0].wg_out.items.len()
                         for wi in 0..nw {
                             let it = rt_box[0].wg_out.items[wi]
-                            rt_box[0].scratch2.clear()
                             let wb = rt_box[0].wg_out.view(it)
-                            rt_box[0].scratch2.push_bytes(wb)
                             if !it.is_reply_to_source() {
-                                live_box[0].mc.send(now_ms, it.peer, rt_box[0].scratch2.view_of(), mut rt_box[0].mc_out)
+                                live_box[0].mc.send(now_ms, it.peer, wb, mut rt_box[0].mc_out)
                             }
                         }
                         rt_box[0].wg_out.clear()
@@ -3388,9 +3445,7 @@ pub fn Node.read(n: Node, conn: u64, max: u64) -> IoRead
                                     let rr: Result<u64, ipstack.Error> = try { live_box[0].stack.tcp_recv(now, conn, mut rt_box[0].stack_rx, max)? }
                                     let got = match move rr { .Ok(v) => v, .Err(_) => 0u64 }
                                     if got > 0u64 {
-                                        let data: Vec<u8> = Vec.with_capacity<u8>(got)
-                                        data.push_bytes(rt_box[0].stack_rx.view_range(0, got))
-                                        rt_box[0].stack_rx.clear()
+                                        let data: Vec<u8> = std.bytes.Bytes.into_vec(std.mem.replace(mut rt_box[0].stack_rx, std.bytes.Bytes.new()))
                                         out = IoRead.Data(data)
                                     } else if live_box[0].stack.tcp_eof(conn) {
                                         out = IoRead.Eof
@@ -3405,10 +3460,7 @@ pub fn Node.read(n: Node, conn: u64, max: u64) -> IoRead
                                 match move rr {
                                     .Ok(info_opt) => match info_opt {
                                         .Some(_) => {
-                                            let dlen = rt_box[0].stack_rx.len()
-                                            let data: Vec<u8> = Vec.with_capacity<u8>(dlen)
-                                            data.push_bytes(rt_box[0].stack_rx.view_of())
-                                            rt_box[0].stack_rx.clear()
+                                            let data: Vec<u8> = std.bytes.Bytes.into_vec(std.mem.replace(mut rt_box[0].stack_rx, std.bytes.Bytes.new()))
                                             out = IoRead.Data(data)
                                         }
                                         .None => out = IoRead.WouldBlock
@@ -3595,11 +3647,8 @@ pub fn Node.udp_recv(n: Node, conn: u64, max: u64) -> UdpRecv
                                     match move r {
                                         .Ok(info_opt) => match info_opt {
                                             .Some(info) => {
-                                                let dlen = rt_box[0].stack_rx.len()
-                                                let cap = if dlen > max { max } else { dlen }
-                                                let data: Vec<u8> = Vec.with_capacity<u8>(cap)
-                                                data.push_bytes(rt_box[0].stack_rx.view_range(0, cap))
-                                                rt_box[0].stack_rx.clear()
+                                                let data: Vec<u8> = std.bytes.Bytes.into_vec(std.mem.replace(mut rt_box[0].stack_rx, std.bytes.Bytes.new()))
+                                                if data.len() > max { data.truncate(max) }
                                                 out = UdpRecv.Datagram { from: info.src, data }
                                             }
                                             .None => out = UdpRecv.WouldBlock
@@ -3658,11 +3707,9 @@ priv fn rt_ping(mut rt: NodeRuntime, mut live: NodeLive, ip: std.sys.IpAddr) -> 
     let nw = rt.wg_out.items.len()
     for wi in 0..nw {
         let it = rt.wg_out.items[wi]
-        rt.scratch.clear()
         let wb = rt.wg_out.view(it)
-        rt.scratch.push_bytes(wb)
         if !it.is_reply_to_source() {
-            live.mc.send(now_ms, it.peer, rt.scratch.view_of(), mut rt.mc_out)
+            live.mc.send(now_ms, it.peer, wb, mut rt.mc_out)
         }
     }
     rt.wg_out.clear()
