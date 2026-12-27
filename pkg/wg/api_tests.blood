@@ -238,3 +238,30 @@ test "wipe clears identity, peers, PSKs and session keys; later calls do nothing
         assert out_a.items.len() == 0 && ev_a.len() == 0
     }
 }
+
+/// The one-entry peer lookup cache must validate the slot against the key on every hit.
+test "find_peer cache invalidates on remove, slot reuse and wipe" {
+    provide { WgRandom(54) } {
+        let dev = Device.new()?
+        let sk = tskey.NodePrivate.new()?
+        dev.set_private_key(sk)?
+        let ka = tskey.NodePrivate.new()?.public()?
+        let kb = tskey.NodePrivate.new()?.public()?
+        let kc = tskey.NodePrivate.new()?.public()?
+        dev.upsert_peer(PeerConfig { public_key: ka, allowed_ips: [], preshared_key: .None, persistent_keepalive: 0 })?
+        dev.upsert_peer(PeerConfig { public_key: kb, allowed_ips: [], preshared_key: .None, persistent_keepalive: 0 })?
+        assert find_peer(mut dev, ka) == .Some(0)
+        assert find_peer(mut dev, ka) == .Some(0)
+        assert find_peer(mut dev, kb) == .Some(1)
+        dev.remove_peer(kb)
+        assert find_peer(mut dev, kb) is .None
+        // Slot 1 is reused by kc; a stale cached key must not resolve to the reused slot.
+        dev.upsert_peer(PeerConfig { public_key: kc, allowed_ips: [], preshared_key: .None, persistent_keepalive: 0 })?
+        assert find_peer(mut dev, kc) == .Some(1)
+        assert find_peer(mut dev, kb) is .None
+        assert find_peer(mut dev, ka) == .Some(0)
+        dev.wipe()
+        assert find_peer(mut dev, ka) is .None
+        assert find_peer(mut dev, kc) is .None
+    }
+}

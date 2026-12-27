@@ -74,6 +74,22 @@ pub fn Ring.push_bytes_upto(mut r: Ring, data: [u8], initial: u64) -> u64 {
     take
 }
 
+/// Appends up to `n` bytes from logical offset `off` to a spare writer. Returns the count.
+pub fn Ring.write_into(r: Ring, off: u64, mut w: std.bytes.SpareWriter, n: u64) -> u64 {
+    if off >= r.len || r.buf.len() == 0 || n == 0 { return 0 }
+    let avail = r.len - off
+    let count = if n < avail { n } else { avail }
+    let cap = r.buf.len()
+    let start = (r.head + off) % cap
+    let first = if cap - start < count { cap - start } else { count }
+    w.push_bytes(r.buf[start..start + first])
+    if first < count {
+        let rest = count - first
+        w.push_bytes(r.buf[0..rest])
+    }
+    count
+}
+
 /// Copies up to `dst.len()` bytes from logical offset `off` into `dst`. Returns the count.
 pub fn Ring.peek_into(r: Ring, off: u64, mut dst: [u8]) -> u64 {
     if off >= r.len || r.buf.len() == 0 || dst.len() == 0 { return 0 }

@@ -532,9 +532,10 @@ pub fn Stack.tcp_recv(
     if n == 0 { return 0 }
     let last_adv = s.sockets[idx].tcp.adv_win_bytes
     let start = out.len()
-    out.resize(start + n, 0)
-    let copied = Ring.peek_into(s.sockets[idx].tcp.rcv_buf, 0, mut out.slice_mut(start, start + n))
-    out.truncate(start + copied)
+    let _ = out.write_spare(n, |mut w: std.bytes.SpareWriter| -> () {
+        let _ = Ring.write_into(s.sockets[idx].tcp.rcv_buf, 0, mut w, n)
+    })
+    let copied = out.len() - start
     Ring.consume(mut s.sockets[idx].tcp.rcv_buf, copied)
     if s.sockets[idx].tcp.rcv_buf.len == 0 {
         s.sockets[idx].readable_reported = false
@@ -2174,9 +2175,10 @@ priv fn emit_tcp_arena(
     }
     if payload_len > 0 {
         let pstart = out.buf.len()
-        out.buf.resize(pstart + payload_len, 0)
-        let copied = Ring.peek_into(s.sockets[idx].tcp.snd_buf, ring_off, mut out.buf.slice_mut(pstart, pstart + payload_len))
-        if copied != payload_len {
+        let _ = out.buf.write_spare(payload_len, |mut w: std.bytes.SpareWriter| -> () {
+            let _ = Ring.write_into(s.sockets[idx].tcp.snd_buf, ring_off, mut w, payload_len)
+        })
+        if out.buf.len() - pstart != payload_len {
             out.buf.truncate(start)
             return false
         }
@@ -2453,8 +2455,10 @@ priv fn Stack.tcp_send_retransmit_len(
     let n: u64 = if avail < cap { avail } else { cap }
     if n == 0 { return 0 }
     let ring_off = (seq.wrapping_sub(snd_una)).to_u64()
-    let payload: Vec<u8> = Vec.filled(n, 0)
-    let _ = Ring.peek_into(s.sockets[idx].tcp.snd_buf, ring_off, mut payload.slice_mut(0, n))
+    let payload: Vec<u8> = Vec.with_capacity<u8>(n)
+    let _ = payload.write_spare_u8(n, |mut w: std.bytes.SpareWriter| -> () {
+        let _ = Ring.write_into(s.sockets[idx].tcp.snd_buf, ring_off, mut w, n)
+    })
     let seg = base_segment(s.sockets[idx], now_ms, TCP_ACK | TCP_PSH)
     seg.seq = seq
     let seg2 = attach_sack(move seg, s.sockets[idx].tcp)

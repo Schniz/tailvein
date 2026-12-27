@@ -47,7 +47,7 @@ priv fn decrypt_transport(
     let kid = entry.keypair_id
     if kid >= dev.keypairs.len() || !dev.keypairs[kid].valid { return }
     if keypair_age(dev.keypairs[kid], now_ms, wall_ms) > REJECT_AFTER_TIME_MS { return }
-    let peer_opt = find_peer(dev, entry.peer)
+    let peer_opt = find_peer(mut dev, entry.peer)
     let .Some(pid) = peer_opt else { return }
 
     let counter = std.bytes.load_u64_le(datagram, MESSAGE_TRANSPORT_OFFSET_COUNTER)
@@ -204,7 +204,7 @@ pub fn Device.decrypt(
         let receiver = std.bytes.load_u32_le(datagram, 4)
         let entry_opt = index_lookup(dev.index, receiver)
         let .Some(entry) = entry_opt else { return }
-        let pid_opt = find_peer(dev, entry.peer)
+        let pid_opt = find_peer(mut dev, entry.peer)
         let .Some(pid) = pid_opt else { return }
         let ok = dev.peers[pid].cookie_generator.consume_reply(datagram, now_ms)
         let _ = ok
@@ -238,7 +238,7 @@ pub fn Device.prepare_decrypt_transport(
         let kid = entry.keypair_id
         if kid >= dev.keypairs.len() || !dev.keypairs[kid].valid { return .None }
         if keypair_age(dev.keypairs[kid], now_ms, wall_ms) > REJECT_AFTER_TIME_MS { return .None }
-        let peer_opt = find_peer(dev, entry.peer)
+        let peer_opt = find_peer(mut dev, entry.peer)
         let .Some(_) = peer_opt else { return .None }
         let counter = std.bytes.load_u64_le(datagram, MESSAGE_TRANSPORT_OFFSET_COUNTER)
         let content_len = datagram.len - MESSAGE_TRANSPORT_OFFSET_CONTENT
@@ -306,7 +306,7 @@ pub fn Device.finish_decrypt_transport(
     if kid >= dev.keypairs.len() || !dev.keypairs[kid].valid { return false }
     if dev.keypairs[kid].local_index != local_index { return false }
     if keypair_age(dev.keypairs[kid], now_ms, wall_ms) > REJECT_AFTER_TIME_MS { return false }
-    let peer_opt = find_peer(dev, peer)
+    let peer_opt = find_peer(mut dev, peer)
     let .Some(pid) = peer_opt else { return false }
 
     if !dev.keypairs[kid].replay.validate_counter(counter, REJECT_AFTER_MESSAGES) {

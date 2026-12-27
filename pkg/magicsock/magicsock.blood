@@ -371,6 +371,8 @@ pub struct Magicsock {
     priv derp_region_up: Map<u32, bool>
 
     priv peers: Map<tskey.NodePublic, Peer>
+    // One-entry cache for [[peer_idx]], validated against the key at the cached index.
+    priv peer_idx_cache: Option<u64> = .None
     priv peer_fallback_region: Map<tskey.NodePublic, u32>
     // Address -> peer index for remote-controlled UDP sources (SipHash keyed).
     priv addr_owner: std.SecureMap<AddrKey, tskey.NodePublic>
@@ -433,7 +435,22 @@ pub fn Magicsock.new(move config: Config) -> Magicsock fails { Error } {
 /// Test diagnostic: one counted peer map lookup.
 priv fn peer_idx(mut m: Magicsock, key: tskey.NodePublic) -> Option<u64> {
     m.test_peer_probes += 1u64
-    m.peers.index_of_opt(key)
+    match m.peer_idx_cache {
+        .Some(i) => {
+            if i < m.peers.len() && m.peers.values_view()[i].node_key == key { return .Some(i) }
+        }
+        .None => {}
+    }
+    match m.peers.index_of_opt(key) {
+        .Some(i) => {
+            m.peer_idx_cache = .Some(i)
+            .Some(i)
+        }
+        .None => {
+            m.peer_idx_cache = .None
+            .None
+        }
+    }
 }
 
 /// Test diagnostic: count peer records visited by a collection scan.
