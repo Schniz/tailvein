@@ -51,3 +51,7 @@ runs:
         cache-dependency-path: |
           interop/go.sum
           benchmark/go/go.sum
+
+    # A new machine needs the locked packages and their provenance receipts.
+    - shell: bash
+      run: blood pkg fetch
