@@ -22,6 +22,8 @@ pub struct Device {
     priv peers: Vec<Peer>
     priv free_peers: Vec<u64>
     priv peer_ids: std.SecureMap<PeerKey, u64>
+    // One-entry cache for [[find_peer]], validated against the peer slot on use.
+    priv last_peer_pid: Option<u64> = .None
     priv allowed: AllowedIps
     priv index: IndexTable
     priv cookie_checker: CookieChecker
@@ -333,6 +335,23 @@ pub fn Device.wipe(mut dev: Device) {
 }
 
 /// Finds the internal peer slot for a key.
-priv fn find_peer(dev: Device, public_key: tskey.NodePublic) -> Option<u64> {
-    dev.peer_ids.get_cloned(PeerKey { k: public_key })
+priv fn find_peer(mut dev: Device, public_key: tskey.NodePublic) -> Option<u64> {
+    match dev.last_peer_pid {
+        .Some(pid) => {
+            if pid < dev.peers.len() && dev.peers[pid].active && dev.peers[pid].public_key == public_key {
+                return .Some(pid)
+            }
+        }
+        .None => {}
+    }
+    match dev.peer_ids.get_cloned(PeerKey { k: public_key }) {
+        .Some(pid) => {
+            dev.last_peer_pid = .Some(pid)
+            .Some(pid)
+        }
+        .None => {
+            dev.last_peer_pid = .None
+            .None
+        }
+    }
 }

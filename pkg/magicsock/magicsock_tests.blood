@@ -1022,3 +1022,58 @@ test "disco key change keeps best and pong history; removal clears old best" {
         assert out.derp.len() >= 1
     }
 }
+
+/// The peer-index cache must never hand out an index for a removed, relocated or re-added key.
+test "peer index cache validates removal, relocation and re-add" {
+    provide { std.sys.Random.Live } {
+        let (core_node, _) = real_node()?
+        let (core_disco, _) = real_disco()?
+        let core = make_core(core_node, core_disco, [])?
+        let (_, ka) = real_node()?
+        let (_, kb) = real_node()?
+        let (_, kc) = real_node()?
+        let (_, da) = real_disco()?
+        let (_, db) = real_disco()?
+        let (_, dc) = real_disco()?
+        core.set_peers(0, [
+            PeerInput { node_key: ka, disco_key: da, home_derp: 1, endpoints: [] },
+            PeerInput { node_key: kb, disco_key: db, home_derp: 1, endpoints: [] },
+            PeerInput { node_key: kc, disco_key: dc, home_derp: 1, endpoints: [] },
+        ])
+        // Fill the cache with the last key, then remove the first one. `Map.remove` moves the
+        // last entry into the hole, so the cached index becomes stale.
+        assert peer_idx(mut core, kc) == .Some(2)
+        assert peer_idx(mut core, kc) == .Some(2)
+        core.remove_peer(ka)
+        assert peer_idx(mut core, kc) == .Some(0)
+        assert peer_idx(mut core, kb) == .Some(1)
+        // Removing the cached key must not resolve to a remaining peer.
+        core.remove_peer(kc)
+        assert peer_idx(mut core, kc) is .None
+        assert peer_idx(mut core, kb) == .Some(0)
+        // Re-adding the key and changing its endpoints or disco key keep the node-key index.
+        let ep = addr("198.51.100.9:9000")
+        core.set_peers(10, [
+            PeerInput { node_key: kb, disco_key: db, home_derp: 1, endpoints: [] },
+            PeerInput { node_key: kc, disco_key: dc, home_derp: 1, endpoints: [ep] },
+        ])
+        assert peer_idx(mut core, kc) == .Some(1)
+        core.upsert_peer(20, PeerInput { node_key: kc, disco_key: da, home_derp: 1, endpoints: [ep] })
+        assert peer_idx(mut core, kc) == .Some(1)
+        // Public send and receive paths stay silent for the removed peer.
+        let out = Output.new()
+        core.send(30, kc, b"data", mut out)
+        assert out.udp.len() + out.derp.len() >= 1
+        out.clear()
+        core.remove_peer(kc)
+        core.send(31, kc, b"data", mut out)
+        assert out.udp.len() == 0 && out.derp.len() == 0
+        let wireguard_pkt: [u8; 4] = [4u8, 0, 0, 0]
+        core.on_udp(32, ep, wireguard_pkt, mut out)
+        assert out.recv.len() == 1
+        match out.recv[0].from {
+            .Some(_) => assert false,
+            .None => assert true,
+        }
+    }
+}
