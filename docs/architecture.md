@@ -247,16 +247,16 @@ user profiles, self addresses and the filter rules. It does no I/O and no sleepi
   `PeerRemoved`. Key rotation removes the old key and adds the new key at the same node id.
 - Filter rebuild happens only when rules or self addresses change. It copies `FlowState` with
   `Filter.state_copy` and installs it with `Filter.with_state`, so tracked UDP flows survive.
-  Capabilities rebuild on every netmap and feed `Filter.run_in_with_caps`.
+  Capabilities rebuild on every netmap and feed `Filter.run_in_parsed`.
 - Expiry: a node is expired when `expired` is true, or when `key_expiry` is non-zero and not
   after the wall clock. `refresh_expiry(wall_ms)` re-evaluates without a new netmap;
   `next_expiry_wall_ms()` reports the earliest deadline. An expired self key makes `ready` false
   for traffic (`outbound` returns `Drop`, `inbound` accepts nothing).
 - Outbound: reject when unready/expired, `filter.run_out`, `wg.encrypt` into a
   `wg.DatagramArena`. Inbound: `wg.decrypt` (it already checks the source IP against allowed
-  IPs), repeat the source-to-peer route and key check, `filter.run_in_with_caps`, append to the
-  caller's accepted `wg.PacketArena`. `wg.Event.UnknownPeerInitiation` is forwarded to events
-  only; it never adds a peer.
+  IPs), parse the packet once, repeat the source-to-peer route and key check, run the filter with
+  `filter.run_in_parsed`, then append to the caller's accepted `wg.PacketArena`.
+  `wg.Event.UnknownPeerInitiation` is forwarded to events only; it never adds a peer.
 - `whois(ip)` uses `AllowedIps.lookup` and the user profile map.
 
 ### Identity persistence and DNS worker

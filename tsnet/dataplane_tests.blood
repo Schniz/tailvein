@@ -771,3 +771,82 @@ test "data plane: one peer delta with 10000 peers does not copy the netmap" {
         dp.wipe()
     }
 }
+
+priv struct SplitRx {
+    priv peer: tskey.NodePublic
+    priv kid: u64
+    priv local_index: u32
+    priv counter: u64
+    priv plain: std.bytes.Bytes
+}
+
+priv fn split_seal(mut a: DataPlane, packet: [u8], now_ms: u64, wall_ms: u64, mut out: wg.DatagramArena) -> Option<std.bytes.Bytes> needs { std.sys.Random } fails { Error } {
+    let (verdict, ptx_opt) = a.prepare_outbound(packet, now_ms, wall_ms, mut out)?
+    if verdict.is_drop() { return Option.None }
+    let .Some(ptx) = ptx_opt else { return Option.None }
+    let sealed = std.bytes.Bytes.new()
+    if !wg.seal_prepared_tx(mut ptx, packet, mut sealed) { return Option.None }
+    Option.Some(sealed)
+}
+
+priv fn split_prepare(mut b: DataPlane, datagram: [u8], src: std.sys.SocketAddr, now_ms: u64, wall_ms: u64, mut pkts: wg.PacketArena, mut out: wg.DatagramArena, mut ev: Vec<wg.Event>) -> Option<SplitRx> needs { std.sys.Random } fails { Error } {
+    let prx_opt = b.prepare_inbound(datagram, src, now_ms, wall_ms, mut pkts, mut out, mut ev)?
+    let .Some(prx) = prx_opt else { return Option.None }
+    let peer = prx.peer
+    let kid = prx.kid
+    let local_index = prx.local_index
+    let counter = prx.counter
+    let content = datagram[prx.content_off..prx.content_off + prx.content_len]
+    let plain = std.bytes.Bytes.new()
+    if !wg.open_prepared_rx(mut prx, content, mut plain) { return Option.None }
+    Option.Some(SplitRx { peer, kid, local_index, counter, plain })
+}
+
+test "data plane: split inbound path keeps source-route, key and filter checks" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let p = make_pair(now)?
+        let ping = icmp_echo([100, 64, 0, 1], [100, 64, 0, 2], false)
+        assert p.w.exchange_a_b(mut p.a, mut p.b, ping.view_of(), 1000u64, now.to_u64())? == 1u64
+        let src_a = std.sys.SocketAddr.localhost(41641u16)
+
+        // Allowed UDP 53 passes the pre-parsed inbound filter.
+        let udp_ok = udp_pkt([100, 64, 0, 1], [100, 64, 0, 2], 40000u16, 53u16)
+        let sealed_opt = split_seal(mut p.a, udp_ok.view_of(), 1010u64, now.to_u64() + 10u64, mut p.w.out_a)?
+        let .Some(sealed) = sealed_opt else { assert false; return }
+        p.w.pkts_b.clear()
+        p.w.out_b.clear()
+        p.w.accepted.clear()
+        let rx_opt = split_prepare(mut p.b, sealed.view_of(), src_a, 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
+        let .Some(rx) = rx_opt else { assert false; return }
+        let n = p.b.finish_inbound(rx.peer, rx.kid, rx.local_index, rx.counter, rx.plain.view_of(), 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted)?
+        assert n == 1u64 && p.w.accepted.items.len() == 1u64
+
+        // Denied UDP 9999 is still dropped by the filter.
+        let udp_bad = udp_pkt([100, 64, 0, 1], [100, 64, 0, 2], 40001u16, 9999u16)
+        let sealed_bad_opt = split_seal(mut p.a, udp_bad.view_of(), 1020u64, now.to_u64() + 20u64, mut p.w.out_a)?
+        let .Some(sealed_bad) = sealed_bad_opt else { assert false; return }
+        p.w.pkts_b.clear()
+        p.w.out_b.clear()
+        p.w.accepted.clear()
+        let rx_bad_opt = split_prepare(mut p.b, sealed_bad.view_of(), src_a, 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
+        let .Some(rx_bad) = rx_bad_opt else { assert false; return }
+        let n_bad = p.b.finish_inbound(rx_bad.peer, rx_bad.kid, rx_bad.local_index, rx_bad.counter, rx_bad.plain.view_of(), 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted)?
+        assert n_bad == 0u64 && p.w.accepted.items.len() == 0u64
+
+        // Spoofed source address is still dropped before the filter.
+        let spoof = udp_pkt([100, 64, 0, 99], [100, 64, 0, 2], 40002u16, 53u16)
+        let sealed_spoof_opt = split_seal(mut p.a, spoof.view_of(), 1030u64, now.to_u64() + 30u64, mut p.w.out_a)?
+        let .Some(sealed_spoof) = sealed_spoof_opt else { assert false; return }
+        p.w.pkts_b.clear()
+        p.w.out_b.clear()
+        p.w.accepted.clear()
+        let rx_spoof_opt = split_prepare(mut p.b, sealed_spoof.view_of(), src_a, 1031u64, now.to_u64() + 31u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
+        let .Some(rx_spoof) = rx_spoof_opt else { assert false; return }
+        let n_spoof = p.b.finish_inbound(rx_spoof.peer, rx_spoof.kid, rx_spoof.local_index, rx_spoof.counter, rx_spoof.plain.view_of(), 1031u64, now.to_u64() + 31u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted)?
+        assert n_spoof == 0u64 && p.w.accepted.items.len() == 0u64
+
+        p.a.wipe()
+        p.b.wipe()
+    }
+}

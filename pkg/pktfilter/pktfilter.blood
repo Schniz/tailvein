@@ -691,18 +691,22 @@ priv fn pre(p: Parsed) -> Option<Response> {
     .None
 }
 
-/// Whether this node may receive `packet` from a Tailscale peer.
+/// Whether this node may receive `packet` from a Tailscale peer. Parses `packet`; callers that
+/// already decoded it use [[Filter.run_in_parsed]] to avoid a second parse.
 pub fn Filter.run_in(mut x: Filter, packet: [u8]) -> Response {
-    let p: Parsed = parse_packet(packet)
-    x.run_in_parsed(p, CapIndex.new())
+    x.run_in_with_caps(packet, CapIndex.new())
 }
 
-/// `run_in` with node capabilities for `cap:` / `SrcCaps` matches.
+/// `run_in` with node capabilities for `cap:` / `SrcCaps` matches. Parses `packet`; callers that
+/// already decoded it use [[Filter.run_in_parsed]] to avoid a second parse.
 pub fn Filter.run_in_with_caps(mut x: Filter, packet: [u8], caps: CapIndex) -> Response {
     let p: Parsed = parse_packet(packet)
     x.run_in_parsed(p, caps)
 }
 
+/// Runs the inbound filter on an already decoded packet. Callers that need fields of the packet
+/// (for example the source address for a route check) use `parse_packet` once and pass the result
+/// here.
 pub fn Filter.run_in_parsed(mut x: Filter, p: Parsed, caps: CapIndex) -> Response {
     match pre(p) {
         .Some(r) => return r,
