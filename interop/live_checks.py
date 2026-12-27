@@ -209,6 +209,8 @@ class Blood:
             self.proc.stdin.close()
         except Exception:
             pass
+        # Python 3.12 communicate() raises on a closed stdin.
+        self.proc.stdin = None
         try:
             out, err = self.proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
