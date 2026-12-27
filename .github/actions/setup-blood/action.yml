@@ -1,5 +1,5 @@
-name: Set up Blood and Go
-description: Install the pinned Blood toolchain and Go, and restore their caches.
+name: Set up Blood
+description: Install the pinned Blood toolchain and the locked packages, and restore the caches.
 
 inputs:
   cache-name:
@@ -44,13 +44,6 @@ runs:
         key: blood-cache-${{ inputs.cache-name }}-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_SHA256 }}-${{ hashFiles('**/*.blood', 'package.lock') }}
         restore-keys: |
           blood-cache-${{ inputs.cache-name }}-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_SHA256 }}-
-
-    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version-file: interop/go.mod
-        cache-dependency-path: |
-          interop/go.sum
-          benchmark/go/go.sum
 
     # A new machine needs the locked packages and their provenance receipts.
     - shell: bash
