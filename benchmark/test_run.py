@@ -4,6 +4,9 @@ import importlib.util
 import json
 import os
 import unittest
+from pathlib import Path
+
+import readme
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("bench_run", os.path.join(HERE, "run.py"))
@@ -15,6 +18,21 @@ rspec.loader.exec_module(res)
 
 
 class BenchTests(unittest.TestCase):
+    def test_published_readme_matches_results(self):
+        data = json.loads((Path(HERE) / "results.json").read_text(encoding="utf-8"))
+        text = readme.README.read_text(encoding="utf-8")
+        self.assertEqual(readme.updated(text, data), text, "Run python3 benchmark/readme.py")
+        with self.assertRaises(ValueError):
+            readme.summary(dict(data, failures=["failed transfer"]))
+        with self.assertRaises(ValueError):
+            readme.summary(dict(data, meta=dict(data["meta"], only=["tsnet/up/direct"])))
+
+    def test_readme_comparison(self):
+        self.assertEqual(readme.comparison([2], [1], True), "**2.00×** throughput")
+        self.assertEqual(readme.comparison([1], [2], False), "**50.0%** less")
+        self.assertEqual(readme.comparison([2], [1], False), "**100.0%** more")
+        self.assertEqual(readme.comparison([1, 3], [2, 4], False), "No clear difference")
+
     def test_fmt_and_winner(self):
         self.assertEqual(run.fmt([]), "n/a")
         self.assertEqual(run.fmt([1.0, 2.0, 3.0]), "2.00 [1.00..3.00]")
