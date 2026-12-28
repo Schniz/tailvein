@@ -1,0 +1,73 @@
+// Tests for the ACME HTTP client deadline covering connect, TLS handshake and reads.
+namespace tsnet
+
+priv fn accept_until_stopped(ln: std.os.Fd, stop: std.sync.Atomic<bool>) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    let running: bool = true
+    while running && !stop.load(std.sync.Ordering.Acquire) {
+        let accepted: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept_nonblocking(ln)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => Option.None,
+        }
+        match move accepted {
+            .Some(conn) => return Option.Some(conn),
+            .None => std.sys.Clock.sleep(std.time.millis(5i64)),
+        }
+    }
+    Option.None
+}
+
+priv fn silent_server_loop(ln: std.os.Fd, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Clock } {
+    let held = accept_until_stopped(ln, stop)
+    match move held {
+        .Some(conn) => {
+            while !stop.load(std.sync.Ordering.Acquire) {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+            std.sys.Net.close_quiet(move conn)
+        }
+        .None => {}
+    }
+}
+
+priv fn timed_silent_request(use_https: bool) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError } {
+    let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4 })?
+    let port_res: Result<u16, std.sys.IoError> = try { std.sys.Net.local_port(ln)? }
+    let port = match move port_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move ln)
+            fail e
+        },
+    }
+    let stop = std.sync.Atomic.new<bool>(false)
+    let elapsed = scope {
+        let srv = fork { silent_server_loop(ln, stop) }
+        let url: str = if use_https { "https://127.0.0.1:" } else { "http://127.0.0.1:" }
+        std.text.push_u64(mut url, port.to_u64())
+        url.push("/directory")
+        let started = mono_ms_now()
+        let res = acme_http_fetch("GET", url, "", [], [], 300u64)
+        let took = mono_ms_now() - started
+        stop.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join_ok(move srv)
+        let failed: bool = match move res {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        if failed { took } else { 999_999u64 }
+    }
+    std.sys.Net.close_quiet(move ln)
+    elapsed
+}
+
+test "ACME HTTP requests time out when the server accepts and never responds" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let plain_ms = timed_silent_request(false)?
+        assert plain_ms >= 250u64
+        assert plain_ms < 3_000u64
+        let https_ms = timed_silent_request(true)?
+        assert https_ms >= 250u64
+        assert https_ms < 3_000u64
+    }
+}

@@ -52,8 +52,7 @@ pub enum Error {
 
 /// P-256 private key used for ACME account signing or TLS leaf certificates.
 /// Intentionally does not implement `std.Show`.
-@derive(Copy)
-pub struct P256Key {
+pub linear struct P256Key {
     priv scalar: [u8; 32],
 }
 
@@ -66,13 +65,17 @@ pub fn P256Key.generate() -> P256Key needs { std.sys.Random } fails { Error } {
             std.os.Errno { .. } => fail Error.RandomFailed,
         }
         if raw_v.len() != 32u64 {
+            std.crypto.Wipe.wipe_in_place(mut raw_v)
             fail Error.RandomFailed
         }
         let d: [u8; 32] = [0u8; 32]
         for i in 0..32u64 { d[i] = raw_v[i] }
+        std.crypto.Wipe.wipe_in_place(mut raw_v)
         let ok: bool = tls.p256_scalar_valid(d)
         if ok {
-            return P256Key { scalar: d }
+            let key = P256Key { scalar: d }
+            std.mem.volatile_zero(mut d)
+            return key
         }
         std.mem.volatile_zero(mut d)
     }
@@ -117,7 +120,9 @@ pub fn P256Key.from_pem(pem: [u8]) -> P256Key fails { Error } {
         std.mem.volatile_zero(mut scalar)
         fail Error.BadKey
     }
-    P256Key { scalar }
+    let key = P256Key { scalar }
+    std.mem.volatile_zero(mut scalar)
+    key
 }
 
 /// Encodes this key as a PKCS#8 PEM `PRIVATE KEY` block.
@@ -161,9 +166,10 @@ pub fn P256Key.ct_eq(a: P256Key, b: P256Key) -> bool {
     std.crypto.ct_eq_fixed(a.scalar, b.scalar)
 }
 
-/// Zeroes the scalar bytes in place.
-pub fn P256Key.wipe(mut k: P256Key) {
-    std.mem.volatile_zero(mut k.scalar)
+/// Zeroes the scalar bytes and consumes the key.
+pub fn P256Key.wipe(move k: P256Key) {
+    let P256Key { scalar } = move k
+    std.mem.volatile_zero(mut scalar)
 }
 
 /// Computes SHA-256(msg) and returns a deterministic RFC 6979 DER ECDSA signature.

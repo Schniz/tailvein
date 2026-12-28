@@ -34,21 +34,37 @@ pub fn CertCache.find(c: CertCache, domain: str) -> Option<CertEntry> {
     .None
 }
 
+pub fn CertEntry.wipe(move e: CertEntry) {
+    let CertEntry { domain: _, chain_pem: _, key_pem, not_before: _, not_after: _ } = move e
+    std.crypto.Wipe.wipe_in_place(mut key_pem)
+}
+
+pub fn CertCache.wipe(move c: CertCache) {
+    let CertCache { entries } = move c
+    std.Vec.drain_with<CertEntry>(move entries) { move e =>
+        CertEntry.wipe(move e)
+    }
+}
+
 pub fn CertCache.put(mut c: CertCache, move entry: CertEntry) {
     for i in 0..c.entries.len() {
         if c.entries[i].domain == entry.domain {
-            c.entries[i] = entry
+            let old = std.mem.replace<CertEntry>(mut c.entries[i], move entry)
+            CertEntry.wipe(move old)
             return
         }
     }
-    c.entries.push(entry)
+    c.entries.push(move entry)
 }
 
 pub fn CertCache.retain_domains(mut c: CertCache, domains: Vec<str>) {
     let kept: Vec<CertEntry> = []
-    for i in 0..c.entries.len() {
-        if domains.contains(c.entries[i].domain) {
-            kept.push(c.entries[i].clone())
+    let old: Vec<CertEntry> = std.mem.replace<Vec<CertEntry>>(mut c.entries, [])
+    for entry in move old {
+        if domains.contains(entry.domain) {
+            kept.push(entry)
+        } else {
+            CertEntry.wipe(move entry)
         }
     }
     c.entries = kept
@@ -118,7 +134,7 @@ priv struct CertState {
 }
 
 /// Spawns the persistent certificate worker with a shared cache handle.
-pub fn cert_worker_spawn(move waker: std.sys.Waker, move cache: Shared<Mutex<CertCache>>) -> Result<CertWorker, Error> needs { std.sys.Threads, std.sys.TlsRoots, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+pub fn cert_worker_spawn(move waker: std.sys.Waker, move cache: Shared<Mutex<CertCache>>) -> Result<CertWorker, Error> needs { std.sys.Threads, std.sys.Poll, std.sys.TlsRoots, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns } {
     let jobs_ch = std.sync.Channel.unbounded<CertJob>()
     let jobs_sink = jobs_ch.sink()
     let events_ch = std.sync.Channel.unbounded<CertEvent>()
@@ -134,14 +150,10 @@ pub fn cert_worker_spawn(move waker: std.sys.Waker, move cache: Shared<Mutex<Cer
             std.sync.Channel.release<CertJob>(move jobs)
             std.sync.Sink.release<CertJob>(move jobs_sink)
             std.sync.Channel.close_drain<CertEvent>(move events_ch, |move e: CertEvent| drop_cert_event(move e))
-            Shared.release_mutex_with<CertCache>(move cache_share) { move c => drop_cache(move c) }
+            Shared.release_mutex_with<CertCache>(move cache_share) { move c: CertCache => CertCache.wipe(move c) }
             Result.Err(Error.ThreadSpawn)
         }
     }
-}
-
-priv fn drop_cache(move c: CertCache) {
-    let _ = c
 }
 
 /// Sends a cert event to the engine, consuming nested linear reply sinks on send failure.
@@ -184,13 +196,13 @@ pub fn drop_pending_cert_dns(move p: PendingCertDns) {
     reply_cert_dns(move p, false, "engine closed")
 }
 
-priv fn cert_worker_entry(move a: CertWorkerArgs) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+priv fn cert_worker_entry(move a: CertWorkerArgs) needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let CertWorkerArgs { jobs, events, waker, cache } = move a
     cert_worker_loop(jobs, events, waker, cache)
     std.sync.Sink.release<CertEvent>(move events)
     waker.release()
     std.sync.Channel.release<CertJob>(move jobs)
-    Shared.release_mutex_with<CertCache>(move cache) { move c => drop_cache(move c) }
+    Shared.release_mutex_with<CertCache>(move cache) { move c: CertCache => CertCache.wipe(move c) }
 }
 
 priv fn wall_unix_now() -> i64 needs { std.sys.Clock } {
@@ -360,16 +372,16 @@ priv fn load_account_key(root_path: str) -> Result<acme.P256Key, str> needs { st
             let pem = match pem_opt {
                 .Some(v) => v,
                 .None => {
-                    k.wipe()
+                    acme.P256Key.wipe(move k)
                     return Result.Err("cannot encode ACME account key")
                 }
             }
             if !ensure_certs_dir(root_path) {
-                k.wipe()
+                acme.P256Key.wipe(move k)
                 return Result.Err("cannot create certificate directory")
             }
             if !write_file_atomic(path, pem.view_of(), 0o600) {
-                k.wipe()
+                acme.P256Key.wipe(move k)
                 return Result.Err("cannot persist ACME account key")
             }
             Result.Ok(k)
@@ -492,6 +504,11 @@ priv enum HttpProgress {
 
 priv const HTTP_MAX_BODY: u64 = 512u64 * 1024u64
 
+/// Overall deadline for one ACME HTTP request (connect, TLS handshake, write and read).
+pub const ACME_HTTP_TIMEOUT_MS: u64 = 15_000u64
+
+priv const ACME_POLL_TOKEN: u64 = 1u64
+
 priv fn http_progress(rx: std.bytes.Bytes, method: str, eof: bool) -> HttpProgress {
     let view = rx.view_of()
     let end_opt = control.head_end(view)
@@ -556,11 +573,92 @@ priv struct AcmeHttpResult {
     pub body: Vec<u8>
 }
 
-priv fn http_request_plain(move fd: std.os.Fd, method: str, request: str, body: Vec<u8>) -> Result<AcmeHttpResult, str> needs { std.sys.Net } {
-    let req_v: Vec<u8> = std.bytes.of_str(request)
+priv fn close_acme_poll(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try { std.sys.Poll.close(mut p)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Waits until `fd` is readable (or writable) or `deadline_ms` passes.
+priv fn wait_io(fd: std.os.BorrowedFd, mut poll: std.sys.Poller, readable: bool, deadline_ms: u64) -> bool
+    needs { std.sys.Poll, std.sys.Clock } {
+    let now = mono_ms_now()
+    if now >= deadline_ms { return false }
+    let interest = if readable { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
+    let reg_ok: bool = try {
+        std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: ACME_POLL_TOKEN }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok { return false }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4)
+    let ready: bool = false
+    let waiting: bool = true
+    while waiting {
+        let now2 = mono_ms_now()
+        if now2 >= deadline_ms { waiting = false; break }
+        let left_ns = (deadline_ms - now2) * 1_000_000u64
+        let wait_res: Result<u64, std.sys.IoError> = try {
+            std.sys.Poll.wait(mut poll, mut events, Option.Some(left_ns))?
+        }
+        match move wait_res {
+            .Ok(n) => {
+                if n > 0u64 {
+                    ready = true
+                    waiting = false
+                } else if poll.was_interrupted() {
+                    continue
+                } else if mono_ms_now() >= deadline_ms {
+                    waiting = false
+                }
+            }
+            .Err(_) => waiting = false,
+        }
+    }
+    let _ = try { std.sys.Poll.deregister_fd(mut poll, fd)?; true } catch { std.sys.IoError { .. } => false }
+    ready
+}
+
+priv fn fd_write_all(fd: std.os.Fd, tx: std.bytes.Bytes, mut poll: std.sys.Poller, deadline_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let off: u64 = 0u64
+    let ok: bool = true
+    while ok && off < tx.len() {
+        let sent: Result<u64, std.sys.IoError> = try {
+            std.sys.Net.send_from(fd, tx, off)?
+        }
+        match move sent {
+            .Ok(n) => {
+                if n == 0u64 {
+                    ok = false
+                } else {
+                    off += n
+                }
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    if !wait_io(fd.borrow(), mut poll, false, deadline_ms) { ok = false }
+                } else {
+                    ok = false
+                }
+            }
+        }
+    }
+    ok && off == tx.len()
+}
+
+priv fn http_request_plain(
+    move fd: std.os.Fd,
+    method: str,
+    request: str,
+    body: Vec<u8>,
+    mut poll: std.sys.Poller,
+    deadline_ms: u64,
+) -> Result<AcmeHttpResult, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let req_v = std.bytes.Bytes.with_capacity(request.len() + body.len())
+    req_v.push_str(request)
     if body.len() > 0u64 { req_v.push_bytes(body.view_of()) }
-    let send_ok: bool = try { std.sys.Net.send(fd, req_v.view_of())?; true } catch { std.sys.IoError { .. } => false }
-    if !send_ok {
+    if !fd_write_all(fd, req_v, mut poll, deadline_ms) {
         std.sys.Net.close_quiet(move fd)
         return Result.Err("ACME request send failed")
     }
@@ -568,10 +666,28 @@ priv fn http_request_plain(move fd: std.os.Fd, method: str, request: str, body: 
     let outcome = HttpProgress.NeedMore
     let reading = true
     while reading {
-        let got_res: Result<u64, std.sys.IoError> = try { Result.Ok(std.sys.Net.recv_upto(fd, mut rx, 65536u64)?) } catch { std.sys.IoError { .. } => Result.Err(std.sys.IoError { kind: .Invalid, path: "acme" }) }
+        if mono_ms_now() >= deadline_ms {
+            outcome = HttpProgress.Bad { message: "ACME HTTP request timed out" }
+            reading = false
+            continue
+        }
+        let got_res: Result<u64, std.sys.IoError> = try {
+            std.sys.Net.recv_upto(fd, mut rx, 65536u64)?
+        }
         let got: u64 = match move got_res {
             .Ok(n) => n,
-            .Err(_) => 0u64,
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    if !wait_io(fd.borrow(), mut poll, true, deadline_ms) {
+                        outcome = HttpProgress.Bad { message: "ACME HTTP request timed out" }
+                        reading = false
+                    }
+                    continue
+                }
+                outcome = HttpProgress.Bad { message: "ACME response read failed" }
+                reading = false
+                continue
+            }
         }
         let eof = got == 0u64
         let p = http_progress(rx, method, eof)
@@ -598,22 +714,51 @@ priv fn http_request_plain(move fd: std.os.Fd, method: str, request: str, body: 
     }
 }
 
-priv fn tls_http_write(move s: tls.io.Stream, data: [u8]) -> (tls.io.Stream, bool) needs { std.sys.Net } {
+priv fn tls_http_write(
+    move s: tls.io.Stream,
+    data: [u8],
+    mut poll: std.sys.Poller,
+    deadline_ms: u64,
+) -> (tls.io.Stream, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     loop (cur: tls.io.Stream = s, pos: u64 = 0u64) {
-        if pos >= data.len() { break (cur, true) }
-        let n = std.num.min<u64>(16000u64, data.len() - pos)
-        let chunk: [u8] = data[pos..pos + n]
-        let (next, flow) = cur.write(chunk)
-        match move flow {
-            .Moved { n: _ } => continue(next, pos + n),
-            .Blocked => break (next, false),
-            .Ended => break (next, false),
-            .Failed { error: _ } => break (next, false),
+        if mono_ms_now() >= deadline_ms { break (cur, false) }
+        if pos < data.len && !cur.wants_write() {
+            let n = std.num.min<u64>(16000u64, data.len() - pos)
+            let chunk: [u8] = data[pos..pos + n]
+            let (next, flow) = cur.write(chunk)
+            match move flow {
+                .Moved { n: got } => continue(next, pos + got),
+                .Blocked => {
+                    if !wait_io(next.borrow_fd(), mut poll, false, deadline_ms) { break (next, false) }
+                    continue(next, pos)
+                }
+                .Ended => break (next, false),
+                .Failed { error: _ } => break (next, false),
+            }
         }
+        if cur.wants_write() {
+            let fl = cur.flush()
+            match fl {
+                .Done => continue(cur, pos),
+                .Pending => {
+                    if !wait_io(cur.borrow_fd(), mut poll, false, deadline_ms) { break (cur, false) }
+                    continue(cur, pos)
+                }
+                .Failed { error: _ } => break (cur, false),
+            }
+        }
+        break (cur, true)
     }
 }
 
-priv fn tls_http_read(move s: tls.io.Stream, method: str) -> (tls.io.Stream, HttpProgress) needs { std.sys.Net, std.sys.Clock } {
+priv fn tls_http_read(
+    move s: tls.io.Stream,
+    method: str,
+    mut poll: std.sys.Poller,
+    deadline_ms: u64,
+) -> (tls.io.Stream, HttpProgress)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let rx = std.bytes.Bytes.with_capacity(8192u64)
     loop (cur: tls.io.Stream = s) {
         let p = http_progress(rx, method, false)
@@ -622,11 +767,16 @@ priv fn tls_http_read(move s: tls.io.Stream, method: str) -> (tls.io.Stream, Htt
             .Done { status, headers, body } => break (cur, HttpProgress.Done { status, headers, body }),
             .Bad { message } => break (cur, HttpProgress.Bad { message }),
         }
+        if mono_ms_now() >= deadline_ms {
+            break (cur, HttpProgress.Bad { message: "ACME HTTP request timed out" })
+        }
         let (next, flow) = cur.read(mut rx)
         match move flow {
             .Moved { n: _ } => continue(next),
             .Blocked => {
-                std.sys.Clock.sleep(std.time.millis(1i64))
+                if !wait_io(next.borrow_fd(), mut poll, true, deadline_ms) {
+                    break (next, HttpProgress.Bad { message: "ACME HTTP request timed out" })
+                }
                 continue(next)
             }
             .Ended => {
@@ -645,14 +795,16 @@ priv fn tls_http_read(move s: tls.io.Stream, method: str) -> (tls.io.Stream, Htt
     }
 }
 
-/// Performs one ACME HTTP request with a blocking socket (HTTPS via tls.io).
+/// Performs one ACME HTTP request with an overall deadline covering connect, TLS and read.
 priv fn acme_http_fetch(
     method: str,
     url: str,
     content_type: str,
     body: Vec<u8>,
     extra_roots_pem: Vec<u8>,
-) -> Result<AcmeHttpResult, str> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    timeout_ms: u64,
+) -> Result<AcmeHttpResult, str>
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let u_res: Result<control.ParsedUrl, control.UrlError> = try { Result.Ok(control.parse_url(url, true)?) } catch {
         control.UrlError.Bad => Result.Err(control.UrlError.Bad),
     }
@@ -660,6 +812,18 @@ priv fn acme_http_fetch(
         .Ok(v) => v,
         .Err(_) => return Result.Err("bad ACME URL"),
     }
+    let start_ms = mono_ms_now()
+    let deadline_ms = if timeout_ms > std.u64.MAX - start_ms { std.u64.MAX } else { start_ms + timeout_ms }
+    let poll_opt: Option<std.sys.Poller> = try {
+        Option.Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let poll = match poll_opt {
+        .Some(p) => p,
+        .None => return Result.Err("ACME poller failed"),
+    }
+    defer close_acme_poll(mut poll)
     let extra_headers: str = if content_type.len() > 0u64 {
         let h: str = "Content-Type: "
         h.push(content_type)
@@ -721,11 +885,34 @@ priv fn acme_http_fetch(
         }
     }
     let addr = std.sys.SocketAddr.from_ip(addr_ip, port)
-    let timeout = Option.Some(std.os.Timespec { sec: 10i64, nsec: 0i64 })
-    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Net.connect(addr, timeout)?) } catch { std.sys.IoError { .. } => Option.None }
-    let fd = match fd_opt {
-        .Some(f) => f,
+    let connect_opt: Option<std.os.TcpConnectStart> = try {
+        Option.Some(std.sys.Net.connect_start(addr)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let started = match move connect_opt {
+        .Some(s) => s,
         .None => return Result.Err("ACME server connect failed"),
+    }
+    let fd = match started {
+        .Connected { fd } => fd,
+        .InProgress { fd } => {
+            if !wait_io(fd.borrow(), mut poll, false, deadline_ms) {
+                std.sys.Net.close_quiet(move fd)
+                return Result.Err("ACME server connect timed out")
+            }
+            let finished: bool = try {
+                std.sys.Net.connect_finish(fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !finished {
+                std.sys.Net.close_quiet(move fd)
+                return Result.Err("ACME server connect failed")
+            }
+            fd
+        }
     }
     if is_https {
         let roots_opt: Option<tls.TrustStore> = try {
@@ -781,37 +968,43 @@ priv fn acme_http_fetch(
         }
         let wall = std.sys.Clock.wall()
         let hs0 = tls.io.Handshake.client_manual(move cfg, move fd, seed, wall)
-        let drive_opt: Option<tls.io.Drive> = try {
-            Option.Some(hs0.advance()?)
-        } catch {
-            tls.Error.Cert { .. } => Option.None,
-            tls.Error.Alert { .. } => Option.None,
-            tls.Error.Protocol { .. } => Option.None,
-            tls.Error.Truncated { .. } => Option.None,
-            tls.Error.Io { .. } => Option.None,
-        }
-        let stream_opt: Option<tls.io.Stream> = match move drive_opt {
-            .None => Option.None,
-            .Some(drive) => match move drive {
-                .Waiting { hs } => {
-                    hs.close()
-                    Option.None
-                }
-                .Open { stream } => Option.Some(stream),
-            },
-        }
-        let stream = match move stream_opt {
-            .Some(s) => s,
-            .None => return Result.Err("ACME TLS handshake failed"),
+        let stream = loop (hs: tls.io.Handshake = hs0) {
+            if mono_ms_now() >= deadline_ms {
+                hs.close()
+                return Result.Err("ACME HTTP request timed out")
+            }
+            let drive_opt: Option<tls.io.Drive> = try {
+                Option.Some(hs.advance()?)
+            } catch {
+                tls.Error.Cert { .. } => Option.None,
+                tls.Error.Alert { .. } => Option.None,
+                tls.Error.Protocol { .. } => Option.None,
+                tls.Error.Truncated { .. } => Option.None,
+                tls.Error.Io { .. } => Option.None,
+            }
+            match move drive_opt {
+                .None => return Result.Err("ACME TLS handshake failed"),
+                .Some(drive) => match move drive {
+                    .Open { stream } => break stream,
+                    .Waiting { hs: next } => {
+                        let ww = next.wants_write()
+                        if !wait_io(next.borrow_fd(), mut poll, !ww, deadline_ms) {
+                            next.close()
+                            return Result.Err("ACME HTTP request timed out")
+                        }
+                        continue(next)
+                    }
+                },
+            }
         }
         let req_v: Vec<u8> = std.bytes.of_str(request)
         if body.len() > 0u64 { req_v.push_bytes(body.view_of()) }
-        let (s1, ok_w) = tls_http_write(move stream, req_v.view_of())
+        let (s1, ok_w) = tls_http_write(move stream, req_v.view_of(), mut poll, deadline_ms)
         if !ok_w {
             tls.io.Stream.close(move s1)
             return Result.Err("ACME request send failed")
         }
-        let (s2, progress) = tls_http_read(move s1, method)
+        let (s2, progress) = tls_http_read(move s1, method, mut poll, deadline_ms)
         tls.io.Stream.close(move s2)
         match progress {
             .Done { status, headers, body: resp_body } => Result.Ok(AcmeHttpResult { status, headers, body: resp_body }),
@@ -819,7 +1012,7 @@ priv fn acme_http_fetch(
             .NeedMore => Result.Err("incomplete HTTP response"),
         }
     } else {
-        http_request_plain(move fd, method, request, body)
+        http_request_plain(move fd, method, request, body, mut poll, deadline_ms)
     }
 }
 
@@ -860,7 +1053,7 @@ priv fn issue_domain(
     domain: str,
     events: std.sync.Sink<CertEvent>,
     waker: std.sys.Waker,
-) -> IssueResult needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs } {
+) -> IssueResult needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs } {
     let acct_res = load_account_key(state.root_path)
     let acct_key = match move acct_res {
         .Ok(k) => k,
@@ -879,7 +1072,7 @@ priv fn issue_domain(
     let cert_key = match cert_key_opt {
         .Some(k) => k,
         .None => {
-            acct_key.wipe()
+            acme.P256Key.wipe(move acct_key)
             return IssueResult { ok: false, message: "cannot generate certificate key" }
         }
     }
@@ -896,8 +1089,8 @@ priv fn issue_domain(
     let key_pem = match key_pem_opt {
         .Some(v) => v,
         .None => {
-            acct_key.wipe()
-            cert_key.wipe()
+            acme.P256Key.wipe(move acct_key)
+            acme.P256Key.wipe(move cert_key)
             return IssueResult { ok: false, message: "cannot encode certificate key" }
         }
     }
@@ -924,7 +1117,10 @@ priv fn issue_domain(
     }
     let iss = match iss_opt {
         .Some(v) => v,
-        .None => return IssueResult { ok: false, message: "cannot start ACME issuance" },
+        .None => {
+            std.crypto.Wipe.wipe_in_place(mut key_pem)
+            return IssueResult { ok: false, message: "cannot start ACME issuance" }
+        },
     }
     let done: bool = false
     let ok_result = IssueResult { ok: false, message: "issuance did not complete" }
@@ -952,7 +1148,7 @@ priv fn issue_domain(
                 }
             }
             .Http { method, url, content_type, body } => {
-                let http_res = acme_http_fetch(method, url, content_type, body, state.extra_roots_pem)
+                let http_res = acme_http_fetch(method, url, content_type, body, state.extra_roots_pem, ACME_HTTP_TIMEOUT_MS)
                 match move http_res {
                     .Ok(resp) => {
                         let r: Result<(), acme.Error> = try { iss.on_http_response(resp.status, resp.headers, resp.body.view_of(), mono_ms_now())? }
@@ -989,15 +1185,19 @@ priv fn issue_domain(
             }
         }
     }
-    iss.wipe()
+    acme.Issuance.wipe(move iss)
+    std.crypto.Wipe.wipe_in_place(mut key_pem)
     if ok_result.ok {
         if !ensure_certs_dir(state.root_path) {
+            std.crypto.Wipe.wipe_in_place(mut ok_result.key_pem)
             return IssueResult { ok: false, message: "cannot create certificate directory" }
         }
         if !write_file_atomic(key_pem_path(state.root_path, domain), ok_result.key_pem.view_of(), 0o600) {
+            std.crypto.Wipe.wipe_in_place(mut ok_result.key_pem)
             return IssueResult { ok: false, message: "cannot persist certificate key" }
         }
         if !write_file_atomic(cert_pem_path(state.root_path, domain), ok_result.chain_pem.view_of(), 0o644) {
+            std.crypto.Wipe.wipe_in_place(mut ok_result.key_pem)
             return IssueResult { ok: false, message: "cannot persist certificate" }
         }
     }
@@ -1031,7 +1231,7 @@ priv fn ensure_domains(
     waker: std.sys.Waker,
     now_unix: i64,
     now_ms: u64,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) -> bool needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let all_ok: bool = true
     for domain in state.domains {
         let cached: Option<CertEntry> = match cache_snapshot_has(cache, domain) {
@@ -1103,7 +1303,7 @@ priv fn cert_worker_loop(
     events: std.sync.Sink<CertEvent>,
     waker: std.sys.Waker,
     cache: Shared<Mutex<CertCache>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let state = CertState {}
     let retry_at_ms: u64 = 0u64
     let running = true

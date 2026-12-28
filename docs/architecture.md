@@ -274,11 +274,13 @@ resolves through `std.sys.Dns`, sends `DnsReply` to a results channel and calls 
 
 ### ListenTLS and ACME
 
-`tsnet` has an ACME certificate worker thread beside the DNS worker. It owns blocking ACME
-HTTP/TLS and DNS I/O, persists `<dir>/certs/<domain>.crt`, `<domain>.key` (0600) and
-`acme-account.key.pem` (0600), and reports `/machine/set-dns` requests to the engine through a
-channel; the engine sends them over the Noise control connection and replies with the result.
-The worker renews at one third of certificate lifetime (or `TS_DEBUG_ACME_RENEW_BEFORE_MS`).
+`tsnet` has an ACME certificate worker thread beside the DNS worker. It owns ACME HTTP/TLS and
+DNS I/O over non-blocking sockets driven by a private poller with a 15-second overall request
+deadline (connect, TLS handshake, write and read), persists `<dir>/certs/<domain>.crt`,
+`<domain>.key` (0600) and `acme-account.key.pem` (0600), and reports `/machine/set-dns` requests
+to the engine through a channel; the engine sends them over the Noise control connection and
+replies with the result. `acme.P256Key` is linear so every copy is consumed and wiped. The worker
+renews at one third of certificate lifetime (or `TS_DEBUG_ACME_RENEW_BEFORE_MS`).
 `Server.listen_tls` enables the worker for the netmap's `DNSConfig.CertDomains`; the `TlsListener`
 handle serves TLS 1.3 through `pkg/tls` over the engine `Conn` API and reads the shared certificate
 cache on each accept. `TS_DEBUG_ACME_DIRECTORY_URL` selects a test ACME CA; `TS_DEBUG_ACME_DNS_SETTLE`

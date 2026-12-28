@@ -743,7 +743,7 @@ pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
         Shared.share<Mutex<CertCache>>(st.cert_cache)
     })
     let built = build_runtime(mut poller, resolved, machine_key, node_key, static_identity, cert_cache)
-    Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => drop_cert_cache_node(move c) }
+    Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => CertCache.wipe(move c) }
     match move built {
         .Ok(rt) => {
             let old_sink = move rt.events_sink
@@ -3276,16 +3276,12 @@ priv fn put_fd(mut live: NodeLive, v4: bool, move f: Option<std.os.Fd>)
     }
 }
 
-priv fn drop_cert_cache_node(move c: CertCache) {
-    let _ = c
-}
-
 pub fn Node.release(move n: Node, mut poller: std.sys.Poller)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.release_mutex_with<NodeState>(move n.inner) { move st =>
         let NodeState { resolved, store, machine_key: _, node_key: _, rt, static_identity: _, events_sink, initial_netmap: _, cert_cache } = move st
         EngineStore.release(move store)
-        Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => drop_cert_cache_node(move c) }
+        Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => CertCache.wipe(move c) }
         match move events_sink {
             .Some(s) => std.sync.Sink.release<StaticEvent>(move s)
             .None => {}

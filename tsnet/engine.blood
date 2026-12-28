@@ -2150,7 +2150,7 @@ priv fn start_engine<B: Backend + ?Discard + std.Portable>(move resolved: Resolv
             std.sync.Sink.release<Cmd>(move sink)
             let cp = std.sys.test_poller()
             b.shutdown(mut cp)
-            Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => drop_cert_cache_engine(move c) }
+            Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => CertCache.wipe(move c) }
             fail Error.ThreadSpawn
         }
     }
@@ -2160,14 +2160,14 @@ priv fn start_engine<B: Backend + ?Discard + std.Portable>(move resolved: Resolv
         .Err(_) => {
             let _ = std.sys.Thread.join(move thread)
             std.sync.Sink.release<Cmd>(move sink)
-            Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => drop_cert_cache_engine(move c) }
+            Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => CertCache.wipe(move c) }
             fail Error.Io
         }
         .Ok(start) => match move start {
             .Failed { err } => {
                 let _ = std.sys.Thread.join(move thread)
                 std.sync.Sink.release<Cmd>(move sink)
-                Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => drop_cert_cache_engine(move c) }
+                Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => CertCache.wipe(move c) }
                 fail err
             }
             .Ready { waker } => {
@@ -2176,10 +2176,6 @@ priv fn start_engine<B: Backend + ?Discard + std.Portable>(move resolved: Resolv
             }
         }
     }
-}
-
-priv fn drop_cert_cache_engine(move c: CertCache) {
-    let _ = c
 }
 
 /// Test seam: starts the engine with an explicit fake `Backend` implementation.
@@ -2283,7 +2279,7 @@ priv fn server_shutdown(move server: Server) {
     }
     std.sync.Sink.release<Cmd>(move server.sink)
     server.waker.release()
-    Shared.release_mutex_with<CertCache>(move server.cert_cache) { move c: CertCache => drop_cert_cache_engine(move c) }
+    Shared.release_mutex_with<CertCache>(move server.cert_cache) { move c: CertCache => CertCache.wipe(move c) }
 }
 
 /// Stops the engine. Queued TCP bytes may not reach the peer; wait for the peer to observe
@@ -2297,7 +2293,7 @@ pub fn Server.close(move server: Server) {
 pub fn Server.release(move server: Server) {
     std.sync.Sink.release<Cmd>(move server.sink)
     server.waker.release()
-    Shared.release_mutex_with<CertCache>(move server.cert_cache) { move c: CertCache => drop_cert_cache_engine(move c) }
+    Shared.release_mutex_with<CertCache>(move server.cert_cache) { move c: CertCache => CertCache.wipe(move c) }
 }
 
 pub fn Server.close_join(move server: Server, move thread: std.sys.Thread<()>) {

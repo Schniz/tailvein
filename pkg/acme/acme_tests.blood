@@ -56,6 +56,7 @@ priv fn hdr(name: str, value: str) -> Header {
 
 test "JWK, thumbprint, and DNS-01 TXT value match Go golden vectors" {
     let key = P256Key.from_scalar(VEC_SCALAR)?
+    defer P256Key.wipe(move key)
     assert jwk_canonical_json(key) == VEC_JWK
     assert jwk_thumbprint(key) == VEC_THUMBPRINT
     assert dns01_key_authorization(key, VEC_TOKEN) == VEC_KEY_AUTH
@@ -68,16 +69,18 @@ test "JWK, thumbprint, and DNS-01 TXT value match Go golden vectors" {
 test "P256Key generate, PEM round-trip, ct_eq, and wipe" {
     provide { std.sys.Random.Live } {
         let k1 = P256Key.generate()?
+        defer P256Key.wipe(move k1)
         let pem = k1.to_pkcs8_pem()?
         let k2 = P256Key.from_pem(pem.view_of())?
+        defer P256Key.wipe(move k2)
         assert P256Key.ct_eq(k1, k2)
         let k3 = P256Key.from_scalar(VEC_SCALAR)?
+        defer P256Key.wipe(move k3)
         assert !P256Key.ct_eq(k1, k3)
-        k1.wipe()
-        assert !P256Key.ct_eq(k1, k2)
     }
     let zero_rejected: bool = try {
-        let _ = P256Key.from_scalar([0u8; 32])?
+        let z = P256Key.from_scalar([0u8; 32])?
+        P256Key.wipe(move z)
         false
     } catch {
         Error.BadKey => true,
@@ -94,6 +97,7 @@ test "P256Key generate, PEM round-trip, ct_eq, and wipe" {
 
 test "CSR builder produces self-signed P-256 PKCS#10 DER and rejects tampering" {
     let key = P256Key.from_scalar(TEST_CERT_KEY)?
+    defer P256Key.wipe(move key)
     let csr = build_domain_csr_der(key, "node.tail-scale.ts.net")?
     verify_csr_self_signature(csr.view_of())?
 
@@ -122,6 +126,7 @@ test "CSR builder produces self-signed P-256 PKCS#10 DER and rejects tampering" 
 
 test "JWS ES256 sign and verify for jwk, kid, and empty POST-as-GET" {
     let key = P256Key.from_scalar(VEC_SCALAR)?
+    defer P256Key.wipe(move key)
     let jws_jwk = sign_jws_jwk(key, "nonce-1", "https://acme.test/new-account", b"{\"termsOfServiceAgreed\":true}")?
     let jws_jwk_v = std.bytes.of_str(jws_jwk)
     let payload1 = verify_jws_es256(key, jws_jwk_v.view_of())?
@@ -134,6 +139,7 @@ test "JWS ES256 sign and verify for jwk, kid, and empty POST-as-GET" {
 
     // Wrong key must reject signature.
     let other = P256Key.from_scalar(TEST_OTHER_KEY)?
+    defer P256Key.wipe(move other)
     let bad_key: bool = try {
         let _ = verify_jws_es256(other, jws_kid_v.view_of())?
         false
@@ -151,9 +157,18 @@ test "JWS ES256 sign and verify for jwk, kid, and empty POST-as-GET" {
 }
 
 test "Issuance completes full RFC 8555 DNS-01 flow with settle wait and polling" {
-    let acct_key = P256Key.from_scalar(VEC_SCALAR)?
-    let cert_key = P256Key.from_scalar(TEST_CERT_KEY)?
     let chain_pem = mint_chain_pem("node.tail-scale.ts.net", TEST_CERT_KEY)?
+    let acct_check = P256Key.from_scalar(VEC_SCALAR)?
+    defer P256Key.wipe(move acct_check)
+    let acct_key = P256Key.from_scalar(VEC_SCALAR)?
+    let cert_key_res: Result<P256Key, Error> = try { P256Key.from_scalar(TEST_CERT_KEY)? }
+    let cert_key = match move cert_key_res {
+        .Ok(k) => k,
+        .Err(e) => {
+            P256Key.wipe(move acct_key)
+            fail e
+        },
+    }
     let cfg = IssuanceConfig {
         directory_url: "http://127.0.0.1:9000/directory",
         domain: "node.tail-scale.ts.net",
@@ -161,8 +176,8 @@ test "Issuance completes full RFC 8555 DNS-01 flow with settle wait and polling"
         poll_interval_ms: 1_000u64,
         max_poll_attempts: 5u64,
     }
-    let acct_check = P256Key.from_scalar(VEC_SCALAR)?
     let iss = Issuance.new(cfg, move acct_key, move cert_key, 100u64)?
+    defer Issuance.wipe(move iss)
     let now: u64 = 100u64
 
     // 1. FetchDirectory
@@ -259,12 +274,18 @@ test "Issuance completes full RFC 8555 DNS-01 flow with settle wait and polling"
         },
         _ => assert false,
     }
-    iss.wipe()
 }
 
 test "Issuance retries badNonce up to limit and rejects wrong leaf key" {
     let acct_key = P256Key.from_scalar(VEC_SCALAR)?
-    let cert_key = P256Key.from_scalar(TEST_CERT_KEY)?
+    let cert_key_res: Result<P256Key, Error> = try { P256Key.from_scalar(TEST_CERT_KEY)? }
+    let cert_key = match move cert_key_res {
+        .Ok(k) => k,
+        .Err(e) => {
+            P256Key.wipe(move acct_key)
+            fail e
+        },
+    }
     let cfg = IssuanceConfig {
         directory_url: "http://127.0.0.1:9000/directory",
         domain: "node.tail-scale.ts.net",
@@ -273,6 +294,7 @@ test "Issuance retries badNonce up to limit and rejects wrong leaf key" {
         poll_interval_ms: 0u64,
     }
     let iss = Issuance.new(cfg, move acct_key, move cert_key, 0u64)?
+    defer Issuance.wipe(move iss)
     let _ = iss.next_action(0u64)
     iss.on_http_response(200u16, [hdr("Replay-Nonce", "n1")], b"{\"newNonce\":\"http://127.0.0.1:9000/nn\",\"newAccount\":\"http://127.0.0.1:9000/na\",\"newOrder\":\"http://127.0.0.1:9000/no\"}", 0u64)?
     // Skips EnsureAccount because account_url was supplied.
@@ -301,7 +323,6 @@ test "Issuance retries badNonce up to limit and rejects wrong leaf key" {
         | Error.BadCertChain | Error.InvalidState => false,
     }
     assert mismatch
-    iss.wipe()
 }
 
 test "domain validation and url_origin reject malformed inputs" {

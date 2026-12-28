@@ -40,11 +40,7 @@ pub fn TlsListener.network(listener: TlsListener) -> str {
 pub fn TlsListener.close(move listener: TlsListener) {
     let TlsListener { inner, cache } = move listener
     Listener.close(move inner)
-    Shared.release_mutex_with<CertCache>(move cache) { move c: CertCache => drop_cert_cache(move c) }
-}
-
-priv fn drop_cert_cache(move c: CertCache) {
-    let _ = c
+    Shared.release_mutex_with<CertCache>(move cache) { move c: CertCache => CertCache.wipe(move c) }
 }
 
 pub fn TlsConn.local_addr(conn: TlsConn) -> std.sys.SocketAddr {

@@ -91,7 +91,7 @@ priv struct ProblemResp {
 
 /// SANS-I/O ACME v2 DNS-01 issuance state machine.
 /// Intentionally does not implement `std.Show` because it holds private keys.
-pub struct Issuance {
+pub linear struct Issuance {
     priv cfg: IssuanceConfig,
     priv account_key: P256Key,
     priv cert_key: P256Key,
@@ -126,9 +126,13 @@ pub fn Issuance.new(
     let _ = now_ms
     let norm_domain: str = ascii_lower(config.domain)
     if !valid_domain(norm_domain) {
+        P256Key.wipe(move account_key)
+        P256Key.wipe(move cert_key)
         fail Error.InvalidDomain
     }
     if url_origin(config.directory_url) is .None {
+        P256Key.wipe(move account_key)
+        P256Key.wipe(move cert_key)
         fail Error.BadUrl
     }
     let clean_cfg = IssuanceConfig {
@@ -189,9 +193,10 @@ pub fn Issuance.take_result(mut iss: Issuance) -> Option<IssuedCert> {
 }
 
 /// Wipes account and certificate private keys held by this state machine.
-pub fn Issuance.wipe(mut iss: Issuance) {
-    iss.account_key.wipe()
-    iss.cert_key.wipe()
+pub fn Issuance.wipe(move iss: Issuance) {
+    let Issuance { account_key, cert_key, .. } = move iss
+    P256Key.wipe(move account_key)
+    P256Key.wipe(move cert_key)
 }
 
 /// Returns the next action the owner should perform.
