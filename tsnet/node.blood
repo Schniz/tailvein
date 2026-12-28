@@ -1867,22 +1867,36 @@ priv fn rebuild_transport(
 }
 
 /// Reconciles one peer in magicsock after a TKA re-filter activated or deactivated it.
+/// `old_key` is the key active before the batch, when one existed.
 priv fn reconcile_magicsock_peer(
     mut live: NodeLive,
     nm: view tailcfg.NetmapState,
     id: i64,
     now_ms: u64,
     rebuild: bool,
+    old_key: Option<tskey.NodePublic>,
 ) {
     if rebuild { return }
-    match live.dp.peer_key(id) {
-        .Some(k) => match nm.peer(id) {
-            .Some(node) => live.mc.upsert_peer(now_ms, peer_input_from_node(node))
-            .None => live.mc.remove_peer(k)
+    match old_key {
+        .Some(prev) => match live.dp.peer_key(id) {
+            .Some(cur) => {
+                if prev != cur { live.mc.remove_peer(prev) }
+                match nm.peer(id) {
+                    .Some(node) => live.mc.upsert_peer(now_ms, peer_input_from_node(node))
+                    .None => live.mc.remove_peer(cur)
+                }
+            }
+            .None => live.mc.remove_peer(prev)
         }
-        .None => match nm.peer(id) {
-            .Some(node) => live.mc.remove_peer(node.key)
-            .None => {}
+        .None => match live.dp.peer_key(id) {
+            .Some(k) => match nm.peer(id) {
+                .Some(node) => live.mc.upsert_peer(now_ms, peer_input_from_node(node))
+                .None => live.mc.remove_peer(k)
+            }
+            .None => match nm.peer(id) {
+                .Some(node) => live.mc.remove_peer(node.key)
+                .None => {}
+            }
         }
     }
 }
@@ -1947,6 +1961,13 @@ priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Cl
         }
     }
     let rebuild = rt.pending_rebuild
+    let batch_old_keys: Map<i64, tskey.NodePublic> = Map.new<i64, tskey.NodePublic>()
+    for id in peer_ids {
+        match live.dp.peer_key(id) {
+            .Some(k) => batch_old_keys.insert(id, k)
+            .None => {}
+        }
+    }
     for id in peer_ids {
         let old_key = live.dp.peer_key(id)
         let pair: Option<(magicsock.PeerInput, tailcfg.Node)> = match nm.peer(id) {
@@ -1969,9 +1990,27 @@ priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Cl
         }
         for e in evs {
             match e {
-                .PeerAdded(other) => if other != id { reconcile_magicsock_peer(mut live, nm, other, now_ms, rebuild) }
-                .PeerChanged(other) => if other != id { reconcile_magicsock_peer(mut live, nm, other, now_ms, rebuild) }
-                .PeerRemoved(other) => if other != id { reconcile_magicsock_peer(mut live, nm, other, now_ms, rebuild) }
+                .PeerAdded(other) => if other != id {
+                    let prev: Option<tskey.NodePublic> = match batch_old_keys.lookup(other) {
+                        .Some(k) => Option.Some(k)
+                        .None => Option.None
+                    }
+                    reconcile_magicsock_peer(mut live, nm, other, now_ms, rebuild, prev)
+                }
+                .PeerChanged(other) => if other != id {
+                    let prev: Option<tskey.NodePublic> = match batch_old_keys.lookup(other) {
+                        .Some(k) => Option.Some(k)
+                        .None => Option.None
+                    }
+                    reconcile_magicsock_peer(mut live, nm, other, now_ms, rebuild, prev)
+                }
+                .PeerRemoved(other) => if other != id {
+                    let prev: Option<tskey.NodePublic> = match batch_old_keys.lookup(other) {
+                        .Some(k) => Option.Some(k)
+                        .None => Option.None
+                    }
+                    reconcile_magicsock_peer(mut live, nm, other, now_ms, rebuild, prev)
+                }
                 _ => {}
             }
         }

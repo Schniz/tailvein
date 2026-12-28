@@ -287,6 +287,14 @@ priv fn tka_recompute_all(mut dp: DataPlane) {
     let nodes = dp_nodes_from_all(mut dp)
     match auth_opt {
         .Some(a) => {
+            // Drop cache entries for peers that left the netmap so a later re-add cannot
+            // reuse stale verification or rotation metadata.
+            let cached_ids: Vec<i64> = dp.tka_checks.keys()
+            for id in cached_ids {
+                if dp.all_peers.lookup(id) is .None {
+                    let _ = dp.tka_checks.remove(id)
+                }
+            }
             for i in 0..nodes.len() {
                 tka_ensure_check(mut dp, a, nodes[i].clone())
             }
