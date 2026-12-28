@@ -239,6 +239,10 @@ pub enum Event {
     /// uses it only as a hint to add a lazily known peer; the device does not grow state for
     /// unknown peers.
     UnknownPeerInitiation(tskey.NodePublic)
+    /// A new symmetric session keypair became current for `peer` (initiator: handshake
+    /// response consumed; responder: first transport packet rotated its next keypair to current).
+    /// Same trigger point as wireguard-go's `Peer.SendPriorityMessage`.
+    SessionEstablished(tskey.NodePublic)
 }
 
 /// Wrapped handshake state for one peer.

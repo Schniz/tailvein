@@ -480,6 +480,41 @@ pub fn DataPlane.peer_session_is_hybrid(dp: DataPlane, key: tskey.NodePublic) ->
     dp.dev.peer_session_is_hybrid(key)
 }
 
+/// Returns the self and peer Tailscale IPs for a TSMP disco-key advertisement to `peer_key`.
+/// Mirrors Go `Conn.PriorityMessageForPeer` and `selfIPMatchingFamily`; only peers whose
+/// advertised capability is at least 144 (TSMP advertisement support) are eligible.
+pub fn DataPlane.disco_advert_addrs(dp: DataPlane, peer_key: tskey.NodePublic) -> Option<(std.sys.IpAddr, std.sys.IpAddr)> {
+    let self_opt: Option<tailcfg.Node> = dp.self_node.clone()
+    let .Some(self_node) = self_opt else { return Option.None }
+    let ids: Vec<i64> = dp.peers.keys()
+    let peer_opt: Option<tailcfg.Node> = Option.None
+    for id in ids {
+        match dp.peers.get_view(id) {
+            .Some(p) => {
+                if p.key == peer_key && p.node.cap >= 144i64 {
+                    peer_opt = Option.Some(p.node.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    let .Some(peer_node) = peer_opt else { return Option.None }
+    if peer_node.addresses.len() == 0u64 { return Option.None }
+    let dst = peer_node.addresses[0].addr
+    let dst_is4: bool = dst is .V4(_)
+    let src_opt: Option<std.sys.IpAddr> = Option.None
+    for p in self_node.addresses {
+        if src_opt is .None {
+            let is4: bool = p.addr is .V4(_)
+            if is4 == dst_is4 && p.bits == (if dst_is4 { 32u8 } else { 128u8 }) {
+                src_opt = Option.Some(p.addr)
+            }
+        }
+    }
+    let .Some(src) = src_opt else { return Option.None }
+    Option.Some((src, dst))
+}
+
 pub fn DataPlane.flow_state_len(dp: DataPlane) -> u64 {
     pktfilter.Filter.state_copy(dp.filter).len()
 }
@@ -1537,9 +1572,9 @@ priv fn filter_inbound_packets(mut dp: DataPlane, mut packets: wg.PacketArena) -
 /// Split inbound path (phase 2), in place: finishes replay/keypair/timer checks, source-IP route
 /// check and inbound packet filter. Accepted packets stay in `packets`, whose `items` is
 /// compacted to the accepted ones. Returns the accepted count.
-pub fn DataPlane.finish_inbound_in_place(mut dp: DataPlane, peer: tskey.NodePublic, kid: u64, local_index: u32, counter: u64, plain: [u8], now_ms: u64, wall_ms: u64, mut packets: wg.PacketArena, mut out: wg.DatagramArena) -> u64 needs { std.sys.Random } fails { Error } {
+pub fn DataPlane.finish_inbound_in_place(mut dp: DataPlane, peer: tskey.NodePublic, kid: u64, local_index: u32, counter: u64, plain: [u8], now_ms: u64, wall_ms: u64, mut packets: wg.PacketArena, mut out: wg.DatagramArena, mut events: Vec<wg.Event>) -> u64 needs { std.sys.Random } fails { Error } {
     if !dp.ready || dp.self_expired { return 0u64 }
-    let ok = dp.dev.finish_decrypt_transport(peer, kid, local_index, counter, plain, now_ms, wall_ms, mut packets, mut out) catch {
+    let ok = dp.dev.finish_decrypt_transport(peer, kid, local_index, counter, plain, now_ms, wall_ms, mut packets, mut out, mut events) catch {
         std.os.Errno { code: _ } => fail Error.Io
     }
     if !ok { return 0u64 }
@@ -1549,9 +1584,9 @@ pub fn DataPlane.finish_inbound_in_place(mut dp: DataPlane, peer: tskey.NodePubl
 /// Split inbound path (phase 2): finishes replay/keypair/timer checks, source-IP route check and
 /// inbound packet filter for one off-thread decrypted transport packet, appending accepted
 /// packets to `accepted`.
-pub fn DataPlane.finish_inbound(mut dp: DataPlane, peer: tskey.NodePublic, kid: u64, local_index: u32, counter: u64, plain: [u8], now_ms: u64, wall_ms: u64, mut packets: wg.PacketArena, mut out: wg.DatagramArena, mut accepted: wg.PacketArena) -> u64 needs { std.sys.Random } fails { Error } {
+pub fn DataPlane.finish_inbound(mut dp: DataPlane, peer: tskey.NodePublic, kid: u64, local_index: u32, counter: u64, plain: [u8], now_ms: u64, wall_ms: u64, mut packets: wg.PacketArena, mut out: wg.DatagramArena, mut accepted: wg.PacketArena, mut events: Vec<wg.Event>) -> u64 needs { std.sys.Random } fails { Error } {
     if !dp.ready || dp.self_expired { return 0u64 }
-    let ok = dp.dev.finish_decrypt_transport(peer, kid, local_index, counter, plain, now_ms, wall_ms, mut packets, mut out) catch {
+    let ok = dp.dev.finish_decrypt_transport(peer, kid, local_index, counter, plain, now_ms, wall_ms, mut packets, mut out, mut events) catch {
         std.os.Errno { code: _ } => fail Error.Io
     }
     if !ok { return 0u64 }

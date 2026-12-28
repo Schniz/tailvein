@@ -334,10 +334,20 @@ test "hybrid handshake establishes session and transfers data both ways" {
         deliver_all(mut p.a, out_b, 1002, 1700000000002, mut pkts_a, mut out_a, mut ev_a)?
         assert p.a.peer_session_is_hybrid(p.pk_b) == .Some(true)
         assert out_a.items.len() == 1
+        let saw_a = false
+        for ev in ev_a {
+            if ev is .SessionEstablished(k) && k == p.pk_b { saw_a = true }
+        }
+        assert saw_a
         out_b.clear()
         deliver_all(mut p.b, out_a, 1003, 1700000000003, mut pkts_b, mut out_b, mut ev_b)?
         assert pkts_b.items.len() == 1
         assert p.b.peer_session_is_hybrid(p.pk_a) == .Some(true)
+        let saw_b = false
+        for ev in ev_b {
+            if ev is .SessionEstablished(k) && k == p.pk_a { saw_b = true }
+        }
+        assert saw_b
 
         let reply = ipv4_packet([10, 0, 0, 2], [10, 0, 0, 1], 32)
         out_b.clear()

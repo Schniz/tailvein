@@ -19,15 +19,16 @@ namespace tailcfg
 /// (`ipn/ipnlocal/node_backend.go peerUsesHybridHandshakes`). Peers older than 152 or with
 /// [[CAP_DISABLE_HYBRID_HANDSHAKES]] stay on classical Noise_IKpsk2.
 ///
-/// Advertising 152 also claims every intermediate capability 120..151. This port does not
-/// implement:
-/// - 120/121: peer relay disco messages, peer client/relay server and endpoint allocation.
-///   Peers that see >= 120 may use us as a relay or send peer relay messages we do not speak.
-/// - 126: seamless key renewal.
-/// - 130: hardware attestation key and signature in MapRequest.
-/// - 144: TSMP disco key advertisement around WireGuard handshakes (peers rely on it).
-/// - 150: conn25 app connectors.
-/// Those are not safely ignorable. Advertising 152 accepts that trade-off for hybrid handshakes.
+/// Advertising 152 also claims every intermediate capability 120..151. Known gaps:
+/// - 120/121: no peer relay client or server. Go peers treat us as relay-capable only when an
+///   operator grants `tailscale.com/cap/relay-target` on us; allocation requests time out and
+///   peers fall back to direct/DERP paths.
+/// - 150: MagicIP (conn25) app connectors are not handled.
+/// 126 (seamless key renewal) is control-side and 130 (hardware attestation) only adds optional
+/// MapRequest fields; this port already sends OldNodeKey on key rotation and never claims
+/// hardware attestation. 122-125, 127-149 and 151 are optional attributes or client-local
+/// features that this port ignores or does not use.
+/// TSMP disco-key advertisement (144) is sent on session establishment to peers advertising 144+.
 pub const CAPABILITY_VERSION: i64 = 152
 
 /// Node capability name that opts a peer out of hybrid ML-KEM-768 WireGuard handshakes.

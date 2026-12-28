@@ -819,7 +819,7 @@ test "data plane: split inbound path keeps source-route, key and filter checks" 
         p.w.accepted.clear()
         let rx_opt = split_prepare(mut p.b, sealed.view_of(), src_a, 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         let .Some(rx) = rx_opt else { assert false; return }
-        let n = p.b.finish_inbound(rx.peer, rx.kid, rx.local_index, rx.counter, rx.plain.view_of(), 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted)?
+        let n = p.b.finish_inbound(rx.peer, rx.kid, rx.local_index, rx.counter, rx.plain.view_of(), 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted, mut p.w.ev_b)?
         assert n == 1u64 && p.w.accepted.items.len() == 1u64
 
         // Denied UDP 9999 is still dropped by the filter.
@@ -831,7 +831,7 @@ test "data plane: split inbound path keeps source-route, key and filter checks" 
         p.w.accepted.clear()
         let rx_bad_opt = split_prepare(mut p.b, sealed_bad.view_of(), src_a, 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         let .Some(rx_bad) = rx_bad_opt else { assert false; return }
-        let n_bad = p.b.finish_inbound(rx_bad.peer, rx_bad.kid, rx_bad.local_index, rx_bad.counter, rx_bad.plain.view_of(), 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted)?
+        let n_bad = p.b.finish_inbound(rx_bad.peer, rx_bad.kid, rx_bad.local_index, rx_bad.counter, rx_bad.plain.view_of(), 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted, mut p.w.ev_b)?
         assert n_bad == 0u64 && p.w.accepted.items.len() == 0u64
 
         // Spoofed source address is still dropped before the filter.
@@ -843,7 +843,7 @@ test "data plane: split inbound path keeps source-route, key and filter checks" 
         p.w.accepted.clear()
         let rx_spoof_opt = split_prepare(mut p.b, sealed_spoof.view_of(), src_a, 1031u64, now.to_u64() + 31u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         let .Some(rx_spoof) = rx_spoof_opt else { assert false; return }
-        let n_spoof = p.b.finish_inbound(rx_spoof.peer, rx_spoof.kid, rx_spoof.local_index, rx_spoof.counter, rx_spoof.plain.view_of(), 1031u64, now.to_u64() + 31u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted)?
+        let n_spoof = p.b.finish_inbound(rx_spoof.peer, rx_spoof.kid, rx_spoof.local_index, rx_spoof.counter, rx_spoof.plain.view_of(), 1031u64, now.to_u64() + 31u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted, mut p.w.ev_b)?
         assert n_spoof == 0u64 && p.w.accepted.items.len() == 0u64
 
         p.a.wipe()
@@ -867,7 +867,7 @@ test "data plane: in-place inbound filtering keeps accepted packets in the packe
         p.w.out_b.clear()
         let rx_opt = split_prepare(mut p.b, sealed.view_of(), src_a, 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         let .Some(rx) = rx_opt else { assert false; return }
-        let n = p.b.finish_inbound_in_place(rx.peer, rx.kid, rx.local_index, rx.counter, rx.plain.view_of(), 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b)?
+        let n = p.b.finish_inbound_in_place(rx.peer, rx.kid, rx.local_index, rx.counter, rx.plain.view_of(), 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         assert n == 1u64 && p.w.pkts_b.items.len() == 1u64
         assert std.bytes.eq(wg.PacketArena.view(p.w.pkts_b, p.w.pkts_b.items[0]), udp_ok.view_of())
 
@@ -879,7 +879,7 @@ test "data plane: in-place inbound filtering keeps accepted packets in the packe
         p.w.out_b.clear()
         let rx_bad_opt = split_prepare(mut p.b, sealed_bad.view_of(), src_a, 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         let .Some(rx_bad) = rx_bad_opt else { assert false; return }
-        let n_bad = p.b.finish_inbound_in_place(rx_bad.peer, rx_bad.kid, rx_bad.local_index, rx_bad.counter, rx_bad.plain.view_of(), 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b)?
+        let n_bad = p.b.finish_inbound_in_place(rx_bad.peer, rx_bad.kid, rx_bad.local_index, rx_bad.counter, rx_bad.plain.view_of(), 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         assert n_bad == 0u64 && p.w.pkts_b.items.len() == 0u64
 
         // Inline path filters the same way.
@@ -1819,5 +1819,40 @@ test "data plane: peer_uses_hybrid_handshakes follows cap >= 152 and disable cap
 
         dp_a.wipe()
         dp_b.wipe()
+    }
+}
+
+test "data plane: TSMP disco advertisement peer gate and wire format" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let sk_a = tskey.NodePrivate.new()?
+        let sk_b = tskey.NodePrivate.new()?
+        let pk_a = sk_a.public()?
+        let pk_b = sk_b.public()?
+        let dp = DataPlane.new(sk_a)?
+        let na = mk_node(1i64, [100, 64, 0, 1], pk_a, "a")
+        let nb = mk_node(2i64, [100, 64, 0, 2], pk_b, "b")
+        nb.cap = 144i64
+        let _ = dp.apply_netmap(mk_state(na, [nb.clone()], []), now)?
+        let pair = dp.disco_advert_addrs(pk_b)
+        let .Some(p) = pair else { assert false; return }
+        let (src, dst) = p
+        assert src == std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([100, 64, 0, 1]))
+        assert dst == std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([100, 64, 0, 2]))
+
+        // Peer cap below 144 is not eligible.
+        nb.cap = 143i64
+        let _ = dp.apply_peer_delta(2i64, Option.Some(nb.clone()), now)?
+        assert dp.disco_advert_addrs(pk_b) is .None
+
+        // Wire format: 20-byte IPv4 header (proto 99) + 33-byte TSMP payload ('a' + 32 key bytes).
+        let key: [u8; 32] = [7u8; 32]
+        let out: Vec<u8> = []
+        assert tsmp_build_disco_advert(src, dst, key, mut out)
+        assert out.len() == 53u64
+        assert out[0] == 0x45u8 && out[3] == 53u8
+        assert out[9] == 99u8 && out[20] == 97u8
+        assert out[21] == 7u8 && out[52] == 7u8
+        dp.wipe()
     }
 }

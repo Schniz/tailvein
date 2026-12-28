@@ -43,6 +43,7 @@ priv fn decrypt_transport(
     wall_ms: u64,
     mut packets: PacketArena,
     mut out: DatagramArena,
+    mut events: Vec<Event>,
 ) -> () needs { std.sys.Random } fails { std.os.Errno } {
     let kid = entry.keypair_id
     if kid >= dev.keypairs.len() || !dev.keypairs[kid].valid { return }
@@ -76,6 +77,7 @@ priv fn decrypt_transport(
 
     let rotated = received_with_keypair(mut dev, pid, kid)
     if rotated {
+        events.push(Event.SessionEstablished(dev.peers[pid].public_key))
         timers_handshake_complete(mut dev, pid, now_ms)
         flush_staged(mut dev, pid, now_ms, wall_ms, mut out)?
     }
@@ -169,7 +171,7 @@ pub fn Device.decrypt(
         let entry_opt = index_lookup(dev.index, receiver)
         let .Some(entry) = entry_opt else { return }
         if entry.kind != INDEX_KEYPAIR { return }
-        decrypt_transport(mut dev, entry, datagram, now_ms, wall_ms, mut packets, mut out)?
+        decrypt_transport(mut dev, entry, datagram, now_ms, wall_ms, mut packets, mut out, mut events)?
         return
     }
 
@@ -194,6 +196,7 @@ pub fn Device.decrypt(
         timers_any_authenticated_packet_traversal(mut dev, pid, now_ms)
         timers_any_authenticated_packet_received(mut dev, pid)
         if !begin_symmetric_session(mut dev, pid, now_ms, wall_ms) { return }
+        events.push(Event.SessionEstablished(dev.peers[pid].public_key))
         timers_session_derived(mut dev, pid, now_ms)
         timers_handshake_complete(mut dev, pid, now_ms)
         send_keepalive(mut dev, pid, now_ms, wall_ms, mut out)?
@@ -303,6 +306,7 @@ pub fn Device.finish_decrypt_transport(
     wall_ms: u64,
     mut packets: PacketArena,
     mut out: DatagramArena,
+    mut events: Vec<Event>,
 ) -> bool needs { std.sys.Random } fails { std.os.Errno } {
     if kid >= dev.keypairs.len() || !dev.keypairs[kid].valid { return false }
     if dev.keypairs[kid].local_index != local_index { return false }
@@ -323,6 +327,7 @@ pub fn Device.finish_decrypt_transport(
 
     let rotated = received_with_keypair(mut dev, pid, kid)
     if rotated {
+        events.push(Event.SessionEstablished(peer))
         timers_handshake_complete(mut dev, pid, now_ms)
         flush_staged(mut dev, pid, now_ms, wall_ms, mut out)?
     }
