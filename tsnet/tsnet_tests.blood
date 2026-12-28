@@ -615,10 +615,11 @@ test "make_hostinfo sets a persisted logid backend_log_id for control" {
                 return
             }
         }
-        let hi = make_hostinfo(r, hex)
+        let hi = make_hostinfo(r, hex, [7u8; 32])
         // This is exactly control's check: Hostinfo.BackendLogID must not be empty.
         assert hi.backend_log_id.len > 0u64
         assert hi.backend_log_id == hex
+        assert hi.ssh_host_keys.len() == 1u64 && hi.ssh_host_keys[0].starts_with("ssh-ed25519 ")
         // A corrupt log config fails BadConfig and is not replaced.
         std.sys.Fs.write("/logroot/tailscaled.log.conf", std.bytes.of_str("not json"))?
         let bad: Result<LogConfig, Error> = try { load_log_config("/logroot")? }

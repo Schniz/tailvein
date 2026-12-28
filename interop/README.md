@@ -81,9 +81,13 @@ binary bytes, write `hex:<hex bytes>` as the payload.
 | `http <ip> <port>` | `go-peer` does `GET http://<ip>:<port>/` | `status_code`, `body`, `body_hex`, `body_len` |
 | `tls-dial <ip> <port> <sni> <root_pem> <payload>` | `go-peer` dials TCP, does a TLS 1.3 handshake with the given root and SNI, writes payload, half-closes, reads until EOF | `reply`, `reply_hex`, `reply_len`, `version`, `serial`, `not_after`, `server_name`, `alpn` |
 | `ping <ip>` | disco ping and TSMP ping from `go-peer` | `ip`, `disco`, `tsmp` |
-| `nodes` | all nodes known to control | `nodes`: array of `id`, `stable_id`, `name`, `hostname`, `addresses`, `allowed_ips`, `node_key`, `machine_key`, `disco_key`, `user`, `online`, `machine_authorized` |
+| `nodes` | all nodes known to control | `nodes`: array of `id`, `stable_id`, `name`, `hostname`, `addresses`, `allowed_ips`, `node_key`, `machine_key`, `disco_key`, `user`, `online`, `machine_authorized`, `ssh_host_keys` |
 | `status` | `go-peer` status | `backend_state`, `health`, `self`, `peers`; each peer has `public_key`, `hostname`, `dns_name`, `tailscale_ips`, `cur_addr`, `relay`, `addrs`, `online`, `active`, `last_handshake`, `rx_bytes`, `tx_bytes`, `in_network_map`, `in_magic_sock`, `in_engine` |
 | `block-udp on\|off` | set `TS_DEBUG_ALWAYS_USE_DERP` and `TS_DEBUG_NEVER_DIRECT_UDP`, then rebind magicsock | `block_udp` |
+| `ssh <ip> <port> <user> <command>` | `go-peer` dials the Blood node with the Go `golang.org/x/crypto/ssh` client (none auth) and runs `command` | `output`, `output_hex`, `output_len`, `output_sha256`, `exit_status`, `stage` |
+| `ssh-policy allow-any\|deny\|check\|expired\|empty` | publish an SSH policy to every node through testcontrol | `mode` |
+| `ssh-stall <ip> <port> <seconds>` | `go-peer` opens a TCP connection to the SSH port, sends no bytes, and holds it open for `seconds` | `seconds` |
+| `ssh-key-parse <path>` | parse a private key file with Go `golang.org/x/crypto/ssh` | `key`, `type`, `lines` |
 | `quit` | close and exit cleanly | `ok` |
 
 Each `ping` entry (`disco`, `tsmp`) has: `type`, `ok`, `error`, `ip`,
@@ -285,6 +289,17 @@ against a real `github.com/tailscale/wireguard-go` device in both directions
 cases. Cookie reply generation follows the WireGuard specification and is
 self-checked (XChaCha20-Poly1305 open and MAC2); its MAC1 is checked implicitly
 because real wireguard-go accepts the initiation.
+
+### `vectors/ssh.json`
+
+- `mpints`: `secret_le_hex` and Go `big.Int` SSH mpint `mpint_hex`.
+- `kdf`: `secret_le_hex`, `k_mpint_hex`, `h_hex`, `session_id_hex`, `key_c_hex`,
+  `key_d_hex` for RFC 4253 section 7.2 SHA-256 key derivation.
+- `none_packet`: framed unencrypted packet (`payload_hex`, `pad_hex`,
+  `packet_hex`).
+- `chacha_packets`: `key_hex`, `seq`, `payload_hex`, `pad_hex`, `packet_hex`
+  for `chacha20-poly1305@openssh.com`, including the encrypted length, body and
+  Poly1305 tag split.
 
 ### `vectors/tailcfg.json`
 

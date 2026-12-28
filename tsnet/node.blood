@@ -193,7 +193,7 @@ priv fn map_wg_error(e: wg.Error) -> Error {
     }
 }
 
-priv fn make_hostinfo(resolved: Resolved, backend_log_id: str) -> tailcfg.Hostinfo {
+priv fn make_hostinfo(resolved: Resolved, backend_log_id: str, ssh_host_seed: [u8; 32]) -> tailcfg.Hostinfo {
     let hi: tailcfg.Hostinfo = std.Default.default()
     hi.os = "linux"
     hi.hostname = resolved.hostname.clone()
@@ -203,6 +203,8 @@ priv fn make_hostinfo(resolved: Resolved, backend_log_id: str) -> tailcfg.Hostin
     // derived from the persisted private log ID; this port does not upload logs.
     hi.backend_log_id = backend_log_id.clone()
     hi.request_tags = resolved.advertise_tags.clone()
+    let key_line = ssh.host_key_public_line(ssh_host_seed)
+    hi.ssh_host_keys = [key_line]
     hi
 }
 
@@ -389,6 +391,7 @@ priv struct NodeRuntime {
     cert_events: Option<std.sync.Channel<CertEvent>>
     cert_thread: Option<std.sys.Thread<()>>
     cert_wanted: bool
+    ssh_policy: Option<tailcfg.RawMessage>
 }
 
 priv fn empty_runtime(
@@ -462,6 +465,7 @@ priv fn empty_runtime(
         cert_events: Option.None
         cert_thread: Option.None
         cert_wanted: false
+        ssh_policy: Option.None
     }
 }
 
@@ -481,6 +485,7 @@ priv struct NodeState {
     events_sink: Option<std.sync.Sink<StaticEvent>>
     initial_netmap: Option<tailcfg.NetmapState>
     cert_cache: Shared<Mutex<CertCache>>
+    ssh_host_seed: Option<[u8; 32]>
 }
 
 priv struct DnsWorkerArgs {
@@ -508,6 +513,7 @@ pub fn Node.new(move resolved: Resolved, move store: EngineStore) -> Node {
         events_sink: Option.None
         initial_netmap: Option.None
         cert_cache: Shared.new_mutex<CertCache>(CertCache.new())
+        ssh_host_seed: Option.None
     }
     Node { inner: Shared.new_mutex<NodeState>(st) }
 }
@@ -741,6 +747,25 @@ pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
     let initial_nm: Option<tailcfg.NetmapState> = Shared.with_mutex<NodeState, Option<tailcfg.NetmapState>>(n.inner, |mut st: NodeState| -> Option<tailcfg.NetmapState> {
         std.mem.replace(mut st.initial_netmap, Option.None)
     })
+    let seed_res: Result<[u8; 32], Error> = if static_identity is .Some(_) {
+        try { random_ssh_host_seed()? }
+    } else {
+        try { load_or_create_ssh_host_key(resolved.root_path)? }
+    }
+    let ssh_host_seed = match move seed_res {
+        .Ok(s) => s,
+        .Err(e) => {
+            match move events_sink {
+                .Some(s) => std.sync.Sink.release<StaticEvent>(move s)
+                .None => {}
+            }
+            EngineStore.release(move store_share)
+            return Result.Err(e)
+        }
+    }
+    Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
+        st.ssh_host_seed = Option.Some(ssh_host_seed)
+    })
     let cert_cache: Shared<Mutex<CertCache>> = Shared.with_mutex<NodeState, Shared<Mutex<CertCache>>>(n.inner, |mut st: NodeState| -> Shared<Mutex<CertCache>> {
         Shared.share<Mutex<CertCache>>(st.cert_cache)
     })
@@ -775,7 +800,7 @@ pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
         }
         .None => ""
     }
-    let built = build_runtime(mut poller, resolved, machine_key, node_key, static_identity, cert_cache, nl_key, initial_tka_head)
+    let built = build_runtime(mut poller, resolved, machine_key, node_key, static_identity, cert_cache, nl_key, initial_tka_head, ssh_host_seed)
     Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => CertCache.wipe(move c) }
     match move built {
         .Ok(rt) => {
@@ -829,6 +854,7 @@ priv fn build_runtime(
     cert_cache: Shared<Mutex<CertCache>>,
     nl_key: Option<tskey.TLPrivate>,
     initial_tka_head: str,
+    ssh_host_seed: [u8; 32],
 ) -> Result<NodeRuntime, Error>
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, UdpOffload } {
     let is_static: bool = static_identity is .Some(_)
@@ -1042,7 +1068,7 @@ priv fn build_runtime(
         }
         let backend_log_id = LogConfig.public_id_hex(log_cfg)
         let ctl_url: str = if resolved.control_url.len() > 0u64 { resolved.control_url.clone() } else { "https://controlplane.tailscale.com" }
-        let hi = make_hostinfo(resolved, backend_log_id)
+        let hi = make_hostinfo(resolved, backend_log_id, ssh_host_seed)
         let eps = control_endpoints(leps)
         let ctl_cfg = control.Config {
             control_url: ctl_url
@@ -1964,6 +1990,7 @@ priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Cl
     let users_changed = false
     let domain_changed = false
     let dns_changed = false
+    let ssh_changed = false
     let peer_ids: Vec<i64> = []
     for i in 0..changes.len() {
         match changes[i] {
@@ -1973,6 +2000,7 @@ priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Cl
             .UserProfiles => users_changed = true
             .Domain => domain_changed = true
             .DNSConfig => dns_changed = true
+            .SSHPolicy => ssh_changed = true
             .PeerAdded(id) => {
                 if !peer_ids.contains(id) { peer_ids.push(id) }
             }
@@ -1986,6 +2014,12 @@ priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Cl
         }
     }
     let nm = ctl.netmap()
+    if ssh_changed {
+        match nm.ssh_policy {
+            .Some(r) => rt.ssh_policy = Option.Some(tailcfg.RawMessage { text: r.text.clone() }),
+            .None => rt.ssh_policy = Option.None,
+        }
+    }
     if self_changed || filter_changed {
         let _evs = live.dp.apply_self_delta(nm, wall_ms.to_i64())
     }
@@ -2135,6 +2169,11 @@ priv fn sync_netmap(
         .Some(v) => v
         .None => return live
     }
+    let ssh_policy_next: Option<tailcfg.RawMessage> = match nm.ssh_policy {
+        .Some(r) => Option.Some(tailcfg.RawMessage { text: r.text.clone() }),
+        .None => Option.None,
+    }
+    rt.ssh_policy = move ssh_policy_next
     let domain_copy: str = nm.domain.clone()
     let keys_set: Set<tskey.NodePublic> = Set.new<tskey.NodePublic>()
     let peer_ids = nm.peers.keys()
@@ -3483,7 +3522,7 @@ priv fn put_fd(mut live: NodeLive, v4: bool, move f: Option<std.os.Fd>)
 pub fn Node.release(move n: Node, mut poller: std.sys.Poller)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.release_mutex_with<NodeState>(move n.inner) { move st =>
-        let NodeState { resolved, store, machine_key: _, node_key: _, rt, static_identity: _, events_sink, initial_netmap: _, cert_cache } = move st
+        let NodeState { resolved, store, machine_key: _, node_key: _, rt, static_identity: _, events_sink, initial_netmap: _, cert_cache, ssh_host_seed: _ } = move st
         EngineStore.release(move store)
         Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => CertCache.wipe(move c) }
         match move events_sink {
@@ -4184,6 +4223,12 @@ pub fn Node.resolve_name(n: Node, host: str, network: str) -> Option<std.sys.IpA
     })
 }
 
+pub fn Node.ssh_host_key_seed(n: Node) -> Option<[u8; 32]> {
+    Shared.with_mutex<NodeState, Option<[u8; 32]>>(n.inner, |mut st: NodeState| -> Option<[u8; 32]> {
+        st.ssh_host_seed
+    })
+}
+
 pub fn Node.whois(n: Node, ip: std.sys.IpAddr) -> Option<PeerIdentity> {
     Shared.with_mutex<NodeState, Option<PeerIdentity>>(n.inner, |mut st: NodeState| -> Option<PeerIdentity> {
         match st.rt {
@@ -4209,6 +4254,10 @@ pub fn Node.status(n: Node) -> Status {
                     }
                     .None => {}
                 }
+                let pol: Option<tailcfg.RawMessage> = match rt[0].ssh_policy {
+                    .Some(r) => Option.Some(tailcfg.RawMessage { text: r.text.clone() }),
+                    .None => Option.None,
+                }
                 Status {
                     running: rt[0].up_now
                     backend_state: rt[0].backend_state.clone()
@@ -4218,6 +4267,7 @@ pub fn Node.status(n: Node) -> Status {
                     last_error: rt[0].last_error.clone()
                     cert_domains: rt[0].cert_domains.clone()
                     magic_dns_enabled: rt[0].magic_dns_enabled
+                    ssh_policy: pol
                 }
             }
             .None => Status { running: false, backend_state: "Stopped", tailscale_ips: [], tailnet: "" }

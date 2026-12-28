@@ -1,0 +1,206 @@
+// Ported from golang.org/x/crypto/ssh/cipher.go (chacha20-poly1305@openssh.com and padding)
+// (BSD-3-Clause)
+/// SSH packet framing and the `chacha20-poly1305@openssh.com` cipher:
+///
+/// - 64-byte key: first 32 bytes are the content key, last 32 bytes the length/poly key.
+/// - 12-byte ChaCha20 nonce: 8 zero bytes then the big-endian 32-bit sequence number.
+/// - The 4-byte packet length is encrypted with the length key at block 0.
+/// - The Poly1305 key is the first 32 bytes of the content key's block 0; content encryption
+///   starts at block 1.
+/// - The tag covers the encrypted length and encrypted padding_length + payload + padding.
+namespace ssh
+
+/// Tag and key sizes for chacha20-poly1305@openssh.com.
+pub const CHACHA_KEY_LEN: u64 = 64u64
+pub const TAG_LEN: u64 = 16u64
+/// Padding block multiple for stream ciphers (RFC 4253 section 6).
+pub const STREAM_BLOCK_MULTIPLE: u64 = 8u64
+/// Padding multiple for the pre-key unencrypted transport (Go uses 16).
+pub const NONE_BLOCK_MULTIPLE: u64 = 16u64
+
+fn random_pad(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let v: Vec<u8> = try { std.sys.Random.bytes(n)? } catch {
+        std.os.Errno { code: _ } => fail Error.Random,
+    }
+    if v.len() != n { fail Error.Random }
+    v
+}
+
+priv fn nonce_for(seq: u32) -> [u8; 12] {
+    let nonce: [u8; 12] = [0u8; 12]
+    std.bytes.store_u32_be_slice(mut nonce, 8u64, seq)
+    nonce
+}
+
+priv fn key_slice(key: [u8; 64], offset: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = key[offset + i] }
+    out
+}
+
+priv fn content_key(key: [u8; 64]) -> [u8; 32] {
+    key_slice(key, 0u64)
+}
+
+priv fn length_key(key: [u8; 64]) -> [u8; 32] {
+    key_slice(key, 32u64)
+}
+
+priv fn poly_key(key: [u8; 64], seq: u32) -> [u8; 32] {
+    let nonce = nonce_for(seq)
+    let ck = content_key(key)
+    let block: [u8; 64] = [0u8; 64]
+    std.crypto.chacha20_block(ck, 0u32, nonce, mut block)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = block[i] }
+    std.mem.volatile_zero(mut block)
+    std.mem.volatile_zero(mut ck)
+    out
+}
+
+priv fn xor_bytes(key: [u8; 32], counter: u32, nonce: [u8; 12], data: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.filled<u8>(data.len(), 0u8)
+    std.crypto.chacha20_xor_into(key, counter, nonce, data, mut out.view_of_mut()) catch {
+        std.crypto.AeadSealError.InputTooLong => fail Error.BadPacket,
+    }
+    out
+}
+
+/// Encrypts one SSH payload with `key` at sequence number `seq` and appends the framed packet
+/// to `out`. Padding is random and 4..11 bytes; the total packet plus length is a multiple of 8.
+pub fn seal_chacha(key: [u8; 64], seq: u32, payload: [u8], mut out: std.bytes.Bytes) needs { std.sys.Random } fails { Error } {
+    if payload.len > MAX_PAYLOAD { fail Error.BadPacket }
+    let mut_pad: u64 = STREAM_BLOCK_MULTIPLE - (1u64 + payload.len()) % STREAM_BLOCK_MULTIPLE
+    if mut_pad < 4u64 { mut_pad += STREAM_BLOCK_MULTIPLE }
+    let pad = random_pad(mut_pad)?
+    seal_chacha_pad(key, seq, payload, pad.view_of(), mut out)?
+}
+
+/// Fixed-padding variant of [[seal_chacha]] used by golden-vector tests. `pad` must be the
+/// exact padding length (4..11) for `payload.len()`.
+priv fn seal_chacha_pad(key: [u8; 64], seq: u32, payload: [u8], pad: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if payload.len > MAX_PAYLOAD { fail Error.BadPacket }
+    let mut_pad: u64 = STREAM_BLOCK_MULTIPLE - (1u64 + payload.len()) % STREAM_BLOCK_MULTIPLE
+    if mut_pad < 4u64 { mut_pad += STREAM_BLOCK_MULTIPLE }
+    if pad.len != mut_pad { fail Error.BadPacket }
+    let packet_len: u64 = 1u64 + payload.len() + mut_pad
+    let plain = std.bytes.Bytes.with_capacity(packet_len)
+    plain.push_byte(mut_pad.to_u8())
+    plain.push_bytes(payload)
+    plain.push_bytes(pad)
+
+    let nonce = nonce_for(seq)
+    let ck = content_key(key)
+    let lk = length_key(key)
+    let pkey = poly_key(key, seq)
+
+    let len_plain: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_be_slice(mut len_plain, 0u64, packet_len.to_u32())
+    let len_enc: Vec<u8> = xor_bytes(lk, 0u32, nonce, len_plain)?
+
+    let body_enc: Vec<u8> = xor_bytes(ck, 1u32, nonce, plain.view_of())?
+
+    let aad = std.bytes.Bytes.with_capacity(4u64 + body_enc.len())
+    aad.push_bytes(len_enc.view_of())
+    aad.push_bytes(body_enc.view_of())
+    let tag: [u8; 16] = [0u8; 16]
+    std.crypto.poly1305_mac(pkey, aad.view_of(), mut tag)
+
+    out.push_bytes(len_enc.view_of())
+    out.push_bytes(body_enc.view_of())
+    out.push_bytes(tag)
+    std.mem.volatile_zero(mut len_plain)
+    std.mem.volatile_zero(mut ck)
+    std.mem.volatile_zero(mut lk)
+    std.mem.volatile_zero(mut pkey)
+}
+
+/// Opens one chacha20-poly1305 packet from the front of `rx`. Returns `None` when more bytes
+/// are needed, otherwise `(payload, consumed_bytes)`. Tag mismatch fails without decrypting.
+pub fn open_chacha(rx: [u8], key: [u8; 64], seq: u32) -> Option<(Vec<u8>, u64)> fails { Error } {
+    if rx.len < 4u64 { return Option.None }
+    let nonce = nonce_for(seq)
+    let ck = content_key(key)
+    let lk = length_key(key)
+    let pkey = poly_key(key, seq)
+
+    let len_enc = rx[0..4]
+    let len_plain: Vec<u8> = xor_bytes(lk, 0u32, nonce, len_enc)?
+    let pkt_len: u64 = std.bytes.load_u32_be(len_plain.view_of(), 0u64).to_u64()
+    if pkt_len < 1u64 || pkt_len > MAX_PACKET {
+        std.mem.volatile_zero(mut ck)
+        std.mem.volatile_zero(mut lk)
+        std.mem.volatile_zero(mut pkey)
+        fail Error.BadPacket
+    }
+    let need: u64 = 4u64 + pkt_len + TAG_LEN
+    if rx.len < need {
+        std.mem.volatile_zero(mut ck)
+        std.mem.volatile_zero(mut lk)
+        std.mem.volatile_zero(mut pkey)
+        return Option.None
+    }
+    let body_enc = rx[4u64 .. 4u64 + pkt_len]
+    let tag_in = rx[4u64 + pkt_len .. need]
+    let aad = rx[0 .. 4u64 + pkt_len]
+    let want_tag: [u8; 16] = [0u8; 16]
+    std.crypto.poly1305_mac(pkey, aad, mut want_tag)
+    if !std.crypto.ct_eq_fixed(tag_in, want_tag) {
+        std.mem.volatile_zero(mut ck)
+        std.mem.volatile_zero(mut lk)
+        std.mem.volatile_zero(mut pkey)
+        fail Error.MacFailure
+    }
+    let plain: Vec<u8> = xor_bytes(ck, 1u32, nonce, body_enc)?
+    let padding_len: u64 = plain[0].to_u64()
+    if padding_len < 4u64 || padding_len + 1u64 >= pkt_len {
+        std.mem.volatile_zero(mut ck)
+        std.mem.volatile_zero(mut lk)
+        std.mem.volatile_zero(mut pkey)
+        fail Error.BadPacket
+    }
+    let payload_len: u64 = pkt_len - padding_len - 1u64
+    let payload: Vec<u8> = Vec.with_capacity<u8>(payload_len)
+    if payload_len > 0u64 { payload.push_bytes(plain.view_range(1u64, 1u64 + payload_len)) }
+    std.mem.volatile_zero(mut ck)
+    std.mem.volatile_zero(mut lk)
+    std.mem.volatile_zero(mut pkey)
+    Option.Some((payload, need))
+}
+
+/// Frames one payload without encryption (before the first NEWKEYS). Total length is a
+/// multiple of 16; padding is 4..19 random bytes.
+pub fn seal_none(payload: [u8], mut out: std.bytes.Bytes) needs { std.sys.Random } fails { Error } {
+    if payload.len > MAX_PAYLOAD { fail Error.BadPacket }
+    let mut_pad: u64 = NONE_BLOCK_MULTIPLE - (5u64 + payload.len()) % NONE_BLOCK_MULTIPLE
+    if mut_pad < 4u64 { mut_pad += NONE_BLOCK_MULTIPLE }
+    let pad = random_pad(mut_pad)?
+    seal_none_pad(payload, pad.view_of(), mut out)?
+}
+
+priv fn seal_none_pad(payload: [u8], pad: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if payload.len > MAX_PAYLOAD { fail Error.BadPacket }
+    let mut_pad: u64 = NONE_BLOCK_MULTIPLE - (5u64 + payload.len()) % NONE_BLOCK_MULTIPLE
+    if mut_pad < 4u64 { mut_pad += NONE_BLOCK_MULTIPLE }
+    if pad.len != mut_pad { fail Error.BadPacket }
+    let packet_len: u64 = 1u64 + payload.len() + mut_pad
+    out.push_u32_be(packet_len.to_u32())
+    out.push_byte(mut_pad.to_u8())
+    out.push_bytes(payload)
+    out.push_bytes(pad)
+}
+
+/// Parses one unencrypted packet from the front of `rx`.
+pub fn open_none(rx: [u8]) -> Option<(Vec<u8>, u64)> fails { Error } {
+    if rx.len < 4u64 { return Option.None }
+    let pkt_len: u64 = std.bytes.load_u32_be(rx, 0u64).to_u64()
+    if pkt_len < 1u64 || pkt_len > MAX_PACKET { fail Error.BadPacket }
+    let need: u64 = 4u64 + pkt_len
+    if rx.len < need { return Option.None }
+    let padding_len: u64 = rx[4].to_u64()
+    if padding_len < 4u64 || padding_len + 1u64 >= pkt_len { fail Error.BadPacket }
+    let payload_len: u64 = pkt_len - padding_len - 1u64
+    let payload: Vec<u8> = Vec.with_capacity<u8>(payload_len)
+    if payload_len > 0u64 { payload.push_bytes(rx[5u64 .. 5u64 + payload_len]) }
+    Option.Some((payload, need))
+}

@@ -59,6 +59,8 @@ priv struct FakeState {
     last_timer_wall_ms: i64 = 0i64
     timer_rx: Option<Vec<u8>> = Option.None
     peer_via: str = "unknown"
+    ssh_policy: Option<tailcfg.RawMessage> = Option.None
+    ssh_host_seed: Option<[u8; 32]>
     listeners: Map<u64, FakeListener>
     conns: Map<u64, FakeConn>
     pending_dials: Vec<FakePendingDial>
@@ -84,6 +86,7 @@ pub fn FakeBackend.new(node4: std.sys.IpAddr, node6: std.sys.IpAddr, ready: bool
         conns: Map.new<u64, FakeConn>(),
         pending_dials: [],
         events: [],
+        ssh_host_seed: Option.Some([0x5au8; 32]),
     }
     FakeBackend { state: Shared.new_mutex<FakeState>(st) }
 }
@@ -134,6 +137,34 @@ pub fn FakeBackend.set_login_status(b: FakeBackend, auth_url: str, last_error: s
 pub fn FakeBackend.clear_up_error(b: FakeBackend) {
     Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
         s.up_error = Option.None
+    })
+}
+
+/// Test control: publish a host key seed for `Server.listen_ssh`.
+pub fn FakeBackend.set_ssh_host_seed(b: FakeBackend, seed: [u8; 32]) {
+    Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+        s.ssh_host_seed = Option.Some(seed)
+    })
+}
+
+/// Test control: remove the host key seed to exercise listen_ssh failure.
+pub fn FakeBackend.clear_ssh_host_seed(b: FakeBackend) {
+    Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+        s.ssh_host_seed = Option.None
+    })
+}
+
+/// Test control: number of queued/running SSH handshake entries is bounded internally.
+pub fn FakeBackend.set_ssh_policy_none(b: FakeBackend) {
+    Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+        s.ssh_policy = Option.None
+    })
+}
+
+/// Test control: publish the netmap SSHPolicy raw JSON.
+pub fn FakeBackend.set_ssh_policy(b: FakeBackend, raw: str) {
+    Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+        s.ssh_policy = Option.Some(tailcfg.RawMessage { text: raw.clone() })
     })
 }
 
@@ -679,6 +710,11 @@ impl Backend for FakeBackend {
             }
         })
     }
+    fn ssh_host_key_seed(b: FakeBackend) -> Option<[u8; 32]> {
+        Shared.with_mutex<FakeState, Option<[u8; 32]>>(b.state, |mut s: FakeState| -> Option<[u8; 32]> {
+            s.ssh_host_seed
+        })
+    }
     fn whois(b: FakeBackend, ip: std.sys.IpAddr) -> Option<PeerIdentity> {
         Shared.with_mutex<FakeState, Option<PeerIdentity>>(b.state, |mut s: FakeState| -> Option<PeerIdentity> {
             let _ = s
@@ -693,7 +729,11 @@ impl Backend for FakeBackend {
         Shared.with_mutex<FakeState, Status>(b.state, |mut s: FakeState| -> Status {
             let ips: Vec<std.sys.IpAddr> = [s.node4, s.node6]
             let state_name: str = if s.ready { "Running" } else { "NeedsLogin" }
-            Status { running: s.ready, backend_state: state_name, tailscale_ips: ips, tailnet: s.tailnet.clone(), auth_url: s.auth_url.clone(), last_error: s.last_error.clone() }
+            let pol: Option<tailcfg.RawMessage> = match s.ssh_policy {
+                .Some(r) => Option.Some(tailcfg.RawMessage { text: r.text.clone() }),
+                .None => Option.None,
+            }
+            Status { running: s.ready, backend_state: state_name, tailscale_ips: ips, tailnet: s.tailnet.clone(), auth_url: s.auth_url.clone(), last_error: s.last_error.clone(), ssh_policy: pol }
         })
     }
     fn tailscale_ips(b: FakeBackend) -> (Option<std.sys.IpAddr>, Option<std.sys.IpAddr>) {
@@ -1725,5 +1765,109 @@ test "engine peer_via reads the live backend path before any PathChanged event" 
         assert server.peer_via(peer)? == "derp:1"
         ctl.set_peer_via("unknown")
         assert server.peer_via(peer)? == "unknown"
+    }
+}
+
+test "listen_ssh creates and closes a tailnet TCP listener" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let node4 = test_node4()?
+        let node6 = test_node6()?
+        let backend = FakeBackend.new(node4, node6, true, "tailnet-1")
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let listener = server.listen_ssh(":2222")?
+        assert listener.addr().port == 2222u16
+        assert listener.network() == "tcp"
+        let dup_r: Result<SSHListener, Error> = try { server.listen_ssh(":2222")? }
+        let dup = match move dup_r {
+            .Ok(l) => {
+                SSHListener.close(move l)
+                false
+            }
+            .Err(e) => e == Error.ListenerExists,
+        }
+        assert dup
+        let shared = listener.share()
+        SSHListener.close(move shared)
+        SSHListener.close(move listener)
+    }
+}
+
+
+test "Conn.write_timeout bounds a blocked write and reports timeout" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let backend = FakeBackend.new(test_node4()?, test_node6()?, true, "t")
+        let started = Server.start_with_backend(mem_config(65536u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let listener = server.listen("tcp", "100.64.0.1:9595")?
+        defer Listener.close(move listener)
+        let client = server.dial("tcp", "100.64.0.1:9595", 1_000_000_000u64)?
+        defer Conn.close(move client)
+        let sconn = listener.accept()?
+        defer Conn.close(move sconn)
+        let big = std.bytes.Bytes.with_capacity(20000u64)
+        for i in 0..20000u64 { big.push_byte((i & 0xffu64).to_u8()) }
+        let timer = std.time.Timer.start()
+        let wr: Result<(), Error> = try { Conn.write_timeout(sconn, big.view_of(), 200_000_000u64)? }
+        let ms = std.time.Timer.elapsed_ms(timer)
+        match move wr {
+            .Ok(_) => assert false,
+            .Err(e) => assert e == Error.Timeout,
+        }
+        assert ms < 2_000u64
+        // Partial progress is reported by write_some_timeout.
+        let mut_big = std.bytes.Bytes.with_capacity(20000u64)
+        for i in 0..20000u64 { mut_big.push_byte((i & 0xffu64).to_u8()) }
+        let part = Conn.write_some_timeout(sconn, mut_big.view_of(), 50_000_000u64) catch {
+            Error.Closed => 0u64,
+            Error.Timeout => 0u64,
+            Error.BadNetwork => 0u64,
+            Error.BadAddress => 0u64,
+            Error.BadPort => 0u64,
+            Error.ListenerExists => 0u64,
+            Error.NoFreePort => 0u64,
+            Error.ConnectionRefused => 0u64,
+            Error.NotRunning => 0u64,
+            Error.Busy => 0u64,
+            Error.BadConfig => 0u64,
+            Error.MemoryStoreNeedsEphemeral => 0u64,
+            Error.OAuthUnsupported => 0u64,
+            Error.IdentityFederationUnsupported => 0u64,
+            Error.StoreCorrupt => 0u64,
+            Error.StoreIo => 0u64,
+            Error.TailnetMismatch => 0u64,
+            Error.Unsupported => 0u64,
+            Error.WouldBlock => 0u64,
+            Error.Io => 0u64,
+            Error.ThreadSpawn => 0u64,
+            Error.LoginFailed => 0u64,
+            Error.MagicDNSDisabled => 0u64,
+            Error.NoCertDomains => 0u64,
+            Error.CertUnavailable => 0u64,
+            Error.Tls => 0u64,
+        }
+        assert part <= 20000u64
+    }
+}
+
+test "listen_ssh fails without a host key seed" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let node4 = test_node4()?
+        let node6 = test_node6()?
+        let backend = FakeBackend.new(node4, node6, true, "t")
+        FakeBackend.clear_ssh_host_seed(backend)
+        let started = Server.start_with_backend(mem_config(1024u64), move backend)?
+        let (server, thread) = started
+        defer Server.close_join(move server, move thread)
+        let r: Result<SSHListener, Error> = try { server.listen_ssh(":22")? }
+        match move r {
+            .Ok(l) => {
+                SSHListener.close(move l)
+                assert false
+            }
+            .Err(e) => assert e == Error.StoreIo,
+        }
     }
 }

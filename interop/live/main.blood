@@ -161,6 +161,8 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         run_serve(server, ip4, ip6, args)
     } else if mode == "tls-serve" {
         run_tls_serve(server, args)
+    } else if mode == "ssh-serve" {
+        run_ssh_serve(server)
     } else if mode == "dial" {
         run_dial1(server, args)
     } else if mode == "udp" {
@@ -373,6 +375,119 @@ priv fn run_serve(server: tsnet.Server, ip4: str, ip6: str, args: Vec<str>) -> u
     tsnet.Listener.close(move listener)
     tsnet.PacketConn.close(move pc)
     std.sys.Stdio.write_out("STOP ok\n") ?? ()
+    0u8
+}
+
+// --- SSH session acceptor on :22 ---
+
+priv fn ssh_write_big(mut sess: tsnet.SSHSession, nbytes: u64) needs { std.sys.Random, std.sys.Clock } {
+    let chunk = std.bytes.Bytes.with_capacity(16384u64)
+    let sent: u64 = 0u64
+    let ok = true
+    while sent < nbytes && ok {
+        let rem = nbytes - sent
+        let n: u64 = if rem < 16384u64 { rem } else { 16384u64 }
+        chunk.clear()
+        let j: u64 = 0u64
+        while j < n {
+            let idx = sent + j
+            chunk.push_byte(((idx * 131u64 + 17u64) & 0xFFu64).to_u8())
+            j += 1u64
+        }
+        let w: Result<(), tsnet.Error> = try { sess.write(chunk.view_of())? }
+        match move w {
+            .Ok(()) => sent += n
+            .Err(_) => ok = false
+        }
+    }
+}
+
+priv fn ssh_serve_one(move sess: tsnet.SSHSession) needs { std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    let login = sess.user_login()
+    let stable = sess.stable_id()
+    let user = sess.user()
+    let cmd = sess.raw_command()
+    let line: str = "SSH session user="
+    line.push(clean(user))
+    line.push(" login=")
+    line.push(clean(login))
+    line.push(" cmd=")
+    line.push(clean(cmd))
+    std.sys.Stdio.write_out(line) ?? ()
+    std.sys.Stdio.write_out("\n") ?? ()
+    let exit_code: u32 = 0u32
+    if cmd == "exit-7" {
+        exit_code = 7u32
+    } else if cmd.starts_with("big:") {
+        let n: u64 = std.num.parse_u64(cmd[4u64..]) catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        if n > 0u64 {
+            ssh_write_big(mut sess, n)
+        }
+    } else {
+        let reply: str = "login="
+        reply.push(login)
+        reply.push(" user=")
+        reply.push(user)
+        reply.push(" cmd=")
+        reply.push(cmd)
+        reply.push(" stable=")
+        reply.push(stable)
+        reply.push("\n")
+        let wr: Result<(), tsnet.Error> = try { sess.write(std.bytes.of_str(reply).view_of())? }
+        match move wr {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+    let er: Result<(), tsnet.Error> = try { sess.exit(exit_code)? }
+    match move er {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+    tsnet.SSHSession.close(move sess)
+}
+
+priv fn ssh_accept_loop(listener: tsnet.SSHListener, stop: std.sync.Atomic<bool>) needs { std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let running = true
+    while running && !stop.load(std.sync.Ordering.Acquire) {
+        let r: Result<tsnet.SSHSession, tsnet.Error> = try { listener.accept_timeout(100_000_000u64)? }
+        match move r {
+            .Ok(sess) => ssh_serve_one(move sess)
+            .Err(tsnet.Error.Timeout) => {}
+            .Err(tsnet.Error.Closed) => running = false
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn run_ssh_serve(server: tsnet.Server) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Threads, std.sys.Env, std.tasks.Tasks } {
+    let stop = std.sync.Atomic.new<bool>(false)
+    let lr: Result<tsnet.SSHListener, tsnet.Error> = try { server.listen_ssh(":22")? }
+    let listener = match move lr {
+        .Ok(l) => l
+        .Err(e) => {
+            let m: str = "SSH err="
+            m.push(show_err(e))
+            std.sys.Stdio.write_out(m) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            return 1u8
+        }
+    }
+    scope {
+        let reader = fork {
+            let input = read_stdin_all()
+            stop.store(true, std.sync.Ordering.Release)
+            let _ = input
+        }
+        std.sys.Stdio.write_out("SSH ok\n") ?? ()
+        ssh_accept_loop(listener, stop)
+        let _ = std.tasks.Task.join_ok(move reader)
+    }
+    tsnet.SSHListener.close(move listener)
+    std.sys.Stdio.write_out("SSH stop ok\n") ?? ()
     0u8
 }
 

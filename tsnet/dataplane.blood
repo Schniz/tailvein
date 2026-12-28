@@ -1492,7 +1492,7 @@ pub fn DataPlane.whois(dp: DataPlane, ip: std.sys.IpAddr) -> Option<PeerIdentity
     let name: str = if node.name.len() > 0 { node.name.clone() } else { node.computed_name.clone() }
     let ips: Vec<std.sys.IpAddr> = []
     for p in node.addresses { ips.push(p.addr) }
-    Option.Some(PeerIdentity { user_login: login, node_name: name, tailscale_ips: ips, node_key: node.key })
+    Option.Some(PeerIdentity { user_login: login, node_name: name, tailscale_ips: ips, node_key: node.key, stable_id: node.stable_id.clone() })
 }
 
 /// Outbound IP packet: filter.run_out -> wg.encrypt. Returns the filter verdict; datagrams are

@@ -39,6 +39,7 @@ func main() {
 		{"wireguard_hybrid.json", genWireguardHybrid},
 		{"tailcfg.json", genTailcfg},
 		{"tka.json", genTKA},
+		{"ssh.json", genSSH},
 	}
 	if err := os.MkdirAll(*outDir, 0o755); err != nil {
 		fatalf("%v", err)

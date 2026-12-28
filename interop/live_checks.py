@@ -1242,6 +1242,168 @@ def check_item11_hybrid(t, live_bin, ready, tmp):
     return results
 
 
+def check_item12(t, live_bin, ready, tmp):
+    """ListenSSH: Go x/crypto/ssh client connects over the tailnet with none auth against the
+    netmap SSHPolicy; host key persists (0600) and is advertised in Hostinfo; stalled peers do
+    not block good peers; deny/check/expired/empty policies fail closed."""
+    results = []
+    state = os.path.join(tmp, "state-item9")
+    os.makedirs(state, exist_ok=True)
+    key_path = os.path.join(state, "ssh", "ssh_host_ed25519_key")
+    key_line = ""
+    b = Blood(live_bin, ready, state, mode="ssh-serve")
+    try:
+        assert b.line(timeout=10) == "SSH ok", "ssh listener not ready"
+        ip = b.ip4
+        assert wait_go_peer_known(t, ip), "go-peer did not learn blood-node in time"
+
+        # Host key file exists with 0600 (directory 0700) and Go can parse the OpenSSH PEM.
+        try:
+            mode = os.stat(key_path).st_mode & 0o777
+            dmode = os.stat(os.path.dirname(key_path)).st_mode & 0o777
+            kp = t.cmd("ssh-key-parse " + key_path)
+            key_line = kp.get("key") or ""
+            ok_key = (mode == 0o600 and dmode == 0o700 and bool(kp.get("ok"))
+                      and kp.get("type") == "ssh-ed25519"
+                      and key_line.startswith("ssh-ed25519 "))
+            detail = "mode=%o dmode=%o key=%s parse=%s" % (
+                mode, dmode, key_line[:32], json.dumps(kp)[:240])
+        except Exception as e:
+            ok_key = False
+            detail = "error=%r" % (e,)
+        results.append(("item12 host key file 0600 and Go-parseable", ok_key, detail))
+
+        # Hostinfo advertises the same SSH host key.
+        node = nodes_by_ip(t, ip)
+        advertised = node.get("ssh_host_keys") or []
+        results.append(("item12 Hostinfo advertises host key",
+                        advertised == [key_line] and key_line != "",
+                        "advertised=%r key=%r" % (advertised, key_line[:40])))
+
+        def set_policy(mode):
+            r = t.cmd("ssh-policy " + mode)
+            assert bool(r.get("ok")), "ssh-policy %s failed: %r" % (mode, r)
+            time.sleep(0.8)
+
+        def ssh_try(user, cmd, ipaddr=None):
+            target = ipaddr or ip
+            return t.cmd("ssh %s 22 %s %s" % (target, user, cmd), timeout=30)
+
+        # allow-any accepts an exec session with none auth.
+        set_policy("allow-any")
+        r = ssh_try("test", "test-whoami")
+        outp = r.get("output") or ""
+        ok = (bool(r.get("ok")) and r.get("exit_status") == 0
+              and "cmd=test-whoami" in outp and "user=test" in outp
+              and "login=user-1@fake-control.example.net" in outp)
+        results.append(("item12 ListenSSH allow-any exec session", ok, json.dumps(r)[:400]))
+
+        # A second session on the same listener works.
+        r2 = ssh_try("test", "second-command")
+        outp2 = r2.get("output") or ""
+        results.append(("item12 second ListenSSH session",
+                        bool(r2.get("ok")) and "cmd=second-command" in outp2,
+                        json.dumps(r2)[:300]))
+
+        # Non-zero exit status reaches the Go client as ExitError.
+        rex = ssh_try("test", "exit-7")
+        results.append(("item12 exit status 7 reaches Go client",
+                        bool(rex.get("ok")) and rex.get("exit_status") == 7,
+                        json.dumps(rex)[:240]))
+
+        # Large stdout exercises channel windows and WINDOW_ADJUST in both directions.
+        big_n = 3 * 1024 * 1024 + 12345
+        rbig = ssh_try("test", "big:%d" % big_n)
+        want = bytes((i * 131 + 17) & 0xFF for i in range(big_n))
+        want_sha = hashlib.sha256(want).hexdigest()
+        ok_big = (bool(rbig.get("ok")) and rbig.get("output_len") == big_n
+                  and rbig.get("output_sha256") == want_sha)
+        results.append(("item12 3MiB output with window flow control",
+                        ok_big,
+                        "len=%r sha=%r want=%s err=%r" % (
+                            rbig.get("output_len"), rbig.get("output_sha256"),
+                            want_sha, rbig.get("error"))))
+
+        # Several stalled clients (connect, send no SSH bytes) must not lock out a good client.
+        stalls_ok = True
+        for _ in range(8):
+            stall = t.cmd("ssh-stall %s 22 20" % ip)
+            stalls_ok = stalls_ok and bool(stall.get("ok"))
+        started = time.time()
+        rgood = ssh_try("test", "good-while-stalled")
+        elapsed = time.time() - started
+        results.append(("item12 good session promptly while 8 peers stall",
+                        stalls_ok and bool(rgood.get("ok"))
+                        and "cmd=good-while-stalled" in (rgood.get("output") or "")
+                        and elapsed < 5.0,
+                        "stalls_ok=%s elapsed=%.2fs ssherr=%r" % (
+                            stalls_ok, elapsed, rgood.get("error"))))
+
+        # deny, check (HoldAndDelegate), expired and empty policies all fail closed.
+        for mode in ("deny", "check", "expired", "empty"):
+            set_policy(mode)
+            r = ssh_try("test", "must-not-run")
+            err = (r.get("error") or "").lower()
+            ok = (not r.get("ok")) and r.get("stage") == "handshake" and (
+                "unable to authenticate" in err or "handshake" in err or "eof" in err)
+            results.append(("item12 ListenSSH %s policy refuses" % mode, ok, json.dumps(r)[:300]))
+
+        # Let the listener recover and accept again after refusals.
+        set_policy("allow-any")
+        r3 = ssh_try("test", "after-refusals")
+        results.append(("item12 ListenSSH accepts after refused handshakes",
+                        bool(r3.get("ok")) and "cmd=after-refusals" in (r3.get("output") or ""),
+                        json.dumps(r3)[:300]))
+    finally:
+        b.stop()
+
+    # Login grace starts at accept and queued silent connections are closed within grace.
+    grace_state = os.path.join(tmp, "state-item9-grace")
+    os.makedirs(grace_state, exist_ok=True)
+    gb = Blood(live_bin, ready, grace_state, mode="ssh-serve",
+               env_extra={"TS_SSH_LOGIN_GRACE_TIME": "1"})
+    try:
+        assert gb.line(timeout=10) == "SSH ok", "grace listener not ready"
+        gip = gb.ip4
+        assert wait_go_peer_known(t, gip), "go-peer did not learn grace blood-node"
+        t.cmd("ssh-policy allow-any")
+        time.sleep(0.6)
+        gr = t.cmd("ssh-grace-many %s 22 20 6000" % gip, timeout=15)
+        results.append(("item12 20 silent conns close within 1s login grace",
+                        bool(gr.get("ok")) and gr.get("closed") == 20
+                        and gr.get("timeouts") == 0 and gr.get("max_ms", 99999) < 4000,
+                        json.dumps(gr)[:300]))
+    finally:
+        gb.stop()
+
+    # Restart with the same state dir: same persisted host key, still advertised and usable.
+    b2 = Blood(live_bin, ready, state, mode="ssh-serve")
+    try:
+        assert b2.line(timeout=10) == "SSH ok", "restarted ssh listener not ready"
+        ip2 = b2.ip4
+        kp2 = t.cmd("ssh-key-parse " + key_path)
+        key_line2 = kp2.get("key") or ""
+        results.append(("item12 host key reused across restart",
+                        bool(kp2.get("ok")) and key_line2 == key_line and key_line != "",
+                        "key1=%s key2=%s" % (key_line[:32], key_line2[:32])))
+        if ip2:
+            node2 = nodes_by_ip(t, ip2)
+            adv2 = node2.get("ssh_host_keys") or []
+            results.append(("item12 restart advertises same host key",
+                            adv2 == [key_line],
+                            "advertised=%r key=%r" % (adv2, key_line[:40])))
+        t.cmd("ssh-policy allow-any")
+        time.sleep(0.8)
+        r4 = t.cmd("ssh %s 22 test after-restart" % ip2, timeout=30)
+        results.append(("item12 SSH session works after restart",
+                        bool(r4.get("ok")) and "cmd=after-restart" in (r4.get("output") or ""),
+                        json.dumps(r4)[:300]))
+    finally:
+        b2.stop()
+    return results
+
+
+
 CHECKS = [
     ("item1", check_item1),
     ("item2", check_item2),
@@ -1252,8 +1414,10 @@ CHECKS = [
     ("item7", check_item7),
     ("item8", check_item8),
     ("item9", check_item9),
-    # Hybrid runs before TKA: item10 locks the shared testnet, after which the Go peer drops unsigned nodes.
+    # Hybrid and ListenSSH both run before TKA: item10 locks the shared testnet, after which
+    # the Go peer drops unsigned nodes.
     ("item11", check_item11_hybrid),
+    ("item12", check_item12),
     ("item10", check_item10),
 ]
 

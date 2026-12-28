@@ -44,11 +44,16 @@ the direct upload benchmark. Overlapping ranges mean no clear difference.
 ## What works
 
 - **`tsnet`**: the Go-style public API — `Server.start` / `start_static`, `Server.listen`,
-  `Server.listen_packet`, `Server.listen_any`, `Server.dial`, `Listener.accept`, `Conn` read /
-  write / half-close, `Server.up` / `status` / `tailscale_ips` / `cert_domains` / `whois` / `ping`,
-  graceful shutdown, interactive login, persistent node keys, the control-free static netmap seam
-  used by tailcat, and `Server.listen_tls` over TLS 1.3 with ACME DNS-01 certificates (obtain,
-  persist under `<dir>/certs`, and renew).
+  `Server.listen_ssh`, `Server.listen_packet`, `Server.listen_any`, `Server.dial`,
+  `Listener.accept`, `Conn` read / write / half-close, `SSHListener.accept`, `SSHSession`
+  read / write / exit / close, `Server.up` / `status` / `tailscale_ips` / `cert_domains` /
+  `whois` / `ping`, graceful shutdown, interactive login, persistent node keys, the
+  control-free static netmap seam used by tailcat, and `Server.listen_tls` over TLS 1.3 with
+  ACME DNS-01 certificates (obtain, persist under `<dir>/certs`, and renew). `ListenSSH` accepts
+  none auth gated by the netmap `SSHPolicy` and fails closed; it persists an OpenSSH ed25519
+  host key (`ssh/ssh_host_ed25519_key`, mode 0600) in the state directory, advertises it in
+  `Hostinfo.SSH_HostKeys`, and handshakes on a bounded worker pool so stalled peers do not
+  block other peers.
 - **`cmd/tailcat`**: `serve` (one-shot stdout, port sets, ranges, host:port and Unix-socket
   targets, catch-all Unix socket, proxy targets, `--allow`, `--psk`, `--log` and the idle-client
   sweep), `forward`, `ping` (`--until-direct`), `parse`, `resolve`, `genkey`, `printpub`,
@@ -57,12 +62,14 @@ the direct upload benchmark. Overlapping ranges mean no clear difference.
   with `TAILCAT_MAX_CONNECTIONS`).
 - **Libraries**: `pkg/tailcat` (address wire format, keys, DERP map, Meow handshake), plus the
   protocol and transport packages under `pkg/` (`nacl`, `tskey`, `tailcfg`, `disco`, `stun`,
-  `derp`, `wg`, `ipstack`, `pktfilter`, `netcheck`, `control`, `magicsock`, `acme`).
+  `derp`, `wg`, `ipstack`, `pktfilter`, `netcheck`, `control`, `magicsock`, `acme`, `ssh`).
 
 ## Unsupported
 
-- **`tsnet`**: Funnel, SSH, OAuth / workload identity federation, peer relay, hybrid post-quantum
-  handshakes, tailnet lock, and DERP hash pins.
+- **`tsnet`**: Funnel, OAuth / workload identity federation, peer relay, hybrid post-quantum
+  handshakes, tailnet lock, and DERP hash pins. `ListenSSH` runs session channels only: no OS
+  user switching, PTY spawning, port forwarding, session recording, check mode
+  (`holdAndDelegate`), or non-ed25519 host key types.
 - **`tailcat`**: SSH, file copy/listing/receive, `exec`, exit-node, SOCKS5, web/browse, QR
   codes, `--hybrid`, and DNS TXT address lookup.
 

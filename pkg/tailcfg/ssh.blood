@@ -1,0 +1,493 @@
+// Ported from tailscale.com/tailcfg/tailcfg.go (SSHPolicy, SSHRule, SSHPrincipal, SSHAction)
+// and tailscale.com/ssh/tailssh/tailssh.go (evalSSHPolicy, matchRule, mapLocalUser) (BSD-3-Clause)
+/// Tailnet SSH policy (Go `tailcfg.SSHPolicy`): JSON parsing from the netmap `SSHPolicy`
+/// [[RawMessage]] and the `none`-auth match rules. Parsing failure returns `None`, which callers
+/// must treat as "deny all".
+namespace tailcfg
+
+/// One SSH principal predicate. Any one of the four fields matches; `node_ip` is pre-parsed so
+/// an invalid `nodeIP` string never matches and never fails the whole policy.
+@derive(Eq)
+pub struct SSHPrincipal {
+    pub node: str
+    pub node_ip: Option<std.sys.IpAddr>
+    pub user_login: str
+    pub any: bool
+}
+
+/// The outcome of one matching SSH rule. `sessionDuration` and recording fields are parsed so
+/// callers can enforce duration and reject rules that require unsupported recording.
+@derive(Eq)
+pub struct SSHAction {
+    pub message: str
+    pub reject: bool
+    pub accept: bool
+    pub hold_and_delegate: str
+    /// Session duration in nanoseconds (Go `time.Duration` JSON integer); 0 means uncapped.
+    pub session_duration_ns: i64
+    /// Configured session recorders. Non-empty means the rule requires recording.
+    pub recorders: Vec<str>
+    /// True when `onRecordingFailure` names any non-empty requirement.
+    pub on_recording_failure: bool
+}
+
+impl std.Default for SSHAction {
+    fn default() -> SSHAction {
+        SSHAction {
+            message: "",
+            reject: false,
+            accept: false,
+            hold_and_delegate: "",
+            session_duration_ns: 0i64,
+            recorders: [],
+            on_recording_failure: false,
+        }
+    }
+}
+
+/// One SSH policy rule.
+@derive(Eq)
+pub struct SSHRule {
+    /// `ruleExpires` wall-clock time; `None` means the rule does not expire.
+    pub rule_expires: Option<Time>
+    pub principals: Vec<SSHPrincipal>
+    pub ssh_users: Map<str, str>
+    pub action: SSHAction
+    pub accept_env: Vec<str>
+}
+
+/// Tailnet SSH policy. An empty rule list denies all connections.
+@derive(Eq)
+pub struct SSHPolicy {
+    pub rules: Vec<SSHRule>
+}
+
+/// Result of matching the `none` authentication request against an [[SSHPolicy]].
+@derive(Copy, Eq, std.Show)
+pub enum SSHAuthDecision {
+    /// A rule accepted the request.
+    Accept
+    /// No rule accepted, or a matching rule rejected the request.
+    Deny
+    /// A matching rule uses HoldAndDelegate (check mode). This port does not implement check
+    /// mode and callers must deny it.
+    CheckMode
+}
+
+/// Full outcome of matching a policy rule: decision plus latched action fields.
+@derive(Eq)
+pub struct SSHAuthEvaluation {
+    pub decision: SSHAuthDecision
+    /// Local user spelling selected by `sshUsers` (Go `mapLocalUser`).
+    pub local_user: str
+    /// Latched `sessionDuration` in nanoseconds.
+    pub session_duration_ns: i64
+    /// Matched rule expiry as Unix milliseconds, for session deadline scheduling.
+    pub rule_expires_ms: Option<i64>
+}
+
+priv fn ssh_jbad() -> std.json.Bad {
+    std.json.Bad { at: 0u64, field: .None, expected: "SSHPolicy", found: .Other }
+}
+
+priv fn read_opt_str_null(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return ""
+    }
+    p.read_str()?
+}
+
+priv fn read_bool_or_null(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return false
+    }
+    p.read_bool()?
+}
+
+priv fn read_principal_vec(mut p: std.json.Pull) -> Vec<SSHPrincipal> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return []
+    }
+    p.enter_array()?
+    let out: Vec<SSHPrincipal> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) {
+            if kind is .Null {
+                p.read_null()?
+            } else {
+                out.push(read_principal(mut p)?)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_principal(mut p: std.json.Pull) -> SSHPrincipal fails { std.json.Bad } {
+    p.enter_object()?
+    let out = SSHPrincipal { node: "", node_ip: Option.None, user_login: "", any: false }
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            if std.json.key_eq(raw, "node") { out.node = read_opt_str_null(mut p)? }
+            else if std.json.key_eq(raw, "nodeIP") {
+                let text: str = read_opt_str_null(mut p)?
+                if text.len > 0u64 {
+                    let ip_res: Result<Option<std.sys.IpAddr>, std.Malformed> = try { Option.Some(std.sys.IpAddr.parse(text)?) }
+                    match move ip_res {
+                        .Ok(ip_opt) => out.node_ip = ip_opt,
+                        .Err(std.Malformed { at: _ }) => {}
+                    }
+                }
+            }
+            else if std.json.key_eq(raw, "userLogin") { out.user_login = read_opt_str_null(mut p)? }
+            else if std.json.key_eq(raw, "any") { out.any = read_bool_or_null(mut p)? }
+            else { p.skip_value()? }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_recording_failure(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return false
+    }
+    p.enter_object()?
+    let nonempty = false
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            if std.json.key_eq(raw, "RejectSessionWithMessage")
+                || std.json.key_eq(raw, "TerminateSessionWithMessage")
+                || std.json.key_eq(raw, "NotifyURL")
+                || std.json.key_eq(raw, "rejectSessionWithMessage")
+                || std.json.key_eq(raw, "terminateSessionWithMessage")
+                || std.json.key_eq(raw, "notifyURL") {
+                let v = read_opt_str_null(mut p)?
+                if v.len > 0u64 { nonempty = true }
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            break
+        }
+    }
+    nonempty
+}
+
+priv fn read_action(mut p: std.json.Pull) -> SSHAction fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return SSHAction.default()
+    }
+    p.enter_object()?
+    let out = SSHAction.default()
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            if std.json.key_eq(raw, "message") { out.message = read_opt_str_null(mut p)? }
+            else if std.json.key_eq(raw, "reject") { out.reject = read_bool_or_null(mut p)? }
+            else if std.json.key_eq(raw, "accept") { out.accept = read_bool_or_null(mut p)? }
+            else if std.json.key_eq(raw, "holdAndDelegate") { out.hold_and_delegate = read_opt_str_null(mut p)? }
+            else if std.json.key_eq(raw, "sessionDuration") {
+                if p.peek_kind()? is .Null {
+                    p.read_null()?
+                    out.session_duration_ns = 0i64
+                } else {
+                    out.session_duration_ns = p.read_i64()?
+                }
+            }
+            else if std.json.key_eq(raw, "recorders") {
+                let recs = read_str_vec_null(mut p)?
+                out.recorders = move recs
+            }
+            else if std.json.key_eq(raw, "onRecordingFailure") {
+                out.on_recording_failure = read_recording_failure(mut p)?
+            }
+            else { p.skip_value()? }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_ssh_users(mut p: std.json.Pull) -> Map<str, str> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return Map.new<str, str>()
+    }
+    p.enter_object()?
+    let out: Map<str, str> = Map.new<str, str>()
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            let name: str = std.json.key_str(raw)?
+            let value: str = read_opt_str_null(mut p)?
+            out.insert(name, value)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_str_vec_null(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return []
+    }
+    p.enter_array()?
+    let out: Vec<str> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) {
+            if kind is .Null {
+                p.read_null()?
+            } else {
+                out.push(p.read_str()?)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_rule_expires(mut p: std.json.Pull) -> Option<Time> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return Option.None
+    }
+    let text: str = p.read_str()?
+    let t: Time = try { Time.parse(text)? } catch {
+        Error.BadPrefix => fail ssh_jbad(),
+        Error.BadAddr => fail ssh_jbad(),
+        Error.BadAddrPort => fail ssh_jbad(),
+        Error.BadTime => fail ssh_jbad(),
+        Error.BadKey => fail ssh_jbad(),
+        Error.BadBase64 => fail ssh_jbad(),
+        Error.BadFrameSize => fail ssh_jbad(),
+        Error.BadCompression => fail ssh_jbad(),
+    }
+    Option.Some(t)
+}
+
+priv fn read_rule(mut p: std.json.Pull) -> SSHRule fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        fail ssh_jbad()
+    }
+    p.enter_object()?
+    let out = SSHRule {
+        rule_expires: Option.None,
+        principals: [],
+        ssh_users: Map.new<str, str>(),
+        action: SSHAction.default(),
+        accept_env: [],
+    }
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            if std.json.key_eq(raw, "ruleExpires") { out.rule_expires = read_rule_expires(mut p)? }
+            else if std.json.key_eq(raw, "principals") { out.principals = read_principal_vec(mut p)? }
+            else if std.json.key_eq(raw, "sshUsers") { out.ssh_users = read_ssh_users(mut p)? }
+            else if std.json.key_eq(raw, "action") { out.action = read_action(mut p)? }
+            else if std.json.key_eq(raw, "acceptEnv") {
+                let envs = read_str_vec_null(mut p)?
+                out.accept_env = move envs
+            }
+            else { p.skip_value()? }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn read_rule_vec(mut p: std.json.Pull) -> Vec<SSHRule> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return []
+    }
+    p.enter_array()?
+    let out: Vec<SSHRule> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) {
+            if kind is .Null {
+                p.read_null()?
+            } else {
+                out.push(read_rule(mut p)?)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn parse_policy_bytes(bytes: [u8]) -> SSHPolicy fails { std.json.Bad } {
+    let p: std.json.Pull = std.json.Pull.new(bytes)
+    let out = SSHPolicy { rules: [] }
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return out
+    }
+    p.enter_object()?
+    loop {
+        let k: Option<[u8]> = p.next_field_key()?
+        if k is .Some(raw) {
+            if std.json.key_eq(raw, "rules") { out.rules = read_rule_vec(mut p)? }
+            else { p.skip_value()? }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Parses the netmap `SSHPolicy` JSON. `None` means missing, empty or invalid JSON; deny all.
+pub fn parse_ssh_policy(raw: RawMessage) -> Option<SSHPolicy> {
+    if raw.text.len == 0u64 { return Option.None }
+    let bytes = std.bytes.of_str(raw.text)
+    try { Option.Some(parse_policy_bytes(bytes.view_of())?) } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => Option.None,
+    }
+}
+
+priv fn principal_matches(p: SSHPrincipal, peer_stable_id: str, peer_ip: std.sys.IpAddr, peer_login: str) -> bool {
+    if p.any { return true }
+    if p.node.len > 0u64 && p.node == peer_stable_id { return true }
+    match p.node_ip {
+        .Some(ip) => if ip == peer_ip { return true }
+        .None => {}
+    }
+    p.user_login.len > 0u64 && p.user_login == peer_login
+}
+
+priv fn time_before_wall_ms(exp: Time, now_wall_ms: i64) -> bool {
+    match Time.unix(exp) {
+        .Some(v) => {
+            let secs = v.0
+            let nanos = v.1
+            let now_secs: i64 = std.i64.div_floor(now_wall_ms, 1_000i64)
+            let rem: i64 = now_wall_ms - now_secs * 1_000i64
+            let now_nanos: u32 = (rem * 1_000_000i64).to_u32()
+            if secs < now_secs { return true }
+            secs == now_secs && nanos < now_nanos
+        }
+        .None => false,
+    }
+}
+
+/// Wall-clock milliseconds for a parsed time (years 0000..9999 fit i64 milliseconds).
+priv fn time_to_wall_ms(t: Time) -> Option<i64> {
+    match Time.unix(t) {
+        .Some(v) => Option.Some(v.0 * 1_000i64 + (v.1 / 1_000_000u32).to_i64()),
+        .None => Option.None,
+    }
+}
+
+priv fn rule_expired(r: SSHRule, now_wall_ms: i64) -> bool {
+    match r.rule_expires {
+        .Some(exp) => time_before_wall_ms(exp, now_wall_ms)
+        .None => false
+    }
+}
+
+/// Go `mapLocalUser` without OS user lookup. "=" maps to the requested user only for a
+/// syntactically valid non-root name; empty, root, numeric UID spellings and invalid names fail
+/// closed, while explicit mappings are returned as written.
+priv fn map_local_user(users: Map<str, str>, req_ssh_user: str) -> str {
+    let mapped: str = match users.lookup(req_ssh_user) {
+        .Some(v) => v
+        .None => match users.lookup("*") {
+            .Some(v) => v
+            .None => "",
+        },
+    }
+    if mapped.len == 0u64 { return "" }
+    if mapped != "=" { return mapped }
+    if req_ssh_user.len == 0u64 || req_ssh_user == "root" { return "" }
+    let all_digits = true
+    let valid = true
+    for i in 0..req_ssh_user.len {
+        let c = req_ssh_user.byte(i)
+        if c < '0' || c > '9' { all_digits = false }
+        if c <= 32u8 || c > 126u8 || c == ':' || c == '/' || c == '\\' {
+            valid = false
+        }
+        if i == 0u64 && (c == '-' || c == '+') { valid = false }
+    }
+    if all_digits || !valid { return "" }
+    req_ssh_user.clone()
+}
+
+/// Matches `ssh_user` against `policy` and returns the action fields needed for latching and
+/// policy rechecks. The first matching rule decides. Recording-requiring rules are denied
+/// because this port does not implement session recording.
+pub fn SSHPolicy.evaluate(
+    policy: SSHPolicy,
+    peer_stable_id: str,
+    peer_ip: std.sys.IpAddr,
+    peer_login: str,
+    ssh_user: str,
+    now_wall_ms: i64,
+) -> SSHAuthEvaluation {
+    for rule in policy.rules {
+        if rule_expired(rule, now_wall_ms) { continue }
+        let matched = false
+        for p in rule.principals {
+            if principal_matches(p, peer_stable_id, peer_ip, peer_login) { matched = true }
+        }
+        if !matched { continue }
+        if rule.action.reject {
+            return SSHAuthEvaluation { decision: SSHAuthDecision.Deny, local_user: "", session_duration_ns: 0i64, rule_expires_ms: Option.None }
+        }
+        let local_user = map_local_user(rule.ssh_users, ssh_user)
+        if local_user.len == 0u64 { continue }
+        if rule.action.hold_and_delegate.len > 0u64 {
+            return SSHAuthEvaluation { decision: SSHAuthDecision.CheckMode, local_user: "", session_duration_ns: 0i64, rule_expires_ms: Option.None }
+        }
+        if rule.action.recorders.len() > 0u64 || rule.action.on_recording_failure {
+            return SSHAuthEvaluation { decision: SSHAuthDecision.Deny, local_user: "", session_duration_ns: 0i64, rule_expires_ms: Option.None }
+        }
+        if rule.action.accept {
+            let exp_ms: Option<i64> = match rule.rule_expires {
+                .Some(t) => time_to_wall_ms(t)
+                .None => Option.None,
+            }
+            return SSHAuthEvaluation {
+                decision: SSHAuthDecision.Accept,
+                local_user,
+                session_duration_ns: rule.action.session_duration_ns,
+                rule_expires_ms: exp_ms,
+            }
+        }
+        return SSHAuthEvaluation { decision: SSHAuthDecision.Deny, local_user: "", session_duration_ns: 0i64, rule_expires_ms: Option.None }
+    }
+    SSHAuthEvaluation { decision: SSHAuthDecision.Deny, local_user: "", session_duration_ns: 0i64, rule_expires_ms: Option.None }
+}
+
+/// Evaluates one `none`-auth request against `policy`. The first matching rule decides; no
+/// matching rule denies. Check mode (`holdAndDelegate`) returns [[SSHAuthDecision.CheckMode]]
+/// and callers must deny it because this port does not implement it.
+pub fn SSHPolicy.authorize(
+    policy: SSHPolicy,
+    peer_stable_id: str,
+    peer_ip: std.sys.IpAddr,
+    peer_login: str,
+    ssh_user: str,
+    now_wall_ms: i64,
+) -> SSHAuthDecision {
+    SSHPolicy.evaluate(policy, peer_stable_id, peer_ip, peer_login, ssh_user, now_wall_ms).decision
+}

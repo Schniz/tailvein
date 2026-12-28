@@ -63,6 +63,11 @@ pub fn RawMessage.is_empty(m: RawMessage) -> bool {
     m.text.len() == 0
 }
 
+/// Copies the JSON text.
+pub fn RawMessage.duplicate(m: RawMessage) -> RawMessage {
+    RawMessage { text: m.text.clone() }
+}
+
 /// Parse, format and capability failures for wire values (not JSON syntax errors).
 @derive(Copy, Eq, std.Show)
 pub enum Error {

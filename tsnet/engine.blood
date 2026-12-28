@@ -9,6 +9,7 @@ namespace tsnet
 @derive(Copy, Eq, std.Show)
 pub enum TimerKind {
     ConnRead
+    ConnWrite
     Accept
     Dial
     PacketRead
@@ -41,6 +42,7 @@ pub enum Reply {
     Status(Status)
     IPs { v4: Option<std.sys.IpAddr>, v6: Option<std.sys.IpAddr> }
     WhoIs(Option<PeerIdentity>)
+    SshHostSeed(Option<[u8; 32]>)
     Via(str)
     Pong { latency_ms: u64 }
     Count(u64)
@@ -58,6 +60,7 @@ priv enum Cmd {
     DialName { network: str, host: str, port: u16, timeout_ns: u64, reply: std.sync.Sink<Reply> }
     Read { conn: u64, max: u64, timeout_ns: u64, reply: std.sync.Sink<Reply> }
     Write { conn: u64, data: Vec<u8>, reply: std.sync.Sink<Reply> }
+    WriteTimeout { conn: u64, data: Vec<u8>, timeout_ns: u64, reply: std.sync.Sink<Reply> }
     CloseWrite { conn: u64, reply: std.sync.Sink<Reply> }
     CloseConn { conn: u64, reply: std.sync.Sink<Reply> }
     CloseListener { listener: u64, reply: std.sync.Sink<Reply> }
@@ -68,6 +71,7 @@ priv enum Cmd {
     Up { timeout_ns: u64, reply: std.sync.Sink<Reply> }
     TailscaleIPs { reply: std.sync.Sink<Reply> }
     WhoIs { ip: std.sys.IpAddr, reply: std.sync.Sink<Reply> }
+    SshHostSeed { reply: std.sync.Sink<Reply> }
     WhoIsName { name: str, reply: std.sync.Sink<Reply> }
     PeerVia { peer: tskey.NodePublic, reply: std.sync.Sink<Reply> }
     Ping { ip: std.sys.IpAddr, timeout_ns: u64, reply: std.sync.Sink<Reply> }
@@ -107,6 +111,7 @@ priv fn reject_cmd(move cmd: Cmd) {
         .DialName { network: _, host: _, port: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
         .Read { conn: _, max: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
         .Write { conn: _, data: _, reply } => reply_err(move reply, Error.Closed)
+        .WriteTimeout { conn: _, data: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
         .CloseWrite { conn: _, reply } => reply_err(move reply, Error.Closed)
         .CloseConn { conn: _, reply } => reply_err(move reply, Error.Closed)
         .CloseListener { listener: _, reply } => reply_err(move reply, Error.Closed)
@@ -117,6 +122,7 @@ priv fn reject_cmd(move cmd: Cmd) {
         .Up { timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
         .TailscaleIPs { reply } => reply_err(move reply, Error.Closed)
         .WhoIs { ip: _, reply } => reply_err(move reply, Error.Closed)
+        .SshHostSeed { reply } => reply_err(move reply, Error.Closed)
         .WhoIsName { name: _, reply } => reply_err(move reply, Error.Closed)
         .PeerVia { peer: _, reply } => reply_err(move reply, Error.Closed)
         .Ping { ip: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
@@ -144,6 +150,8 @@ priv struct PendingWriteSlot {
     reply: std.sync.Sink<Reply>
     data: Vec<u8>
     offset: u64
+    timer: u64
+    partial: bool
 }
 
 priv struct PendingAcceptSlot {
@@ -545,7 +553,7 @@ priv fn read_slot_err(move r: PendingReadSlot, err: Error) {
 }
 
 priv fn write_slot_err(move w: PendingWriteSlot, err: Error) {
-    let PendingWriteSlot { reply, data: _, offset: _ } = move w
+    let PendingWriteSlot { reply, data: _, offset: _, timer: _, partial: _ } = move w
     reply_err(move reply, err)
 }
 
@@ -932,7 +940,11 @@ priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
             Option.None
         }
         .Write { conn, data, reply } => {
-            handle_write(mut st, backend, conn, move data, move reply)
+            handle_write(mut st, backend, conn, move data, 0u64, false, move reply)
+            Option.None
+        }
+        .WriteTimeout { conn, data, timeout_ns, reply } => {
+            handle_write(mut st, backend, conn, move data, timeout_ns, true, move reply)
             Option.None
         }
         .CloseWrite { conn, reply } => {
@@ -974,6 +986,10 @@ priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
         }
         .WhoIs { ip, reply } => {
             reply_msg(move reply, Reply.WhoIs(backend.whois(ip)))
+            Option.None
+        }
+        .SshHostSeed { reply } => {
+            reply_msg(move reply, Reply.SshHostSeed(backend.ssh_host_key_seed()))
             Option.None
         }
         .WhoIsName { name, reply } => {
@@ -1263,7 +1279,7 @@ priv fn handle_read<B: Backend + ?Discard + std.Portable>(mut st: EngineState, b
     }
 }
 
-priv fn handle_write<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, move data: Vec<u8>, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+priv fn handle_write<B: Backend + ?Discard + std.Portable>(mut st: EngineState, backend: EngineBackend<B>, conn: u64, move data: Vec<u8>, timeout_ns: u64, partial: bool, move reply: std.sync.Sink<Reply>)  needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     let got = take_conn(mut st, conn)
     match move got {
         .None => reply_err(move reply, Error.Closed)
@@ -1283,8 +1299,16 @@ priv fn handle_write<B: Backend + ?Discard + std.Portable>(mut st: EngineState, 
                     return
                 }
                 .None => {
-                    c.pending_write = Option.Some(PendingWriteSlot { reply, data, offset: 0u64 })
+                    let timer: u64 = if timeout_ns > 0u64 {
+                        let now = std.sys.Clock.now()
+                        arm_timer(mut st, TimerKind.ConnWrite, conn, timeout_ns, now)
+                    } else { 0u64 }
+                    c.pending_write = Option.Some(PendingWriteSlot { reply, data, offset: 0u64, timer, partial })
                     let updated = pump_write(backend, move c)
+                    let still_pending = updated.pending_write is .Some(_)
+                    if !still_pending && timer != 0u64 {
+                        disarm_timer(mut st, timer)
+                    }
                     put_conn(mut st, conn, move updated)
                 }
             }
@@ -1322,7 +1346,11 @@ priv fn pump_write<B: Backend + ?Discard + std.Portable>(backend: EngineBackend<
                 }
             }
             if finished {
-                reply_done(move mut_w.reply)
+                if mut_w.partial {
+                    reply_msg(move mut_w.reply, Reply.Sent(data_len))
+                } else {
+                    reply_done(move mut_w.reply)
+                }
                 match move mut_pcw {
                     .Some(s) => {
                         backend.close_write(backend_conn)
@@ -1398,7 +1426,10 @@ priv fn handle_close_conn<B: Backend + ?Discard + std.Portable>(mut st: EngineSt
                 .None => {}
             }
             match move pw {
-                .Some(w) => write_slot_err(move w, Error.Closed)
+                .Some(w) => {
+                    disarm_timer(mut st, w.timer)
+                    write_slot_err(move w, Error.Closed)
+                }
                 .None => {}
             }
             backend.close(backend_conn)
@@ -1463,7 +1494,10 @@ priv fn close_backend_conn_by_id<B: Backend + ?Discard + std.Portable>(mut st: E
                 .None => {}
             }
             match move pw {
-                .Some(w) => write_slot_err(move w, Error.Closed)
+                .Some(w) => {
+                    disarm_timer(mut st, w.timer)
+                    write_slot_err(move w, Error.Closed)
+                }
                 .None => {}
             }
             match move pcw {
@@ -1676,7 +1710,13 @@ priv fn handle_event<B: Backend + ?Discard + std.Portable>(mut st: EngineState, 
                 .None => {}
                 .Some(state) => {
                     let c = state
+                    let old_timer: u64 = match c.pending_write {
+                        .Some(w) => w.timer
+                        .None => 0u64,
+                    }
                     let updated = pump_write(backend, move c)
+                    let done = updated.pending_write is .None
+                    if done { disarm_timer(mut st, old_timer) }
                     put_conn(mut st, engine_id, move updated)
                 }
             }
@@ -1952,6 +1992,30 @@ priv fn expire_one<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
                     put_conn(mut st, o.id, move c)
                     match move pr {
                         .Some(r) => read_slot_err(move r, Error.Timeout)
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .ConnWrite => {
+            let got = take_conn(mut st, o.id)
+            match move got {
+                .None => {}
+                .Some(state) => {
+                    let c = state
+                    let pw: Option<PendingWriteSlot> = move c.pending_write
+                    c.pending_write = Option.None
+                    put_conn(mut st, o.id, move c)
+                    match move pw {
+                        .Some(w) => {
+                            if w.partial {
+                                let n = w.offset
+                                let PendingWriteSlot { reply, data: _, offset: _, timer: _, partial: _ } = move w
+                                reply_msg(move reply, Reply.Sent(n))
+                            } else {
+                                write_slot_err(move w, Error.Timeout)
+                            }
+                        }
                         .None => {}
                     }
                 }
@@ -2458,6 +2522,20 @@ pub fn Server.whois(server: Server, ip: std.sys.IpAddr) -> Option<PeerIdentity> 
     }
 }
 
+priv fn fetch_ssh_host_seed(server: Server) -> Option<[u8; 32]> {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep: Result<Reply, Error> = try { submit(server.sink, server.waker, Cmd.SshHostSeed { reply }, move ch)? }
+    match move rep {
+        .Ok(r) => match move r {
+            .SshHostSeed(seed) => seed,
+            .Err(_) => Option.None,
+            _ => Option.None,
+        },
+        .Err(_) => Option.None,
+    }
+}
+
 pub fn Server.whois_name(server: Server, name: str) -> Option<PeerIdentity> fails { Error } {
     let ch = std.sync.Channel.unbounded<Reply>()
     let reply = ch.sink()
@@ -2575,6 +2653,63 @@ pub fn Conn.write(conn: Conn, data: [u8]) -> () fails { Error } {
             .Err(err) => fail err
             _ => fail Error.Unsupported
         }
+        off += n
+    }
+}
+
+/// Writes some bytes with a timeout, returning how many were queued before completion or the
+/// timeout. Partial writes are reported (never duplicated) so callers can retry with a deadline.
+pub fn Conn.write_some_timeout(conn: Conn, data: [u8], timeout_ns: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let len = data.len()
+    if len == 0u64 { return 0u64 }
+    let deadline: u64 = if timeout_ns == 0u64 { 0u64 } else { std.sys.Clock.now() + timeout_ns }
+    let chunk_len = if conn.chunk == 0u64 { 65536u64 } else { conn.chunk }
+    let off: u64 = 0u64
+    while off < len {
+        let n = if len - off < chunk_len { len - off } else { chunk_len }
+        let copy: Vec<u8> = data[off..off + n].to_vec()
+        let wait: u64 = if timeout_ns == 0u64 {
+            0u64
+        } else {
+            let now = std.sys.Clock.now()
+            if now >= deadline { return off }
+            deadline - now
+        }
+        let ch = std.sync.Channel.unbounded<Reply>()
+        let reply = ch.sink()
+        let rep = submit(conn.sink, conn.waker, Cmd.WriteTimeout { conn: conn.id, data: copy, timeout_ns: wait, reply }, move ch)?
+        match rep {
+            .Sent(k) => {
+                off += k
+                if k < n {
+                    let now = std.sys.Clock.now()
+                    if timeout_ns != 0u64 && now >= deadline { return off }
+                    if k == 0u64 && timeout_ns == 0u64 { fail Error.Closed }
+                }
+            }
+            .Err(Error.Timeout) => return off,
+            .Err(err) => fail err,
+            _ => fail Error.Unsupported,
+        }
+    }
+    off
+}
+
+/// Writes every byte before `timeout_ns` (0 means no deadline).
+pub fn Conn.write_timeout(conn: Conn, data: [u8], timeout_ns: u64) -> () needs { std.sys.Clock } fails { Error } {
+    if data.len() == 0u64 { return () }
+    let deadline: u64 = if timeout_ns == 0u64 { 0u64 } else { std.sys.Clock.now() + timeout_ns }
+    let off: u64 = 0u64
+    while off < data.len() {
+        let wait: u64 = if timeout_ns == 0u64 {
+            0u64
+        } else {
+            let now = std.sys.Clock.now()
+            if now >= deadline { fail Error.Timeout }
+            deadline - now
+        }
+        let n = Conn.write_some_timeout(conn, data[off..], wait)?
+        if n == 0u64 { fail Error.Timeout }
         off += n
     }
 }

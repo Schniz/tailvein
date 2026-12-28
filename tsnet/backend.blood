@@ -101,6 +101,8 @@ pub struct PeerIdentity {
     pub tailscale_ips: Vec<std.sys.IpAddr>
     /// WireGuard public key of the peer node (for [[Server.peer_via]]).
     pub node_key: tskey.NodePublic
+    /// Stable node ID from the netmap (`tailcfg.Node.StableID`), empty when unknown.
+    pub stable_id: str = ""
 }
 
 /// The peer's name without the trailing dot, for display. Go `tailcfg.Node.Name` has a trailing
@@ -127,6 +129,8 @@ pub struct Status {
     pub cert_domains: Vec<str> = []
     /// Tailnet MagicDNS is enabled (`DNSConfig.Proxied`).
     pub magic_dns_enabled: bool = false
+    /// Netmap `SSHPolicy` raw JSON, when control sent one. `None` denies SSH.
+    pub ssh_policy: Option<tailcfg.RawMessage> = Option.None
 }
 
 /// Poller token ranges. `WAKE_TOKEN` (`u64::MAX`) and the wake channel (`u64::MAX - 255`)
@@ -205,6 +209,8 @@ pub trait Backend {
     fn udp_recv(b: Self, conn: u64, max: u64) -> UdpRecv;
     /// Maps a peer tailnet IP to its identity.
     fn whois(b: Self, ip: std.sys.IpAddr) -> Option<PeerIdentity>;
+    /// Persistent ed25519 SSH host key seed from the state directory, when available.
+    fn ssh_host_key_seed(b: Self) -> Option<[u8; 32]>;
     /// Current node status.
     fn status(b: Self) -> Status;
     /// Current path label for `peer` at `now_ms` (direct:addr, derp:region, or unknown).
@@ -333,6 +339,10 @@ impl Backend for NoBackend {
     fn whois(b: NoBackend, ip: std.sys.IpAddr) -> Option<PeerIdentity> {
         let _ = b
         let _ = ip
+        Option.None
+    }
+    fn ssh_host_key_seed(b: NoBackend) -> Option<[u8; 32]> {
+        let _ = b
         Option.None
     }
     fn status(b: NoBackend) -> Status {
@@ -604,6 +614,13 @@ pub fn EngineBackend.whois<F: Backend + ?Discard + std.Portable>(b: EngineBacken
     match b {
         .Real(n) => Node.whois(n, ip),
         .Fake(f) => f.whois(ip),
+    }
+}
+
+pub fn EngineBackend.ssh_host_key_seed<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>) -> Option<[u8; 32]> {
+    match b {
+        .Real(n) => Node.ssh_host_key_seed(n),
+        .Fake(f) => f.ssh_host_key_seed(),
     }
 }
 
