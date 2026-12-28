@@ -913,3 +913,146 @@ test "UDP outbox retry gate removes writable interest until the deadline" {
         std.sys.Poll.close(mut poller)?
     }
 }
+
+test "network lock key persists in profile prefs and TKA chonk round-trips bootstrap and disablement" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let store = EngineStore.memory()
+        let opened: Result<(), Error> = try { EngineStore.open(store)? }
+        match move opened {
+            .Ok(()) => {}
+            .Err(_) => assert false
+        }
+        let id_res: Result<Identity, Error> = try { load_identity(store)? }
+        let _id = match move id_res {
+            .Ok(v) => v
+            .Err(_) => { EngineStore.release(move store); assert false; return }
+        }
+        let k1_res: Result<tskey.TLPrivate, Error> = try { load_network_lock_key(store)? }
+        let k1 = match move k1_res {
+            .Ok(v) => v
+            .Err(_) => { EngineStore.release(move store); assert false; return }
+        }
+        let k2_res: Result<tskey.TLPrivate, Error> = try { load_network_lock_key(store)? }
+        let k2 = match move k2_res {
+            .Ok(v) => v
+            .Err(_) => { EngineStore.release(move store); assert false; return }
+        }
+        assert k1.equal(k2)
+        let prefs = store.read("profile-default") ?? []
+        let prefs_text = std.text.from_utf8_slice(prefs.view_of()) catch {
+            std.Malformed { at: _ } => { EngineStore.release(move store); assert false; return }
+        }
+        assert prefs_text.contains("\"NetworkLockKey\":\"nlpriv:")
+        assert prefs_text.contains("\"PrivateNodeKey\":\"privkey:")
+
+        // Build a genesis AUM with a known Tailnet Lock key and disablement secret.
+        let tl = tskey.TLPrivate.from_seed([42u8; 32])
+        let pub_res: Result<tskey.TLPublic, tskey.Error> = try { tl.public()? }
+        let pub32 = match move pub_res {
+            .Ok(p) => p.raw32()
+            .Err(_) => { EngineStore.release(move store); assert false; return }
+        }
+        let secret: [u8; 16] = [0xa5u8; 16]
+        let dv_res: Result<[u8; 32], tka.Error> = try { tka.disablement_kdf(secret[..])? }
+        let dv = match move dv_res {
+            .Ok(v) => v
+            .Err(_) => { EngineStore.release(move store); assert false; return }
+        }
+        let dv_vec: Vec<u8> = Vec.with_capacity<u8>(32u64)
+        dv_vec.push_bytes(dv[..])
+        let st = tka.State {
+            last_aum_hash: .None
+            disablement_values: .Some([dv_vec])
+            keys: .Some([tka.Key.new_25519(pub32, 2u64)])
+            state_id1: 5u64
+            state_id2: 6u64
+        }
+        let memch = tka.MemChonk.with_sip_key(std.crypto.SipKey.from_bytes([6u8; 16]))
+        let cr: Result<(tka.Authority, tka.AUM), tka.Error> = try { tka.Authority.create(mut memch, st, tka.TlSigner { key: tl }, 100u64)? }
+        let pair = match move cr {
+            .Ok(v) => v
+            .Err(_) => { EngineStore.release(move store); assert false; return }
+        }
+        let genesis = pair.1
+        let genesis_head = genesis.hash()
+        let bresp = tailcfg.TKABootstrapResponse { genesis_aum: genesis.serialize(), disablement_secret: [] }
+        let bbody: str = std.json.encode<tailcfg.TKABootstrapResponse>(bresp)
+        let bbody_v: Vec<u8> = std.bytes.of_str(bbody)
+
+        let tkr_res: Result<TkaRuntime, Error> = try { tka_load(store)? }
+        let tkr = match move tkr_res {
+            .Ok(v) => v
+            .Err(_) => { EngineStore.release(move store); assert false; return }
+        }
+        assert tkr.authority is .None
+        tkr.want_enabled = true
+        tkr.have_info = true
+        tka_do_bootstrap_response(mut tkr, bbody_v, 1000u64)
+        assert tkr.authority is .Some(_)
+        assert tkr.dirty_authority && tkr.force_sync
+        let fr: Result<(), Error> = try { tka_flush(store, mut tkr.chonk)? }
+        match move fr { .Ok(()) => {}, .Err(_) => { EngineStore.release(move store); assert false; return } }
+
+        let tkr2_res: Result<TkaRuntime, Error> = try { tka_load(store)? }
+        let tkr2 = match move tkr2_res {
+            .Ok(v) => v
+            .Err(_) => { EngineStore.release(move store); assert false; return }
+        }
+        let head_res: Option<tka.AUMHash> = match tkr2.authority {
+            .Some(a) => Option.Some(a.head())
+            .None => Option.None
+        }
+        assert head_res == Option.Some(genesis_head)
+        assert tkr2.dirty_authority && !tkr2.applied_required
+        let entries = store.entries_with_prefix(tka_store_prefix(store))
+        assert entries.len() >= 2u64
+
+        // Disablement with the right secret removes the chonk and persists the deletion.
+        let secret_vec: Vec<u8> = Vec.with_capacity<u8>(16u64)
+        secret_vec.push_bytes(secret[..])
+        let dresp = tailcfg.TKABootstrapResponse { genesis_aum: [], disablement_secret: secret_vec }
+        let dbody: str = std.json.encode<tailcfg.TKABootstrapResponse>(dresp)
+        let dbody_v: Vec<u8> = std.bytes.of_str(dbody)
+        tkr2.want_enabled = false
+        tkr2.have_info = true
+        tka_do_bootstrap_response(mut tkr2, dbody_v, 2000u64)
+        assert tkr2.authority is .None
+        assert tkr2.dirty_authority
+        let fr2: Result<(), Error> = try { tka_flush(store, mut tkr2.chonk)? }
+        match move fr2 { .Ok(()) => {}, .Err(_) => { EngineStore.release(move store); assert false; return } }
+        let tkr3_res: Result<TkaRuntime, Error> = try { tka_load(store)? }
+        match move tkr3_res {
+            .Ok(v) => assert v.authority is .None
+            .Err(_) => assert false
+        }
+        let entries2 = store.entries_with_prefix(tka_store_prefix(store))
+        assert entries2.len() == 0u64
+        EngineStore.release(move store)
+    }
+}
+
+test "network lock key in profile prefs rejects a corrupt key without overwriting it" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let store = EngineStore.memory()
+        let opened: Result<(), Error> = try { EngineStore.open(store)? }
+        match move opened { .Ok(()) => {}, .Err(_) => assert false }
+        let id_res: Result<Identity, Error> = try { load_identity(store)? }
+        match move id_res { .Ok(_) => {}, .Err(_) => { EngineStore.release(move store); assert false; return } }
+        // Corrupt NetworkLockKey in the prefs JSON.
+        let corrupt: str = "{\"Config\":{\"NetworkLockKey\":\"nlpriv:bad\",\"UserProfile\":{},\"NodeID\":\"\"}}"
+        let cv: Vec<u8> = std.bytes.of_str(corrupt)
+        let wr: Result<(), Error> = try { store.write("profile-default", Option.Some(cv))? }
+        match move wr { .Ok(()) => {}, .Err(_) => { EngineStore.release(move store); assert false; return } }
+        let kr: Result<tskey.TLPrivate, Error> = try { load_network_lock_key(store)? }
+        match move kr {
+            .Ok(_) => assert false
+            .Err(e) => assert e == Error.StoreCorrupt
+        }
+        let after = store.read("profile-default") ?? []
+        let after_text = std.text.from_utf8_slice(after.view_of()) catch {
+            std.Malformed { at: _ } => { EngineStore.release(move store); assert false; return }
+        }
+        assert after_text == corrupt
+        EngineStore.release(move store)
+    }
+}

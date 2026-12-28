@@ -1,0 +1,594 @@
+// Ported from tailscale.com/ipn/ipnlocal/tailnet-lock.go (BSD-3-Clause)
+/// Node-side Tailnet Lock (TKA) state machine: persisted chonk, authority sync with control
+/// (`/machine/tka/bootstrap`, `/machine/tka/sync/offer`, `/machine/tka/sync/send`), disablement,
+/// and fail-closed peer filtering handoff to `DataPlane`.
+namespace tsnet
+
+@derive(Copy, Eq)
+priv enum TkaPhase {
+    Idle
+    WaitBootstrap
+    WaitOffer
+    WaitSend
+}
+
+priv struct TkaIncoming {
+    kind: control.TkaRpcKind
+    status: u16
+    body: Vec<u8>
+    failed: bool
+}
+
+priv enum TkaAction {
+    Bootstrap { head: str }
+    SyncOffer { head: str, ancestors: Vec<str> }
+    SyncSend { head: str, missing: Vec<Vec<u8>> }
+}
+
+priv struct TkaRuntime {
+    chonk: tka.KvChonk
+    authority: Option<tka.Authority>
+    dirty_authority: bool
+    flush_needed: bool
+    phase: TkaPhase
+    retry_at_ms: Option<u64>
+    retry_count: u64
+    want_enabled: bool
+    want_head: str
+    have_info: bool
+    force_sync: bool
+    sync_target_want: str
+    last_synced_want: Option<str>
+    applied_required: bool
+    pending: Option<TkaIncoming>
+    queued: Option<TkaAction>
+}
+
+/// Loads the profile's persisted Tailnet Lock chonk and opens the authority when non-empty.
+/// A malformed record fails `StoreCorrupt`; it is never replaced silently.
+priv fn tka_load(store: EngineStore) -> TkaRuntime needs { std.sys.Random } fails { Error } {
+    let prefix = tka_store_prefix(store)
+    let entries = store.entries_with_prefix(prefix)
+    let cr: Result<tka.KvChonk, tka.Error> = try { tka.KvChonk.from_entries(entries)? }
+    let chonk = match move cr {
+        .Ok(v) => v
+        .Err(_) => fail Error.StoreCorrupt
+    }
+    let heads_res: Result<Vec<tka.AUM>, tka.Error> = try { chonk.heads()? }
+    let heads = match move heads_res {
+        .Ok(v) => v
+        .Err(_) => fail Error.StoreCorrupt
+    }
+    let authority: Option<tka.Authority> = Option.None
+    if heads.len() > 0u64 {
+        let ar: Result<tka.Authority, tka.Error> = try { tka.Authority.open(chonk)? }
+        match move ar {
+            .Ok(a) => authority = Option.Some(a)
+            .Err(_) => fail Error.StoreCorrupt
+        }
+    }
+    let had_authority: bool = authority is .Some(_)
+    TkaRuntime {
+        chonk
+        authority
+        dirty_authority: had_authority
+        flush_needed: false
+        phase: TkaPhase.Idle
+        retry_at_ms: Option.None
+        retry_count: 0u64
+        want_enabled: false
+        want_head: ""
+        have_info: false
+        force_sync: false
+        sync_target_want: ""
+        last_synced_want: Option.None
+        applied_required: false
+        pending: Option.None
+        queued: Option.None
+    }
+}
+
+/// Writes pending chonk mutations (AUMs, last-active-ancestor, deletes) into the state store.
+priv fn tka_flush(store: EngineStore, mut chonk: tka.KvChonk) needs { std.sys.Fs } fails { Error } {
+    let prefix = tka_store_prefix(store)
+    let writes = chonk.pending_writes()
+    if writes.len() == 0u64 { return () }
+    let entries: Vec<(str, Option<Vec<u8>>)> = Vec.with_capacity<(str, Option<Vec<u8>>)>(writes.len())
+    for i in 0..writes.len() {
+        let key: str = prefix.clone()
+        key.push(writes[i].0.clone())
+        let value_opt: Option<Vec<u8>> = match writes[i].1 {
+            .Some(v) => Option.Some(v.clone())
+            .None => Option.None
+        }
+        entries.push((key, value_opt))
+    }
+    // One atomic state-file rewrite for the whole flush. Dirty entries stay pending on failure
+    // so the next flush retries the entire batch.
+    store.write_many(entries)?
+    let _ = chonk.drain_writes()
+}
+
+priv fn tka_schedule_retry(mut tkr: TkaRuntime, now_ms: u64) {
+    tkr.retry_count += 1u64
+    let steps = if tkr.retry_count > 10u64 { 10u64 } else { tkr.retry_count }
+    let delay: u64 = 1000u64 * steps
+    tkr.retry_at_ms = Option.Some(now_ms + delay)
+    tkr.phase = TkaPhase.Idle
+}
+
+priv fn tka_clear_retry(mut tkr: TkaRuntime) {
+    tkr.retry_count = 0u64
+    tkr.retry_at_ms = Option.None
+}
+
+/// Records the latest control-plane TKA info from the netmap. An explicit `Disabled` (or no
+/// TKAInfo) disables TKA; a malformed non-empty head is treated as disabled, matching Go.
+priv fn tka_observe_info(mut tkr: TkaRuntime, info_opt: Option<tailcfg.TKAInfo>) {
+    let old_enabled = tkr.want_enabled
+    let old_head: str = tkr.want_head.clone()
+    tkr.have_info = true
+    match info_opt {
+        .Some(info) => {
+            if info.disabled {
+                tkr.want_enabled = false
+                tkr.want_head = ""
+            } else if info.head.len() > 0u64 {
+                let hr: Result<tka.AUMHash, tka.Error> = try { tka.AUMHash.from_text(info.head)? }
+                match move hr {
+                    .Ok(_) => {
+                        tkr.want_enabled = true
+                        tkr.want_head = info.head.clone()
+                    }
+                    .Err(_) => {
+                        tkr.want_enabled = false
+                        tkr.want_head = ""
+                    }
+                }
+            } else {
+                tkr.want_enabled = true
+                tkr.want_head = ""
+            }
+        }
+        .None => {
+            tkr.want_enabled = false
+            tkr.want_head = ""
+        }
+    }
+    if tkr.want_enabled != old_enabled || tkr.want_head != old_head {
+        tkr.last_synced_want = Option.None
+    }
+}
+
+priv fn tka_note_netmap(mut rt: NodeRuntime, ctl: control.Client) {
+    let info_opt: Option<tailcfg.TKAInfo> = match ctl.netmap().tka_info {
+        .Some(t) => Option.Some(t.clone())
+        .None => Option.None
+    }
+    let tkr_opt = std.mem.take(mut rt.tka)
+    match move tkr_opt {
+        .Some(tkr0) => {
+            let tkr = tkr0
+            tka_observe_info(mut tkr, info_opt)
+            rt.tka = Option.Some(tkr)
+        }
+        .None => {}
+    }
+}
+
+priv fn tka_note_response(
+    mut rt: NodeRuntime,
+    kind: control.TkaRpcKind,
+    status: u16,
+    body: Vec<u8>,
+    failed: bool,
+) {
+    let tkr_opt = std.mem.take(mut rt.tka)
+    match move tkr_opt {
+        .Some(tkr0) => {
+            let tkr = tkr0
+            tkr.pending = Option.Some(TkaIncoming { kind, status, body: body.clone(), failed })
+            rt.tka = Option.Some(tkr)
+        }
+        .None => {}
+    }
+}
+
+priv fn tka_next_action(mut tkr: TkaRuntime, now_ms: u64) -> Option<TkaAction> {
+    let queued_opt = std.mem.take(mut tkr.queued)
+    match move queued_opt {
+        .Some(act) => {
+            match act {
+                .Bootstrap { .. } => tkr.phase = .WaitBootstrap,
+                .SyncOffer { .. } => tkr.phase = .WaitOffer,
+                .SyncSend { .. } => tkr.phase = .WaitSend,
+            }
+            return Option.Some(act)
+        }
+        .None => {}
+    }
+    if !(tkr.phase is .Idle) { return Option.None }
+    if tkr.retry_at_ms is .Some(t) {
+        if now_ms < t { return Option.None }
+        tkr.retry_at_ms = Option.None
+    }
+    if !tkr.have_info { return Option.None }
+    let enabled: bool = tkr.authority is .Some(_)
+    if tkr.want_enabled != enabled {
+        let head: str = if enabled {
+            match tkr.authority { .Some(a) => a.head().to_text(), .None => "" }
+        } else {
+            ""
+        }
+        tkr.phase = .WaitBootstrap
+        return Option.Some(TkaAction.Bootstrap { head })
+    }
+    if tkr.want_enabled && enabled {
+        let auth: tka.Authority = match tkr.authority {
+            .Some(a) => a.clone_exact()
+            .None => return Option.None
+        }
+        if !tkr.force_sync {
+            if tkr.want_head.len() > 0u64 {
+                // Compare canonical AUM hashes, not raw text: casing differences must not spin.
+                let wh_res: Result<tka.AUMHash, tka.Error> = try { tka.AUMHash.from_text(tkr.want_head)? }
+                match move wh_res {
+                    .Ok(want_h) => {
+                        if want_h == auth.head() { return Option.None }
+                    }
+                    .Err(_) => return Option.None,
+                }
+            }
+            // Never repeat an offer/send cycle for the same desired head (empty or a head
+            // control cannot satisfy); wait for a new TKAInfo head or local state change.
+            match tkr.last_synced_want {
+                .Some(done) => if done == tkr.want_head { return Option.None },
+                .None => {}
+            }
+        }
+        let offer_res: Result<tka.SyncOffer, tka.Error> = try { auth.sync_offer(tkr.chonk)? }
+        let offer = match move offer_res {
+            .Ok(v) => v
+            .Err(_) => {
+                tka_schedule_retry(mut tkr, now_ms)
+                return Option.None
+            }
+        }
+        let (head, ancestors) = tka.from_sync_offer(offer)
+        tkr.sync_target_want = tkr.want_head.clone()
+        tkr.phase = .WaitOffer
+        return Option.Some(TkaAction.SyncOffer { head, ancestors })
+    }
+    Option.None
+}
+
+priv fn tka_decode_bootstrap(body: Vec<u8>) -> Option<tailcfg.TKABootstrapResponse> {
+    try {
+        Option.Some(std.json.decode_bytes<tailcfg.TKABootstrapResponse>(body.view_of())?)
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => Option.None
+    }
+}
+
+priv fn tka_decode_offer(body: Vec<u8>) -> Option<tailcfg.TKASyncOfferResponse> {
+    try {
+        Option.Some(std.json.decode_bytes<tailcfg.TKASyncOfferResponse>(body.view_of())?)
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => Option.None
+    }
+}
+
+priv fn tka_decode_send(body: Vec<u8>) -> Option<tailcfg.TKASyncSendResponse> {
+    try {
+        Option.Some(std.json.decode_bytes<tailcfg.TKASyncSendResponse>(body.view_of())?)
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => Option.None
+    }
+}
+
+priv fn tka_do_bootstrap_response(mut tkr: TkaRuntime, body: Vec<u8>, now_ms: u64) {
+    let resp_opt = tka_decode_bootstrap(body)
+    let .Some(resp) = resp_opt else {
+        tka_schedule_retry(mut tkr, now_ms)
+        return
+    }
+    let enabled: bool = tkr.authority is .Some(_)
+    if !enabled && tkr.want_enabled {
+        if resp.genesis_aum.len() == 0u64 {
+            tka_schedule_retry(mut tkr, now_ms)
+            return
+        }
+        let aum_res: Result<tka.AUM, tka.Error> = try { tka.AUM.unserialize(resp.genesis_aum.view_of())? }
+        let genesis = match move aum_res {
+            .Ok(v) => v
+            .Err(_) => {
+                tka_schedule_retry(mut tkr, now_ms)
+                return
+            }
+        }
+        let br: Result<tka.Authority, tka.Error> = try { tka.Authority.bootstrap(mut tkr.chonk, genesis, now_ms)? }
+        match move br {
+            .Ok(auth) => {
+                tkr.authority = Option.Some(auth)
+                tkr.dirty_authority = true
+                tkr.force_sync = true
+                tkr.flush_needed = true
+                tka_clear_retry(mut tkr)
+            }
+            .Err(_) => tka_schedule_retry(mut tkr, now_ms),
+        }
+        return
+    }
+    if enabled && !tkr.want_enabled {
+        let auth: tka.Authority = match tkr.authority {
+            .Some(a) => a.clone_exact()
+            .None => {
+                tka_schedule_retry(mut tkr, now_ms)
+                return
+            }
+        }
+        if auth.valid_disablement(resp.disablement_secret.view_of()) {
+            let rr: Result<(), tka.Error> = try { tkr.chonk.remove_all()? }
+            match move rr {
+                .Ok(()) => {
+                    tkr.authority = Option.None
+                    tkr.dirty_authority = true
+                    tkr.force_sync = false
+                    tkr.last_synced_want = Option.None
+                    tkr.sync_target_want = ""
+                    tkr.flush_needed = true
+                    tka_clear_retry(mut tkr)
+                }
+                .Err(_) => tka_schedule_retry(mut tkr, now_ms),
+            }
+        } else {
+            tka_schedule_retry(mut tkr, now_ms)
+        }
+        return
+    }
+    tka_clear_retry(mut tkr)
+}
+
+priv fn tka_do_offer_response(mut tkr: TkaRuntime, body: Vec<u8>, now_ms: u64) {
+    let resp_opt = tka_decode_offer(body)
+    let .Some(resp) = resp_opt else {
+        tka_schedule_retry(mut tkr, now_ms)
+        return
+    }
+    let co_res: Result<tka.SyncOffer, tka.Error> = try { tka.to_sync_offer(resp.head, resp.ancestors)? }
+    let control_offer = match move co_res {
+        .Ok(v) => v
+        .Err(_) => {
+            tka_schedule_retry(mut tkr, now_ms)
+            return
+        }
+    }
+    let auth0: tka.Authority = match tkr.authority {
+        .Some(a) => a.clone_exact()
+        .None => {
+            tka_schedule_retry(mut tkr, now_ms)
+            return
+        }
+    }
+    if control_offer.head == auth0.head() {
+        tkr.authority = Option.Some(auth0)
+        tkr.force_sync = false
+        tkr.last_synced_want = Option.Some(tkr.sync_target_want.clone())
+        tka_clear_retry(mut tkr)
+        return
+    }
+    let missing_res: Result<Vec<tka.AUM>, tka.Error> = try { auth0.missing_aums(tkr.chonk, control_offer)? }
+    let to_send = match move missing_res {
+        .Ok(v) => v
+        .Err(_) => {
+            tkr.authority = Option.Some(auth0)
+            tka_schedule_retry(mut tkr, now_ms)
+            return
+        }
+    }
+    if resp.missing_aums.len() > 0u64 {
+        let incoming: Vec<tka.AUM> = Vec.with_capacity<tka.AUM>(resp.missing_aums.len())
+        for i in 0..resp.missing_aums.len() {
+            let ar: Result<tka.AUM, tka.Error> = try { tka.AUM.unserialize(resp.missing_aums[i].view_of())? }
+            match move ar {
+                .Ok(a) => incoming.push(a)
+                .Err(_) => {
+                    tkr.authority = Option.Some(auth0)
+                    tka_schedule_retry(mut tkr, now_ms)
+                    return
+                }
+            }
+        }
+        let auth = auth0.clone_exact()
+        let ir: Result<(), tka.Error> = try { auth.inform(mut tkr.chonk, incoming, now_ms)? }
+        match move ir {
+            .Ok(()) => {
+                tkr.authority = Option.Some(auth)
+                tkr.dirty_authority = true
+                tkr.flush_needed = true
+            }
+            .Err(_) => {
+                tkr.authority = Option.Some(auth0)
+                tka_schedule_retry(mut tkr, now_ms)
+                return
+            }
+        }
+    } else {
+        tkr.authority = Option.Some(auth0)
+    }
+    let serialized: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(to_send.len())
+    for i in 0..to_send.len() {
+        serialized.push(to_send[i].serialize())
+    }
+    let head_text: str = match tkr.authority {
+        .Some(a) => a.head().to_text()
+        .None => ""
+    }
+    tkr.queued = Option.Some(TkaAction.SyncSend { head: head_text, missing: serialized })
+}
+
+priv fn tka_do_send_response(mut tkr: TkaRuntime, body: Vec<u8>, now_ms: u64) {
+    let resp_opt = tka_decode_send(body)
+    let .Some(resp) = resp_opt else {
+        tka_schedule_retry(mut tkr, now_ms)
+        return
+    }
+    let _ = resp.head
+    let auth0: tka.Authority = match tkr.authority {
+        .Some(a) => a.clone_exact()
+        .None => {
+            tkr.force_sync = false
+            tkr.last_synced_want = Option.Some(tkr.sync_target_want.clone())
+            tka_clear_retry(mut tkr)
+            return
+        }
+    }
+    let cr: Result<(), tka.Error> = try { auth0.compact(mut tkr.chonk, now_ms, tka.CompactionOptions.default())? }
+    match move cr {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+    tkr.authority = Option.Some(auth0)
+    tkr.flush_needed = true
+    tkr.force_sync = false
+    tkr.last_synced_want = Option.Some(tkr.sync_target_want.clone())
+    tka_clear_retry(mut tkr)
+}
+
+priv fn tka_handle_response(mut tkr: TkaRuntime, now_ms: u64) {
+    let inc_opt = std.mem.take(mut tkr.pending)
+    let .Some(inc) = inc_opt else { return }
+    tkr.phase = TkaPhase.Idle
+    if inc.failed || inc.status != 200u16 {
+        tka_schedule_retry(mut tkr, now_ms)
+        return
+    }
+    match inc.kind {
+        .Bootstrap => tka_do_bootstrap_response(mut tkr, inc.body, now_ms),
+        .SyncOffer => tka_do_offer_response(mut tkr, inc.body, now_ms),
+        .SyncSend => tka_do_send_response(mut tkr, inc.body, now_ms),
+        .Sign => tka_clear_retry(mut tkr),
+    }
+}
+
+/// Per-turn Tailnet Lock pump: handles a received RPC response, flushes the chonk, installs
+/// authority changes into the data plane (re-filtering peers fail-closed), and sends the next
+/// pending RPC. Returns whether it did work.
+priv fn tka_pump(
+    mut rt: NodeRuntime,
+    mut live: NodeLive,
+    mut ctl: control.Client,
+    now_ms: u64,
+    wall_ms: u64,
+    wall: std.time.Timestamp,
+) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Fs } {
+    let tkr_opt = std.mem.take(mut rt.tka)
+    let .Some(tkr0) = tkr_opt else { return false }
+    let tkr = tkr0
+    let did = false
+    if tkr.pending is .Some(_) {
+        tka_handle_response(mut tkr, now_ms)
+        did = true
+    }
+    if tkr.flush_needed {
+        let failed = false
+        match rt.store {
+            .Some(st) => {
+                let fr: Result<(), Error> = try { tka_flush(st, mut tkr.chonk)? }
+                match move fr {
+                    .Ok(()) => {}
+                    .Err(_) => { failed = true }
+                }
+            }
+            .None => {}
+        }
+        tkr.flush_needed = failed
+        did = true
+    }
+    let want_required: bool = tkr.have_info && tkr.want_enabled
+    if tkr.applied_required != want_required {
+        let rr: Result<Vec<DataEvent>, Error> = try { live.dp.set_tka_required(want_required, wall_ms.to_i64())? }
+        match move rr {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        let nodes_req = live.dp.active_nodes()
+        let inputs_req: Vec<magicsock.PeerInput> = []
+        for n in nodes_req {
+            inputs_req.push(peer_input_from_node(n))
+        }
+        live.mc.set_peers(now_ms, inputs_req)
+        tkr.applied_required = want_required
+        did = true
+    }
+    if tkr.dirty_authority {
+        let snap: Option<tka.Authority> = match tkr.authority {
+            .Some(a) => Option.Some(tka.Authority.clone_exact(a))
+            .None => Option.None
+        }
+        let r: Result<Vec<DataEvent>, Error> = try { live.dp.set_tka_authority(snap, wall_ms.to_i64())? }
+        match move r {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        let nodes = live.dp.active_nodes()
+        let inputs: Vec<magicsock.PeerInput> = []
+        for n in nodes {
+            inputs.push(peer_input_from_node(n))
+        }
+        live.mc.set_peers(now_ms, inputs)
+        if tkr.authority is .None && want_required {
+            tkr.applied_required = false
+        }
+        tkr.dirty_authority = false
+        did = true
+    }
+    let reported_head: str = match tkr.authority {
+        .Some(a) => a.head().to_text()
+        .None => ""
+    }
+    let _ = ctl.set_tka_head(reported_head, now_ms, wall)
+    let act_opt = tka_next_action(mut tkr, now_ms)
+    match move act_opt {
+        .Some(act) => {
+            if ctl.tka_in_flight() {
+                tkr.phase = TkaPhase.Idle
+                tkr.queued = Option.Some(act)
+            } else {
+                match move act {
+                    .Bootstrap { head } => {
+                        if ctl.tka_bootstrap(head, now_ms, wall) {
+                            did = true
+                        } else {
+                            tka_schedule_retry(mut tkr, now_ms)
+                        }
+                    }
+                    .SyncOffer { head, ancestors } => {
+                        if ctl.tka_sync_offer(head, ancestors, now_ms, wall) {
+                            did = true
+                        } else {
+                            tka_schedule_retry(mut tkr, now_ms)
+                        }
+                    }
+                    .SyncSend { head, missing } => {
+                        if ctl.tka_sync_send(head, missing, false, now_ms, wall) {
+                            did = true
+                        } else {
+                            tka_schedule_retry(mut tkr, now_ms)
+                        }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    rt.tka = Option.Some(tkr)
+    did
+}
+
+priv fn tka_next_deadline(rt: NodeRuntime) -> Option<u64> {
+    match rt.tka {
+        .Some(tkr) => tkr.retry_at_ms
+        .None => Option.None
+    }
+}

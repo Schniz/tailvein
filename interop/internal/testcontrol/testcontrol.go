@@ -1323,6 +1323,21 @@ func (s *Server) serveTKA(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "GET required for serveTKA", 400)
 		return
 	}
+	// tkatest rejects requests whose Version is not tailcfg.CurrentCapabilityVersion.
+	// Blood advertises its own supported capability version (119), so normalize the
+	// request's capability token before delegating to tkatest.
+	if body, err := io.ReadAll(r.Body); err == nil {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(body, &obj) == nil {
+			if _, ok := obj["Version"]; ok {
+				obj["Version"] = json.RawMessage(fmt.Sprintf("%d", tailcfg.CurrentCapabilityVersion))
+				if rewritten, err := json.Marshal(obj); err == nil {
+					body = rewritten
+				}
+			}
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
 
 	switch r.URL.Path {
 	case "/machine/tka/init/begin":
@@ -1333,6 +1348,8 @@ func (s *Server) serveTKA(w http.ResponseWriter, r *http.Request) {
 		s.serveTKABootstrap(w, r)
 	case "/machine/tka/sync/offer":
 		s.serveTKASyncOffer(w, r)
+	case "/machine/tka/sync/send":
+		s.serveTKASyncSend(w, r)
 	case "/machine/tka/sign":
 		s.serveTKASign(w, r)
 	default:
@@ -1425,6 +1442,22 @@ func (s *Server) serveTKASyncOffer(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		go panic(fmt.Sprintf("HandleTKASyncOffer: %v", err))
 	}
+}
+
+func (s *Server) serveTKASyncSend(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	authority, err := tka.Open(s.tkaStorage)
+	if err != nil {
+		go panic(fmt.Sprintf("serveTKASyncSend: tka.Open: %v", err))
+	}
+
+	err = tkatest.HandleTKASyncSend(w, r, authority, s.tkaStorage)
+	if err != nil {
+		go panic(fmt.Sprintf("HandleTKASyncSend: %v", err))
+	}
+	s.updateLocked("TKASyncSend", s.nodeIDsLocked(0))
 }
 
 func (s *Server) serveTKASign(w http.ResponseWriter, r *http.Request) {

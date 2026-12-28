@@ -28,6 +28,8 @@ import (
 	"tailscale.com/envknob"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tka"
+	"tailscale.com/types/key"
 )
 
 type cmdHandler struct {
@@ -803,6 +805,131 @@ func (h *cmdHandler) cmdExpire(arg string) any {
 	return expireResp{baseResp: baseResp{OK: true}, Expired: on}
 }
 
+type tkaInitResp struct {
+	baseResp
+	Enabled       bool   `json:"enabled"`
+	NodeKeySigned bool   `json:"node_key_signed"`
+	Head          string `json:"head,omitempty"`
+}
+
+func (h *cmdHandler) cmdTKAInit() any {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	lc, err := h.p.s.LocalClient()
+	if err != nil {
+		return tkaInitResp{baseResp: failResp(fmt.Errorf("local client: %w", err))}
+	}
+	st, err := lc.TailnetLockStatus(ctx)
+	if err != nil {
+		return tkaInitResp{baseResp: failResp(fmt.Errorf("tka status: %w", err))}
+	}
+	key := tka.Key{
+		Kind:   tka.Key25519,
+		Public: st.PublicKey.Verifier(),
+		Votes:  2,
+	}
+	secret := bytes.Repeat([]byte{0xa5}, 32)
+	disablement := tka.DisablementKDF(secret)
+	if _, err := lc.TailnetLockInit(ctx, []tka.Key{key}, [][]byte{disablement}, nil); err != nil {
+		return tkaInitResp{baseResp: failResp(fmt.Errorf("tka init: %w", err))}
+	}
+	if n := h.ln.control.Node(h.p.nodeKeyPub); n != nil {
+		h.ln.control.UpdateNode(n)
+	}
+	var st2 *ipnstate.TailnetLockStatus
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var err error
+		st2, err = lc.TailnetLockStatus(ctx)
+		if err == nil && st2.Enabled && st2.NodeKeySigned {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if st2 == nil {
+		return tkaInitResp{baseResp: failResp(fmt.Errorf("tka status after init unavailable"))}
+	}
+	return tkaInitResp{
+		baseResp:      baseResp{OK: true},
+		Enabled:       st2.Enabled,
+		NodeKeySigned: st2.NodeKeySigned,
+	}
+}
+
+type tkaStatusResp struct {
+	baseResp
+	Enabled       bool `json:"enabled"`
+	NodeKeySigned bool `json:"node_key_signed"`
+}
+
+func (h *cmdHandler) cmdTKAModify() any {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	lc, err := h.p.s.LocalClient()
+	if err != nil {
+		return baseResp{OK: false, Error: fmt.Sprintf("local client: %v", err)}
+	}
+	newKey := key.NewTLPrivate()
+	add := []tka.Key{{
+		Kind:   tka.Key25519,
+		Public: newKey.Public().Verifier(),
+		Votes:  1,
+	}}
+	if err := lc.TailnetLockModify(ctx, add, nil); err != nil {
+		return baseResp{OK: false, Error: fmt.Sprintf("tka modify: %v", err)}
+	}
+	return baseResp{OK: true}
+}
+
+func (h *cmdHandler) cmdTKAStatus() any {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	lc, err := h.p.s.LocalClient()
+	if err != nil {
+		return tkaStatusResp{baseResp: failResp(fmt.Errorf("local client: %w", err))}
+	}
+	st, err := lc.TailnetLockStatus(ctx)
+	if err != nil {
+		return tkaStatusResp{baseResp: failResp(fmt.Errorf("tka status: %w", err))}
+	}
+	return tkaStatusResp{
+		baseResp:      baseResp{OK: true},
+		Enabled:       st.Enabled,
+		NodeKeySigned: st.NodeKeySigned,
+	}
+}
+
+func (h *cmdHandler) cmdTKAInvalidateGoPeer() any {
+	n := h.ln.control.Node(h.p.nodeKeyPub)
+	if n == nil {
+		return baseResp{OK: false, Error: "go-peer node not found"}
+	}
+	n.KeySignature = nil
+	h.ln.control.UpdateNode(n)
+	return baseResp{OK: true}
+}
+
+func (h *cmdHandler) cmdTKARestoreGoPeer() any {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	lc, err := h.p.s.LocalClient()
+	if err != nil {
+		return baseResp{OK: false, Error: fmt.Sprintf("local client: %v", err)}
+	}
+	if err := lc.TailnetLockSign(ctx, h.p.nodeKeyPub, nil); err != nil {
+		return baseResp{OK: false, Error: fmt.Sprintf("tka sign: %v", err)}
+	}
+	return baseResp{OK: true}
+}
+
+func (h *cmdHandler) cmdTKAAddUnsignedPeer() any {
+	h.ln.control.AddFakeNode()
+	if n := h.ln.control.Node(h.p.nodeKeyPub); n != nil {
+		h.ln.control.UpdateNode(n)
+	}
+	return baseResp{OK: true}
+}
+
 type requireAuthResp struct {
 	baseResp
 	RequireAuth bool `json:"require_auth"`
@@ -934,6 +1061,18 @@ func (h *cmdHandler) runLine(line string) (answer any, quit bool) {
 			return completeAuthResp{baseResp: failResp(errors.New("usage: complete-auth <url>"))}, false
 		}
 		return h.cmdCompleteAuth(parts[1]), false
+	case "tka-init":
+		return h.cmdTKAInit(), false
+	case "tka-add-unsigned-peer":
+		return h.cmdTKAAddUnsignedPeer(), false
+	case "tka-status":
+		return h.cmdTKAStatus(), false
+	case "tka-modify":
+		return h.cmdTKAModify(), false
+	case "tka-invalidate-go-peer":
+		return h.cmdTKAInvalidateGoPeer(), false
+	case "tka-restore-go-peer":
+		return h.cmdTKARestoreGoPeer(), false
 	case "gobaseline":
 		return h.cmdGoBaseline(parts[1:]), false
 	case "derp-drops":

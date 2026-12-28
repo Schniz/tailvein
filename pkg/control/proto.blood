@@ -16,11 +16,13 @@ pub enum ProtoStreamKind {
     Update
     SetDns
     Head
+    Tka
 }
 
 /// High-level protocol events. Small responses (`Register`, `Update`, and a rejected `Map`
-/// response) are buffered inside Protocol up to [[MAX_SMALL_RESPONSE]]; the map stream's data
-/// is surfaced chunk by chunk.
+/// response) are buffered inside Protocol up to [[MAX_SMALL_RESPONSE]]; Tailnet Lock RPC
+/// responses (`Tka`) up to [[MAX_TKA_RESPONSE]]; the map stream's data is surfaced chunk by
+/// chunk.
 pub enum ProtoEvent {
     /// Optional early Noise payload decoded from JSON.
     EarlyNoise { challenge: tskey.ChallengePublic }
@@ -505,8 +507,20 @@ priv fn Proto.handle_h2(mut p: Proto, mut h2: http.H2Conn, move ev: http.H2Strea
                 }
                 return
             }
-            let cap: u64 = if entry.map_rejected { MAX_ERROR_BODY } else { MAX_SMALL_RESPONSE }
+            let cap: u64 = if entry.map_rejected {
+                MAX_ERROR_BODY
+            } else if entry.kind is .Tka {
+                MAX_TKA_RESPONSE
+            } else {
+                MAX_SMALL_RESPONSE
+            }
             if entry.body.len() + n > cap {
+                if entry.kind is .Tka {
+                    // Fail only this TKA request; keep the control connection alive.
+                    h2.reset(stream, .Cancel, mut p.h2_out)
+                    p.events.push(ProtoEvent.SmallReset { stream, kind: entry.kind, code: 0u32 })
+                    return
+                }
                 p.failed = true
                 fail Error.ResponseTooLarge
             }
@@ -591,7 +605,7 @@ pub fn Proto.open_request(
     let method_v: Vec<u8> = std.bytes.of_str(method)
     let auth_v: Vec<u8> = std.bytes.of_str(p.authority)
     let path_v: Vec<u8> = std.bytes.of_str(path)
-    let has_body_ct: bool = (kind is .Register) || (kind is .Map) || (kind is .Update) || (kind is .SetDns)
+    let has_body_ct: bool = (kind is .Register) || (kind is .Map) || (kind is .Update) || (kind is .SetDns) || (kind is .Tka)
     let headers: Vec<http.H2Field> = []
     headers.push(http.H2Field.new(b":method", method_v.view_of()))
     headers.push(http.H2Field.new(b":scheme", b"http"))

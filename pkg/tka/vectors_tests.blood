@@ -1,0 +1,448 @@
+// Ported from tailscale.com/tka/*_test.go (BSD-3-Clause)
+/// Byte-exact assertions against Go golden vectors from `interop/vectors/tka.json`.
+namespace tka
+
+priv fn hex_vec(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+priv fn hex_32(s: str) -> [u8; 32] {
+    let v = hex_vec(s)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = v[i] }
+    out
+}
+
+priv fn hex_of(b: [u8]) -> str {
+    std.enc.hex_str(b)
+}
+
+priv fn must_tl_priv(s: str) -> tskey.TLPrivate {
+    tskey.TLPrivate.from_text(s) catch {
+        tskey.Error.ZeroKey | tskey.Error.LowOrderPoint | tskey.Error.TooShort
+            | tskey.Error.BadTag | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex => { assert false; tskey.TLPrivate.from_seed([0u8; 32]) },
+    }
+}
+
+priv fn must_tl_pub(s: str) -> tskey.TLPublic {
+    tskey.TLPublic.from_text(s) catch {
+        tskey.Error.ZeroKey | tskey.Error.LowOrderPoint | tskey.Error.TooShort
+            | tskey.Error.BadTag | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex => { assert false; tskey.TLPublic.zero() },
+    }
+}
+
+priv fn must_unserialize_aum(hex_s: str) -> AUM {
+    let raw = hex_vec(hex_s)
+    AUM.unserialize(raw.view_of()) catch {
+        Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+            | Error.TagForbidden | Error.MaxNestingExceeded
+            | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+            | Error.TrailingBytes | Error.BadHash | Error.BadKey
+            | Error.BadSignature | Error.NoSuchKey | Error.KeyAlreadyExists
+            | Error.InvalidAum | Error.InvalidState | Error.ParentMismatch
+            | Error.UnsignedAum | Error.CannotRemoveLastKey | Error.NotFound
+            | Error.NotEmpty | Error.NoIntersection | Error.IterationLimit
+            | Error.MultipleDistinctChains | Error.NoChainCandidates
+            | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+            | Error.RotationChainError | Error.CorruptChonk
+            | Error.RandomFailed | Error.Argon2Failed => { assert false; AUM.empty(.Invalid) },
+    }
+}
+
+priv fn must_unserialize_nks(hex_s: str) -> NodeKeySignature {
+    let raw = hex_vec(hex_s)
+    NodeKeySignature.unserialize(raw.view_of()) catch {
+        Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+            | Error.TagForbidden | Error.MaxNestingExceeded
+            | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+            | Error.TrailingBytes | Error.BadHash | Error.BadKey
+            | Error.BadSignature | Error.NoSuchKey | Error.KeyAlreadyExists
+            | Error.InvalidAum | Error.InvalidState | Error.ParentMismatch
+            | Error.UnsignedAum | Error.CannotRemoveLastKey | Error.NotFound
+            | Error.NotEmpty | Error.NoIntersection | Error.IterationLimit
+            | Error.MultipleDistinctChains | Error.NoChainCandidates
+            | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+            | Error.RotationChainError | Error.CorruptChonk
+            | Error.RandomFailed | Error.Argon2Failed => { assert false; NodeKeySignature.empty(.Invalid) },
+    }
+}
+
+priv fn check_aum_vector(name: str, a: AUM, want_cbor: str, want_hash: str, want_text: str, want_sighash: str) {
+    let _ = name
+    let got_bytes = a.serialize()
+    assert hex_of(got_bytes.view_of()) == want_cbor
+    let got_hash = a.hash()
+    assert hex_of(got_hash.bytes[..]) == want_hash
+    assert got_hash.to_text() == want_text
+    let got_sh = a.sig_hash()
+    assert hex_of(got_sh[..]) == want_sighash
+    let decoded = must_unserialize_aum(want_cbor)
+    assert hex_of(decoded.serialize().view_of()) == want_cbor
+    let parsed_h = AUMHash.from_text(want_text) catch {
+        Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+            | Error.TagForbidden | Error.MaxNestingExceeded
+            | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+            | Error.TrailingBytes | Error.BadHash | Error.BadKey
+            | Error.BadSignature | Error.NoSuchKey | Error.KeyAlreadyExists
+            | Error.InvalidAum | Error.InvalidState | Error.ParentMismatch
+            | Error.UnsignedAum | Error.CannotRemoveLastKey | Error.NotFound
+            | Error.NotEmpty | Error.NoIntersection | Error.IterationLimit
+            | Error.MultipleDistinctChains | Error.NoChainCandidates
+            | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+            | Error.RotationChainError | Error.CorruptChonk
+            | Error.RandomFailed | Error.Argon2Failed => { assert false; AUMHash.zero() },
+    }
+    assert parsed_h == got_hash
+}
+
+priv fn test_sip() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])
+}
+
+priv const VEC_K1_PRIV: str = "nlpriv:17237e315bae7e3659d18dc48fb387500eac2357b36f1e3e94e4f8baf7c5d1c7566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b"
+priv const VEC_K1_PUB: str = "nlpub:566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b"
+priv const VEC_K2_PRIV: str = "nlpriv:83f19b59a976bb0d8e17d4bda29f8afc0915bc72a68956728d7bd869ad45e2b53d046e04327da3e2eb6e0e69232b115e95201294465594e514568c602c0a725f"
+priv const VEC_K2_PUB: str = "nlpub:3d046e04327da3e2eb6e0e69232b115e95201294465594e514568c602c0a725f"
+priv const VEC_ROT_PRIV: str = "nlpriv:473e02464ad1df92e1debb8379c1c1ef3e742356c3daf31e31e4b13da81d221408f88ed86b46fd660136002f102490a2755ccc0e5258108523504f690ce382a2"
+priv const VEC_CRED_PRIV: str = "nlpriv:3c85c7ec8c9faf4517c8856f28b2cf28bee46f862e821c7c811213dd03819ed4c33161c74b9fddc56f2bf7408085042c9f42d2b33c2d536856e07e4250a1ff40"
+priv const VEC_NODE1_PUB: str = "48cc9f97c7cac14d3575254a0cc5f790cdd5979bc434a2ce75febb881ce96c61"
+priv const VEC_NODE2_PUB: str = "f933afe752ac08bc58af86c81cdf6e451823d00e7340deebedda008b2ea1342d"
+priv const VEC_NODE3_PUB: str = "80ba4f3171b2e019a9299d4672c4f10d24c31ff6bddb862939c6d73f83441b66"
+priv const VEC_DV_A5: str = "c3fea8a0d70ede2555990ca60d70a8a03cbe627d2c9f3cb0e2ba7093d0884e2f"
+priv const VEC_DV_123: str = "a628b2bf849a89dc7289fdc84d1d7efe61a86bcf8e429cf65fa5450c5987b856"
+
+priv const VEC_GENESIS_CBOR: str = "a4010502f605a501f602815820c3fea8a0d70ede2555990ca60d70a8a03cbe627d2c9f3cb0e2ba7093d0884e2f0381a301010202035820566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b041a499602d2051b000000024cb016ea1781a2015820566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b025840c87923eb2f90a39514e8c680182527b0acee3ddabe2181dbf6ad0f98b5af667465ce0437a5ceca87fcb20787b73a893b84df1df1bc2777421231e670aadcdf00"
+priv const VEC_GENESIS_HASH: str = "f04f38795b0b4a8a897b8402d0f667adbb45e10fb64cede7cffba79b6dbf76ea"
+priv const VEC_GENESIS_TEXT: str = "6BHTQ6K3BNFIVCL3QQBNB5THVW5ULYIPWZGO3Z6P7OTZW3N7O3VA"
+priv const VEC_GENESIS_SIGHASH: str = "9c65e15b4ec2fcfe337df24aac39ade17797d44f89d45a98f230ac7225388e1f"
+
+priv const VEC_ADD_K2_CBOR: str = "a40101025820f04f38795b0b4a8a897b8402d0f667adbb45e10fb64cede7cffba79b6dbf76ea03a4010102010358203d046e04327da3e2eb6e0e69232b115e95201294465594e514568c602c0a725f0ca26261616176646e616d65626b321781a2015820566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b0258400dc886072b643f2ccdc9fbfb46b2683413ac741bb6d9e19ed4cc6298026e0f856a69ed6863eae273ea35de83e549be90839fcef2ec5998c8ffd0fbfed2b15c0b"
+priv const VEC_ADD_K2_HASH: str = "d3e7675e09b6d6304149bb2b6c1fed4e1017b40252519b6a28999a6f2af66fe4"
+priv const VEC_ADD_K2_TEXT: str = "2PTWOXQJW3LDAQKJXMVWYH7NJYIBPNACKJIZW2RITGNG6KXWN7SA"
+priv const VEC_ADD_K2_SIGHASH: str = "091d8d3d10fdd4af4b96320e52d09081ce5d1bd8feab0954c7584be5ef7eaae7"
+
+priv const VEC_UPD_K2_CBOR: str = "a50104025820d3e7675e09b6d6304149bb2b6c1fed4e1017b40252519b6a28999a6f2af66fe40458203d046e04327da3e2eb6e0e69232b115e95201294465594e514568c602c0a725f06031781a2015820566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b025840a42be4431e57e3b5f92e7bca8626112aaf8ab1f574e0ef3a951bbae1ec946361e082c07c9800549f07b2ab51312e592844280aa3a3883caef17d43659685a80b"
+priv const VEC_UPD_K2_HASH: str = "9b890689f0da0300eed8f90f93044bf97c0cfa16dcdc1acfc44e7c3e97795b23"
+priv const VEC_UPD_K2_TEXT: str = "TOEQNCPQ3IBQB3WY7EHZGBCL7F6AZ6QW3TOBVT6EJZ6D5F3ZLMRQ"
+priv const VEC_UPD_K2_SIGHASH: str = "8b3466861501f527b207ef541b56e86b570f50e2e63c2e00d2a2df87d17d7d9f"
+
+priv const VEC_REM_K2_CBOR: str = "a401020258209b890689f0da0300eed8f90f93044bf97c0cfa16dcdc1acfc44e7c3e97795b230458203d046e04327da3e2eb6e0e69232b115e95201294465594e514568c602c0a725f1781a2015820566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b0258406b3af28696b99d99fbbd87c3a2a4c9d2719ee1fd95562928bd300b8babfea5a6c90f4f58744854af0a044dbadbe5b985cf421be462398708c5ede75f7505a80c"
+priv const VEC_REM_K2_HASH: str = "0f4e1f3910e2b07ab460b6b41116e5ebf9a4d27a68aa878a8be808cee0746c67"
+priv const VEC_REM_K2_TEXT: str = "B5HB6OIQ4KYHVNDAW22BCFXF5P42JUT2NCVIPCUL5AEM5YDUNRTQ"
+priv const VEC_REM_K2_SIGHASH: str = "2857aeb131025538d38cdd2e0dc8bd1275dac361ca0c09299723c9b78b427d8d"
+
+priv const VEC_HIST_CBOR: str = "a4010502f605a501f6028a58208d2c2da2d21195375b90d3d5d1b65989f38c206be2d5ed55b093d8bbc0f4b4ba5820108705460e2506462bb73fade0b9c67ff28b63b760d7ca4f8e0636e1e625b1d45820e55538a11422328ab9a8ad3431c7e9c2d9a37217956a698b091c33769d998def582070e83977b8a203d2cbb95f03fbdec8f08a33a8997b73d38338506785b94a1ef058205842d890e8d711972540449c60023d416dbbdd250d2de26faf1ea535274da80e5820dac92c240f8239fb0192ba21c0705695b2aba52f0cbe282997e7a7b87c3dac8258201ffe09404104b533d0a787bbb34aae0e591218e33d45a135c7fd4133478ee356582089bb1a8f67afc80123d39801116a82a704d1ff0fecd8e29e135061d1e1f0028c582032d0c08a93eeb607312a753d4e0dbaeb780fdca95341fced577841c2278f65d45820661e0f67ab064468b922f6d253a75871e546ae6498d7cdeb115bd824da3e39d70382a30101020103582000dfb46df26a2b55fd832829204fe39ce0c9ea1d0a5ba637d65a79083f0e6084a3010102010358205129b9964b33b21d76c726e627f2cedd98c3c3cf19888e006803cd1c058808b4041b1163abc5fa89cc89051bfe6e354a74b3f49c1781a201582000dfb46df26a2b55fd832829204fe39ce0c9ea1d0a5ba637d65a79083f0e60840258400436fcdb94a576ab1e8f103e58746cbc9166bb9f112769eb8c992e56931d27ec25ecd17c43e5fd8d204fa94aff5c3ac3647d83677509180fb9dedf78503ac40c"
+priv const VEC_HIST_HASH: str = "4a6313e0cd0d696c7ff9c737ea6fa3abcf77e382e9df0c834f3d1e16b3baeea8"
+priv const VEC_HIST_TEXT: str = "JJRRHYGNBVUWY77ZY436U35DVPHXPY4C5HPQZA2PHUPBNM5252UA"
+priv const VEC_HIST_SIGHASH: str = "f34f12d83807a70bd9d7c5bef557ebfa453846cdfff1ce5c60d18d7a9facf325"
+
+test "disablement KDF matches Go Argon2i vectors" {
+    let a5: [u8; 32] = [0xa5u8; 32]
+    let got_a5 = disablement_kdf(a5[..]) catch {
+        Error.Argon2Failed => { assert false; return },
+        Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+            | Error.TagForbidden | Error.MaxNestingExceeded
+            | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+            | Error.TrailingBytes | Error.BadHash | Error.BadKey
+            | Error.BadSignature | Error.NoSuchKey | Error.KeyAlreadyExists
+            | Error.InvalidAum | Error.InvalidState | Error.ParentMismatch
+            | Error.UnsignedAum | Error.CannotRemoveLastKey | Error.NotFound
+            | Error.NotEmpty | Error.NoIntersection | Error.IterationLimit
+            | Error.MultipleDistinctChains | Error.NoChainCandidates
+            | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+            | Error.RotationChainError | Error.CorruptChonk
+            | Error.RandomFailed => { assert false; return },
+    }
+    assert hex_of(got_a5[..]) == VEC_DV_A5
+    let s123: [u8; 3] = [1u8, 2u8, 3u8]
+    let got_123 = disablement_kdf(s123[..]) catch {
+        Error.Argon2Failed => { assert false; return },
+        Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+            | Error.TagForbidden | Error.MaxNestingExceeded
+            | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+            | Error.TrailingBytes | Error.BadHash | Error.BadKey
+            | Error.BadSignature | Error.NoSuchKey | Error.KeyAlreadyExists
+            | Error.InvalidAum | Error.InvalidState | Error.ParentMismatch
+            | Error.UnsignedAum | Error.CannotRemoveLastKey | Error.NotFound
+            | Error.NotEmpty | Error.NoIntersection | Error.IterationLimit
+            | Error.MultipleDistinctChains | Error.NoChainCandidates
+            | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+            | Error.RotationChainError | Error.CorruptChonk
+            | Error.RandomFailed => { assert false; return },
+    }
+    assert hex_of(got_123[..]) == VEC_DV_123
+}
+
+test "minimal and CTAP2-sorted AUM vectors match Go byte-for-byte" {
+    let a1 = AUM.empty(.AddKey)
+    a1.key = .Some(Key.empty())
+    check_aum_vector("minimal_add_key", a1,
+        "a3010102f603a30100020003f6",
+        "a81033012268cc7220b54b96b3834adcea653d88814f073cbc478fba5a9f2e21",
+        "VAIDGAJCNDGHEIFVJOLLHA2K3TVGKPMIQFHQOPF4I6H3UWU7FYQQ",
+        "a81033012268cc7220b54b96b3834adcea653d88814f073cbc478fba5a9f2e21")
+
+    let a2 = AUM.empty(.RemoveKey)
+    a2.key_id = .Some([1u8, 2u8])
+    check_aum_vector("minimal_remove_key", a2,
+        "a3010202f604420102",
+        "7cd6a911abd42e963450d3a0942c4ce149885708ca9a06315a079f6fc28f562c",
+        "PTLKSENL2QXJMNCQ2OQJILCM4FEYQVYIZKNAMMK2A6PW7QUPKYWA",
+        "7cd6a911abd42e963450d3a0942c4ce149885708ca9a06315a079f6fc28f562c")
+
+    let a3 = AUM.empty(.UpdateKey)
+    a3.key_id = .Some([1u8, 2u8])
+    a3.votes = .Some(2u64)
+    let m3: Map<str, str> = Map.new<str, str>()
+    m3.insert("a", "b")
+    a3.meta = .Some(m3)
+    check_aum_vector("minimal_update_key", a3,
+        "a5010402f604420102060207a161616162",
+        "fe7c030590a792688f583da5d8efda6bb7ede2fad1fb7be871f59944210c7eb0",
+        "7Z6AGBMQU6JGRD2YHWS5R362NO363YX22H5XX2DR6WMUIIIMP2YA",
+        "fe7c030590a792688f583da5d8efda6bb7ede2fad1fb7be871f59944210c7eb0")
+
+    let a4 = AUM.empty(.Checkpoint)
+    a4.prev_aum_hash = .Some([1u8, 2u8])
+    let st4 = State.empty()
+    st4.last_aum_hash = .Some(AUMHash.zero())
+    st4.keys = .Some([Key { kind: .Key25519, votes: 0u64, public: .Some([5u8, 6u8]), meta: .None }])
+    a4.state = .Some(st4)
+    check_aum_vector("minimal_checkpoint", a4,
+        "a301050242010205a3015820000000000000000000000000000000000000000000000000000000000000000002f60381a30101020003420506",
+        "6b4e60023e8670cd692ef0ae263da5307b534f05f81e4ca975e7348b64f34a64",
+        "NNHGAAR6QZYM22JO6CXCMPNFGB5VGTYF7APEZKLV442IWZHTJJSA",
+        "6b4e60023e8670cd692ef0ae263da5307b534f05f81e4ca975e7348b64f34a64")
+
+    check_aum_vector("minimal_noop", AUM.empty(.NoOp),
+        "a2010302f6",
+        "b611538e3f4d1170d8099f68f90808592e1fb98868ca4291ee7b674136ecc694",
+        "WYIVHDR7JUIXBWAJT5UPSCAILEXB7OMINDFEFEPOPNTUCNXMY2KA",
+        "b611538e3f4d1170d8099f68f90808592e1fb98868ca4291ee7b674136ecc694")
+
+    let a6 = AUM.empty(.UpdateKey)
+    let k1_pub = must_tl_pub(VEC_K1_PUB)
+    a6.key_id = .Some(k1_pub.key_id())
+    let m6: Map<str, str> = Map.new<str, str>()
+    m6.insert("bb", "longer")
+    m6.insert("aa", "long")
+    m6.insert("b", "short")
+    m6.insert("a", "first")
+    a6.meta = .Some(m6)
+    check_aum_vector("update_key_meta_ctap2_sort", a6,
+        "a4010402f6045820566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b07a4616165666972737461626573686f7274626161646c6f6e67626262666c6f6e676572",
+        "818f91347a0cd19d53584853ce53b2a18092d83ecd33e0163cdd310da7f31a2a",
+        "QGHZCND2BTIZ2U2YJBJ44U5SUGAJFWB6ZUZ6AFR43UYQ3J7TDIVA",
+        "818f91347a0cd19d53584853ce53b2a18092d83ecd33e0163cdd310da7f31a2a")
+
+    let hist = must_unserialize_aum(VEC_HIST_CBOR)
+    check_aum_vector("genesis_2025_11_07", hist, VEC_HIST_CBOR, VEC_HIST_HASH, VEC_HIST_TEXT, VEC_HIST_SIGHASH)
+}
+
+test "authority chain, sync offer, and missing AUMs match Go vectors" {
+    let k1_priv = must_tl_priv(VEC_K1_PRIV)
+    let k2_priv = must_tl_priv(VEC_K2_PRIV)
+    let k1_pub = must_tl_pub(VEC_K1_PUB)
+    let k2_pub = must_tl_pub(VEC_K2_PUB)
+    let gen_state = State {
+        last_aum_hash: .None
+        disablement_values: .Some([hex_vec(VEC_DV_A5)])
+        keys: .Some([Key.new_25519(k1_pub.raw32(), 2u64)])
+        state_id1: 1234567890u64
+        state_id2: 9876543210u64
+    }
+    let chonk = MemChonk.with_sip_key(test_sip())
+    let (auth, genesis) = Authority.create(mut chonk, gen_state, TlSigner { key: k1_priv }, 1000u64) catch {
+        Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+            | Error.TagForbidden | Error.MaxNestingExceeded
+            | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+            | Error.TrailingBytes | Error.BadHash | Error.BadKey
+            | Error.BadSignature | Error.NoSuchKey | Error.KeyAlreadyExists
+            | Error.InvalidAum | Error.InvalidState | Error.ParentMismatch
+            | Error.UnsignedAum | Error.CannotRemoveLastKey | Error.NotFound
+            | Error.NotEmpty | Error.NoIntersection | Error.IterationLimit
+            | Error.MultipleDistinctChains | Error.NoChainCandidates
+            | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+            | Error.RotationChainError | Error.CorruptChonk
+            | Error.RandomFailed | Error.Argon2Failed => { assert false; return },
+    }
+    check_aum_vector("chain_genesis", genesis, VEC_GENESIS_CBOR, VEC_GENESIS_HASH, VEC_GENESIS_TEXT, VEC_GENESIS_SIGHASH)
+
+    let early_chonk = MemChonk.with_sip_key(test_sip())
+    let early_auth = Authority.bootstrap(mut early_chonk, genesis.clone_exact(), 1000u64) catch {
+        Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+            | Error.TagForbidden | Error.MaxNestingExceeded
+            | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+            | Error.TrailingBytes | Error.BadHash | Error.BadKey
+            | Error.BadSignature | Error.NoSuchKey | Error.KeyAlreadyExists
+            | Error.InvalidAum | Error.InvalidState | Error.ParentMismatch
+            | Error.UnsignedAum | Error.CannotRemoveLastKey | Error.NotFound
+            | Error.NotEmpty | Error.NoIntersection | Error.IterationLimit
+            | Error.MultipleDistinctChains | Error.NoChainCandidates
+            | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+            | Error.RotationChainError | Error.CorruptChonk
+            | Error.RandomFailed | Error.Argon2Failed => { assert false; return },
+    }
+    let early_offer = early_auth.sync_offer(early_chonk) catch {
+        Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+            | Error.TagForbidden | Error.MaxNestingExceeded
+            | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+            | Error.TrailingBytes | Error.BadHash | Error.BadKey
+            | Error.BadSignature | Error.NoSuchKey | Error.KeyAlreadyExists
+            | Error.InvalidAum | Error.InvalidState | Error.ParentMismatch
+            | Error.UnsignedAum | Error.CannotRemoveLastKey | Error.NotFound
+            | Error.NotEmpty | Error.NoIntersection | Error.IterationLimit
+            | Error.MultipleDistinctChains | Error.NoChainCandidates
+            | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+            | Error.RotationChainError | Error.CorruptChonk
+            | Error.RandomFailed | Error.Argon2Failed => { assert false; return },
+    }
+
+    let k2_meta: Map<str, str> = Map.new<str, str>()
+    k2_meta.insert("name", "k2")
+    k2_meta.insert("aa", "v")
+    let k2_key = Key { kind: .Key25519, votes: 1u64, public: .Some(k2_pub.key_id()), meta: .Some(k2_meta) }
+    let u1 = auth.new_updater(.Some(TlSigner { key: k1_priv }))
+    u1.add_key(k2_key) catch { _ => { assert false; return } }
+    let add_aums = u1.finalize(chonk) catch { _ => { assert false; return } }
+    check_aum_vector("chain_add_k2", add_aums[0], VEC_ADD_K2_CBOR, VEC_ADD_K2_HASH, VEC_ADD_K2_TEXT, VEC_ADD_K2_SIGHASH)
+    auth.inform(mut chonk, add_aums, 2000u64) catch { _ => { assert false; return } }
+    assert auth.key_trusted(k2_pub.key_id().view_of())
+
+    let u2 = auth.new_updater(.Some(TlSigner { key: k1_priv }))
+    u2.set_key_vote(k2_pub.key_id().view_of(), 3u64) catch { _ => { assert false; return } }
+    let upd_aums = u2.finalize(chonk) catch { _ => { assert false; return } }
+    check_aum_vector("chain_update_k2", upd_aums[0], VEC_UPD_K2_CBOR, VEC_UPD_K2_HASH, VEC_UPD_K2_TEXT, VEC_UPD_K2_SIGHASH)
+    auth.inform(mut chonk, upd_aums, 3000u64) catch { _ => { assert false; return } }
+
+    let u3 = auth.new_updater(.Some(TlSigner { key: k1_priv }))
+    u3.remove_key(k2_pub.key_id().view_of()) catch { _ => { assert false; return } }
+    let rem_aums = u3.finalize(chonk) catch { _ => { assert false; return } }
+    check_aum_vector("chain_remove_k2", rem_aums[0], VEC_REM_K2_CBOR, VEC_REM_K2_HASH, VEC_REM_K2_TEXT, VEC_REM_K2_SIGHASH)
+    auth.inform(mut chonk, rem_aums, 4000u64) catch { _ => { assert false; return } }
+    assert !auth.key_trusted(k2_pub.key_id().view_of())
+    let _ = k2_priv
+
+    let full_offer = auth.sync_offer(chonk) catch { _ => { assert false; return } }
+    let (head_text, anc) = from_sync_offer(full_offer)
+    assert head_text == VEC_REM_K2_TEXT
+    assert anc.len() == 1u64
+    assert anc[0] == VEC_GENESIS_TEXT
+
+    let missing = auth.missing_aums(chonk, early_offer) catch { _ => { assert false; return } }
+    assert missing.len() == 3u64
+    assert hex_of(missing[0].serialize().view_of()) == VEC_ADD_K2_CBOR
+    assert hex_of(missing[1].serialize().view_of()) == VEC_UPD_K2_CBOR
+    assert hex_of(missing[2].serialize().view_of()) == VEC_REM_K2_CBOR
+    early_auth.inform(mut early_chonk, missing, 5000u64) catch { _ => { assert false; return } }
+    assert early_auth.head() == auth.head()
+}
+
+test "all three NodeKeySignature kinds and wrapped authkey match Go vectors" {
+    let k1_priv = must_tl_priv(VEC_K1_PRIV)
+    let k1_pub = must_tl_pub(VEC_K1_PUB)
+    let rot_priv = must_tl_priv(VEC_ROT_PRIV)
+    let cred_priv = must_tl_priv(VEC_CRED_PRIV)
+    let n1 = tskey.NodePublic.from_raw32(hex_32(VEC_NODE1_PUB))
+    let n2 = tskey.NodePublic.from_raw32(hex_32(VEC_NODE2_PUB))
+    let n3 = tskey.NodePublic.from_raw32(hex_32(VEC_NODE3_PUB))
+
+    let gen_state = State {
+        last_aum_hash: .None
+        disablement_values: .Some([hex_vec(VEC_DV_A5)])
+        keys: .Some([Key.new_25519(k1_pub.raw32(), 2u64)])
+        state_id1: 1u64
+        state_id2: 2u64
+    }
+    let chonk = MemChonk.with_sip_key(test_sip())
+    let (auth, _g) = Authority.create(mut chonk, gen_state, TlSigner { key: k1_priv }, 100u64) catch { _ => { assert false; return } }
+
+    let want_direct = "a501010258226e7048cc9f97c7cac14d3575254a0cc5f790cdd5979bc434a2ce75febb881ce96c61035820566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b0458409eac80c66963120bda214f940f82ed68a4ccab40fb7c1a801d77e0b6b0ecf98383072c26f1eacb644bc07a6ccddcba423fbc3d4638062286bfe95a82cc92b70706582008f88ed86b46fd660136002f102490a2755ccc0e5258108523504f690ce382a2"
+    let want_rot1 = "a401020258226e70f933afe752ac08bc58af86c81cdf6e451823d00e7340deebedda008b2ea1342d0458403344d5e57abad099689dd4073a0b747291908498f9f784f5aede67e2670653516672153a7307147ddce656f3856a7ccafb849107c357113126eaad71e0db3c0005a501010258226e7048cc9f97c7cac14d3575254a0cc5f790cdd5979bc434a2ce75febb881ce96c61035820566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b0458409eac80c66963120bda214f940f82ed68a4ccab40fb7c1a801d77e0b6b0ecf98383072c26f1eacb644bc07a6ccddcba423fbc3d4638062286bfe95a82cc92b70706582008f88ed86b46fd660136002f102490a2755ccc0e5258108523504f690ce382a2"
+    let want_rot2 = "a401020258226e7080ba4f3171b2e019a9299d4672c4f10d24c31ff6bddb862939c6d73f83441b660458401d2dc8bd138885ca703c39d592d9e82e48bd76c6e1034cefa4c2381e2d1cd996c83e199cf088015d284299307b17b8d8705656b924b519e67e0d040741ac160a05a401020258226e70f933afe752ac08bc58af86c81cdf6e451823d00e7340deebedda008b2ea1342d0458403344d5e57abad099689dd4073a0b747291908498f9f784f5aede67e2670653516672153a7307147ddce656f3856a7ccafb849107c357113126eaad71e0db3c0005a501010258226e7048cc9f97c7cac14d3575254a0cc5f790cdd5979bc434a2ce75febb881ce96c61035820566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b0458409eac80c66963120bda214f940f82ed68a4ccab40fb7c1a801d77e0b6b0ecf98383072c26f1eacb644bc07a6ccddcba423fbc3d4638062286bfe95a82cc92b70706582008f88ed86b46fd660136002f102490a2755ccc0e5258108523504f690ce382a2"
+    let want_cred = "a40103035820566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b0458401307d3379a4fe5b7f3d53936499513983fc948806b61d78e7af6af56e48f0aacbdf983aeabf5eed4238ae63563722ca25db1ea83b66fab7707a49e3e3037680e065820c33161c74b9fddc56f2bf7408085042c9f42d2b33c2d536856e07e4250a1ff40"
+    let want_wrapped = "a401020258226e70f933afe752ac08bc58af86c81cdf6e451823d00e7340deebedda008b2ea1342d045840c98c33b560461f3847ac273d300ae0a49dbb4f2cc19eb4c546e03c6b8bfee69d840c883b3615252ed7aae40b9fd722e504a12af0b8759354b301adf9e016df0605a40103035820566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b0458401307d3379a4fe5b7f3d53936499513983fc948806b61d78e7af6af56e48f0aacbdf983aeabf5eed4238ae63563722ca25db1ea83b66fab7707a49e3e3037680e065820c33161c74b9fddc56f2bf7408085042c9f42d2b33c2d536856e07e4250a1ff40"
+
+    let direct_bytes = hex_vec(want_direct)
+    auth.node_key_authorized(n1, direct_bytes.view_of()) catch { _ => { assert false; return } }
+    let direct_sig = must_unserialize_nks(want_direct)
+    assert hex_of(direct_sig.sig_hash()[..]) == "eb7ea814e775dffa7ec3827dea3dd6551bc21e6fdad11548e182699b1bf2a284"
+
+    let got_rot1 = resign_nks(rot_priv, n2, direct_bytes.view_of()) catch { _ => { assert false; return } }
+    assert hex_of(got_rot1.view_of()) == want_rot1
+    auth.node_key_authorized(n2, got_rot1.view_of()) catch { _ => { assert false; return } }
+
+    let got_rot2 = resign_nks(rot_priv, n3, got_rot1.view_of()) catch { _ => { assert false; return } }
+    assert hex_of(got_rot2.view_of()) == want_rot2
+    let details_opt = auth.node_key_authorized_with_details(n3, got_rot2.view_of()) catch { _ => { assert false; return } }
+    let .Some(details) = details_opt else { assert false; return }
+    assert details.prev_node_keys.len() == 2u64
+    assert details.prev_node_keys[0] == n2
+    assert details.prev_node_keys[1] == n1
+    assert details.initial_sig.sig_kind is .Direct
+
+    let cred_bytes = hex_vec(want_cred)
+    let cred_alone_rejected = try {
+        auth.node_key_authorized(n1, cred_bytes.view_of())?
+        false
+    } catch {
+        Error.CredentialCannotAuthorizeAlone => true,
+        Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+            | Error.TagForbidden | Error.MaxNestingExceeded
+            | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+            | Error.TrailingBytes | Error.BadHash | Error.BadKey
+            | Error.BadSignature | Error.NoSuchKey | Error.KeyAlreadyExists
+            | Error.InvalidAum | Error.InvalidState | Error.ParentMismatch
+            | Error.UnsignedAum | Error.CannotRemoveLastKey | Error.NotFound
+            | Error.NotEmpty | Error.NoIntersection | Error.IterationLimit
+            | Error.MultipleDistinctChains | Error.NoChainCandidates
+            | Error.StateIdMismatch | Error.RotationChainError | Error.CorruptChonk
+            | Error.RandomFailed | Error.Argon2Failed => false,
+    }
+    assert cred_alone_rejected
+
+    let cred_sig = must_unserialize_nks(want_cred)
+    let got_wrapped = sign_by_credential(cred_priv.raw64()[..], cred_sig, n2) catch { _ => { assert false; return } }
+    assert hex_of(got_wrapped.view_of()) == want_wrapped
+    auth.node_key_authorized(n2, got_wrapped.view_of()) catch { _ => { assert false; return } }
+
+    let wrapped_ak = "tskey-auth-tka-wrapped-test--TLpAEDA1ggVmE1oguYECI9QAKHVIKgaazTVuC1WanhhEMVgqyuzxsEWEATB9M3mk/lt/PVOTZJlROYP8lIgGth14569q9W5I8KrL35g66r9e7UI4rmNWNyLKJdseqDtm+rdweknj4wN2gOBlggwzFhx0uf3cVvK/dAgIUELJ9C0rM8LVNoVuB+QlCh/0A-PIXH7Iyfr0UXyIVvKLLPKL7kb4Yughx8gRIT3QOBntTDMWHHS5/dxW8r90CAhQQsn0LSszwtU2hW4H5CUKH/QA"
+    let parsed = decode_wrapped_authkey(wrapped_ak)
+    assert parsed.is_wrapped
+    assert parsed.auth_key == "tskey-auth-tka-wrapped-test"
+    let .Some(parsed_sig) = parsed.sig else { assert false; return }
+    let signed_from_ak = sign_by_credential(parsed.priv_bytes.view_of(), parsed_sig, n2) catch { _ => { assert false; return } }
+    assert hex_of(signed_from_ak.view_of()) == want_wrapped
+    parsed.wipe()
+}
+
+test "fork resolution matches all three Go vector rules" {
+    let k1_pub = must_tl_pub(VEC_K1_PUB)
+    let k2_pub = must_tl_pub(VEC_K2_PUB)
+    let state = State {
+        last_aum_hash: .None
+        disablement_values: .Some([hex_vec(VEC_DV_123)])
+        keys: .Some([
+            Key.new_25519(k1_pub.raw32(), 2u64)
+            Key.new_25519(k2_pub.raw32(), 1u64)
+        ])
+        state_id1: 42u64
+        state_id2: 99u64
+    }
+    let fw1 = must_unserialize_aum("a40103025820410d5a3513267a24d4ccf33647f8054877ab9becd44fd2b769e6387371a9f3720441011781a20158203d046e04327da3e2eb6e0e69232b115e95201294465594e514568c602c0a725f025840f970bde6c9384fced20ab37a5e19005102bc3404a201892bd420f6b1d14ec710c77d757adb53b2af2930d664287f79e0c8ee842ebb1e828115126ba802ece009")
+    let fw2 = must_unserialize_aum("a40103025820410d5a3513267a24d4ccf33647f8054877ab9becd44fd2b769e6387371a9f3720441021781a2015820566135a20b9810223d4002875482a069acd356e0b559a9e184431582acaecf1b025840804cec982e7e7680d9cabed8aeee37ea41d912f928dc3f942cf349d0776415d8dec26a07a8f5434ce875e70eb8c8e114cb20501b181fecb745c3d73ceebc620d")
+    let win_w = pick_next_aum(state, [fw1, fw2]) catch { _ => { assert false; return } }
+    assert hex_of(win_w.hash().bytes[..]) == "567693f70ec7b97fe1ab714f3c48e280e56d3b6e6dd14e18ee730cc118250b40"
+
+    let fr1 = must_unserialize_aum("a40103025820410d5a3513267a24d4ccf33647f8054877ab9becd44fd2b769e6387371a9f3720441031781a20158203d046e04327da3e2eb6e0e69232b115e95201294465594e514568c602c0a725f025840ef8db98c26916d3bfaeeed7524b336bb72ed6ef319bad8a12f2c4e98b99b4e39873a23987dfbc6188b08e2170c1e8e74854f3baf0a70ef9b69d02d5b99f06303")
+    let fr2 = must_unserialize_aum("a40102025820410d5a3513267a24d4ccf33647f8054877ab9becd44fd2b769e6387371a9f3720458203d046e04327da3e2eb6e0e69232b115e95201294465594e514568c602c0a725f1781a20158203d046e04327da3e2eb6e0e69232b115e95201294465594e514568c602c0a725f025840665ebddb33eeabdc1c1d9ef3e73a19db0f6b84a1ff12e844ab95cf8778252f4a7a3fd1c4621feecb5f64cfe686c6234541ff7b05390f23dcc377960280529300")
+    let win_r = pick_next_aum(state, [fr1, fr2]) catch { _ => { assert false; return } }
+    assert hex_of(win_r.hash().bytes[..]) == "1482fc762aa6781e64d7004ffecc76c826017d2d8e24e21c6ddda0390bba12b9"
+
+    let fh1 = must_unserialize_aum("a40103025820410d5a3513267a24d4ccf33647f8054877ab9becd44fd2b769e6387371a9f3720441041781a20158203d046e04327da3e2eb6e0e69232b115e95201294465594e514568c602c0a725f02584004c68e260d9d1bf52a05f1e2c6114937ee88b1e6f4fdeab903306b3b1317621938c2ac89c90db48ad952253d622b6549ec5651f4ba5593df09bbb0f23d255208")
+    let fh2 = must_unserialize_aum("a40103025820410d5a3513267a24d4ccf33647f8054877ab9becd44fd2b769e6387371a9f3720441051781a20158203d046e04327da3e2eb6e0e69232b115e95201294465594e514568c602c0a725f025840d88551ad9d5de8a4bae1ee541f2b5b807fdc450239c65f924cb2c2d4078f1749e6af771ba302407b20eb5ffbd8de5d2b4d86cff125e9cc53ffb92252f1cd4e09")
+    let win_h = pick_next_aum(state, [fh1, fh2]) catch { _ => { assert false; return } }
+    assert hex_of(win_h.hash().bytes[..]) == "104d0cf661e754879ca5a5849c3c78f8cd9ac02ade804f10a666ca0bab35f163"
+}

@@ -23,6 +23,12 @@ priv struct PendingSetDns {
     pub req: tailcfg.SetDNSRequest,
 }
 
+priv struct TkaPending {
+    kind: TkaRpcKind
+    path: str
+    body: Vec<u8>
+}
+
 /// One control-plane client. Linear because it owns sockets and TLS streams; consume it with
 /// [[Client.close]].
 pub struct Client {
@@ -71,6 +77,11 @@ pub struct Client {
     priv set_dns_stream: u32 = 0,
     priv set_dns_id: u64 = 0,
     priv set_dns_deadline: Option<u64> = .None,
+    priv tka_head: str = "",
+    priv tka_stream: u32 = 0,
+    priv tka_deadline: Option<u64> = .None,
+    priv tka_pending: Option<TkaPending> = .None,
+    priv tka_active: Option<TkaRpcKind> = .None,
     priv update_needed: bool = false,
     priv update_dirty: bool = false,
     priv events: Vec<Event>,
@@ -198,6 +209,11 @@ pub fn Client.new(config: Config) -> Client needs { std.sys.TlsRoots } fails { E
         set_dns_stream: 0,
         set_dns_id: 0,
         set_dns_deadline: .None,
+        tka_head: cfg.tka_head.clone(),
+        tka_stream: 0,
+        tka_deadline: .None,
+        tka_pending: .None,
+        tka_active: .None,
         update_needed: false,
         update_dirty: false,
         events: Vec.new<Event>(),
@@ -258,6 +274,8 @@ pub fn Client.close(move c: Client) needs { std.sys.Net } {
     c.cfg.node_key = zero_node
     c.cfg.old_node_key = .None
     c.cfg.auth_key = ""
+    c.cfg.nl_key = .None
+    c.cfg.node_key_signature = []
     c.node_key = zero_node
     c.old_node_key = .None
     c.trying_node_key = .None
@@ -382,6 +400,7 @@ pub fn Client.next_deadline(c: Client) -> Option<u64> {
     d = min_deadline(d, c.update_deadline)
     d = min_deadline(d, c.set_dns_deadline)
     d = min_deadline(d, c.head_deadline)
+    d = min_deadline(d, c.tka_deadline)
     d = min_deadline(d, c.watchdog_at)
     d
 }
@@ -585,6 +604,119 @@ pub fn Client.set_dns(
     }
     c.set_dns_queue.push(PendingSetDns { id, req })
     if c.started { pump(mut c, now_ms, wall) }
+}
+
+/// True while a Tailnet Lock RPC is queued or in flight.
+pub fn Client.tka_in_flight(c: Client) -> bool {
+    c.tka_pending is .Some(_) || c.tka_stream != 0u32
+}
+
+/// Queues `/machine/tka/bootstrap`. Returns false when the node key is missing or a TKA RPC
+/// is already in flight.
+pub fn Client.tka_bootstrap(
+    mut c: Client,
+    head: str,
+    now_ms: u64,
+    wall: std.time.Timestamp,
+) -> bool needs { std.sys.Net, std.sys.Random } {
+    let nk_opt: Option<tskey.NodePublic> = Client.node_public(c)
+    let .Some(nk) = nk_opt else { return false }
+    let req = tailcfg.TKABootstrapRequest {
+        version: CAPABILITY_VERSION,
+        node_key: nk,
+        head: head.clone(),
+    }
+    let body: str = std.json.encode<tailcfg.TKABootstrapRequest>(req)
+    queue_tka(mut c, .Bootstrap, TKA_BOOTSTRAP_PATH, std.bytes.of_str(body), now_ms, wall)
+}
+
+/// Queues `/machine/tka/sync/offer`.
+pub fn Client.tka_sync_offer(
+    mut c: Client,
+    head: str,
+    ancestors: Vec<str>,
+    now_ms: u64,
+    wall: std.time.Timestamp,
+) -> bool needs { std.sys.Net, std.sys.Random } {
+    let nk_opt: Option<tskey.NodePublic> = Client.node_public(c)
+    let .Some(nk) = nk_opt else { return false }
+    let req = tailcfg.TKASyncOfferRequest {
+        version: CAPABILITY_VERSION,
+        node_key: nk,
+        head: head.clone(),
+        ancestors: ancestors.clone(),
+    }
+    let body: str = std.json.encode<tailcfg.TKASyncOfferRequest>(req)
+    queue_tka(mut c, .SyncOffer, TKA_SYNC_OFFER_PATH, std.bytes.of_str(body), now_ms, wall)
+}
+
+/// Queues `/machine/tka/sync/send`.
+pub fn Client.tka_sync_send(
+    mut c: Client,
+    head: str,
+    missing_aums: Vec<Vec<u8>>,
+    interactive: bool,
+    now_ms: u64,
+    wall: std.time.Timestamp,
+) -> bool needs { std.sys.Net, std.sys.Random } {
+    let nk_opt: Option<tskey.NodePublic> = Client.node_public(c)
+    let .Some(nk) = nk_opt else { return false }
+    let req = tailcfg.TKASyncSendRequest {
+        version: CAPABILITY_VERSION,
+        node_key: nk,
+        head: head.clone(),
+        missing_aums: missing_aums.clone(),
+        interactive,
+    }
+    let body: str = std.json.encode<tailcfg.TKASyncSendRequest>(req)
+    queue_tka(mut c, .SyncSend, TKA_SYNC_SEND_PATH, std.bytes.of_str(body), now_ms, wall)
+}
+
+/// Queues `/machine/tka/sign`.
+pub fn Client.tka_sign(
+    mut c: Client,
+    signature: Vec<u8>,
+    now_ms: u64,
+    wall: std.time.Timestamp,
+) -> bool needs { std.sys.Net, std.sys.Random } {
+    let nk_opt: Option<tskey.NodePublic> = Client.node_public(c)
+    let .Some(nk) = nk_opt else { return false }
+    let req = tailcfg.TKASubmitSignatureRequest {
+        version: CAPABILITY_VERSION,
+        node_key: nk,
+        signature: signature.clone(),
+    }
+    let body: str = std.json.encode<tailcfg.TKASubmitSignatureRequest>(req)
+    queue_tka(mut c, .Sign, TKA_SIGN_PATH, std.bytes.of_str(body), now_ms, wall)
+}
+
+priv fn queue_tka(
+    mut c: Client,
+    kind: TkaRpcKind,
+    path: str,
+    body: Vec<u8>,
+    now: u64,
+    wall: std.time.Timestamp,
+) -> bool needs { std.sys.Net, std.sys.Random } {
+    if c.tka_pending is .Some(_) || c.tka_stream != 0u32 { return false }
+    c.tka_pending = .Some(TkaPending { kind, path: path.clone(), body: body.clone() })
+    if c.started { pump(mut c, now, wall) }
+    true
+}
+
+/// Updates the local Tailnet Lock authority head sent in `MapRequest.TKAHead`. Returns whether
+/// it changed. When logged in, a lite map update carries the new value to control.
+pub fn Client.set_tka_head(
+    mut c: Client,
+    head: str,
+    now_ms: u64,
+    wall: std.time.Timestamp,
+) -> bool needs { std.sys.Net, std.sys.Random } {
+    if c.tka_head == head { return false }
+    c.tka_head = head.clone()
+    mark_update_needed(mut c)
+    if c.started { pump(mut c, now_ms, wall) }
+    true
 }
 
 /// Logs out: sends a register request with an expiry in the far past and, on success, closes
@@ -819,6 +951,69 @@ priv fn regen_node_key(mut c: Client) -> bool needs { std.sys.Random } {
     true
 }
 
+priv fn register_nl_public(c: Client) -> tailcfg.TLPublic {
+    match c.cfg.nl_key {
+        .Some(k) => {
+            let r: Result<tskey.TLPublic, tskey.Error> = try { k.public()? }
+            match move r {
+                .Ok(p) => tailcfg.TLPublic.from_raw32(tskey.TLPublic.raw32(p))
+                .Err(_) => tailcfg.TLPublic.zero()
+            }
+        }
+        .None => tailcfg.TLPublic.zero()
+    }
+}
+
+/// Returns the auth key to send and the node-key signature for `node_pub`. A wrapped
+/// pre-auth key is unwrapped and its credential signs the node key; otherwise a configured
+/// old signature is re-signed for a rotating node key when a Tailnet Lock key is present.
+priv fn register_auth_and_sig(c: Client, node_pub: tskey.NodePublic) -> (str, Vec<u8>) {
+    let base_auth: str = c.cfg.auth_key.clone()
+    let base_sig: Vec<u8> = c.cfg.node_key_signature.clone()
+    if base_auth.contains("--TL") {
+        let parsed = tka.decode_wrapped_authkey(base_auth)
+        if parsed.is_wrapped {
+            let auth_key: str = parsed.auth_key.clone()
+            let sig_out: Vec<u8> = []
+            if parsed.priv_bytes.len() > 0u64 {
+                match parsed.sig {
+                    .Some(wrapped_sig) => {
+                        let r: Result<Vec<u8>, tka.Error> = try {
+                            tka.sign_by_credential(parsed.priv_bytes.view_of(), wrapped_sig.clone_exact(), node_pub)?
+                        }
+                        match move r {
+                            .Ok(v) => sig_out = v
+                            .Err(_) => sig_out = []
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            parsed.wipe()
+            let chosen: Vec<u8> = if sig_out.len() > 0u64 { sig_out } else { base_sig }
+            return (auth_key, chosen)
+        }
+        parsed.wipe()
+    }
+    let sig: Vec<u8> = match (c.trying_node_key, c.old_node_key, c.cfg.nl_key) {
+        (.Some(_), .Some(_), .Some(nl)) => {
+            if base_sig.len() == 0u64 {
+                base_sig
+            } else {
+                let r: Result<Vec<u8>, tka.Error> = try {
+                    tka.resign_nks(nl, node_pub, base_sig.view_of())?
+                }
+                match move r {
+                    .Ok(v) => v
+                    .Err(_) => []
+                }
+            }
+        }
+        _ => base_sig,
+    }
+    (base_auth, sig)
+}
+
 priv fn build_register_body(mut c: Client, followup: str, logout: bool) -> str fails { Error } {
     let hi_opt: Option<tailcfg.Hostinfo> = effective_hostinfo(c)
     let .Some(hi) = hi_opt else { fail Error.MissingHostinfo }
@@ -855,11 +1050,13 @@ priv fn build_register_body(mut c: Client, followup: str, logout: bool) -> str f
         },
         .None => tskey.NodePublic.from_raw32([0u8; 32]),
     }
-    let auth_opt: Option<tailcfg.RegisterResponseAuth> = if c.cfg.auth_key.len > 0u64 {
-        .Some(tailcfg.RegisterResponseAuth { oauth2_token: .None, auth_key: c.cfg.auth_key.clone() })
+    let (auth_text, node_sig) = register_auth_and_sig(c, node_pub)
+    let auth_opt: Option<tailcfg.RegisterResponseAuth> = if auth_text.len > 0u64 {
+        .Some(tailcfg.RegisterResponseAuth { oauth2_token: .None, auth_key: auth_text })
     } else {
         .None
     }
+    let sig_opt: Option<Vec<u8>> = if node_sig.len() > 0u64 { .Some(node_sig) } else { .None }
     let expiry: tailcfg.Time = if logout {
         tailcfg.Time.from_unix_ms(123_000i64)
     } else {
@@ -869,13 +1066,13 @@ priv fn build_register_body(mut c: Client, followup: str, logout: bool) -> str f
         version: CAPABILITY_VERSION,
         node_key: node_pub,
         old_node_key: old_pub,
-        nl_key: tailcfg.TLPublic.zero(),
+        nl_key: register_nl_public(c),
         auth: auth_opt,
         expiry,
         followup: followup.clone(),
         hostinfo: .Some(hi),
         ephemeral: c.cfg.ephemeral,
-        node_key_signature: .None,
+        node_key_signature: sig_opt,
         signature_type: "",
         timestamp: .None,
         device_cert: [],
@@ -908,6 +1105,7 @@ priv fn build_map_body(mut c: Client, stream: bool, omit_peers: bool) -> str fai
         eps.push(ep.addr)
         ep_types.push(ep.kind)
     }
+    let tka_head: str = c.tka_head.clone()
     let req = tailcfg.MapRequest {
         version: CAPABILITY_VERSION,
         compress: "zstd",
@@ -923,7 +1121,7 @@ priv fn build_map_body(mut c: Client, stream: bool, omit_peers: bool) -> str fai
         map_session_seq: 0i64,
         endpoints: eps,
         endpoint_types: ep_types,
-        tka_head: "",
+        tka_head,
         read_only: false,
         omit_peers,
         debug_flags: [],
@@ -1131,6 +1329,41 @@ priv fn send_set_dns_request(mut c: Client, now: u64, wall: std.time.Timestamp) 
             c.proto = .Some(proto)
             c.events.push(Event.SetDnsDone { id: req_id, ok: false, status: 0u16, message: std.text.show(e) })
             fail_main(mut c, now, e)
+        },
+    }
+}
+
+priv fn send_tka_request(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Random } {
+    let pending_opt = std.mem.take(mut c.tka_pending)
+    let .Some(pending) = pending_opt else { return }
+    let path: str = join_path(c.base_path, pending.path)
+    let body_v: Vec<u8> = pending.body
+    let lb_keys: Vec<str> = map_lb_keys(c)
+    let proto_o = std.mem.take(mut c.proto)
+    let .Some(proto) = proto_o else {
+        c.tka_pending = .Some(pending)
+        return
+    }
+    let res: std.Result<u32, Error> = try {
+        std.Result.Ok(proto.open_request(.Tka, "GET", path, body_v.view_of(), true, lb_keys)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match move res {
+        .Ok(id) => {
+            proto.drain_out(mut c.main_tx)
+            c.proto = .Some(proto)
+            c.tka_stream = id
+            c.tka_active = .Some(pending.kind)
+            c.tka_deadline = .Some(add_ms(now, TKA_TIMEOUT_MS))
+        },
+        .Err(e) => {
+            c.proto = .Some(proto)
+            c.events.push(Event.TkaResponse { kind: pending.kind, status: 0u16, body: [], failed: true })
+            let is_h2: bool = e is .H2Failure { stream: _, code: _ }
+            if is_h2 {
+                fail_main(mut c, now, e)
+            }
         },
     }
 }
@@ -1405,6 +1638,17 @@ priv fn handle_timers(mut c: Client, now: u64, wall: std.time.Timestamp) needs {
         cancel_proto_stream(mut c, sid)
         c.events.push(Event.PingHeadDone { ok: false, status: 0 })
     }
+    if c.tka_stream != 0u32 && c.tka_deadline is .Some(t) && now >= t {
+        let sid: u32 = c.tka_stream
+        c.tka_stream = 0
+        c.tka_deadline = .None
+        cancel_proto_stream(mut c, sid)
+        let tka_kind = std.mem.take(mut c.tka_active)
+        match tka_kind {
+            .Some(kind) => c.events.push(Event.TkaResponse { kind, status: 0u16, body: [], failed: true })
+            .None => {}
+        }
+    }
     // Map watchdog.
     if c.map_stream != 0u32 && c.watchdog_at is .Some(t) && now >= t {
         map_failure(mut c, now, Error.MapWatchdog, .None)
@@ -1482,6 +1726,8 @@ priv fn pump(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.
                 open_map_stream(mut c, now, wall)
             } else if (c.update_needed || c.update_dirty) && c.update_stream == 0u32 && c.update_retry_at is .None {
                 send_update_request(mut c, now, wall)
+            } else if c.tka_pending is .Some(_) && c.tka_stream == 0u32 {
+                send_tka_request(mut c, now)
             }
         }
         if c.logged_in && !c.pending_logout && c.set_dns_stream == 0u32 && c.set_dns_queue.len() > 0u64 {
@@ -1583,6 +1829,18 @@ priv fn handle_proto_event(
                     c.watchdog_at = .None
                     handle_map_rejected(mut c, status, retry_after, body, now)
                 },
+                .Tka => {
+                    if stream != c.tka_stream && c.tka_stream != 0u32 {
+                        return
+                    }
+                    c.tka_stream = 0
+                    c.tka_deadline = .None
+                    let tka_kind = std.mem.take(mut c.tka_active)
+                    match tka_kind {
+                        .Some(kind) => c.events.push(Event.TkaResponse { kind, status, body, failed: false })
+                        .None => {}
+                    }
+                },
             }
         },
         .SmallReset { stream, kind, code: _ } => {
@@ -1635,6 +1893,18 @@ priv fn handle_proto_event(
                 .Map => {
                     if stream == c.map_stream || c.map_stream == 0u32 {
                         map_failure(mut c, now, Error.Protocol, .None)
+                    }
+                },
+                .Tka => {
+                    if stream != c.tka_stream && c.tka_stream != 0u32 {
+                        return
+                    }
+                    c.tka_stream = 0
+                    c.tka_deadline = .None
+                    let tka_kind = std.mem.take(mut c.tka_active)
+                    match tka_kind {
+                        .Some(kind) => c.events.push(Event.TkaResponse { kind, status: 0u16, body: [], failed: true })
+                        .None => {}
                     }
                 },
             }
@@ -1726,6 +1996,24 @@ priv fn handle_register_response(
         let msg: str = redact_server_text(resp.error)
         fail_permanent(mut c, Error.RegisterRejected { message: msg })
         return
+    }
+    // Control asks for a node-key rotation by returning the old node-key signature in
+    // RegisterResponse.NodeKeySignature. Keep it so the retry can re-sign the new key.
+    if resp.node_key_signature is .Some(old_sig) {
+        if old_sig.len() > 0u64 {
+            c.cfg.node_key_signature = old_sig.clone()
+            if c.regen_used || is_followup {
+                schedule_auth_retry(mut c, now, Error.NodeKeyExpiredAgain, .None)
+                return
+            }
+            c.regen_used = true
+            if regen_node_key(mut c) {
+                c.followup_send = false
+                return
+            }
+            schedule_auth_retry(mut c, now, Error.RandomFailed, .None)
+            return
+        }
     }
     if resp.node_key_expired {
         if c.regen_used || is_followup {

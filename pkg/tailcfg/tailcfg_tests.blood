@@ -2,6 +2,12 @@
 /// Tailcfg wire tests: golden MapResponse decode, delta semantics, null handling, integer maps,
 /// RFC3339 times, prefixes, raw JSON and stream framing.
 namespace tailcfg
+priv fn bytes_copy(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len)
+    out.push_bytes(b)
+    out
+}
+
 
 const GOLDEN_MAP_RESPONSE: str = r#"{
   "MapSessionHandle": "sess",
@@ -753,4 +759,53 @@ test "SetDNSRequest and SetDNSResponse round-trip JSON and NetmapState.cert_doma
     let ch: Vec<Change> = nm.apply(move mr, 1u64)
     assert ch.len() == 1u64
     assert nm.cert_domains() == ["node.tail.ts.net"]
+}
+
+test "TKA request and response structs round-trip Go-compatible JSON" {
+    let node_key = tskey.NodePublic.from_raw32([7u8; 32])
+    let breq = TKABootstrapRequest { version: 119i64, node_key, head: "ABC" }
+    let breq_json = std.json.encode<TKABootstrapRequest>(breq)
+    assert breq_json == "{\"Version\":119,\"NodeKey\":\"nodekey:0707070707070707070707070707070707070707070707070707070707070707\",\"Head\":\"ABC\"}"
+    let breq2 = std.json.decode<TKABootstrapRequest>(breq_json)?
+    assert breq2.version == 119i64 && breq2.head == "ABC" && breq2.node_key == node_key
+
+    let bresp = std.json.decode<TKABootstrapResponse>("{\"GenesisAUM\":\"AQID\",\"DisablementSecret\":\"BAU=\"}")?
+    assert bresp.genesis_aum == b"\x01\x02\x03"
+    assert bresp.disablement_secret == b"\x04\x05"
+    let bresp2 = std.json.decode<TKABootstrapResponse>(std.json.encode(bresp))?
+    assert bresp2.genesis_aum == b"\x01\x02\x03" && bresp2.disablement_secret == b"\x04\x05"
+
+    let oreq = TKASyncOfferRequest { version: 119i64, node_key, head: "H", ancestors: ["A", "B"] }
+    let oreq2 = std.json.decode<TKASyncOfferRequest>(std.json.encode(oreq))?
+    assert oreq2.head == "H" && oreq2.ancestors.len() == 2u64 && oreq2.ancestors[1] == "B"
+
+    let oresp = std.json.decode<TKASyncOfferResponse>("{\"Head\":\"H\",\"Ancestors\":null,\"MissingAUMs\":[\"AQI=\",null,\"AwQ=\"]}")?
+    assert oresp.head == "H" && oresp.ancestors.len() == 0u64
+    assert oresp.missing_aums.len() == 3u64 && oresp.missing_aums[0] == b"\x01\x02"
+    assert oresp.missing_aums[1].len() == 0u64 && oresp.missing_aums[2] == b"\x03\x04"
+    let oresp2 = std.json.decode<TKASyncOfferResponse>(std.json.encode(oresp))?
+    assert oresp2.missing_aums.len() == 3u64 && oresp2.missing_aums[2] == b"\x03\x04"
+
+    let sreq = TKASyncSendRequest { version: 119i64, node_key, head: "H2", missing_aums: [bytes_copy(b"\x01")], interactive: false }
+    let sreq_json = std.json.encode<TKASyncSendRequest>(sreq)
+    assert sreq_json.contains("\"Interactive\":false") && sreq_json.contains("\"MissingAUMs\":[\"AQ==\"]")
+    let sreq2 = std.json.decode<TKASyncSendRequest>(sreq_json)?
+    assert sreq2.head == "H2" && sreq2.missing_aums.len() == 1u64 && sreq2.missing_aums[0] == b"\x01"
+    let sresp = std.json.decode<TKASyncSendResponse>("{\"Head\":\"H3\"}")?
+    assert sresp.head == "H3"
+
+    let sigreq = TKASubmitSignatureRequest { version: 119i64, node_key, signature: bytes_copy(b"\x09\x08") }
+    let sigreq2 = std.json.decode<TKASubmitSignatureRequest>(std.json.encode(sigreq))?
+    assert sigreq2.signature == b"\x09\x08"
+    let sigresp = std.json.decode<TKASubmitSignatureResponse>("{}")?
+    let _ = sigresp
+
+    let rr = RegisterRequest.zero()
+    rr.node_key_signature = .Some(bytes_copy(b"\xaa\xbb"))
+    let rr2 = std.json.decode<RegisterRequest>(std.json.encode(rr))?
+    assert rr2.node_key_signature == Option.Some(bytes_copy(b"\xaa\xbb"))
+    let mr = MapRequest.zero()
+    mr.tka_head = "HEADTXT"
+    let mr2 = std.json.decode<MapRequest>(std.json.encode(mr))?
+    assert mr2.tka_head == "HEADTXT"
 }

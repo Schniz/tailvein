@@ -1,0 +1,387 @@
+// Ported from tailscale.com/tka/{state,limits}.go (BSD-3-Clause)
+/// TKA state machine, disablement KDF and protocol bounds.
+namespace tka
+
+/// Protocol bounds from `tailscale.com/tka/limits.go`.
+pub const MAX_DISABLEMENT_VALUES: u64 = 32u64
+pub const MAX_KEYS: u64 = 512u64
+pub const MAX_SYNC_ITER: u64 = 2000u64
+pub const MAX_SYNC_HEAD_INTERSECTION_ITER: u64 = 1000u64
+pub const MAX_SCAN_ITERATIONS: u64 = 2000u64
+pub const DISABLEMENT_LENGTH: u64 = 32u64
+
+/// Tailnet Key Authority state at an instant in time (Go `tka.State`).
+@derive(Eq)
+pub struct State {
+    pub last_aum_hash: Option<AUMHash>
+    pub disablement_values: Option<Vec<Vec<u8>>>
+    pub keys: Option<Vec<Key>>
+    pub state_id1: u64
+    pub state_id2: u64
+}
+
+pub fn State.empty() -> State {
+    State {
+        last_aum_hash: .None
+        disablement_values: .None
+        keys: .None
+        state_id1: 0u64
+        state_id2: 0u64
+    }
+}
+
+pub fn State.clone_exact(s: State) -> State {
+    let dvs: Option<Vec<Vec<u8>>> = match s.disablement_values {
+        .Some(list) => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(list.len())
+            for i in 0..list.len() {
+                let c: Vec<u8> = Vec.with_capacity<u8>(list[i].len())
+                c.push_bytes(list[i].view_of())
+                out.push(c)
+            }
+            .Some(out)
+        }
+        .None => .None
+    }
+    let ks: Option<Vec<Key>> = match s.keys {
+        .Some(list) => {
+            let out: Vec<Key> = Vec.with_capacity<Key>(list.len())
+            for i in 0..list.len() {
+                out.push(list[i].clone_exact())
+            }
+            .Some(out)
+        }
+        .None => .None
+    }
+    State {
+        last_aum_hash: s.last_aum_hash
+        disablement_values: dvs
+        keys: ks
+        state_id1: s.state_id1
+        state_id2: s.state_id2
+    }
+}
+
+priv fn clone_for_update(s: State, update: AUM) -> State {
+    let out = s.clone_exact()
+    out.last_aum_hash = .Some(update.hash())
+    out
+}
+
+pub fn State.encode_cbor(s: State, mut out: std.bytes.Bytes) {
+    let fields: u64 = 3u64
+    if s.state_id1 != 0u64 { fields += 1u64 }
+    if s.state_id2 != 0u64 { fields += 1u64 }
+    cbor_put_head(mut out, 5u8, fields)
+    cbor_put_uint(mut out, 1u64)
+    match s.last_aum_hash {
+        .Some(h) => cbor_put_bytes(mut out, h.bytes[..])
+        .None => cbor_put_null(mut out)
+    }
+    cbor_put_uint(mut out, 2u64)
+    match s.disablement_values {
+        .Some(list) => {
+            cbor_put_head(mut out, 4u8, list.len())
+            for i in 0..list.len() {
+                cbor_put_bytes(mut out, list[i].view_of())
+            }
+        }
+        .None => cbor_put_null(mut out)
+    }
+    cbor_put_uint(mut out, 3u64)
+    match s.keys {
+        .Some(list) => {
+            cbor_put_head(mut out, 4u8, list.len())
+            for i in 0..list.len() {
+                list[i].encode_cbor(mut out)
+            }
+        }
+        .None => cbor_put_null(mut out)
+    }
+    if s.state_id1 != 0u64 {
+        cbor_put_uint(mut out, 4u64)
+        cbor_put_uint(mut out, s.state_id1)
+    }
+    if s.state_id2 != 0u64 {
+        cbor_put_uint(mut out, 5u64)
+        cbor_put_uint(mut out, s.state_id2)
+    }
+}
+
+pub fn State.decode_cbor(data: [u8], mut r: CborReader) -> State fails { Error } {
+    let count: u64 = cbor_enter_map(data, mut r)?
+    let seen = cbor_new_seen(r)
+    let out = State.empty()
+    for _i in 0..count {
+        let key_opt = cbor_read_int_key(data, mut r, mut seen)?
+        match key_opt {
+            .Some(1u64) => {
+                if cbor_peek_is_null(data, r) {
+                    r.at += 1u64
+                    out.last_aum_hash = .None
+                } else {
+                    let b = cbor_read_bytes(data, mut r)?
+                    if b.len() != 32u64 { fail Error.BadHash }
+                    let h: [u8; 32] = [0u8; 32]
+                    for j in 0..32u64 { h[j] = b[j] }
+                    out.last_aum_hash = .Some(AUMHash { bytes: h })
+                }
+            }
+            .Some(2u64) => {
+                if cbor_peek_is_null(data, r) {
+                    r.at += 1u64
+                    out.disablement_values = .None
+                } else {
+                    let n = cbor_enter_array(data, mut r)?
+                    let list: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n)
+                    for _j in 0..n {
+                        list.push(cbor_read_bytes(data, mut r)?)
+                    }
+                    cbor_leave_container(mut r)
+                    out.disablement_values = .Some(list)
+                }
+            }
+            .Some(3u64) => {
+                if cbor_peek_is_null(data, r) {
+                    r.at += 1u64
+                    out.keys = .None
+                } else {
+                    let n = cbor_enter_array(data, mut r)?
+                    let list: Vec<Key> = Vec.with_capacity<Key>(n)
+                    for _j in 0..n {
+                        list.push(Key.decode_cbor(data, mut r)?)
+                    }
+                    cbor_leave_container(mut r)
+                    out.keys = .Some(list)
+                }
+            }
+            .Some(4u64) => out.state_id1 = cbor_read_uint(data, mut r)?
+            .Some(5u64) => out.state_id2 = cbor_read_uint(data, mut r)?
+            _ => cbor_skip_value(data, mut r)?
+        }
+    }
+    cbor_leave_container(mut r)
+    out
+}
+
+/// Returns the trusted key matching `key_id`, or `Error.NoSuchKey`.
+pub fn State.get_key(s: State, key_id: [u8]) -> Key fails { Error } {
+    match s.keys {
+        .Some(list) => {
+            for i in 0..list.len() {
+                let id = list[i].id()?
+                if bytes_eq(id.view_of(), key_id) {
+                    return list[i].clone_exact()
+                }
+            }
+            fail Error.NoSuchKey
+        }
+        .None => fail Error.NoSuchKey
+    }
+}
+
+/// Computes the Argon2i disablement value matching Go `tka.DisablementKDF`.
+pub fn disablement_kdf(secret: [u8]) -> [u8; 32] fails { Error } {
+    let out: [u8; 32] = [0u8; 32]
+    let params = std.crypto.Argon2Params {
+        mem_kib: 16384u32
+        iterations: 4u32
+        parallelism: 4u32
+        variant: std.crypto.Argon2Variant.Argon2i
+    }
+    let empty: [u8; 0] = []
+    std.crypto.argon2_into(secret, b"tailscale network-lock disablement salt"[..], empty[..], empty[..], params, mut out[..]) catch {
+        std.crypto.Argon2Error.InvalidParallelism
+            | std.crypto.Argon2Error.InvalidIterations
+            | std.crypto.Argon2Error.MemoryTooSmall
+            | std.crypto.Argon2Error.PasswordTooLong
+            | std.crypto.Argon2Error.SaltTooShort
+            | std.crypto.Argon2Error.SaltTooLong
+            | std.crypto.Argon2Error.SecretTooLong
+            | std.crypto.Argon2Error.AssociatedDataTooLong
+            | std.crypto.Argon2Error.TagTooShort
+            | std.crypto.Argon2Error.TagTooLong => fail Error.Argon2Failed,
+    }
+    out
+}
+
+/// Constant-time check whether `secret` matches any stored disablement value.
+pub fn State.check_disablement(s: State, secret: [u8]) -> bool {
+    let derived_res: Result<[u8; 32], Error> = try { disablement_kdf(secret)? }
+    let derived = match move derived_res {
+        .Ok(d) => d
+        .Err(_) => return false
+    }
+    let matched = false
+    match s.disablement_values {
+        .Some(list) => {
+            for i in 0..list.len() {
+                if list[i].len() == DISABLEMENT_LENGTH {
+                    if std.crypto.ct_eq_fixed(derived[..], list[i].view_of()) {
+                        matched = true
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    matched
+}
+
+/// Returns true if `update` chains onto `s` (or `s` has no parent hash yet).
+pub fn State.parent_matches(s: State, update: AUM) -> bool {
+    match s.last_aum_hash {
+        .None => true
+        .Some(last) => {
+            match update.prev_aum_hash {
+                .Some(p) => bytes_eq(last.bytes[..], p.view_of())
+                .None => false
+            }
+        }
+    }
+}
+
+/// Applies a verified AUM to `s`, returning the new state.
+pub fn State.apply_verified_aum(s: State, update: AUM) -> State fails { Error } {
+    if !s.parent_matches(update) { fail Error.ParentMismatch }
+    match update.message_kind {
+        .NoOp => clone_for_update(s, update)
+        .Checkpoint => {
+            let st = match update.state {
+                .Some(v) => v
+                .None => fail Error.InvalidState
+            }
+            if st.state_id1 != s.state_id1 || st.state_id2 != s.state_id2 {
+                fail Error.StateIdMismatch
+            }
+            clone_for_update(st, update)
+        }
+        .AddKey => {
+            let k = match update.key {
+                .Some(v) => v
+                .None => fail Error.InvalidAum
+            }
+            let kid = k.id()?
+            let exists: bool = try {
+                let _ = s.get_key(kid.view_of())?
+                true
+            } catch {
+                Error.NoSuchKey => false,
+                Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+                    | Error.TagForbidden | Error.MaxNestingExceeded
+                    | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+                    | Error.TrailingBytes | Error.BadHash | Error.BadKey
+                    | Error.BadSignature | Error.KeyAlreadyExists | Error.InvalidAum
+                    | Error.InvalidState | Error.ParentMismatch | Error.UnsignedAum
+                    | Error.CannotRemoveLastKey | Error.NotFound | Error.NotEmpty
+                    | Error.NoIntersection | Error.IterationLimit
+                    | Error.MultipleDistinctChains | Error.NoChainCandidates
+                    | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+                    | Error.RotationChainError | Error.CorruptChonk
+                    | Error.RandomFailed | Error.Argon2Failed => fail Error.BadKey,
+            }
+            if exists { fail Error.KeyAlreadyExists }
+            let out = clone_for_update(s, update)
+            let list: Vec<Key> = match out.keys {
+                .Some(v) => v
+                .None => []
+            }
+            list.push(k.clone_exact())
+            out.keys = .Some(list)
+            out
+        }
+        .UpdateKey => {
+            let kid_bytes: Vec<u8> = match update.key_id {
+                .Some(v) => v
+                .None => fail Error.InvalidAum
+            }
+            let k = s.get_key(kid_bytes.view_of())?
+            match update.votes {
+                .Some(v) => k.votes = v
+                .None => {}
+            }
+            if update.meta is .Some(_) {
+                k.meta = opt_str_map_clone(update.meta)
+            }
+            k.static_validate()?
+            let out = clone_for_update(s, update)
+            let list: Vec<Key> = match out.keys {
+                .Some(v) => v
+                .None => []
+            }
+            for i in 0..list.len() {
+                let id = list[i].id()?
+                if bytes_eq(id.view_of(), kid_bytes.view_of()) {
+                    list[i] = k.clone_exact()
+                }
+            }
+            out.keys = .Some(list)
+            out
+        }
+        .RemoveKey => {
+            let kid_bytes: Vec<u8> = match update.key_id {
+                .Some(v) => v
+                .None => fail Error.InvalidAum
+            }
+            let list: Vec<Key> = match s.keys {
+                .Some(v) => v
+                .None => fail Error.NoSuchKey
+            }
+            let found_idx: Option<u64> = .None
+            for i in 0..list.len() {
+                let id = list[i].id()?
+                if bytes_eq(id.view_of(), kid_bytes.view_of()) {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(drop_idx) = found_idx else { fail Error.NoSuchKey }
+            let out = clone_for_update(s, update)
+            let next_keys: Vec<Key> = Vec.with_capacity<Key>(list.len() - 1u64)
+            for i in 0..list.len() {
+                if i != drop_idx {
+                    next_keys.push(list[i].clone_exact())
+                }
+            }
+            out.keys = .Some(next_keys)
+            out
+        }
+        .Invalid | .Unknown(_) => clone_for_update(s, update)
+    }
+}
+
+/// Validates that `s` is well-formed for inclusion in a Checkpoint AUM.
+pub fn State.static_validate_checkpoint(s: State) fails { Error } {
+    if s.last_aum_hash is .Some(_) { fail Error.InvalidState }
+    let dvs: Vec<Vec<u8>> = match s.disablement_values {
+        .Some(v) => v
+        .None => fail Error.InvalidState
+    }
+    if dvs.len() == 0u64 || dvs.len() > MAX_DISABLEMENT_VALUES { fail Error.InvalidState }
+    for i in 0..dvs.len() {
+        if dvs[i].len() != DISABLEMENT_LENGTH { fail Error.InvalidState }
+        for j in 0..dvs.len() {
+            if i != j && bytes_eq(dvs[i].view_of(), dvs[j].view_of()) {
+                fail Error.InvalidState
+            }
+        }
+    }
+    let ks: Vec<Key> = match s.keys {
+        .Some(v) => v
+        .None => fail Error.InvalidState
+    }
+    if ks.len() == 0u64 || ks.len() > MAX_KEYS { fail Error.InvalidState }
+    for i in 0..ks.len() {
+        ks[i].static_validate()?
+    }
+    for i in 0..ks.len() {
+        let id1 = ks[i].id()?
+        for j in 0..ks.len() {
+            if i == j { continue }
+            let id2 = ks[j].id()?
+            if bytes_eq(id1.view_of(), id2.view_of()) {
+                fail Error.InvalidState
+            }
+        }
+    }
+}

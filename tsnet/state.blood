@@ -68,16 +68,25 @@ pub fn EngineStore.read(s: EngineStore, key: str) -> Option<Vec<u8>> {
     })
 }
 
-pub fn EngineStore.write(s: EngineStore, key: str, value: Option<Vec<u8>>) needs { std.sys.Fs } fails { Error } {
+/// Applies every `(key, value)` change in one store transaction. For file-backed stores this
+/// rewrites the state file once through the atomic temp-file + rename path, so a crash cannot
+/// leave a partially applied multi-key flush.
+pub fn EngineStore.write_many(
+    s: EngineStore,
+    entries: Vec<(str, Option<Vec<u8>>)>,
+) needs { std.sys.Fs } fails { Error } {
     let snapshot: Option<(bool, str, Map<str, Vec<u8>>)> = Shared.with_mutex<EngineStoreState, Option<(bool, str, Map<str, Vec<u8>>)>>(s.inner, |mut st: EngineStoreState| -> Option<(bool, str, Map<str, Vec<u8>>)> {
-        match value {
-            .Some(v) => {
-                let copy: Vec<u8> = Vec.with_capacity<u8>(v.len())
-                copy.push_bytes(v.view_of())
-                st.cache.insert(key.clone(), copy)
-            }
-            .None => {
-                let _ = st.cache.remove(key)
+        for i in 0..entries.len() {
+            let key = entries[i].0
+            match entries[i].1 {
+                .Some(v) => {
+                    let copy: Vec<u8> = Vec.with_capacity<u8>(v.len())
+                    copy.push_bytes(v.view_of())
+                    st.cache.insert(key.clone(), copy)
+                }
+                .None => {
+                    let _ = st.cache.remove(key)
+                }
             }
         }
         if st.file {
@@ -101,6 +110,32 @@ pub fn EngineStore.write(s: EngineStore, key: str, value: Option<Vec<u8>>) needs
         .None => {}
         .Some(pair) => save_state_file(pair.1, pair.2)?
     }
+}
+
+pub fn EngineStore.write(s: EngineStore, key: str, value: Option<Vec<u8>>) needs { std.sys.Fs } fails { Error } {
+    let entries: Vec<(str, Option<Vec<u8>>)> = Vec.with_capacity<(str, Option<Vec<u8>>)>(1u64)
+    entries.push((key.clone(), value.clone()))
+    s.write_many(entries)?
+}
+
+/// Returns every cached entry whose key starts with `prefix`, with the prefix removed.
+pub fn EngineStore.entries_with_prefix(s: EngineStore, prefix: str) -> Map<str, Vec<u8>> {
+    Shared.with_mutex<EngineStoreState, Map<str, Vec<u8>>>(s.inner, |mut st: EngineStoreState| -> Map<str, Vec<u8>> {
+        let out: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+        for k in st.cache.keys_view() {
+            if k.starts_with(prefix) {
+                match st.cache.get_view(k) {
+                    .Some(v) => {
+                        let c: Vec<u8> = Vec.with_capacity<u8>(v.len())
+                        c.push_bytes(v.view_of())
+                        out.insert(k[prefix.len()..].clone(), c)
+                    }
+                    .None => {}
+                }
+            }
+        }
+        out
+    })
 }
 
 /// The node's Curve25519 identities loaded from or created for the state store.
@@ -220,10 +255,9 @@ pub fn load_identity(store: EngineStore) -> Identity needs { std.sys.Fs, std.sys
 }
 
 
-/// Replaces `Config.PrivateNodeKey` in the current profile prefs JSON, keeping every other
-/// field. Returns the updated JSON, or None when the prefs JSON has no PrivateNodeKey field.
-priv fn replace_prefs_node_key(json: str, node_text: str) -> Option<str> {
-    let needle = "\"PrivateNodeKey\":"
+/// Replaces the JSON string value of an existing field, keeping every other field. Returns
+/// None when the field is absent.
+priv fn replace_json_string_field(json: str, needle: str, value: str) -> Option<str> {
     let pos_opt = std.text.find_sub_in(json, 0u64, json.len, needle)
     let pos = match pos_opt {
         .Some(v) => v
@@ -241,9 +275,134 @@ priv fn replace_prefs_node_key(json: str, node_text: str) -> Option<str> {
         .None => return Option.None
     }
     let out: str = json[..start].clone()
-    out.push(node_text)
+    out.push(value)
     out.push(json[close..])
     Option.Some(out)
+}
+
+/// Replaces `Config.PrivateNodeKey` in the current profile prefs JSON, keeping every other
+/// field. Returns the updated JSON, or None when the prefs JSON has no PrivateNodeKey field.
+priv fn replace_prefs_node_key(json: str, node_text: str) -> Option<str> {
+    replace_json_string_field(json, "\"PrivateNodeKey\":", node_text)
+}
+
+priv fn replace_prefs_nl_key(json: str, nl_text: str) -> Option<str> {
+    match replace_json_string_field(json, "\"NetworkLockKey\":", nl_text) {
+        .Some(v) => return Option.Some(v)
+        .None => {}
+    }
+    // Insert into the existing "Config" object, preserving every other field.
+    let cfg_pos_opt = std.text.find_sub_in(json, 0u64, json.len, "\"Config\"")
+    let cfg_pos = match cfg_pos_opt {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    let colon_opt = std.text.find_sub_in(json, cfg_pos + 8u64, json.len, ":")
+    let colon = match colon_opt {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    let i = colon + 1u64
+    while i < json.len && (json.byte(i) == 32u8 || json.byte(i) == 9u8 || json.byte(i) == 10u8 || json.byte(i) == 13u8) {
+        i += 1u64
+    }
+    if i >= json.len || json.byte(i) != 123u8 { return Option.None }
+    let open_pos = i
+    let next = open_pos + 1u64
+    while next < json.len && (json.byte(next) == 32u8 || json.byte(next) == 9u8 || json.byte(next) == 10u8 || json.byte(next) == 13u8) {
+        next += 1u64
+    }
+    let empty_obj: bool = next < json.len && json.byte(next) == 125u8
+    let out: str = json[..open_pos + 1u64].clone()
+    out.push("\"NetworkLockKey\":\"")
+    out.push(nl_text)
+    out.push("\"")
+    if !empty_obj { out.push(",") }
+    out.push(json[open_pos + 1u64..])
+    Option.Some(out)
+}
+
+priv fn parse_prefs_nl_key(bytes: Vec<u8>) -> Option<str> fails { Error } {
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { at: _ } => fail Error.StoreCorrupt
+    }
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail Error.StoreCorrupt
+    }
+    let cfg = match val.get_view("Config") {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    let key_val = match cfg.get_view("NetworkLockKey") {
+        .Some(v) => v
+        .None => return Option.None
+    }
+    match std.json.Value.as_str_view(key_val) {
+        .Some(s) => Option.Some(s.to_owned())
+        .None => fail Error.StoreCorrupt
+    }
+}
+
+/// Loads the node's Tailnet Lock private key from the current profile prefs (`Config.
+/// NetworkLockKey`), creating and persisting one when absent. A corrupt key fails
+/// `StoreCorrupt`; it is never replaced silently.
+pub fn load_network_lock_key(store: EngineStore) -> tskey.TLPrivate needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let profile_key: str = match store.read(KEY_CURRENT_PROFILE) {
+        .Some(b) => {
+            let text = std.text.from_utf8_slice(b.view_of()) catch {
+                std.Malformed { at: _ } => fail Error.StoreCorrupt
+            }
+            if text.len() == 0 { DEFAULT_PROFILE_KEY.clone() } else { text.clone() }
+        }
+        .None => DEFAULT_PROFILE_KEY.clone()
+    }
+    let prefs_bytes = store.read(profile_key)
+    let .Some(prefs_raw) = prefs_bytes else { fail Error.StoreCorrupt }
+    let prefs_text = std.text.from_utf8_slice(prefs_raw.view_of()) catch {
+        std.Malformed { at: _ } => fail Error.StoreCorrupt
+    }
+    let key_text_opt = parse_prefs_nl_key(prefs_raw)?
+    match key_text_opt {
+        .Some(text) => tskey.TLPrivate.from_text(text) catch {
+            tskey.Error.ZeroKey => fail Error.StoreCorrupt,
+            tskey.Error.LowOrderPoint => fail Error.StoreCorrupt,
+            tskey.Error.TooShort => fail Error.StoreCorrupt,
+            tskey.Error.BadTag => fail Error.StoreCorrupt,
+            tskey.Error.BadPrefix => fail Error.StoreCorrupt,
+            tskey.Error.BadLength => fail Error.StoreCorrupt,
+            tskey.Error.BadHex => fail Error.StoreCorrupt
+        }
+        .None => {
+            let k = tskey.TLPrivate.new() catch {
+                std.os.Errno { code: _ } => fail Error.Io
+            }
+            let updated_opt = replace_prefs_nl_key(prefs_text, k.to_text())
+            let updated = match updated_opt {
+                .Some(v) => v
+                .None => fail Error.StoreCorrupt
+            }
+            let raw: Vec<u8> = std.bytes.of_str(updated)
+            store.write(profile_key, Option.Some(raw))?
+            k
+        }
+    }
+}
+
+/// Store key prefix for this profile's Tailnet Lock chonk entries.
+pub fn tka_store_prefix(store: EngineStore) -> str {
+    let profile_key: str = match store.read(KEY_CURRENT_PROFILE) {
+        .Some(b) => {
+            let text = std.text.from_utf8_slice(b.view_of()) catch {
+                std.Malformed { at: _ } => DEFAULT_PROFILE_KEY.clone()
+            }
+            if text.len() == 0 { DEFAULT_PROFILE_KEY.clone() } else { text }
+        }
+        .None => DEFAULT_PROFILE_KEY.clone()
+    }
+    let p: str = "tka-profiles/"
+    p.push(profile_key)
+    p.push("/")
+    p
 }
 
 /// Persists a rotated node private key into the current profile's prefs JSON. This is called

@@ -545,3 +545,120 @@ test "node public compare orders bytewise across boundaries" {
     assert d1.compare(d2) is .Greater
     assert d1.compare(d1) is .Equal
 }
+
+priv fn fails_tl_public_zero(k: TLPrivate) -> bool {
+    try { let _ = k.public()?; false } catch {
+        Error.ZeroKey => true,
+        Error.LowOrderPoint => false,
+        Error.TooShort => false,
+        Error.BadTag => false,
+        Error.BadPrefix => false,
+        Error.BadLength => false,
+        Error.BadHex => false,
+    }
+}
+
+priv fn fails_tl_sign_zero(k: TLPrivate) -> bool {
+    try { let _ = k.sign_raw(b"hi"[..])?; false } catch {
+        Error.ZeroKey => true,
+        Error.LowOrderPoint => false,
+        Error.TooShort => false,
+        Error.BadTag => false,
+        Error.BadPrefix => false,
+        Error.BadLength => false,
+        Error.BadHex => false,
+    }
+}
+
+priv fn tl_parse_err(text: str, is_priv: bool) -> Option<Error> {
+    if is_priv {
+        return try { let _ = TLPrivate.from_text(text)?; Option.None } catch {
+            Error.ZeroKey => Option.Some(Error.ZeroKey),
+            Error.LowOrderPoint => Option.Some(Error.LowOrderPoint),
+            Error.TooShort => Option.Some(Error.TooShort),
+            Error.BadTag => Option.Some(Error.BadTag),
+            Error.BadPrefix => Option.Some(Error.BadPrefix),
+            Error.BadLength => Option.Some(Error.BadLength),
+            Error.BadHex => Option.Some(Error.BadHex),
+        }
+    }
+    try { let _ = TLPublic.from_text(text)?; Option.None } catch {
+        Error.ZeroKey => Option.Some(Error.ZeroKey),
+        Error.LowOrderPoint => Option.Some(Error.LowOrderPoint),
+        Error.TooShort => Option.Some(Error.TooShort),
+        Error.BadTag => Option.Some(Error.BadTag),
+        Error.BadPrefix => Option.Some(Error.BadPrefix),
+        Error.BadLength => Option.Some(Error.BadLength),
+        Error.BadHex => Option.Some(Error.BadHex),
+    }
+}
+
+test "tl key matches Go vector and round trips text" {
+    let priv_text = "nlpriv:8fd3e0d2120910d5f92d1a6740313dbcf0a3816aa6f94af00798c2c89ddb515b8f06ff79b2a821cc831796cfbb22f5d56ca8a1fc494cd4da2ca0ffea141199b6"
+    let pub_text = "nlpub:8f06ff79b2a821cc831796cfbb22f5d56ca8a1fc494cd4da2ca0ffea141199b6"
+    let pub_cli = "tlpub:8f06ff79b2a821cc831796cfbb22f5d56ca8a1fc494cd4da2ca0ffea141199b6"
+    let want_id = "8f06ff79b2a821cc831796cfbb22f5d56ca8a1fc494cd4da2ca0ffea141199b6"
+    let sk = TLPrivate.from_text(priv_text) catch {
+        Error.ZeroKey | Error.LowOrderPoint | Error.TooShort | Error.BadTag
+            | Error.BadPrefix | Error.BadLength | Error.BadHex => { assert false; return },
+    }
+    assert sk.to_text() == priv_text
+    let from_seed = TLPrivate.from_seed(h32("8fd3e0d2120910d5f92d1a6740313dbcf0a3816aa6f94af00798c2c89ddb515b"))
+    assert sk.equal(from_seed)
+    let pk = sk.public() catch {
+        Error.ZeroKey | Error.LowOrderPoint | Error.TooShort | Error.BadTag
+            | Error.BadPrefix | Error.BadLength | Error.BadHex => { assert false; return },
+    }
+    assert pk.to_text() == pub_text
+    assert pk.cli_string() == pub_cli
+    assert std.enc.hex_str(pk.key_id().view_of()) == want_id
+    let pk_nl = TLPublic.from_text(pub_text) catch {
+        Error.ZeroKey | Error.LowOrderPoint | Error.TooShort | Error.BadTag
+            | Error.BadPrefix | Error.BadLength | Error.BadHex => { assert false; return },
+    }
+    let pk_tl = TLPublic.from_text(pub_cli) catch {
+        Error.ZeroKey | Error.LowOrderPoint | Error.TooShort | Error.BadTag
+            | Error.BadPrefix | Error.BadLength | Error.BadHex => { assert false; return },
+    }
+    assert pk.equal(pk_nl)
+    assert pk.equal(pk_tl)
+    let sig = sk.sign_raw(b"tailnet-lock"[..]) catch {
+        Error.ZeroKey | Error.LowOrderPoint | Error.TooShort | Error.BadTag
+            | Error.BadPrefix | Error.BadLength | Error.BadHex => { assert false; return },
+    }
+    assert pk.verify(b"tailnet-lock"[..], sig[..])
+    assert !pk.verify(b"tailnet-lock!"[..], sig[..])
+    let bad_sig = sig
+    bad_sig[0] = bad_sig[0] ^ 1u8
+    assert !pk.verify(b"tailnet-lock"[..], bad_sig[..])
+    assert !pk.verify(b"tailnet-lock"[..], sig[..63])
+    sk.wipe()
+    assert sk.is_zero()
+    assert fails_tl_public_zero(sk)
+    assert fails_tl_sign_zero(sk)
+    assert tl_parse_err("mkey:8f06ff79b2a821cc831796cfbb22f5d56ca8a1fc494cd4da2ca0ffea141199b6", false) == .Some(Error.BadPrefix)
+    assert tl_parse_err("nlpub:8f06", false) == .Some(Error.BadLength)
+    assert tl_parse_err("nlpub:8f06ff79b2a821cc831796cfbb22f5d56ca8a1fc494cd4da2ca0ffea141199bg", false) == .Some(Error.BadHex)
+    assert tl_parse_err("privkey:8f06", true) == .Some(Error.BadPrefix)
+    assert tl_parse_err("nlpriv:8f06", true) == .Some(Error.BadLength)
+    assert tl_parse_err("nlpriv:8fd3e0d2120910d5f92d1a6740313dbcf0a3816aa6f94af00798c2c89ddb515b8f06ff79b2a821cc831796cfbb22f5d56ca8a1fc494cd4da2ca0ffea141199bg", true) == .Some(Error.BadHex)
+}
+
+test "tl key generation works with live randomness" {
+    provide { std.sys.Random.Live } {
+        let sk = TLPrivate.new() catch {
+            std.os.Errno { code: _ } => { assert false; return },
+        }
+        assert !sk.is_zero()
+        let pk = sk.public() catch {
+            Error.ZeroKey | Error.LowOrderPoint | Error.TooShort | Error.BadTag
+                | Error.BadPrefix | Error.BadLength | Error.BadHex => { assert false; return },
+        }
+        assert !pk.is_zero()
+        let sig = sk.sign_raw(b"msg"[..]) catch {
+            Error.ZeroKey | Error.LowOrderPoint | Error.TooShort | Error.BadTag
+                | Error.BadPrefix | Error.BadLength | Error.BadHex => { assert false; return },
+        }
+        assert pk.verify(b"msg"[..], sig[..])
+    }
+}

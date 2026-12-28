@@ -361,6 +361,7 @@ priv struct NodeRuntime {
     ping_active: bool
     ping_data: [u8; 8]
     store: Option<EngineStore>
+    tka: Option<TkaRuntime>
     pending_key: Option<tskey.NodePrivate>
     tailnet: str
     backend_state: str
@@ -433,6 +434,7 @@ priv fn empty_runtime(
         ping_active: false
         ping_data: [0u8; 8]
         store: Option.None
+        tka: Option.None
         pending_key: Option.None
         tailnet: ""
         backend_state: "Starting"
@@ -742,7 +744,38 @@ pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
     let cert_cache: Shared<Mutex<CertCache>> = Shared.with_mutex<NodeState, Shared<Mutex<CertCache>>>(n.inner, |mut st: NodeState| -> Shared<Mutex<CertCache>> {
         Shared.share<Mutex<CertCache>>(st.cert_cache)
     })
-    let built = build_runtime(mut poller, resolved, machine_key, node_key, static_identity, cert_cache)
+    let nl_key: Option<tskey.TLPrivate> = Option.None
+    let tka_runtime: Option<TkaRuntime> = Option.None
+    if !(static_identity is .Some(_)) {
+        let setup_res: Result<(tskey.TLPrivate, TkaRuntime), Error> = try {
+            let nlk = load_network_lock_key(store_share)?
+            let tkr = tka_load(store_share)?
+            (nlk, tkr)
+        }
+        match move setup_res {
+            .Ok(pair) => {
+                nl_key = Option.Some(pair.0)
+                tka_runtime = Option.Some(pair.1)
+            }
+            .Err(e) => {
+                match move events_sink {
+                    .Some(s) => std.sync.Sink.release<StaticEvent>(move s)
+                    .None => {}
+                }
+                EngineStore.release(move store_share)
+                Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => CertCache.wipe(move c) }
+                return Result.Err(e)
+            }
+        }
+    }
+    let initial_tka_head: str = match tka_runtime {
+        .Some(tkr) => match tkr.authority {
+            .Some(a) => a.head().to_text()
+            .None => ""
+        }
+        .None => ""
+    }
+    let built = build_runtime(mut poller, resolved, machine_key, node_key, static_identity, cert_cache, nl_key, initial_tka_head)
     Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => CertCache.wipe(move c) }
     match move built {
         .Ok(rt) => {
@@ -753,6 +786,7 @@ pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
                 .None => {}
             }
             rt.pending_nm = initial_nm
+            rt.tka = tka_runtime
             let old_store = std.mem.replace(mut rt.store, Option.Some(store_share))
             match move old_store {
                 .Some(x) => EngineStore.release(move x)
@@ -793,6 +827,8 @@ priv fn build_runtime(
     persisted_node_key: tskey.NodePrivate,
     static_identity: Option<StaticIdentity>,
     cert_cache: Shared<Mutex<CertCache>>,
+    nl_key: Option<tskey.TLPrivate>,
+    initial_tka_head: str,
 ) -> Result<NodeRuntime, Error>
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, UdpOffload } {
     let is_static: bool = static_identity is .Some(_)
@@ -1019,6 +1055,8 @@ priv fn build_runtime(
             disco_key: Option.Some(disco_pub)
             extra_roots_pem: roots_str
             tags: resolved.advertise_tags.clone()
+            nl_key
+            tka_head: initial_tka_head.clone()
             token_base: TOKEN_CONTROL_BASE
         }
         let ctl_res: Result<control.Client, control.Error> = try { control.Client.new(ctl_cfg)? }
@@ -1329,7 +1367,7 @@ priv fn queue_dns(mut rt: NodeRuntime, mut live: NodeLive, kind: DnsKind, host: 
 }
 
 priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64) -> bool
-    needs { std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Random } {
     let ctl_opt = take_control(mut live)
     let ctl = match move ctl_opt {
         .Some(c) => c,
@@ -1401,6 +1439,7 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
             }
             .Netmap { changes } => {
                 on_netmap_event(mut rt, mut live, ctl[0], changes, now_ms, wall_ms)
+                tka_note_netmap(mut rt, ctl[0])
             }
             .Error { error, retry_at_ms: _ } => {
                 let text: str = control_error_message(error)
@@ -1410,6 +1449,9 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
             .PingHeadDone { ok: _, status: _ } => {}
             .SetDnsDone { id, ok, status: _, message } => {
                 handle_cert_set_dns_done(mut rt, id, ok, message)
+            }
+            .TkaResponse { kind, status, body, failed } => {
+                tka_note_response(mut rt, kind, status, body, failed)
             }
             .EarlyNoise { node_key_challenge: _ } => {}
             .NodeKeyChanged { public: _ } => {
@@ -1432,6 +1474,7 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
             }
         }
     }
+    if tka_pump(mut rt, mut live, mut ctl[0], now_ms, wall_ms, wall) { did = true }
     let _ = wall
     put_control(mut live, Option.Some(ctl))
     did
@@ -3371,6 +3414,7 @@ pub fn Node.next_deadline(n: Node, now_ms: u64) -> Option<u64> {
             .Some(rt) => {
                 let best: Option<u64> = auth_prompt_next(rt[0].auth_prompt)
                 best = min_opt(best, offload_retry_deadline(rt[0].udp_retry_armed, rt[0].udp_retry_at_ms))
+                best = min_opt(best, tka_next_deadline(rt[0]))
                 match rt[0].live {
                     .Some(live) => {
                         match live[0].control {

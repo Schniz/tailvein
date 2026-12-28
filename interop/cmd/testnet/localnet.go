@@ -33,6 +33,7 @@ import (
 	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest/acmetest"
+	"tailscale.com/tailcfg/nodecap"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailvein/interop/internal/testcontrol"
@@ -182,6 +183,9 @@ func startLocalNet(cfg localNetConfig) (*localNet, error) {
 			ln.acmeTXT[req.Name] = append(ln.acmeTXT[req.Name], req.Value)
 			ln.acmeMu.Unlock()
 			return nil
+		},
+		DefaultNodeCapabilities: &tailcfg.NodeCapMap{
+			nodecap.TailnetLock: nil,
 		},
 	}
 	controlSrv := httptest.NewUnstartedServer(control)
