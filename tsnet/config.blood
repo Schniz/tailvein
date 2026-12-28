@@ -79,8 +79,10 @@ pub struct EnvValues {
     pub config_dir: str = ""
     /// Program name (binary basename without directory or `.exe`) for default hostname/dir.
     pub prog: str = "tsnet"
-    /// Tailscale debug knobs: `TS_DEBUG_ALWAYS_USE_DERP` or `TS_DEBUG_NEVER_DIRECT_UDP`.
+    /// Tailscale debug knob `TS_DEBUG_ALWAYS_USE_DERP`: force every path over DERP.
     pub relay_only: bool = false
+    /// Tailscale debug knob `TS_DEBUG_NEVER_DIRECT_UDP`: disable direct UDP paths only.
+    pub never_direct_udp: bool = false
     /// Linux UDP_SEGMENT / UDP_GRO adapter (`TS_EXPERIMENTAL_UDP_OFFLOAD=both|1|gso|gro|off|0`, default `both`).
     pub udp_gso: bool = true
     pub udp_gro: bool = true
@@ -114,6 +116,7 @@ pub struct Resolved {
     pub udp_buffer_bytes: u64
     pub accept_backlog: u64
     pub relay_only: bool
+    pub never_direct_udp: bool
     pub udp_gso: bool
     pub udp_gro: bool
     pub crypto_workers: Option<u64>
@@ -209,7 +212,8 @@ pub fn EnvValues.from_env() -> EnvValues needs { std.sys.Env } {
         audience: get_opt(std.sys.Env.var("TS_AUDIENCE")),
         config_dir: cfg_dir,
         prog,
-        relay_only: relay_only_from_env(),
+        relay_only: always_use_derp_from_env(),
+        never_direct_udp: never_direct_udp_from_env(),
         udp_gso: off_flags.0,
         udp_gro: off_flags.1,
         crypto_workers,
@@ -329,19 +333,28 @@ pub fn parse_go_bool(v: str) -> bool {
     false
 }
 
-/// Tailscale's `TS_DEBUG_ALWAYS_USE_DERP` and `TS_DEBUG_NEVER_DIRECT_UDP` knobs, as Go's
-/// `envknob.Bool` reads them: either true value forces every path over DERP.
-pub fn relay_only_from_env() -> bool needs { std.sys.Env } {
+/// Tailscale `TS_DEBUG_ALWAYS_USE_DERP`: disables all UDP paths.
+pub fn always_use_derp_from_env() -> bool needs { std.sys.Env } {
     let a = std.sys.Env.var_non_empty("TS_DEBUG_ALWAYS_USE_DERP")
     match a {
-        .Some(v) => if parse_go_bool(v) { return true },
-        .None => {}
+        .Some(v) => parse_go_bool(v),
+        .None => false
     }
+}
+
+/// Tailscale `TS_DEBUG_NEVER_DIRECT_UDP`: disables direct UDP paths, keeps relay and DERP.
+pub fn never_direct_udp_from_env() -> bool needs { std.sys.Env } {
     let b = std.sys.Env.var_non_empty("TS_DEBUG_NEVER_DIRECT_UDP")
     match b {
         .Some(v) => parse_go_bool(v),
         .None => false
     }
+}
+
+/// Either debug knob forces every path over DERP for static tailcat nodes.
+pub fn relay_only_from_env() -> bool needs { std.sys.Env } {
+    if always_use_derp_from_env() { return true }
+    never_direct_udp_from_env()
 }
 
 /// Ordered auth key lookup: `Config.auth_key`, `TS_AUTHKEY`, `TS_AUTH_KEY`.
@@ -414,6 +427,7 @@ pub fn Config.resolve(config: Config, env: EnvValues) -> Resolved fails { Error 
         udp_buffer_bytes: config.udp_buffer_bytes,
         accept_backlog: config.accept_backlog,
         relay_only: env.relay_only,
+        never_direct_udp: env.never_direct_udp,
         udp_gso: env.udp_gso,
         udp_gro: env.udp_gro,
         crypto_workers: match env.crypto_workers {

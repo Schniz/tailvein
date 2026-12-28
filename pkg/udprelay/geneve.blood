@@ -1,0 +1,123 @@
+// Ported from tailscale.com/net/packet/geneve.go (BSD-3-Clause)
+/// RFC 8926 fixed-size (8-byte) Geneve header codec for Tailscale Peer Relays.
+/// TLVs/options are not supported.
+namespace udprelay
+
+/// Length of the fixed-size Geneve header in bytes.
+pub const GENEVE_FIXED_HEADER_LEN: u64 = 8
+
+/// IEEE 802 Ethertype representing Tailscale Disco in a Geneve header.
+pub const GENEVE_PROTOCOL_DISCO: u16 = 0x7A11u16
+
+/// IEEE 802 Ethertype representing WireGuard in a Geneve header.
+pub const GENEVE_PROTOCOL_WIREGUARD: u16 = 0x7A12u16
+
+/// Smallest allocated Geneve VNI value.
+pub const MIN_VNI: u32 = 1u32
+
+/// Largest 24-bit Geneve VNI value.
+pub const MAX_VNI: u32 = 0x00FF_FFFFu32
+
+/// Total number of allocatable VNIs (`MIN_VNI..=MAX_VNI`).
+pub const TOTAL_POSSIBLE_VNI: u32 = MAX_VNI - MIN_VNI + 1u32
+
+priv const VNI_SET_MASK: u32 = 0xFF00_0000u32
+priv const VNI_GET_MASK: u32 = 0x00FF_FFFFu32
+
+/// Errors returned by [[GeneveHeader]] encode and decode operations.
+@derive(Copy, Eq, std.Show)
+pub enum GeneveError {
+    /// Input or output buffer is shorter than [[GENEVE_FIXED_HEADER_LEN]].
+    ShortBuffer
+    /// Attempted to encode a header whose VNI was never set.
+    VniUnset
+    /// Header version exceeds the 2-bit wire field (`> 3`).
+    BadVersion
+}
+
+/// Geneve header (RFC 8926) 3-byte Virtual Network Identifier.
+@derive(Copy, Eq, Hash)
+pub struct VirtualNetworkID {
+    priv raw: u32 = 0u32
+}
+
+/// An unset virtual network identifier.
+pub fn VirtualNetworkID.unset() -> VirtualNetworkID {
+    VirtualNetworkID { raw: 0u32 }
+}
+
+/// Builds a set [[VirtualNetworkID]], clamping `vni` to 24 bits.
+pub fn VirtualNetworkID.from_vni(vni: u32) -> VirtualNetworkID {
+    VirtualNetworkID { raw: (vni & VNI_GET_MASK) | VNI_SET_MASK }
+}
+
+/// Returns whether [[VirtualNetworkID.set]] or [[VirtualNetworkID.from_vni]] was called.
+pub fn VirtualNetworkID.is_set(v: VirtualNetworkID) -> bool {
+    (v.raw & VNI_SET_MASK) != 0u32
+}
+
+/// Sets the VNI, clamping values larger than 24 bits.
+pub fn VirtualNetworkID.set(mut v: VirtualNetworkID, vni: u32) {
+    v.raw = (vni & VNI_GET_MASK) | VNI_SET_MASK
+}
+
+/// Returns the 24-bit VNI value (or 0 if unset).
+pub fn VirtualNetworkID.get(v: VirtualNetworkID) -> u32 {
+    v.raw & VNI_GET_MASK
+}
+
+/// Fixed 8-byte Geneve header (RFC 8926).
+@derive(Copy, Eq)
+pub struct GeneveHeader {
+    pub version: u8 = 0u8
+    pub protocol: u16 = 0u16
+    pub vni: VirtualNetworkID = VirtualNetworkID.unset()
+    pub control: bool = false
+}
+
+/// Encodes `h` into the first 8 bytes of `buf`. On failure `buf` is unchanged.
+pub fn GeneveHeader.encode(h: GeneveHeader, mut buf: [u8]) fails { GeneveError } {
+    if buf.len < GENEVE_FIXED_HEADER_LEN { fail GeneveError.ShortBuffer }
+    if !h.vni.is_set() { fail GeneveError.VniUnset }
+    if h.version > 3u8 { fail GeneveError.BadVersion }
+    let b0: u8 = h.version << 6u8
+    let b1: u8 = if h.control { 0x80u8 } else { 0u8 }
+    let vni_val: u32 = h.vni.get()
+    buf[0] = b0
+    buf[1] = b1
+    buf[2] = (h.protocol >> 8u16).to_u8()
+    buf[3] = (h.protocol & 0xFFu16).to_u8()
+    buf[4] = ((vni_val >> 16u32) & 0xFFu32).to_u8()
+    buf[5] = ((vni_val >> 8u32) & 0xFFu32).to_u8()
+    buf[6] = (vni_val & 0xFFu32).to_u8()
+    buf[7] = 0u8
+}
+
+/// Appends the encoded 8-byte Geneve header to `out`. On failure `out` is unchanged.
+pub fn GeneveHeader.append(h: GeneveHeader, mut out: std.bytes.Bytes) fails { GeneveError } {
+    let tmp: [u8; 8] = [0u8; 8]
+    h.encode(mut tmp)?
+    out.push_bytes(tmp)
+}
+
+/// Decodes a fixed 8-byte Geneve header from `b`.
+pub fn GeneveHeader.decode(b: [u8]) -> GeneveHeader fails { GeneveError } {
+    if b.len < GENEVE_FIXED_HEADER_LEN { fail GeneveError.ShortBuffer }
+    let version: u8 = b[0] >> 6u8
+    let control: bool = (b[1] & 0x80u8) != 0u8
+    let protocol: u16 = std.bytes.load_u16_be(b, 2u64)
+    let vni_val: u32 = std.bytes.load_u32_be(b, 4u64) >> 8u32
+    GeneveHeader {
+        version
+        protocol
+        vni: VirtualNetworkID.from_vni(vni_val)
+        control
+    }
+}
+
+/// Returns whether `b` begins with the fixed Geneve header bit pattern produced by Tailscale
+/// (version 0, optLen 0, reserved bits 0, reserved byte 7 equal to 0).
+pub fn looks_like_geneve_header(b: [u8]) -> bool {
+    if b.len < GENEVE_FIXED_HEADER_LEN { return false }
+    (b[0] & 0xC0u8) == 0u8 && (b[1] & 0x3Fu8) == 0u8 && b[7] == 0u8
+}

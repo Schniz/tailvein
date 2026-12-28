@@ -515,6 +515,28 @@ pub fn DataPlane.disco_advert_addrs(dp: DataPlane, peer_key: tskey.NodePublic) -
     Option.Some((src, dst))
 }
 
+/// Whether `peer` is granted application capability `cap` toward this node
+/// (Go `wgengine/magicsock.nodeHasCap`). Matches single-IP source addresses of `peer`
+/// against the first self address of the same family in the packet filter grants.
+pub fn DataPlane.peer_has_cap(dp: DataPlane, peer: tailcfg.Node, cap: str) -> bool {
+    if peer.unsigned_peer_api_only { return false }
+    for p in peer.addresses {
+        if !p.is_single_ip() { continue }
+        let dst: Option<std.sys.IpAddr> = match p.addr {
+            .V4(_) => dp.self_v4,
+            .V6(_) => dp.self_v6,
+        }
+        match dst {
+            .Some(d) => {
+                let caps = dp.filter.caps_with_values(p.addr, d)
+                if caps.contains(cap) { return true }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
 pub fn DataPlane.flow_state_len(dp: DataPlane) -> u64 {
     pktfilter.Filter.state_copy(dp.filter).len()
 }

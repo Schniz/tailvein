@@ -1,0 +1,95 @@
+{
+  "geneve_headers": [
+    {
+      "name": "disco_control_vni1",
+      "version": 0,
+      "control": true,
+      "protocol": 31249,
+      "vni": 1,
+      "encoded_hex": "00807a1100000100"
+    },
+    {
+      "name": "disco_data_vni42",
+      "version": 0,
+      "control": false,
+      "protocol": 31249,
+      "vni": 42,
+      "encoded_hex": "00007a1100002a00"
+    },
+    {
+      "name": "wireguard_data_max_vni",
+      "version": 0,
+      "control": false,
+      "protocol": 31250,
+      "vni": 16777215,
+      "encoded_hex": "00007a12ffffff00"
+    },
+    {
+      "name": "version3_control_max_vni",
+      "version": 3,
+      "control": true,
+      "protocol": 31249,
+      "vni": 16777215,
+      "encoded_hex": "c0807a11ffffff00"
+    },
+    {
+      "name": "zero_vni_set",
+      "version": 0,
+      "control": false,
+      "protocol": 31250,
+      "vni": 0,
+      "encoded_hex": "00007a1200000000"
+    }
+  ],
+  "bind_macs": [
+    {
+      "name": "ipv4_bind",
+      "mac_secret_hex": "85c259373a6519f2216d0872d1dab9f4224c576b6b5adbffa69164e921cae288",
+      "src": "192.0.2.10:41641",
+      "vni": 42,
+      "generation": 7,
+      "remote_key_hex": "e5799a2bbc55abae4e009e0c93fa4db37bfa0a1380e794c2f81abd728b2f0610",
+      "input_hex": "0000002a00000007e5799a2bbc55abae4e009e0c93fa4db37bfa0a1380e794c2f81abd728b2f0610c000020aa9a2",
+      "mac_hex": "aa63fbd6c87600407b6fd253071e890138b6b0cceb5051a55b2a90b5383f2dbb"
+    },
+    {
+      "name": "ipv6_bind",
+      "mac_secret_hex": "85c259373a6519f2216d0872d1dab9f4224c576b6b5adbffa69164e921cae288",
+      "src": "[2001:db8::1]:7",
+      "vni": 1,
+      "generation": 1,
+      "remote_key_hex": "a43fc27ee1fb3002b6383d7a044a1751656ab27f0b7c31c522105fb1f620e953",
+      "input_hex": "0000000100000001a43fc27ee1fb3002b6383d7a044a1751656ab27f0b7c31c522105fb1f620e95320010db80000000000000000000000010700",
+      "mac_hex": "9c7894242ab0ca28110fa7d01b263f0cec1af091cc79e353d7d08f73e998aba9"
+    },
+    {
+      "name": "ipv4_high_port_max_vni",
+      "mac_secret_hex": "85c259373a6519f2216d0872d1dab9f4224c576b6b5adbffa69164e921cae288",
+      "src": "198.51.100.99:65535",
+      "vni": 16777215,
+      "generation": 4294967295,
+      "remote_key_hex": "7c9f468bb7cae7fadeb4e2b405db3fff0eb343308d31fb01cd43f9eb5d487be9",
+      "input_hex": "00ffffffffffffff7c9f468bb7cae7fadeb4e2b405db3fff0eb343308d31fb01cd43f9eb5d487be9c6336463ffff",
+      "mac_hex": "df9529e36381500c058092b90552d63dd9503684c214b00c082e1018010f9c30"
+    }
+  ],
+  "bind_handshake": {
+    "server_disco_private_hex": "4009173cc43d2ada761269e101cafbed2a439ee89f41c30b29eeeccc03313572",
+    "server_disco_public_hex": "00401fceb1bf51b7d53faa95d0d66e48c53d479042b6a16e2fc8e3d66830f13c",
+    "client_a_disco_private_hex": "188bc584434eeea58cee060d6d0fd4914f96d97200ba8d345eb2ca19ebb55c4e",
+    "client_a_disco_public_hex": "585a3279ab0e454b1fec93c2a551990def11118600747c9897129a4ad1a36028",
+    "client_b_disco_private_hex": "8099d09180305f61283ca4c2250e39d9ab0ff2a08b152c0742538e4c43047d73",
+    "client_b_disco_public_hex": "ea1e2c6df7095a930d8f49ed83fb6d7317dda84d7630169115bc60a9372da671",
+    "mac_secret_hex": "85c259373a6519f2216d0872d1dab9f4224c576b6b5adbffa69164e921cae288",
+    "client_a_src": "198.51.100.10:41641",
+    "vni": 42,
+    "generation": 7,
+    "bind_nonce_hex": "c558d924da6a0354eaa6a7cb70040d4d9b479e5c24b08bc3",
+    "bind_packet_hex": "00807a1100002a005453f09f92ac585a3279ab0e454b1fec93c2a551990def11118600747c9897129a4ad1a36028c558d924da6a0354eaa6a7cb70040d4d9b479e5c24b08bc34f7f0b092aff3353c35cc73a039591cd502c42ab3d8bc816273dc9bf2743e0c4964c55d059efafb9192b5e2011fafc1465e9bfc7e078afe9b7c9378d3bd47bc8d4628776115bafff9786b5418b549b2657abb069d1d5a435301b",
+    "challenge_nonce_hex": "63746ab7b083c1fc9b8178b48796d458a82e26700bae5004",
+    "challenge_mac_hex": "e73d7d0e2002c561fa205c8172c220ff5705f28f5d6142362b471a73d837ca79",
+    "challenge_packet_hex": "00807a1100002a005453f09f92ac00401fceb1bf51b7d53faa95d0d66e48c53d479042b6a16e2fc8e3d66830f13c63746ab7b083c1fc9b8178b48796d458a82e26700bae5004d35ae1f6e6d4a222032480979d77eb0f7e117d0d9fdec26b523a2298fcce77b5cbf5cb588f7e8c9766e6bdf5501e1753df8fc93dbfd74aafe922e0b6754a209d556ab20c4264f22f3d94425aae4769cad4014ea4c282a3daa727",
+    "answer_nonce_hex": "4f70aec63f65babaf9a95bfab43bb794e603a25f42b47937",
+    "answer_packet_hex": "00807a1100002a005453f09f92ac585a3279ab0e454b1fec93c2a551990def11118600747c9897129a4ad1a360284f70aec63f65babaf9a95bfab43bb794e603a25f42b4793731ab12608f02f4f32485b95d3b3d53682c6b396e703690f1338a1e4467ab79b6ea429aacb045694923a03e268786c0b24d8b19a39936d00e0604bb6475c32c0e57dd309bbee483dd6f381bf1ffa352ce7d2acade936e4de61ce0"
+  }
+}

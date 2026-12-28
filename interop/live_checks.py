@@ -242,8 +242,8 @@ class Blood:
         return self.proc.returncode, out, err
 
 
-def one_shot(live_bin, ready, state_dir, mode, extra=(), ephemeral=False, timeout=45):
-    b = Blood(live_bin, ready, state_dir, mode=mode, extra=extra, ephemeral=ephemeral)
+def one_shot(live_bin, ready, state_dir, mode, extra=(), ephemeral=False, timeout=45, env_extra=None):
+    b = Blood(live_bin, ready, state_dir, mode=mode, extra=extra, ephemeral=ephemeral, env_extra=env_extra)
     lines = []
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -1406,6 +1406,242 @@ def check_item12(t, live_bin, ready, tmp):
 
 
 
+def disco_short_for_ip(t, ip, timeout=15.0):
+    """Returns Go-form short disco key (d:<first 8 bytes hex>) for a control node IP."""
+    deadline = time.time() + timeout
+    last = ""
+    while time.time() < deadline:
+        r = t.cmd("nodes")
+        for n in r.get("nodes", []):
+            addrs = n.get("addresses") or []
+            hit = any(a == ip or a.startswith(ip + "/") for a in addrs)
+            if not hit:
+                continue
+            dk = n.get("disco_key") or ""
+            last = dk
+            if dk:
+                hexpart = dk.split(":", 1)[-1]
+                if len(hexpart) >= 16:
+                    return "d:" + hexpart[:16]
+        time.sleep(0.2)
+    return ""
+
+
+def relay_session_between(t, disco_a, disco_b):
+    """Returns (session, response) for the relay session matching both disco shorts."""
+    r = t.cmd("relay-sessions")
+    want = {disco_a, disco_b}
+    for sess in r.get("sessions") or []:
+        c1 = sess.get("client1") or {}
+        c2 = sess.get("client2") or {}
+        if {c1.get("short_disco"), c2.get("short_disco")} == want:
+            return sess, r
+    return None, r
+
+
+def wait_relay_session(t, disco_a, disco_b, timeout=40.0, traffic=None, min_packets=1):
+    deadline = time.time() + timeout
+    sess = None
+    resp = {}
+    while time.time() < deadline:
+        sess, resp = relay_session_between(t, disco_a, disco_b)
+        if sess is not None:
+            c1 = sess.get("client1") or {}
+            c2 = sess.get("client2") or {}
+            if (c1.get("packets_tx") or 0) >= min_packets and (c2.get("packets_tx") or 0) >= min_packets:
+                return sess, resp
+        if traffic:
+            try:
+                traffic()
+            except Exception:
+                pass
+        time.sleep(0.4)
+    return sess, resp
+
+
+def wait_peer_relay(t, ip, timeout=40.0, traffic=None):
+    deadline = time.time() + timeout
+    last = {}
+    while time.time() < deadline:
+        last = peer_status(t, ip)
+        if last.get("peer_relay"):
+            return True, last
+        if traffic:
+            try:
+                traffic()
+            except Exception:
+                pass
+        time.sleep(0.4)
+    return False, last
+
+
+def check_item13_relay(t, live_bin, ready, tmp):
+    """Blood<->Go and Blood<->Blood echo byte-exact over a Go peer relay, then DERP fallback."""
+    results = []
+    go_ip = ready.get("go_peer_ipv4") or ""
+    relay_en = t.cmd("relay-enable", timeout=60)
+    results.append(("item13 Go relay server starts with relay grants",
+                    bool(relay_en.get("ok")) and int(relay_en.get("port") or 0) > 0,
+                    json.dumps(relay_en)))
+    t.cmd("never-direct-udp on")
+    t.cmd("block-udp off")
+    never_direct = {"TS_DEBUG_NEVER_DIRECT_UDP": "1"}
+    procs = []
+    try:
+        # --- Go <-> Blood through the Go relay server ---
+        state_a = os.path.join(tmp, "state-item13-a")
+        os.makedirs(state_a, exist_ok=True)
+        a = Blood(live_bin, ready, state_a, mode="serve", env_extra=never_direct)
+        procs.append(a)
+        assert a.line(timeout=15) == "SERVE ok"
+        a_ip = a.ip4
+        assert wait_go_peer_known(t, a_ip, timeout=30.0), "go-peer did not learn item13 Blood A"
+        disco_a = disco_short_for_ip(t, a_ip)
+        disco_go = disco_short_for_ip(t, go_ip)
+        payload_ga = "relay-go-to-blood-" * 80
+        r = t.cmd("dial %s 7 %s" % (a_ip, payload_ga), timeout=30)
+        ok_echo = bool(r.get("ok")) and r.get("reply") == payload_ga and r.get("reply_len") == len(payload_ga)
+        ok_pr, st = wait_peer_relay(t, a_ip, timeout=45.0,
+                                    traffic=lambda: t.cmd("dial %s 7 %s" % (a_ip, payload_ga), timeout=20))
+        sess_ga, _ = wait_relay_session(t, disco_a, disco_go, timeout=20.0,
+                                        traffic=lambda: t.cmd("dial %s 7 %s" % (a_ip, payload_ga), timeout=20))
+        # Confirm byte-exact echo after the relay path is active.
+        r2 = t.cmd("dial %s 7 %s" % (a_ip, payload_ga), timeout=30)
+        ok_echo_after = bool(r2.get("ok")) and r2.get("reply") == payload_ga
+        results.append(("item13 Go<->Blood echo through peer relay is byte exact",
+                        bool(relay_en.get("ok")) and ok_echo and ok_pr and sess_ga is not None and ok_echo_after,
+                        "echo=%s ok_pr=%s peer_relay=%r session=%s r2=%s" % (
+                            ok_echo, ok_pr, st.get("peer_relay"), bool(sess_ga), json.dumps(r2)[:160])))
+
+        # --- Blood initiator -> Go through the same Go relay server ---
+        state_b = os.path.join(tmp, "state-item13-b")
+        os.makedirs(state_b, exist_ok=True)
+        payload_bg = "relay-blood-to-go-" * 80
+        b = Blood(live_bin, ready, state_b, mode="dial-loop",
+                  extra=[go_ip + ":7", payload_bg, "80"], env_extra=never_direct)
+        procs.append(b)
+        assert wait_go_peer_known(t, b.ip4, timeout=30.0), "go-peer did not learn item13 Blood B"
+        disco_b = disco_short_for_ip(t, b.ip4)
+        ok_pr_b, st_b = wait_peer_relay(t, b.ip4, timeout=45.0)
+        sess_bg, _ = wait_relay_session(t, disco_b, disco_go, timeout=20.0)
+        ok_lines = 0
+        done_line = ""
+        while True:
+            line = b.line(timeout=15)
+            if line is None:
+                break
+            if line.startswith("ECHO ok=true"):
+                ok_lines += 1
+            if line.startswith("ECHO done"):
+                done_line = line
+                break
+        results.append(("item13 Blood->Go echo through peer relay is byte exact",
+                        ok_pr_b and sess_bg is not None and ok_lines > 0 and "ok_count=80" in done_line,
+                        "ok_pr=%s peer_relay=%r session=%s ok_lines=%d done=%r" % (
+                            ok_pr_b, st_b.get("peer_relay"), bool(sess_bg), ok_lines, done_line)))
+
+        # --- Blood <-> Blood through the Go relay server ---
+        state_c = os.path.join(tmp, "state-item13-c")
+        state_d = os.path.join(tmp, "state-item13-d")
+        os.makedirs(state_c, exist_ok=True)
+        os.makedirs(state_d, exist_ok=True)
+        c = Blood(live_bin, ready, state_c, mode="serve", env_extra=never_direct)
+        procs.append(c)
+        assert c.line(timeout=15) == "SERVE ok"
+        c_ip = c.ip4
+        assert wait_go_peer_known(t, c_ip, timeout=30.0), "go-peer did not learn item13 Blood C"
+        payload_cd = "relay-blood-to-blood-" * 80
+        d = Blood(live_bin, ready, state_d, mode="dial-loop",
+                  extra=[c_ip + ":7", payload_cd, "80"], env_extra=never_direct)
+        procs.append(d)
+        wait_go_peer_known(t, d.ip4, timeout=30.0)
+        disco_c = disco_short_for_ip(t, c_ip)
+        disco_d = disco_short_for_ip(t, d.ip4)
+        sess_cd, _ = wait_relay_session(t, disco_c, disco_d, timeout=45.0)
+        ok_cd = sess_cd is not None
+        if ok_cd:
+            c1 = sess_cd.get("client1") or {}
+            c2 = sess_cd.get("client2") or {}
+            before = (c1.get("packets_tx") or 0) + (c2.get("packets_tx") or 0)
+            time.sleep(1.0)
+            sess_cd2, _ = relay_session_between(t, disco_c, disco_d)
+            after = 0
+            if sess_cd2 is not None:
+                after = ((sess_cd2.get("client1") or {}).get("packets_tx") or 0) +                         ((sess_cd2.get("client2") or {}).get("packets_tx") or 0)
+            ok_cd = after > before
+        ok_lines_cd = 0
+        done_cd = ""
+        while True:
+            line = d.line(timeout=15)
+            if line is None:
+                break
+            if line.startswith("ECHO ok=true"):
+                ok_lines_cd += 1
+            if line.startswith("ECHO done"):
+                done_cd = line
+                break
+        results.append(("item13 Blood<->Blood echo through peer relay is byte exact",
+                        ok_cd and ok_lines_cd > 0 and "ok_count=80" in done_cd,
+                        "session=%s ok_lines=%d done=%r" % (bool(sess_cd), ok_lines_cd, done_cd)))
+
+        # --- Kill the relay; traffic falls back to DERP, still byte exact ---
+        dis = t.cmd("relay-disable", timeout=45)
+        results.append(("item13 Go relay server stops",
+                        bool(dis.get("ok")), json.dumps(dis)[:200]))
+        # Wait for Go peer to leave the relay path for Blood A.
+        deadline = time.time() + 30.0
+        st_fb = {}
+        while time.time() < deadline:
+            st_fb = peer_status(t, a_ip)
+            if not st_fb.get("peer_relay") and (st_fb.get("cur_addr") or "") == "" and st_fb.get("relay") == "test":
+                break
+            time.sleep(0.4)
+        rfb = t.cmd("dial %s 7 %s" % (a_ip, payload_ga), timeout=30)
+        ok_fb_go = bool(rfb.get("ok")) and rfb.get("reply") == payload_ga and not st_fb.get("peer_relay") and st_fb.get("relay") == "test"
+        results.append(("item13 Go<->Blood falls back to DERP after relay dies, byte exact",
+                        ok_fb_go,
+                        "cur_addr=%r relay=%r peer_relay=%r dial=%s" % (
+                            st_fb.get("cur_addr"), st_fb.get("relay"),
+                            st_fb.get("peer_relay"), json.dumps(rfb)[:160])))
+        state_e = os.path.join(tmp, "state-item13-e")
+        os.makedirs(state_e, exist_ok=True)
+        code, lines, err, _ = one_shot(
+            live_bin, ready, state_e, "dial", [c_ip + ":7", payload_cd], timeout=45,
+            env_extra=never_direct)
+        line = find_line(lines, "DIAL ok")
+        fields = kv(line)
+        ok_fb_blood = code == 0 and fields.get("reply_hex") == hexs(payload_cd)
+        results.append(("item13 Blood<->Blood falls back to DERP after relay dies, byte exact",
+                        ok_fb_blood,
+                        "code=%r line=%r err=%s" % (code, line[:160], err[-160:])))
+        sess_after, sess_resp = relay_session_between(t, disco_c, disco_d)
+        results.append(("item13 dead relay reports no active sessions",
+                        sess_after is None and int(sess_resp.get("udp_port") or 0) == 0,
+                        json.dumps(sess_resp)[:200]))
+    finally:
+        for p in procs:
+            try:
+                p.stop(timeout=5)
+            except Exception:
+                try:
+                    p.proc.kill()
+                except Exception:
+                    pass
+        try:
+            t.cmd("never-direct-udp off", timeout=10)
+        except Exception:
+            pass
+        try:
+            t.cmd("block-udp off", timeout=10)
+        except Exception:
+            pass
+        try:
+            t.cmd("relay-disable", timeout=20)
+        except Exception:
+            pass
+    return results
+
+
 CHECKS = [
     ("item1", check_item1),
     ("item2", check_item2),
@@ -1420,6 +1656,7 @@ CHECKS = [
     # the Go peer drops unsigned nodes.
     ("item11", check_item11_hybrid),
     ("item12", check_item12),
+    ("item13", check_item13_relay),
     ("item10", check_item10),
 ]
 

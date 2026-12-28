@@ -270,7 +270,19 @@ priv fn derp_first_region(dm: magicsock.DerpMap) -> u32 {
     best
 }
 
-priv fn peer_input_from_node(node: tailcfg.Node) -> magicsock.PeerInput {
+priv const PEERCAP_RELAY_TARGET: str = "tailscale.com/cap/relay-target"
+priv const PEERCAP_RELAY: str = "tailscale.com/cap/relay"
+
+priv fn is_peer_relay_candidate(dp: DataPlane, node: tailcfg.Node) -> bool {
+    if node.cap < magicsock.RELAY_CAPABLE_MIN_VERSION { return false }
+    dp.peer_has_cap(node, PEERCAP_RELAY_TARGET)
+}
+
+priv fn may_use_relay(dp: DataPlane, node: tailcfg.Node) -> bool {
+    dp.peer_has_cap(node, PEERCAP_RELAY)
+}
+
+priv fn peer_input_from_node(node: tailcfg.Node, relay_candidate: bool, relay_user: bool) -> magicsock.PeerInput {
     let eps: Vec<std.sys.SocketAddr> = []
     for ep in node.endpoints {
         eps.push(std.sys.SocketAddr.from_ip(ep.addr, ep.port))
@@ -282,6 +294,9 @@ priv fn peer_input_from_node(node: tailcfg.Node) -> magicsock.PeerInput {
         home_derp: hd
         endpoints: eps
         expired: node.expired
+        cap_version: node.cap
+        is_peer_relay: relay_candidate
+        may_use_relay: relay_user
     }
 }
 
@@ -376,6 +391,7 @@ priv struct NodeRuntime {
     pending_raw_derp: Vec<PendingRawDerp>
     netmap_peer_keys: Set<tskey.NodePublic>
     derp_only: bool
+    never_direct_udp: bool
     udp_gso: bool
     udp_gro: bool
     udp_retry_armed: bool
@@ -450,6 +466,7 @@ priv fn empty_runtime(
         pending_raw_derp: []
         netmap_peer_keys: Set.new<tskey.NodePublic>()
         derp_only: false
+        never_direct_udp: false
         udp_gso: false
         udp_gro: false
         udp_retry_armed: false
@@ -870,6 +887,7 @@ priv fn build_runtime(
         .Some(si) => si.derp_only,
         .None => resolved.relay_only,
     }
+    let never_direct: bool = resolved.never_direct_udp
     let waker_res: Result<std.sys.Waker, std.sys.IoError> = try { poller.waker(std.sys.WAKE_TOKEN)? }
     let waker = match move waker_res {
         .Ok(w) => w
@@ -994,6 +1012,7 @@ priv fn build_runtime(
         local_endpoints: leps.clone()
         os_has_ipv6: fd6 is .Some(_)
         derp_only
+        never_direct_udp: never_direct
     }
     let mc_res: Result<magicsock.Magicsock, magicsock.Error> = try { magicsock.Magicsock.new(mc_cfg)? }
     let mc = match move mc_res {
@@ -1140,6 +1159,7 @@ priv fn build_runtime(
     }
     let rt = empty_runtime(resolved, machine_key, node_key, disco_priv, port4, leps)
     rt.derp_only = derp_only
+    rt.never_direct_udp = never_direct
     rt.udp_gso = gso_active
     rt.udp_gro = gro_active
     if gro_active {
@@ -1792,11 +1812,15 @@ priv fn pump_mc_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wal
                         magicsock.PathKind.Direct => true,
                         magicsock.PathKind.None => false,
                         magicsock.PathKind.Derp => false,
+                        magicsock.PathKind.PeerRelay => false,
                     }
                     let _ = static_emit(mut rt, .PathChanged { peer, direct, addr, derp_region, trusted })
                 }
             }
             .PingResult { peer: _, ok: _, latency_ms: _, via_derp: _, derp_region: _, addr: _ } => {}
+            // tsnet does not link a relay server (matching Go tsnet), so relay_server_enabled is
+            // false and this event is never emitted. The state machine stays available for tests.
+            .RelayAllocRequest { from: _, from_disco: _, derp_region: _, req: _ } => {}
             .RawDerpPacket { derp_region, from, off, len } => {
                 if rt.events_sink is .Some(_) {
                     let data: Vec<u8> = []
@@ -1827,6 +1851,7 @@ priv fn rebuild_derp(
         local_endpoints: rt.local_endpoints.clone()
         os_has_ipv6: live.udp6 is .Some(_)
         derp_only: rt.derp_only
+        never_direct_udp: rt.never_direct_udp
     }
     let new_mc_res: Result<magicsock.Magicsock, magicsock.Error> = try { magicsock.Magicsock.new(mac_cfg)? }
     let new_mc = match move new_mc_res {
@@ -1877,6 +1902,7 @@ priv fn transport_mc_config(
         local_endpoints: rt.local_endpoints.clone()
         os_has_ipv6: has_ipv6
         derp_only: rt.derp_only
+        never_direct_udp: rt.never_direct_udp
     }
 }
 
@@ -1963,7 +1989,11 @@ priv fn reconcile_magicsock_peer(
             .Some(cur) => {
                 if prev != cur { live.mc.remove_peer(prev) }
                 match nm.peer(id) {
-                    .Some(node) => live.mc.upsert_peer(now_ms, peer_input_from_node(node))
+                    .Some(node) => {
+                        let rc = is_peer_relay_candidate(live.dp, node)
+                        let ru = may_use_relay(live.dp, node)
+                        live.mc.upsert_peer(now_ms, peer_input_from_node(node, rc, ru))
+                    }
                     .None => live.mc.remove_peer(cur)
                 }
             }
@@ -1971,7 +2001,11 @@ priv fn reconcile_magicsock_peer(
         }
         .None => match live.dp.peer_key(id) {
             .Some(k) => match nm.peer(id) {
-                .Some(node) => live.mc.upsert_peer(now_ms, peer_input_from_node(node))
+                .Some(node) => {
+                    let rc = is_peer_relay_candidate(live.dp, node)
+                    let ru = may_use_relay(live.dp, node)
+                    live.mc.upsert_peer(now_ms, peer_input_from_node(node, rc, ru))
+                }
                 .None => live.mc.remove_peer(k)
             }
             .None => match nm.peer(id) {
@@ -2060,7 +2094,11 @@ priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Cl
     for id in peer_ids {
         let old_key = live.dp.peer_key(id)
         let pair: Option<(magicsock.PeerInput, tailcfg.Node)> = match nm.peer(id) {
-            .Some(node) => Option.Some((peer_input_from_node(node), node))
+            .Some(node) => {
+                let rc = is_peer_relay_candidate(live.dp, node)
+                let ru = may_use_relay(live.dp, node)
+                Option.Some((peer_input_from_node(node, rc, ru), node))
+            }
             .None => Option.None
         }
         let node_to_apply: Option<tailcfg.Node> = Option.None
@@ -2134,6 +2172,18 @@ priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Cl
         }
     }
     live.dp.refresh_caps()
+    // Filter CapGrant changes (or self addresses) can add or remove relay-target peers; Go
+    // `Conn.SetFilter` re-evaluates the whole relay server set in that case.
+    if (filter_changed || self_changed) && !rebuild {
+        let nodes = live.dp.active_nodes()
+        let inputs: Vec<magicsock.PeerInput> = []
+        for n in nodes {
+            let rc = is_peer_relay_candidate(live.dp, n)
+            let ru = may_use_relay(live.dp, n)
+            inputs.push(peer_input_from_node(n, rc, ru))
+        }
+        live.mc.set_peers(now_ms, inputs)
+    }
 }
 
 priv fn report_control(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) needs { std.sys.Net, std.sys.Random } {
@@ -2212,7 +2262,9 @@ priv fn sync_netmap(
     let nodes = live.dp.active_nodes()
     let inputs: Vec<magicsock.PeerInput> = []
     for n in nodes {
-        inputs.push(peer_input_from_node(n))
+        let rc = is_peer_relay_candidate(live.dp, n)
+        let ru = may_use_relay(live.dp, n)
+        inputs.push(peer_input_from_node(n, rc, ru))
     }
     live.mc.set_peers(now_ms, inputs)
     live.dp.refresh_caps()
@@ -2821,7 +2873,7 @@ priv fn live_use_tx_pool(live: NodeLive, avail: u64) -> bool {
     }
 }
 
-priv fn route_wg_out_item(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, via_derp: bool, derp_region: u32, from: Option<tskey.NodePublic>, src: Option<std.sys.SocketAddr>)
+priv fn route_wg_out_item(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, via_derp: bool, derp_region: u32, from: Option<tskey.NodePublic>, src: Option<std.sys.SocketAddr>, vni: udprelay.VirtualNetworkID)
     needs { std.sys.Random } {
     let nw = rt.wg_out.items.len()
     for wi in 0..nw {
@@ -2831,6 +2883,11 @@ priv fn route_wg_out_item(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, 
             if via_derp {
                 match from {
                     .Some(peer) => live.mc.send_raw_derp(derp_region, peer, wb, mut rt.mc_out)
+                    .None => {}
+                }
+            } else if vni.is_set() {
+                match src {
+                    .Some(s) => live.mc.send_raw_udp(s, vni, wb, mut rt.mc_out),
                     .None => {}
                 }
             } else {
@@ -2940,7 +2997,7 @@ priv fn pump_crypto_done(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, w
             }
             let _ = match move r { .Ok(n) => n, .Err(_) => 0u64 }
             handle_wg_events(mut rt, mut live, now_ms, wall_ms)
-            route_wg_out_item(mut rt, mut live, now_ms, it.via_derp, it.derp_region, Option.Some(it.peer), it.src)
+            route_wg_out_item(mut rt, mut live, now_ms, it.via_derp, it.derp_region, Option.Some(it.peer), it.src, it.vni)
             deliver_wg_accepted(mut rt, mut live, now_ms, wall_ms)
         }
         CryptoPool.recycle_rx_done(mut pool, move batch)
@@ -3005,6 +3062,7 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
                         via_derp: rv.via_derp,
                         derp_region: rv.derp_region,
                         src: rv.src,
+                        vni: rv.vni,
                     })
                     if batch_jobs.len() >= CRYPTO_BATCH_SIZE {
                         let (next_jobs, next_cipher) = CryptoPool.take_rx_bufs(mut pool)
@@ -3015,7 +3073,7 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
                 }
                 .None => {
                     handle_wg_events(mut rt, mut live, now_ms, wall_ms)
-                    route_wg_out_item(mut rt, mut live, now_ms, rv.via_derp, rv.derp_region, rv.from, rv.src)
+                    route_wg_out_item(mut rt, mut live, now_ms, rv.via_derp, rv.derp_region, rv.from, rv.src, rv.vni)
                 }
             }
             rt.wg_pkts.clear()
@@ -3040,7 +3098,7 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
         let r: Result<u64, Error> = try { live.dp.inbound_in_place(b, src, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out, mut rt.wg_events)? }
         let _ = match move r { .Ok(n) => n, .Err(_) => 0u64 }
         handle_wg_events(mut rt, mut live, now_ms, wall_ms)
-        route_wg_out_item(mut rt, mut live, now_ms, rv.via_derp, rv.derp_region, rv.from, rv.src)
+        route_wg_out_item(mut rt, mut live, now_ms, rv.via_derp, rv.derp_region, rv.from, rv.src, rv.vni)
         deliver_wg_accepted(mut rt, mut live, now_ms, wall_ms)
     }
     put_mc_recv_buf(mut rt, move items)
@@ -3394,7 +3452,9 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
             let nodes = live.dp.active_nodes()
             let inputs: Vec<magicsock.PeerInput> = []
             for n in nodes {
-                inputs.push(peer_input_from_node(n))
+                let rc = is_peer_relay_candidate(live.dp, n)
+                let ru = may_use_relay(live.dp, n)
+                inputs.push(peer_input_from_node(n, rc, ru))
             }
             live.mc.set_peers(now_ms, inputs)
             report_control(mut rt, mut live, now_ms, wall_ms)

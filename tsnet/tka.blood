@@ -551,7 +551,9 @@ priv fn tka_pump(
         let nodes_req = live.dp.active_nodes()
         let inputs_req: Vec<magicsock.PeerInput> = []
         for n in nodes_req {
-            inputs_req.push(peer_input_from_node(n))
+            let rc = is_peer_relay_candidate(live.dp, n)
+            let ru = may_use_relay(live.dp, n)
+            inputs_req.push(peer_input_from_node(n, rc, ru))
         }
         live.mc.set_peers(now_ms, inputs_req)
         tkr.applied_required = want_required
@@ -570,7 +572,9 @@ priv fn tka_pump(
         let nodes = live.dp.active_nodes()
         let inputs: Vec<magicsock.PeerInput> = []
         for n in nodes {
-            inputs.push(peer_input_from_node(n))
+            let rc = is_peer_relay_candidate(live.dp, n)
+            let ru = may_use_relay(live.dp, n)
+            inputs.push(peer_input_from_node(n, rc, ru))
         }
         live.mc.set_peers(now_ms, inputs)
         if tkr.authority is .None && want_required {

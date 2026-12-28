@@ -40,6 +40,7 @@ func main() {
 		{"tailcfg.json", genTailcfg},
 		{"tka.json", genTKA},
 		{"ssh.json", genSSH},
+		{"udprelay.json", genUDPRelay},
 	}
 	if err := os.MkdirAll(*outDir, 0o755); err != nil {
 		fatalf("%v", err)

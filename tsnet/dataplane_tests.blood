@@ -528,6 +528,46 @@ priv fn rule_cap(src_cap: str, dst: str, proto: i64) -> tailcfg.FilterRule {
     r
 }
 
+test "data plane: peer_has_cap reads filter CapGrant and gates relay candidates" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let pa = tskey.NodePrivate.new()?.public()?
+        let pb = tskey.NodePrivate.new()?.public()?
+        let dp = DataPlane.new(tskey.NodePrivate.new()?)?
+        let nb = mk_node(2i64, [100, 64, 0, 2], pb, "b")
+        let na = mk_node(1i64, [100, 64, 0, 1], pa, "a")
+        na.cap = 121i64
+
+        let r: tailcfg.FilterRule = std.Default.default()
+        r.src_ips.push("*")
+        let cg: tailcfg.CapGrant = std.Default.default()
+        cg.dsts.push(v4([0, 0, 0, 0], 0u8))
+        cg.caps.push(PEERCAP_RELAY_TARGET.clone())
+        r.cap_grant.push(cg)
+        let sb = mk_state(nb, [na.clone()], [r])
+        let _ = dp.apply_netmap(sb, now)?
+
+        assert dp.peer_has_cap(na, PEERCAP_RELAY_TARGET)
+        assert !dp.peer_has_cap(na, "tailscale.com/cap/other")
+        assert is_peer_relay_candidate(dp, na)
+
+        let old = na
+        old.cap = 120i64
+        assert !is_peer_relay_candidate(dp, old)
+
+        let unsigned = na
+        unsigned.cap = 121i64
+        unsigned.unsigned_peer_api_only = true
+        assert !dp.peer_has_cap(unsigned, PEERCAP_RELAY_TARGET)
+        assert !is_peer_relay_candidate(dp, unsigned)
+
+        let inp = peer_input_from_node(na, true, false)
+        assert inp.cap_version == 121i64
+        assert inp.is_peer_relay
+        dp.wipe()
+    }
+}
+
 test "data plane: cap-based filter rule reads the node capability index" {
     provide { std.sys.Random.Live } {
         let now: i64 = 1_700_000_000_000i64

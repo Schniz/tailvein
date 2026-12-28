@@ -1,0 +1,947 @@
+// Ported from tailscale.com/wgengine/magicsock/relaymanager.go (BSD-3-Clause)
+/// Pure state machine managing Peer Relay server candidates, endpoint allocations,
+/// Lamport-ID deduplication, 3-way Geneve bind handshakes, and initial relayed ping/pong
+/// probing. Owns no sockets, threads, clocks, or back-pointers to [[Magicsock]].
+namespace magicsock
+
+/// Minimum peer capability version for Peer Relay client/server participation.
+/// Matches Go `capVerIsRelayCapable` (`version >= 121`).
+pub const RELAY_CAPABLE_MIN_VERSION: i64 = 121i64
+
+/// Minimum interval between UDP relay path discovery attempts for one peer (30 s).
+pub const DISCOVER_UDP_RELAY_PATHS_INTERVAL_MS: u64 = 30_000u64
+
+/// How often to re-probe UDP relay paths while already using a trusted relay path (1 min).
+pub const UPGRADE_UDP_RELAY_INTERVAL_MS: u64 = 60_000u64
+
+/// Timeout for an `AllocateUDPRelayEndpointRequest` round trip (10 s).
+pub const ALLOCATE_UDP_RELAY_ENDPOINT_TIMEOUT_MS: u64 = 10_000u64
+
+/// Retry delay for an `AllocateUDPRelayEndpointRequest` (3 s).
+pub const ALLOCATE_UDP_RELAY_ENDPOINT_RETRY_MS: u64 = udprelay.SERVER_RETRY_AFTER_MS
+
+/// Upper bound on how long a client keeps a relay bind handshake alive (30 s).
+pub const MAX_HANDSHAKE_LIFETIME_MS: u64 = 30_000u64
+
+/// Maximum number of relayed discovery pings emitted during one bind handshake.
+pub const MAX_RELAY_HANDSHAKE_PINGS: u64 = 10u64
+
+/// Bound on active relay handshake state. Remote `CallMeMaybeVia` messages can propose new
+/// server endpoints; cap total state so a malicious relay-capable peer cannot grow it forever.
+pub const MAX_RELAY_HANDSHAKES: u64 = 256u64
+
+/// Identifiers and home DERP region for one candidate Peer Relay server.
+@derive(Eq, Hash)
+pub struct CandidatePeerRelay {
+    pub node_key: tskey.NodePublic
+    pub disco_key: tskey.DiscoPublic
+    pub derp_home_region_id: u32
+}
+
+pub fn CandidatePeerRelay.zero() -> CandidatePeerRelay {
+    CandidatePeerRelay {
+        node_key: tskey.NodePublic.from_raw32([0u8; 32])
+        disco_key: tskey.DiscoPublic.from_raw32([0u8; 32])
+        derp_home_region_id: 0u32
+    }
+}
+
+pub fn CandidatePeerRelay.is_valid(c: CandidatePeerRelay) -> bool {
+    !c.node_key.is_zero() && !c.disco_key.is_zero()
+}
+
+@derive(Eq, Hash)
+priv struct PeerServerKey {
+    peer: tskey.NodePublic
+    server: CandidatePeerRelay
+}
+
+@derive(Eq, Hash)
+priv struct ServerDiscoPairKey {
+    server_node: tskey.NodePublic
+    pair: tskey.SortedPairOfDiscoPublic
+}
+
+@derive(Copy, Eq, Hash)
+priv struct PeerServerDiscoKey {
+    peer: tskey.NodePublic
+    server_disco: tskey.DiscoPublic
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ServerDiscoVni {
+    server_disco: tskey.DiscoPublic
+    vni: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct AddrPortVni {
+    addr: std.sys.SocketAddr
+    vni: u32
+}
+
+impl std.SipHash for PeerServerKey {
+    fn sip_hash(x: PeerServerKey, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 100] = [0; 100]
+        let pn = x.peer.raw32()
+        let sn = x.server.node_key.raw32()
+        let sd = x.server.disco_key.raw32()
+        for i in 0..32 {
+            buf[i] = pn[i]
+            buf[32 + i] = sn[i]
+            buf[64 + i] = sd[i]
+        }
+        let r = x.server.derp_home_region_id
+        buf[96] = ((r >> 24u32) & 0xFFu32).to_u8()
+        buf[97] = ((r >> 16u32) & 0xFFu32).to_u8()
+        buf[98] = ((r >> 8u32) & 0xFFu32).to_u8()
+        buf[99] = (r & 0xFFu32).to_u8()
+        key.hash13(buf)
+    }
+}
+
+impl std.SipHash for ServerDiscoPairKey {
+    fn sip_hash(x: ServerDiscoPairKey, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 96] = [0; 96]
+        let sn = x.server_node.raw32()
+        let ks = x.pair.get()
+        let a = ks[0].raw32()
+        let b = ks[1].raw32()
+        for i in 0..32 {
+            buf[i] = sn[i]
+            buf[32 + i] = a[i]
+            buf[64 + i] = b[i]
+        }
+        key.hash13(buf)
+    }
+}
+
+impl std.SipHash for PeerServerDiscoKey {
+    fn sip_hash(x: PeerServerDiscoKey, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 64] = [0; 64]
+        let pn = x.peer.raw32()
+        let sd = x.server_disco.raw32()
+        for i in 0..32 {
+            buf[i] = pn[i]
+            buf[32 + i] = sd[i]
+        }
+        key.hash13(buf)
+    }
+}
+
+impl std.SipHash for ServerDiscoVni {
+    fn sip_hash(x: ServerDiscoVni, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 36] = [0; 36]
+        let sd = x.server_disco.raw32()
+        for i in 0..32 { buf[i] = sd[i] }
+        buf[32] = ((x.vni >> 24u32) & 0xFFu32).to_u8()
+        buf[33] = ((x.vni >> 16u32) & 0xFFu32).to_u8()
+        buf[34] = ((x.vni >> 8u32) & 0xFFu32).to_u8()
+        buf[35] = (x.vni & 0xFFu32).to_u8()
+        key.hash13(buf)
+    }
+}
+
+impl std.SipHash for AddrPortVni {
+    fn sip_hash(x: AddrPortVni, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 24] = [0; 24]
+        match x.addr.ip() {
+            .V4(a) => {
+                let o = a.octets()
+                for i in 0..4 { buf[1 + i] = o[i] }
+            }
+            .V6(a) => {
+                buf[0] = 6
+                let o = a.octets()
+                for i in 0..16 { buf[1 + i] = o[i] }
+            }
+        }
+        let port = x.addr.port()
+        buf[17] = ((port >> 8u16) & 0xFFu16).to_u8()
+        buf[18] = (port & 0xFFu16).to_u8()
+        buf[19] = ((x.vni >> 24u32) & 0xFFu32).to_u8()
+        buf[20] = ((x.vni >> 16u32) & 0xFFu32).to_u8()
+        buf[21] = ((x.vni >> 8u32) & 0xFFu32).to_u8()
+        buf[22] = (x.vni & 0xFFu32).to_u8()
+        key.hash13(buf)
+    }
+}
+
+@derive(Copy, Eq)
+priv struct RelaySentPing {
+    tx_id: [u8; 12]
+    at_ms: u64
+}
+
+priv struct RelayAllocWork {
+    peer: tskey.NodePublic
+    peer_disco: tskey.DiscoPublic
+    last_best: AddrQuality
+    last_best_trusted: bool
+    disco_keys: tskey.SortedPairOfDiscoPublic
+    server: CandidatePeerRelay
+    alloc_gen: u32
+    retry_at_ms: Option<u64>
+    timeout_at_ms: u64
+}
+
+priv struct RelayHandshakeWork {
+    peer: tskey.NodePublic
+    peer_disco: tskey.DiscoPublic
+    last_best: AddrQuality
+    last_best_trusted: bool
+    se: udprelay.ServerEndpoint
+    server: CandidatePeerRelay
+    handshake_gen: u32
+    state: disco.BindUDPRelayHandshakeState
+    challenge_from: Option<AddrPortVni>
+    sent_pings: Vec<RelaySentPing>
+    timeout_at_ms: u64
+}
+
+@derive(Copy)
+priv struct RelayDiscoCache {
+    ref_count: u64
+    shared: tskey.DiscoShared
+}
+
+/// Outbound allocation request emitted by [[RelayManager]].
+@derive(Eq)
+pub struct RelayAllocAction {
+    pub server: CandidatePeerRelay
+    pub req: disco.AllocateUDPRelayEndpointRequest
+}
+
+/// Outbound Geneve-control `BindUDPRelayEndpoint` emitted by [[RelayManager]].
+pub struct RelayBindSend {
+    pub to: std.sys.SocketAddr
+    pub vni: udprelay.VirtualNetworkID
+    pub server_disco: tskey.DiscoPublic
+    pub server_shared: tskey.DiscoShared
+    pub msg: disco.BindUDPRelayEndpointCommon
+}
+
+/// Actions emitted when a new relay endpoint is allocated or received via `CallMeMaybeVia`.
+pub struct RelayStartActions {
+    pub call_me_maybe_via: Option<(tskey.NodePublic, udprelay.ServerEndpoint)>
+    pub binds: Vec<RelayBindSend>
+}
+
+pub fn RelayStartActions.empty() -> RelayStartActions {
+    RelayStartActions {
+        call_me_maybe_via: .None
+        binds: Vec.new<RelayBindSend>()
+    }
+}
+
+/// Actions emitted upon accepting a `BindUDPRelayEndpointChallenge`.
+pub struct RelayChallengeAction {
+    pub to: std.sys.SocketAddr
+    pub vni: udprelay.VirtualNetworkID
+    pub server_disco: tskey.DiscoPublic
+    pub server_shared: tskey.DiscoShared
+    pub answer: disco.BindUDPRelayEndpointCommon
+    pub peer: tskey.NodePublic
+    pub peer_disco: tskey.DiscoPublic
+    pub ping_tx_id: [u8; 12]
+}
+
+/// Completed, pong-verified relay endpoint ready for installation on a [[Peer]].
+@derive(Eq)
+pub struct RelayReady {
+    pub peer: tskey.NodePublic
+    pub quality: AddrQuality
+}
+
+/// Pure Peer Relay manager state machine owned by [[Magicsock]].
+pub struct RelayManager {
+    priv servers_by_node: std.SecureMap<tskey.NodePublic, CandidatePeerRelay>
+    priv alloc_slots: Vec<Option<RelayAllocWork>>
+    priv alloc_free: Vec<u64>
+    priv alloc_count: u64 = 0u64
+    priv alloc_by_peer_server: std.SecureMap<PeerServerKey, u64>
+    priv alloc_by_server_disco: std.SecureMap<ServerDiscoPairKey, u64>
+    priv alloc_by_peer: std.SecureMap<tskey.NodePublic, Vec<u64>>
+    priv alloc_generation: u32 = 0u32
+
+    priv handshake_slots: Vec<Option<RelayHandshakeWork>>
+    priv handshake_free: Vec<u64>
+    priv handshake_count: u64 = 0u64
+    priv handshake_by_peer_server: std.SecureMap<PeerServerDiscoKey, u64>
+    priv handshake_by_sdv: std.SecureMap<ServerDiscoVni, u64>
+    priv handshake_by_apv: std.SecureMap<AddrPortVni, u64>
+    priv handshake_by_peer: std.SecureMap<tskey.NodePublic, Vec<u64>>
+    priv handshake_generation: u32 = 0u32
+
+    priv disco_info: std.SecureMap<tskey.DiscoPublic, RelayDiscoCache>
+}
+
+pub fn RelayManager.new(sip_key: std.crypto.SipKey) -> RelayManager {
+    RelayManager {
+        servers_by_node: std.SecureMap.with_key<tskey.NodePublic, CandidatePeerRelay>(sip_key)
+        alloc_slots: Vec.new<Option<RelayAllocWork>>()
+        alloc_free: Vec.new<u64>()
+        alloc_by_peer_server: std.SecureMap.with_key<PeerServerKey, u64>(sip_key)
+        alloc_by_server_disco: std.SecureMap.with_key<ServerDiscoPairKey, u64>(sip_key)
+        alloc_by_peer: std.SecureMap.with_key<tskey.NodePublic, Vec<u64>>(sip_key)
+        handshake_slots: Vec.new<Option<RelayHandshakeWork>>()
+        handshake_free: Vec.new<u64>()
+        handshake_by_peer_server: std.SecureMap.with_key<PeerServerDiscoKey, u64>(sip_key)
+        handshake_by_sdv: std.SecureMap.with_key<ServerDiscoVni, u64>(sip_key)
+        handshake_by_apv: std.SecureMap.with_key<AddrPortVni, u64>(sip_key)
+        handshake_by_peer: std.SecureMap.with_key<tskey.NodePublic, Vec<u64>>(sip_key)
+        disco_info: std.SecureMap.with_key<tskey.DiscoPublic, RelayDiscoCache>(sip_key)
+    }
+}
+
+pub fn RelayManager.has_servers(rm: RelayManager) -> bool {
+    rm.servers_by_node.len() > 0u64
+}
+
+pub fn RelayManager.has_active_work(rm: RelayManager) -> bool {
+    rm.alloc_count > 0u64 || rm.handshake_count > 0u64
+}
+
+pub fn RelayManager.has_active_work_for_peer(rm: RelayManager, peer: tskey.NodePublic) -> bool {
+    let has_a = match rm.alloc_by_peer.get_view(peer) {
+        .Some(v) => v.len() > 0u64,
+        .None => false,
+    }
+    if has_a { return true }
+    match rm.handshake_by_peer.get_view(peer) {
+        .Some(v) => v.len() > 0u64,
+        .None => false,
+    }
+}
+
+pub fn RelayManager.set_servers(mut rm: RelayManager, servers: Vec<CandidatePeerRelay>) {
+    std.SecureMap.clear(mut rm.servers_by_node)
+    for s in servers {
+        if s.is_valid() {
+            rm.servers_by_node.insert(s.node_key, move s)
+        }
+    }
+}
+
+pub fn RelayManager.upsert_server(mut rm: RelayManager, cp: CandidatePeerRelay) {
+    if !cp.is_valid() {
+        rm.remove_server(cp.node_key)
+        return
+    }
+    rm.servers_by_node.insert(cp.node_key, cp.clone())
+}
+
+pub fn RelayManager.remove_server(mut rm: RelayManager, node_key: tskey.NodePublic) {
+    let _ = rm.servers_by_node.remove(node_key)
+}
+
+pub fn RelayManager.handle_derp_home_change(mut rm: RelayManager, node_key: tskey.NodePublic, region_id: u32) {
+    match rm.servers_by_node.get_cloned(node_key) {
+        .Some(c) => {
+            let updated = c
+            updated.derp_home_region_id = region_id
+            rm.servers_by_node.insert(node_key, updated)
+        }
+        .None => {}
+    }
+}
+
+pub fn RelayManager.get_servers(rm: RelayManager) -> Vec<CandidatePeerRelay> {
+    rm.servers_by_node.values()
+}
+
+/// Returns the cached shared secret for an active relay server handshake, if any.
+pub fn RelayManager.disco_shared(rm: RelayManager, server_disco: tskey.DiscoPublic) -> Option<tskey.DiscoShared> {
+    match rm.disco_info.get_view(server_disco) {
+        .Some(entry) => .Some(entry.shared),
+        .None => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn next_nonzero_gen(cur: u32) -> u32 {
+    let g = cur + 1u32
+    if g == 0u32 { 1u32 } else { g }
+}
+
+priv fn peer_list_add(mut map: std.SecureMap<tskey.NodePublic, Vec<u64>>, peer: tskey.NodePublic, slot_idx: u64) {
+    let v = match map.get_cloned(peer) {
+        .Some(existing) => existing.clone(),
+        .None => Vec.new<u64>(),
+    }
+    if !v.contains(slot_idx) { v.push(slot_idx) }
+    map.insert(peer, move v)
+}
+
+priv fn peer_list_remove(mut map: std.SecureMap<tskey.NodePublic, Vec<u64>>, peer: tskey.NodePublic, slot_idx: u64) {
+    match map.get_cloned(peer) {
+        .Some(existing) => {
+            let kept = Vec.new<u64>()
+            for x in existing {
+                if x != slot_idx { kept.push(x) }
+            }
+            if kept.len() == 0u64 {
+                let _ = map.remove(peer)
+            } else {
+                map.insert(peer, move kept)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn ensure_disco_info(
+    mut rm: RelayManager,
+    local_disco: tskey.DiscoPrivate,
+    server_disco: tskey.DiscoPublic,
+) -> Option<tskey.DiscoShared> {
+    if server_disco.is_low_order() { return .None }
+    match rm.disco_info.get_cloned(server_disco) {
+        .Some(entry) => {
+            let updated = entry
+            let sh = updated.shared
+            updated.ref_count += 1u64
+            rm.disco_info.insert(server_disco, updated)
+            .Some(sh)
+        }
+        .None => {
+            let sh = try { local_disco.shared(server_disco)? } catch {
+                tskey.Error.ZeroKey => return .None,
+                tskey.Error.LowOrderPoint => return .None,
+                tskey.Error.TooShort => return .None,
+                tskey.Error.BadTag => return .None,
+                tskey.Error.BadPrefix => return .None,
+                tskey.Error.BadLength => return .None,
+                tskey.Error.BadHex => return .None,
+            }
+            rm.disco_info.insert(server_disco, RelayDiscoCache { ref_count: 1u64, shared: sh })
+            .Some(sh)
+        }
+    }
+}
+
+priv fn deref_disco_info(mut rm: RelayManager, server_disco: tskey.DiscoPublic) {
+    match rm.disco_info.get_cloned(server_disco) {
+        .Some(entry) => {
+            let updated = entry
+            if updated.ref_count <= 1u64 {
+                let _ = rm.disco_info.remove(server_disco)
+            } else {
+                updated.ref_count -= 1u64
+                rm.disco_info.insert(server_disco, updated)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn remove_alloc_slot(mut rm: RelayManager, slot_idx: u64) {
+    if slot_idx >= rm.alloc_slots.len() { return }
+    let removed = std.mem.replace(mut rm.alloc_slots[slot_idx], .None)
+    match removed {
+        .Some(w) => {
+            let peer = w.peer
+            let server = w.server
+            let pair = w.disco_keys
+            let _ = rm.alloc_by_peer_server.remove(PeerServerKey { peer: peer, server: server.clone() })
+            let _ = rm.alloc_by_server_disco.remove(ServerDiscoPairKey { server_node: server.node_key, pair: pair })
+            peer_list_remove(mut rm.alloc_by_peer, peer, slot_idx)
+            rm.alloc_free.push(slot_idx)
+            if rm.alloc_count > 0u64 { rm.alloc_count -= 1u64 }
+        }
+        .None => {}
+    }
+}
+
+priv fn remove_handshake_slot(mut rm: RelayManager, slot_idx: u64) {
+    if slot_idx >= rm.handshake_slots.len() { return }
+    let removed = std.mem.replace(mut rm.handshake_slots[slot_idx], .None)
+    match removed {
+        .Some(w) => {
+            let _ = rm.handshake_by_peer_server.remove(PeerServerDiscoKey { peer: w.peer, server_disco: w.se.server_disco })
+            let _ = rm.handshake_by_sdv.remove(ServerDiscoVni { server_disco: w.se.server_disco, vni: w.se.vni })
+            match w.challenge_from {
+                .Some(apv) => {
+                    let _ = rm.handshake_by_apv.remove(apv)
+                }
+                .None => {}
+            }
+            peer_list_remove(mut rm.handshake_by_peer, w.peer, slot_idx)
+            deref_disco_info(mut rm, w.se.server_disco)
+            rm.handshake_free.push(slot_idx)
+            if rm.handshake_count > 0u64 { rm.handshake_count -= 1u64 }
+        }
+        .None => {}
+    }
+}
+
+/// Cancels and removes all in-progress allocation and handshake work for `peer`.
+pub fn RelayManager.stop_work_for_peer(mut rm: RelayManager, peer: tskey.NodePublic) {
+    let a_slots: Vec<u64> = rm.alloc_by_peer.get_cloned(peer) ?? Vec.new<u64>()
+    for idx in a_slots {
+        remove_alloc_slot(mut rm, idx)
+    }
+    let h_slots: Vec<u64> = rm.handshake_by_peer.get_cloned(peer) ?? Vec.new<u64>()
+    for idx in h_slots {
+        remove_handshake_slot(mut rm, idx)
+    }
+}
+
+/// Starts allocation requests against all candidate relay servers for `peer` if it has no
+/// active relay work.
+pub fn RelayManager.start_discovery(
+    mut rm: RelayManager,
+    now_ms: u64,
+    local_disco_pub: tskey.DiscoPublic,
+    peer: tskey.NodePublic,
+    peer_disco: tskey.DiscoPublic,
+    last_best: AddrQuality,
+    last_best_trusted: bool,
+) -> Vec<RelayAllocAction> {
+    let actions = Vec.new<RelayAllocAction>()
+    if rm.servers_by_node.len() == 0u64 || peer_disco.is_zero() { return actions }
+    if rm.has_active_work_for_peer(peer) { return actions }
+    let disco_keys = tskey.SortedPairOfDiscoPublic.new(local_disco_pub, peer_disco)
+    let servers = rm.servers_by_node.values()
+    for srv in servers {
+        if srv.node_key == peer { continue }
+        let sdk = ServerDiscoPairKey { server_node: srv.node_key, pair: disco_keys }
+        if rm.alloc_by_server_disco.contains(sdk) { continue }
+        rm.alloc_generation = next_nonzero_gen(rm.alloc_generation)
+        let gen = rm.alloc_generation
+        let key_server = srv.clone()
+        let w = RelayAllocWork {
+            peer: peer
+            peer_disco: peer_disco
+            last_best: last_best.clone()
+            last_best_trusted: last_best_trusted
+            disco_keys: disco_keys
+            server: srv.clone()
+            alloc_gen: gen
+            retry_at_ms: .Some(now_ms + ALLOCATE_UDP_RELAY_ENDPOINT_RETRY_MS)
+            timeout_at_ms: now_ms + ALLOCATE_UDP_RELAY_ENDPOINT_TIMEOUT_MS
+        }
+        let popped: Option<u64> = try { .Some(rm.alloc_free.pop()?) } catch { std.NotFound { .. } => .None }
+        let slot_idx: u64 = match popped {
+            .Some(idx) => {
+                rm.alloc_slots[idx] = .Some(w)
+                idx
+            }
+            .None => {
+                let idx = rm.alloc_slots.len()
+                rm.alloc_slots.push(.Some(w))
+                idx
+            }
+        }
+        rm.alloc_by_peer_server.insert(PeerServerKey { peer: peer, server: key_server }, slot_idx)
+        rm.alloc_by_server_disco.insert(sdk, slot_idx)
+        peer_list_add(mut rm.alloc_by_peer, peer, slot_idx)
+        rm.alloc_count += 1u64
+        actions.push(RelayAllocAction {
+            server: srv
+            req: disco.AllocateUDPRelayEndpointRequest {
+                client_disco: disco_keys.get()
+                generation: gen
+            }
+        })
+    }
+    actions
+}
+
+/// Handles a newly learned [[udprelay.ServerEndpoint]] from either allocation (`server` valid)
+/// or `CallMeMaybeVia` (`server` zero).
+pub fn RelayManager.handle_new_server_endpoint(
+    mut rm: RelayManager,
+    now_ms: u64,
+    local_disco: tskey.DiscoPrivate,
+    peer: tskey.NodePublic,
+    peer_disco: tskey.DiscoPublic,
+    last_best: AddrQuality,
+    last_best_trusted: bool,
+    se: udprelay.ServerEndpoint,
+    server: CandidatePeerRelay,
+) -> RelayStartActions {
+    let out = RelayStartActions.empty()
+    if se.server_disco.is_low_order() || se.vni < udprelay.MIN_VNI || se.vni > udprelay.MAX_VNI {
+        return out
+    }
+    let sdv = ServerDiscoVni { server_disco: se.server_disco, vni: se.vni }
+    match rm.handshake_by_sdv.get_cloned(sdv) {
+        .Some(idx) => {
+            let dup_or_older = if idx >= rm.handshake_slots.len() {
+                false
+            } else {
+                match rm.handshake_slots[idx] {
+                    .Some(existing) => existing.se.lamport_id >= se.lamport_id,
+                    .None => false,
+                }
+            }
+            if dup_or_older { return out }
+            remove_handshake_slot(mut rm, idx)
+        }
+        .None => {}
+    }
+    let psd = PeerServerDiscoKey { peer: peer, server_disco: se.server_disco }
+    match rm.handshake_by_peer_server.get_cloned(psd) {
+        .Some(idx) => {
+            let dup_or_older = if idx >= rm.handshake_slots.len() {
+                false
+            } else {
+                match rm.handshake_slots[idx] {
+                    .Some(existing) => se.lamport_id <= existing.se.lamport_id,
+                    .None => false,
+                }
+            }
+            if dup_or_older { return out }
+            remove_handshake_slot(mut rm, idx)
+        }
+        .None => {}
+    }
+
+    if server.is_valid() {
+        out.call_me_maybe_via = .Some((peer, se.clone()))
+    }
+
+    let last_best_matching = last_best.vni.is_set()
+        && se.server_disco == last_best.relay_server_disco
+        && se.vni == last_best.vni.get()
+    if last_best_matching && last_best_trusted {
+        return out
+    }
+
+    let valid_ports = 0u64
+    for ap in se.addr_ports {
+        if ap.port() != 0u16 { valid_ports += 1u64 }
+    }
+    if valid_ports == 0u64 || rm.handshake_count >= MAX_RELAY_HANDSHAKES {
+        return out
+    }
+
+    let server_shared = match ensure_disco_info(mut rm, local_disco, se.server_disco) {
+        .Some(sh) => sh,
+        .None => return out,
+    }
+
+    rm.handshake_generation = next_nonzero_gen(rm.handshake_generation)
+    let gen = rm.handshake_generation
+    let life_ms = std.num.min(se.bind_lifetime_ms, MAX_HANDSHAKE_LIFETIME_MS)
+    let vni = udprelay.VirtualNetworkID.from_vni(se.vni)
+    let bind_common = disco.BindUDPRelayEndpointCommon {
+        vni: se.vni
+        generation: gen
+        remote_key: peer_disco
+        challenge: [0u8; 32]
+    }
+    for ap in se.addr_ports {
+        if ap.port() == 0u16 { continue }
+        out.binds.push(RelayBindSend {
+            to: ap
+            vni: vni
+            server_disco: se.server_disco
+            server_shared: server_shared
+            msg: bind_common.clone()
+        })
+    }
+    let w = RelayHandshakeWork {
+        peer: peer
+        peer_disco: peer_disco
+        last_best: last_best.clone()
+        last_best_trusted: last_best_trusted
+        se: se.clone()
+        server: server.clone()
+        handshake_gen: gen
+        state: .BindSent
+        challenge_from: .None
+        sent_pings: Vec.new<RelaySentPing>()
+        timeout_at_ms: now_ms + life_ms
+    }
+    let popped: Option<u64> = try { .Some(rm.handshake_free.pop()?) } catch { std.NotFound { .. } => .None }
+    let slot_idx: u64 = match popped {
+        .Some(idx) => {
+            rm.handshake_slots[idx] = .Some(w)
+            idx
+        }
+        .None => {
+            let idx = rm.handshake_slots.len()
+            rm.handshake_slots.push(.Some(w))
+            idx
+        }
+    }
+    rm.handshake_by_peer_server.insert(psd, slot_idx)
+    rm.handshake_by_sdv.insert(sdv, slot_idx)
+    peer_list_add(mut rm.handshake_by_peer, peer, slot_idx)
+    rm.handshake_count += 1u64
+    out
+}
+
+/// Handles a `CallMeMaybeVia` received over DERP from `peer`.
+pub fn RelayManager.handle_call_me_maybe_via(
+    mut rm: RelayManager,
+    now_ms: u64,
+    local_disco: tskey.DiscoPrivate,
+    peer: tskey.NodePublic,
+    peer_disco: tskey.DiscoPublic,
+    last_best: AddrQuality,
+    last_best_trusted: bool,
+    via: disco.CallMeMaybeVia,
+) -> RelayStartActions {
+    let se = udprelay.ServerEndpoint.from_disco(via.endpoint)
+    rm.handle_new_server_endpoint(
+        now_ms,
+        local_disco,
+        peer,
+        peer_disco,
+        last_best,
+        last_best_trusted,
+        se,
+        CandidatePeerRelay.zero(),
+    )
+}
+
+/// Handles an `AllocateUDPRelayEndpointResponse` received over DERP from `server_node_key`.
+pub fn RelayManager.handle_alloc_response(
+    mut rm: RelayManager,
+    now_ms: u64,
+    local_disco: tskey.DiscoPrivate,
+    server_node_key: tskey.NodePublic,
+    resp: disco.AllocateUDPRelayEndpointResponse,
+) -> RelayStartActions {
+    let sorted = tskey.SortedPairOfDiscoPublic.new(resp.endpoint.client_disco[0], resp.endpoint.client_disco[1])
+    let sdk = ServerDiscoPairKey { server_node: server_node_key, pair: sorted }
+    let slot_idx = match rm.alloc_by_server_disco.get_cloned(sdk) {
+        .Some(idx) => idx,
+        .None => return RelayStartActions.empty(),
+    }
+    if slot_idx >= rm.alloc_slots.len() { return RelayStartActions.empty() }
+    let w = match rm.alloc_slots[slot_idx] {
+        .Some(work) => work,
+        .None => return RelayStartActions.empty(),
+    }
+    if resp.generation != w.alloc_gen || sorted != w.disco_keys {
+        return RelayStartActions.empty()
+    }
+    let peer = w.peer
+    let peer_disco = w.peer_disco
+    let last_best = w.last_best
+    let last_best_trusted = w.last_best_trusted
+    let server = w.server
+    remove_alloc_slot(mut rm, slot_idx)
+    let se = udprelay.ServerEndpoint.from_disco(resp.endpoint)
+    rm.handle_new_server_endpoint(now_ms, local_disco, peer, peer_disco, last_best, last_best_trusted, se, server)
+}
+
+/// Handles a Geneve-control `BindUDPRelayEndpointChallenge` from `server_disco`.
+pub fn RelayManager.handle_challenge(
+    mut rm: RelayManager,
+    now_ms: u64,
+    from: std.sys.SocketAddr,
+    server_disco: tskey.DiscoPublic,
+    vni: u32,
+    chal: disco.BindUDPRelayEndpointCommon,
+    ping_tx_id: [u8; 12],
+) -> Option<RelayChallengeAction> {
+    let sdv = ServerDiscoVni { server_disco: server_disco, vni: vni }
+    let slot_idx = rm.handshake_by_sdv.get_cloned(sdv) ?? return .None
+    if slot_idx >= rm.handshake_slots.len() { return .None }
+    let w_opt = std.mem.replace(mut rm.handshake_slots[slot_idx], .None)
+    let w = match w_opt {
+        .Some(work) => work,
+        .None => return .None,
+    }
+    if chal.generation != w.handshake_gen || chal.vni != w.se.vni {
+        rm.handshake_slots[slot_idx] = .Some(w)
+        return .None
+    }
+    if w.challenge_from is .Some(_) {
+        rm.handshake_slots[slot_idx] = .Some(w)
+        return .None
+    }
+    if chal.remote_key != w.peer_disco {
+        rm.handshake_slots[slot_idx] = .Some(w)
+        return .None
+    }
+    let apv = AddrPortVni { addr: from, vni: vni }
+    if rm.handshake_by_apv.contains(apv) {
+        rm.handshake_slots[slot_idx] = .Some(w)
+        return .None
+    }
+    let server_shared = match rm.disco_info.get_view(server_disco) {
+        .Some(entry) => entry.shared,
+        .None => {
+            rm.handshake_slots[slot_idx] = .Some(w)
+            return .None
+        }
+    }
+    w.challenge_from = .Some(apv)
+    w.state = .AnswerSent
+    if w.sent_pings.len() < MAX_RELAY_HANDSHAKE_PINGS {
+        w.sent_pings.push(RelaySentPing { tx_id: ping_tx_id, at_ms: now_ms })
+    }
+    let peer = w.peer
+    let peer_disco = w.peer_disco
+    let answer = disco.BindUDPRelayEndpointCommon {
+        vni: w.se.vni
+        generation: w.handshake_gen
+        remote_key: peer_disco
+        challenge: chal.challenge
+    }
+    rm.handshake_slots[slot_idx] = .Some(w)
+    rm.handshake_by_apv.insert(apv, slot_idx)
+    .Some(RelayChallengeAction {
+        to: from
+        vni: udprelay.VirtualNetworkID.from_vni(vni)
+        server_disco: server_disco
+        server_shared: server_shared
+        answer: answer
+        peer: peer
+        peer_disco: peer_disco
+        ping_tx_id: ping_tx_id
+    })
+}
+
+/// Records an inbound relayed ping when a handshake is waiting for a pong, returning the
+/// `(peer, peer_disco)` to send a follow-up relayed ping to.
+pub fn RelayManager.handle_relayed_ping(
+    mut rm: RelayManager,
+    now_ms: u64,
+    from: std.sys.SocketAddr,
+    vni: u32,
+    ping_tx_id: [u8; 12],
+) -> Option<(tskey.NodePublic, tskey.DiscoPublic)> {
+    let apv = AddrPortVni { addr: from, vni: vni }
+    let slot_idx = rm.handshake_by_apv.get_cloned(apv) ?? return .None
+    if slot_idx >= rm.handshake_slots.len() { return .None }
+    let w_opt = std.mem.replace(mut rm.handshake_slots[slot_idx], .None)
+    let w = match w_opt {
+        .Some(work) => work,
+        .None => return .None,
+    }
+    if w.state != .AnswerSent || w.sent_pings.len() >= MAX_RELAY_HANDSHAKE_PINGS {
+        rm.handshake_slots[slot_idx] = .Some(w)
+        return .None
+    }
+    w.sent_pings.push(RelaySentPing { tx_id: ping_tx_id, at_ms: now_ms })
+    let peer = w.peer
+    let peer_disco = w.peer_disco
+    rm.handshake_slots[slot_idx] = .Some(w)
+    .Some((peer, peer_disco))
+}
+
+/// Matches a relayed pong to an active handshake. On match, removes the handshake and returns
+/// the verified [[RelayReady]] path.
+pub fn RelayManager.handle_relayed_pong(
+    mut rm: RelayManager,
+    now_ms: u64,
+    from: std.sys.SocketAddr,
+    vni: u32,
+    tx_id: [u8; 12],
+) -> Option<RelayReady> {
+    let apv = AddrPortVni { addr: from, vni: vni }
+    let slot_idx = rm.handshake_by_apv.get_cloned(apv) ?? return .None
+    if slot_idx >= rm.handshake_slots.len() { return .None }
+    let w = match rm.handshake_slots[slot_idx] {
+        .Some(work) => work,
+        .None => return .None,
+    }
+    let matched_at: Option<u64> = .None
+    for sp in w.sent_pings {
+        if sp.tx_id == tx_id {
+            matched_at = .Some(sp.at_ms)
+            break
+        }
+    }
+    let at_ms = matched_at ?? return .None
+    let latency = now_since(now_ms, at_ms)
+    let ready = RelayReady {
+        peer: w.peer
+        quality: AddrQuality {
+            addr: .Some(from)
+            latency_ms: latency
+            wire_mtu: 0u64
+            vni: udprelay.VirtualNetworkID.from_vni(w.se.vni)
+            relay_server_disco: w.se.server_disco
+        }
+    }
+    remove_handshake_slot(mut rm, slot_idx)
+    .Some(ready)
+}
+
+/// Advances allocation retry/timeout and handshake timeout timers, returning any retry
+/// allocation requests to emit.
+pub fn RelayManager.on_timer(mut rm: RelayManager, now_ms: u64) -> Vec<RelayAllocAction> {
+    let retries = Vec.new<RelayAllocAction>()
+    if !rm.has_active_work() { return retries }
+    let i: u64 = 0u64
+    while i < rm.alloc_slots.len() {
+        let expired = false
+        let do_retry = false
+        match rm.alloc_slots[i] {
+            .Some(w) => {
+                if now_ms >= w.timeout_at_ms {
+                    expired = true
+                } else {
+                    match w.retry_at_ms {
+                        .Some(rt) => {
+                            if now_ms >= rt {
+                                do_retry = true
+                                let updated = w
+                                updated.retry_at_ms = .None
+                                retries.push(RelayAllocAction {
+                                    server: updated.server.clone()
+                                    req: disco.AllocateUDPRelayEndpointRequest {
+                                        client_disco: updated.disco_keys.get()
+                                        generation: updated.alloc_gen
+                                    }
+                                })
+                                rm.alloc_slots[i] = .Some(updated)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        if expired {
+            remove_alloc_slot(mut rm, i)
+        }
+        let _ = do_retry
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < rm.handshake_slots.len() {
+        let expired = match rm.handshake_slots[j] {
+            .Some(w) => now_ms >= w.timeout_at_ms,
+            .None => false,
+        }
+        if expired {
+            remove_handshake_slot(mut rm, j)
+        }
+        j += 1u64
+    }
+    retries
+}
+
+/// Earliest pending relay timer deadline, or `.None` when no relay work is active.
+pub fn RelayManager.next_deadline(rm: RelayManager) -> Option<u64> {
+    if !rm.has_active_work() { return .None }
+    let best: Option<u64> = .None
+    for slot_opt in rm.alloc_slots {
+        match slot_opt {
+            .Some(w) => {
+                best = min_opt(best, w.retry_at_ms)
+                best = min_opt(best, .Some(w.timeout_at_ms))
+            }
+            .None => {}
+        }
+    }
+    for slot_opt in rm.handshake_slots {
+        match slot_opt {
+            .Some(w) => {
+                best = min_opt(best, .Some(w.timeout_at_ms))
+            }
+            .None => {}
+        }
+    }
+    best
+}

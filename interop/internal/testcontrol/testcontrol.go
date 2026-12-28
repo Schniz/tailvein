@@ -831,6 +831,15 @@ func (s *Server) SetMasqueradeAddresses(pairs []MasqueradePair) {
 	s.updateLocked("SetMasqueradeAddresses", s.nodeIDsLocked(0))
 }
 
+// SetPeerRelayGrants toggles the relay and relay-target capability grants in
+// the wildcard packet filter rule and pushes a new map to all connected nodes.
+func (s *Server) SetPeerRelayGrants(v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.PeerRelayGrants = v
+	s.updateLocked("SetPeerRelayGrants", s.nodeIDsLocked(0))
+}
+
 // SetSSHPolicy sets the SSH policy sent in MapResponses and notifies all
 // connected nodes so they pick up the change.
 func (s *Server) SetSSHPolicy(policy *tailcfg.SSHPolicy) {

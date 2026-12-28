@@ -411,3 +411,296 @@ test "simulation: address change triggers re-discovery of the new endpoint" {
         assert st0.trusted
     }
 }
+
+// --- 3-node Peer Relay simulation (A, B behind hard NAT + relay server R) ---
+
+priv fn sim3_flush(
+    mut nodes: Vec<SimNode>,
+    mut outs: Vec<Output>,
+    mut relay_srv: udprelay.Server,
+    relay_addr: std.sys.SocketAddr,
+    mut relay_out: udprelay.Output,
+    block_direct: bool,
+    block_relay: bool,
+    mut received: Vec<ReceivedRecord>,
+    now_ms: u64,
+) needs { std.sys.Random } {
+    let rounds: u64 = 0
+    loop {
+        let did = false
+        for i in 0..3 {
+            if out_is_empty(outs[i]) { continue }
+            did = true
+            let out = std.mem.replace(mut outs[i], Output.new())
+            let ii = i
+            // Route UDP datagrams.
+            for pi in 0..out.udp.len() {
+                let p = out.udp[pi]
+                let payload = out.udp_bytes(p)
+                if p.to == relay_addr {
+                    if block_relay { continue }
+                    let src = nodes[ii].mapped
+                    let _ = relay_srv.handle_udp(src, payload, now_ms, mut relay_out)
+                    for rpi in 0..relay_out.udp.len() {
+                        let rp = relay_out.udp[rpi]
+                        let rbytes = relay_out.udp_bytes(rp)
+                        match find_node_by_addr(nodes, rp.to) {
+                            .Some(jj) => {
+                                let j = jj.to_u64()
+                                nodes[j].core.on_udp(now_ms, relay_addr, rbytes, mut outs[j])
+                            }
+                            .None => {}
+                        }
+                    }
+                    relay_out.clear()
+                } else if !block_direct {
+                    match find_node_by_addr(nodes, p.to) {
+                        .Some(jj) => {
+                            let j = jj.to_u64()
+                            let src = nodes[ii].mapped
+                            nodes[j].core.on_udp(now_ms, src, payload, mut outs[j])
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            // Route DERP packets.
+            for pi in 0..out.derp.len() {
+                let p = out.derp[pi]
+                let payload = out.derp_bytes(p)
+                match find_node_by_key(nodes, p.to) {
+                    .Some(jj) => {
+                        let j = jj.to_u64()
+                        let from = nodes[ii].node_key
+                        nodes[j].core.on_derp(now_ms, p.derp_region, from, payload, mut outs[j])
+                    }
+                    .None => {}
+                }
+            }
+            // Relay server handles allocation requests emitted by node 2.
+            for e in out.events {
+                match e {
+                    .RelayAllocRequest { from, from_disco, derp_region, req } => {
+                        if ii == 2 {
+                            let resp_opt: Option<disco.AllocateUDPRelayEndpointResponse> = try {
+                                .Some(relay_srv.handle_allocate_request(from_disco, req, now_ms)?)
+                            } catch {
+                                udprelay.Error.Closed => .None,
+                                udprelay.Error.NotReady { .. } => .None,
+                                udprelay.Error.InvalidClientDisco => .None,
+                                udprelay.Error.ClientDiscoEqualsServer => .None,
+                                udprelay.Error.BadServerKey => .None,
+                                udprelay.Error.VniPoolExhausted => .None,
+                                udprelay.Error.RandomFailed => .None,
+                            }
+                            match resp_opt {
+                                .Some(resp) => {
+                                    let _ = nodes[2].core.send_relay_alloc_response(derp_region, from, move resp, mut outs[2])
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Record received WireGuard datagrams.
+            for ri in 0..out.recv.len() {
+                let rv = out.recv.get_view(ri) ?? continue
+                let data = std.bytes.Bytes.new()
+                data.push_bytes(out.bytes.view_range(rv.off, rv.off + rv.len))
+                received.push(ReceivedRecord {
+                    to: ii.to_u8()
+                    via_derp: rv.via_derp
+                    from: rv.from
+                    data: data.into_vec()
+                    at_ms: now_ms
+                })
+            }
+        }
+        if !did { break }
+        rounds += 1
+        if rounds > 64 { break }
+    }
+}
+
+priv fn sim3_make() -> (Vec<SimNode>, Vec<Output>, udprelay.Server, std.sys.SocketAddr)
+    needs { std.sys.Random } fails { std.os.Errno, tskey.Error, Error, udprelay.Error } {
+    let a_node = tskey.NodePrivate.new()?
+    let a_disco = tskey.DiscoPrivate.new()?
+    let b_node = tskey.NodePrivate.new()?
+    let b_disco = tskey.DiscoPrivate.new()?
+    let r_node = tskey.NodePrivate.new()?
+    let r_disco = tskey.DiscoPrivate.new()?
+    let a_node_pub = a_node.public()?
+    let a_disco_pub = a_disco.public()?
+    let b_node_pub = b_node.public()?
+    let b_disco_pub = b_disco.public()?
+    let r_node_pub = r_node.public()?
+    let r_disco_pub = r_disco.public()?
+
+    let a_mapped = std.sys.SocketAddr.parse("198.51.100.1:5001") ?? std.sys.SocketAddr.localhost(5001)
+    let b_mapped = std.sys.SocketAddr.parse("198.51.100.2:5002") ?? std.sys.SocketAddr.localhost(5002)
+    let r_mapped = std.sys.SocketAddr.parse("203.0.113.10:40000") ?? std.sys.SocketAddr.localhost(40000)
+
+    let a_core = Magicsock.new(move Config {
+        node_private: a_node, disco_private: a_disco, derp_map: test_derp_map(),
+        local_endpoints: [a_mapped], os_has_ipv6: false, relay_client_enabled: true, relay_server_enabled: false
+    })?
+    let b_core = Magicsock.new(move Config {
+        node_private: b_node, disco_private: b_disco, derp_map: test_derp_map(),
+        local_endpoints: [b_mapped], os_has_ipv6: false, relay_client_enabled: true, relay_server_enabled: false
+    })?
+    let r_core = Magicsock.new(move Config {
+        node_private: r_node, disco_private: r_disco, derp_map: test_derp_map(),
+        local_endpoints: [r_mapped], os_has_ipv6: false, relay_client_enabled: false, relay_server_enabled: true
+    })?
+    let nodes = Vec.new<SimNode>()
+    nodes.push(SimNode { core: a_core, node_key: a_node_pub, node_priv: a_node, disco_key: a_disco_pub, disco_priv: a_disco, mapped: a_mapped })
+    nodes.push(SimNode { core: b_core, node_key: b_node_pub, node_priv: b_node, disco_key: b_disco_pub, disco_priv: b_disco, mapped: b_mapped })
+    nodes.push(SimNode { core: r_core, node_key: r_node_pub, node_priv: r_node, disco_key: r_disco_pub, disco_priv: r_disco, mapped: r_mapped })
+
+    nodes[0].core.set_peers(0, [
+        PeerInput { node_key: b_node_pub, disco_key: b_disco_pub, home_derp: 1, endpoints: [b_mapped], cap_version: 121i64 },
+        PeerInput { node_key: r_node_pub, disco_key: r_disco_pub, home_derp: 1, endpoints: [r_mapped], cap_version: 121i64, is_peer_relay: true },
+    ])
+    nodes[1].core.set_peers(0, [
+        PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [a_mapped], cap_version: 121i64 },
+        PeerInput { node_key: r_node_pub, disco_key: r_disco_pub, home_derp: 1, endpoints: [r_mapped], cap_version: 121i64, is_peer_relay: true },
+    ])
+    nodes[2].core.set_peers(0, [
+        PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [a_mapped], cap_version: 121i64, may_use_relay: true },
+        PeerInput { node_key: b_node_pub, disco_key: b_disco_pub, home_derp: 1, endpoints: [b_mapped], cap_version: 121i64, may_use_relay: true },
+    ])
+    for i in 0..3 { nodes[i].core.on_derp_state(1, true) }
+
+    let relay_srv = udprelay.Server.new(udprelay.ServerConfig {
+        disco_private: r_disco
+        addr_ports: [r_mapped]
+    })?
+    let outs = Vec.new<Output>()
+    outs.push(Output.new())
+    outs.push(Output.new())
+    outs.push(Output.new())
+    (nodes, outs, relay_srv, r_mapped)
+}
+
+priv fn sim3_step(
+    mut nodes: Vec<SimNode>,
+    mut outs: Vec<Output>,
+    mut relay_srv: udprelay.Server,
+    relay_addr: std.sys.SocketAddr,
+    mut relay_out: udprelay.Output,
+    block_direct: bool,
+    block_relay: bool,
+    mut received: Vec<ReceivedRecord>,
+    start_ms: u64,
+    end_ms: u64,
+) needs { std.sys.Random } {
+    let t = start_ms
+    let last_send: u64 = if start_ms >= 500 { start_ms - 500 } else { 0 }
+    while t <= end_ms {
+        if t >= last_send + 500 {
+            let payload: [u8; 8] = [4u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+            let b_key = nodes[1].node_key
+            let a_key = nodes[0].node_key
+            nodes[0].core.send(t, b_key, payload, mut outs[0])
+            sim3_flush(mut nodes, mut outs, mut relay_srv, relay_addr, mut relay_out, block_direct, block_relay, mut received, t)
+            nodes[1].core.send(t, a_key, payload, mut outs[1])
+            sim3_flush(mut nodes, mut outs, mut relay_srv, relay_addr, mut relay_out, block_direct, block_relay, mut received, t)
+            last_send = t
+        }
+        for i in 0..3 {
+            let due = match Magicsock.next_deadline(nodes[i].core, t) {
+                .Some(dl) => dl <= t,
+                .None => false,
+            }
+            if due {
+                nodes[i].core.on_timer(t, mut outs[i])
+            }
+        }
+        sim3_flush(mut nodes, mut outs, mut relay_srv, relay_addr, mut relay_out, block_direct, block_relay, mut received, t)
+        t += 100
+    }
+}
+
+/// Two NATted peers with direct UDP blocked allocate a session on relay peer R, complete
+/// Geneve bind handshakes, exchange WireGuard traffic over PeerRelay, and keep it trusted.
+test "simulation: 3-node Peer Relay connects peers when direct UDP is blocked" {
+    provide { std.sys.Random.Live } {
+        let (nodes, outs, relay_srv, relay_addr) = sim3_make()?
+        let relay_out = udprelay.Output.new()
+        let received = Vec.new<ReceivedRecord>()
+
+        sim3_step(mut nodes, mut outs, mut relay_srv, relay_addr, mut relay_out, true, false, mut received, 500, 12000)
+
+        let st0 = must_status(Magicsock.peer_status(nodes[0].core, nodes[1].node_key, 12000))
+        let st1 = must_status(Magicsock.peer_status(nodes[1].core, nodes[0].node_key, 12000))
+        assert st0.kind == PathKind.PeerRelay
+        assert st0.trusted
+        assert st0.addr == .Some(relay_addr)
+        assert st0.vni is .Some(_)
+        assert st1.kind == PathKind.PeerRelay
+        assert st1.trusted
+        assert st1.vni == st0.vni
+
+        let udp_rx = false
+        for r in received {
+            if !r.via_derp && r.at_ms >= 2000 && r.data.len() == 8 { udp_rx = true }
+        }
+        assert udp_rx
+        assert relay_srv.session_count() == 1u64
+        let sess = relay_srv.sessions()[0]
+        assert sess.client1.packets_tx > 0u64 && sess.client2.packets_tx > 0u64
+    }
+}
+
+/// When direct UDP recovers after Peer Relay is established, both peers upgrade to Direct.
+test "simulation: 3-node Peer Relay upgrades to Direct when direct UDP recovers" {
+    provide { std.sys.Random.Live } {
+        let (nodes, outs, relay_srv, relay_addr) = sim3_make()?
+        let relay_out = udprelay.Output.new()
+        let received = Vec.new<ReceivedRecord>()
+
+        sim3_step(mut nodes, mut outs, mut relay_srv, relay_addr, mut relay_out, true, false, mut received, 500, 4000)
+        assert must_status(Magicsock.peer_status(nodes[0].core, nodes[1].node_key, 4000)).kind == PathKind.PeerRelay
+        assert must_status(Magicsock.peer_status(nodes[1].core, nodes[0].node_key, 4000)).kind == PathKind.PeerRelay
+
+        // Unblock direct UDP; heartbeats trigger full ping and Direct beats PeerRelay.
+        sim3_step(mut nodes, mut outs, mut relay_srv, relay_addr, mut relay_out, false, false, mut received, 4100, 12000)
+        let st0 = must_status(Magicsock.peer_status(nodes[0].core, nodes[1].node_key, 12000))
+        let st1 = must_status(Magicsock.peer_status(nodes[1].core, nodes[0].node_key, 12000))
+        assert st0.kind == PathKind.Direct
+        assert st0.trusted
+        assert st0.vni is .None
+        assert st1.kind == PathKind.Direct
+        assert st1.trusted
+        assert st1.vni is .None
+    }
+}
+
+/// When the relay path fails while direct UDP is also blocked, traffic falls back to DERP.
+test "simulation: 3-node Peer Relay falls back to DERP when relay UDP is blocked" {
+    provide { std.sys.Random.Live } {
+        let (nodes, outs, relay_srv, relay_addr) = sim3_make()?
+        let relay_out = udprelay.Output.new()
+        let received = Vec.new<ReceivedRecord>()
+
+        sim3_step(mut nodes, mut outs, mut relay_srv, relay_addr, mut relay_out, true, false, mut received, 500, 4000)
+        assert must_status(Magicsock.peer_status(nodes[0].core, nodes[1].node_key, 4000)).kind == PathKind.PeerRelay
+
+        // Block relay too; trust expires and packets flow over DERP.
+        sim3_step(mut nodes, mut outs, mut relay_srv, relay_addr, mut relay_out, true, true, mut received, 4100, 20000)
+        let st0 = must_status(Magicsock.peer_status(nodes[0].core, nodes[1].node_key, 20000))
+        let st1 = must_status(Magicsock.peer_status(nodes[1].core, nodes[0].node_key, 20000))
+        assert !st0.trusted
+        assert st0.kind == PathKind.Derp
+        assert !st1.trusted
+        assert st1.kind == PathKind.Derp
+        let derp_after = false
+        for r in received {
+            if r.at_ms > 12000 && r.via_derp { derp_after = true }
+        }
+        assert derp_after
+    }
+}
