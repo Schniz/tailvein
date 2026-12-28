@@ -1,0 +1,388 @@
+// Ported from tailscale.com/wgengine/magicsock/relaymanager_test.go (BSD-3-Clause)
+/// Unit tests for [[RelayManager]], Peer Relay `better_addr` precedence, allocation
+/// retry/timeout, handshake lifecycle, and Geneve encapsulation/decapsulation in [[Magicsock]].
+namespace magicsock
+
+priv fn rm_addr(s: str) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.parse(s) ?? std.sys.SocketAddr.localhost(0)
+}
+
+priv fn rm_node() -> tskey.NodePublic needs { std.sys.Random } fails { std.os.Errno, tskey.Error } {
+    tskey.NodePrivate.new()?.public()?
+}
+
+priv fn rm_disco_pair() -> (tskey.DiscoPrivate, tskey.DiscoPublic) needs { std.sys.Random } fails { std.os.Errno, tskey.Error } {
+    let k = tskey.DiscoPrivate.new()?
+    let p = k.public()?
+    (k, p)
+}
+
+priv fn rm_se(server_disco: tskey.DiscoPublic, lamport: u64, vni: u32, addrs: Vec<std.sys.SocketAddr>) -> udprelay.ServerEndpoint {
+    let zero_d = tskey.DiscoPublic.from_raw32([0u8; 32])
+    udprelay.ServerEndpoint {
+        server_disco: server_disco
+        client_disco: [zero_d, zero_d]
+        lamport_id: lamport
+        addr_ports: addrs.clone()
+        vni: vni
+        bind_lifetime_ms: 30_000u64
+        steady_state_lifetime_ms: 300_000u64
+    }
+}
+
+priv fn rm_aq(server_disco: tskey.DiscoPublic, vni: i32) -> AddrQuality {
+    let aq = AddrQuality {
+        addr: .Some(rm_addr("198.51.100.1:40000"))
+        latency_ms: 10u64
+        wire_mtu: 0u64
+        vni: udprelay.VirtualNetworkID.unset()
+        relay_server_disco: server_disco
+    }
+    if vni >= 0 {
+        aq.vni.set(vni.to_u32())
+    }
+    aq
+}
+
+priv fn rm_handshake_count(rm: RelayManager) -> u64 {
+    let by_psd = rm.handshake_by_peer_server.len()
+    let by_sdv = rm.handshake_by_sdv.len()
+    let by_peer: u64 = 0u64
+    for v in rm.handshake_by_peer.values_view() {
+        by_peer += v.len()
+    }
+    assert by_psd == by_sdv
+    assert by_psd == by_peer
+    assert by_psd == rm.handshake_count
+    by_psd
+}
+
+/// Port of Go TestRelayManagerInitAndIdle.
+test "RelayManager init and idle operations are no-ops" {
+    provide { std.sys.Random.Live } {
+        let rm = RelayManager.new()
+        assert !rm.has_servers()
+        assert !rm.has_active_work()
+        assert rm.next_deadline() is .None
+
+        let (local_priv, local_pub) = rm_disco_pair()?
+        let peer_nk = rm_node()?
+        let (_, peer_dk) = rm_disco_pair()?
+        assert rm.start_discovery(0u64, local_pub, peer_nk, peer_dk, AddrQuality.none(), false).len() == 0u64
+        rm.stop_work_for_peer(peer_nk)
+
+        let (_, srv_dk) = rm_disco_pair()?
+        let via = disco.CallMeMaybeVia {
+            endpoint: (rm_se(srv_dk, 1u64, 1u32, [])).to_disco()
+        }
+        let acts = rm.handle_call_me_maybe_via(0u64, local_priv, peer_nk, peer_dk, AddrQuality.none(), false, via)
+        assert acts.binds.len() == 0u64
+        assert rm.handle_challenge(0u64, rm_addr("127.0.0.1:40000"), srv_dk, 1u32, disco.BindUDPRelayEndpointCommon {
+            vni: 1u32, generation: 1u32, remote_key: peer_dk, challenge: [0u8; 32]
+        }, [1u8; 12]) is .None
+        rm.set_servers([])
+        assert rm.get_servers().len() == 0u64
+        rm.handle_derp_home_change(peer_nk, 2u32)
+        assert rm.on_timer(10_000u64).len() == 0u64
+    }
+}
+
+/// Port of Go TestRelayManagerStaleHandshakeChallenge.
+test "RelayManager rejects stale and mismatched-VNI challenges before accepting current" {
+    provide { std.sys.Random.Live } {
+        let rm = RelayManager.new()
+        let (local_priv, _) = rm_disco_pair()?
+        let (_, srv_dk) = rm_disco_pair()?
+        let peer_nk = rm_node()?
+        let (_, peer_dk) = rm_disco_pair()?
+        let se = rm_se(srv_dk, 1u64, 1u32, [rm_addr("127.0.0.1:12345")])
+        let started = rm.handle_new_server_endpoint(100u64, local_priv, peer_nk, peer_dk, AddrQuality.none(), false, se, CandidatePeerRelay.zero())
+        assert started.binds.len() == 1u64
+        let gen = started.binds[0].msg.generation
+        assert gen != 0u32
+        let src = rm_addr("127.0.0.1:12345")
+
+        // Stale generation.
+        let stale = disco.BindUDPRelayEndpointCommon { vni: 1u32, generation: gen + 1u32, remote_key: peer_dk, challenge: [9u8; 32] }
+        assert rm.handle_challenge(110u64, src, srv_dk, 1u32, stale, [1u8; 12]) is .None
+        assert rm.handshake_by_apv.len() == 0u64
+
+        // Mismatched VNI.
+        let bad_vni = disco.BindUDPRelayEndpointCommon { vni: 2u32, generation: gen, remote_key: peer_dk, challenge: [9u8; 32] }
+        assert rm.handle_challenge(120u64, src, srv_dk, 1u32, bad_vni, [2u8; 12]) is .None
+        assert rm.handshake_by_apv.len() == 0u64
+
+        // Valid challenge accepted.
+        let good = disco.BindUDPRelayEndpointCommon { vni: 1u32, generation: gen, remote_key: peer_dk, challenge: [9u8; 32] }
+        let act_opt = rm.handle_challenge(130u64, src, srv_dk, 1u32, good, [3u8; 12])
+        assert act_opt is .Some(_)
+        assert rm.handshake_by_apv.len() == 1u64
+
+        // Duplicate challenge ignored.
+        assert rm.handle_challenge(140u64, src, srv_dk, 1u32, good, [4u8; 12]) is .None
+    }
+}
+
+/// Port of Go TestRelayManagerZeroServerDisco.
+test "RelayManager ignores zero and low-order ServerDisco" {
+    provide { std.sys.Random.Live } {
+        let rm = RelayManager.new()
+        let (local_priv, _) = rm_disco_pair()?
+        let peer_nk = rm_node()?
+        let (_, peer_dk) = rm_disco_pair()?
+        let zero = tskey.DiscoPublic.from_raw32([0u8; 32])
+        let low_raw: [u8; 32] = [0u8; 32]
+        low_raw[0] = 1u8
+        let low = tskey.DiscoPublic.from_raw32(low_raw)
+
+        for dk in [zero, low] {
+            let via = disco.CallMeMaybeVia {
+                endpoint: (rm_se(dk, 1u64, 1u32, [rm_addr("127.0.0.1:40000")])).to_disco()
+            }
+            let acts = rm.handle_call_me_maybe_via(0u64, local_priv, peer_nk, peer_dk, AddrQuality.none(), false, via)
+            assert acts.binds.len() == 0u64
+            assert acts.call_me_maybe_via is .None
+            assert rm_handshake_count(rm) == 0u64
+        }
+    }
+}
+
+/// Port of Go TestRelayManagerHandleDERPHomeChange and TestRelayManagerGetServers.
+test "RelayManager get_servers and handle_derp_home_change" {
+    provide { std.sys.Random.Live } {
+        let rm = RelayManager.new()
+        let nk = rm_node()?
+        let (_, dk) = rm_disco_pair()?
+        let c = CandidatePeerRelay { node_key: nk, disco_key: dk, derp_home_region_id: 1u32 }
+        rm.set_servers([c])
+        let got = rm.get_servers()
+        assert got.len() == 1u64
+        assert got[0] == c
+
+        rm.handle_derp_home_change(nk, 2u32)
+        let got2 = rm.get_servers()
+        assert got2.len() == 1u64
+        assert got2[0].derp_home_region_id == 2u32
+    }
+}
+
+priv fn rm_event(
+    ep: tskey.NodePublic,
+    dk: tskey.DiscoPublic,
+    move se: udprelay.ServerEndpoint,
+) -> (tskey.NodePublic, tskey.DiscoPublic, AddrQuality, bool, udprelay.ServerEndpoint) {
+    (ep, dk, AddrQuality.none(), false, se)
+}
+
+priv fn rm_run_case(
+    local_priv: tskey.DiscoPrivate,
+    ep_a: tskey.NodePublic,
+    ep_b: tskey.NodePublic,
+    events: Vec<(tskey.NodePublic, tskey.DiscoPublic, AddrQuality, bool, udprelay.ServerEndpoint)>,
+    wants: Vec<(tskey.NodePublic, tskey.DiscoPublic, u32)>,
+) {
+    let rm = RelayManager.new()
+    for ev in events {
+        let _ = rm.handle_new_server_endpoint(0u64, local_priv, ev.0, ev.1, ev.2, ev.3, ev.4, CandidatePeerRelay.zero())
+    }
+    assert rm_handshake_count(rm) == wants.len()
+    for w in wants {
+        let psd = PeerServerDiscoKey { peer: w.0, server_disco: w.1 }
+        let sdv = ServerDiscoVni { server_disco: w.1, vni: w.2 }
+        let i1 = rm.handshake_by_peer_server.lookup(psd)
+        let i2 = rm.handshake_by_sdv.lookup(sdv)
+        assert i1 is .Some(_)
+        assert i1 == i2
+    }
+    rm.stop_work_for_peer(ep_a)
+    rm.stop_work_for_peer(ep_b)
+    assert rm_handshake_count(rm) == 0u64
+}
+
+/// Port of Go TestRelayManager_handleNewServerEndpointRunLoop (all 10 cases).
+test "RelayManager handle_new_server_endpoint Lamport ordering and suppression" {
+    provide { std.sys.Random.Live } {
+        let (local_priv, _) = rm_disco_pair()?
+        let ep_a = rm_node()?
+        let ep_b = rm_node()?
+        let (_, da) = rm_disco_pair()?
+        let (_, db) = rm_disco_pair()?
+        let (_, srv_a) = rm_disco_pair()?
+        let (_, srv_b) = rm_disco_pair()?
+        let addr_list: Vec<std.sys.SocketAddr> = [rm_addr("198.51.100.1:40000")]
+
+        rm_run_case(local_priv, ep_a, ep_b, [rm_event(ep_a, da, rm_se(srv_a, 1u64, 1u32, addr_list)), rm_event(ep_a, da, rm_se(srv_a, 2u64, 2u32, addr_list))], [(ep_a, srv_a, 2u32)])
+        rm_run_case(local_priv, ep_a, ep_b, [rm_event(ep_a, da, rm_se(srv_a, 2u64, 2u32, addr_list)), rm_event(ep_a, da, rm_se(srv_a, 1u64, 1u32, addr_list))], [(ep_a, srv_a, 2u32)])
+        rm_run_case(local_priv, ep_a, ep_b, [rm_event(ep_a, da, rm_se(srv_a, 2u64, 2u32, addr_list)), rm_event(ep_b, db, rm_se(srv_a, 1u64, 2u32, addr_list))], [(ep_a, srv_a, 2u32)])
+        rm_run_case(local_priv, ep_a, ep_b, [rm_event(ep_b, db, rm_se(srv_a, 1u64, 2u32, addr_list)), rm_event(ep_a, da, rm_se(srv_a, 2u64, 2u32, addr_list))], [(ep_a, srv_a, 2u32)])
+        rm_run_case(local_priv, ep_a, ep_b, [rm_event(ep_a, da, rm_se(srv_a, 1u64, 1u32, addr_list)), rm_event(ep_a, da, rm_se(srv_a, 2u64, 1u32, addr_list))], [(ep_a, srv_a, 1u32)])
+        rm_run_case(local_priv, ep_a, ep_b, [rm_event(ep_a, da, rm_se(srv_a, 2u64, 1u32, addr_list)), rm_event(ep_a, da, rm_se(srv_a, 1u64, 1u32, addr_list))], [(ep_a, srv_a, 1u32)])
+        rm_run_case(local_priv, ep_a, ep_b, [rm_event(ep_a, da, rm_se(srv_a, 1u64, 1u32, addr_list)), rm_event(ep_a, da, rm_se(srv_b, 1u64, 1u32, addr_list))], [(ep_a, srv_a, 1u32), (ep_a, srv_b, 1u32)])
+
+        // Trusted lastBest matching both server disco and VNI suppresses new handshake.
+        rm_run_case(local_priv, ep_a, ep_b, [(ep_a, da, rm_aq(srv_a, 1), true, rm_se(srv_a, 1u64, 1u32, addr_list))], [])
+        // Trusted lastBest matching server disco but NOT VNI must NOT suppress.
+        rm_run_case(local_priv, ep_a, ep_b, [(ep_a, da, rm_aq(srv_a, 2), true, rm_se(srv_a, 1u64, 1u32, addr_list))], [(ep_a, srv_a, 1u32)])
+        // Trusted lastBest matching server disco with unset VNI must NOT suppress.
+        rm_run_case(local_priv, ep_a, ep_b, [(ep_a, da, rm_aq(srv_a, -1), true, rm_se(srv_a, 1u64, 1u32, addr_list))], [(ep_a, srv_a, 1u32)])
+    }
+}
+
+test "better_addr always prefers direct over PeerRelay regardless of latency" {
+    let direct_slow = AddrQuality {
+        addr: .Some(rm_addr("1.2.3.4:41641"))
+        latency_ms: 200u64
+        wire_mtu: 0u64
+        vni: udprelay.VirtualNetworkID.unset()
+        relay_server_disco: tskey.DiscoPublic.from_raw32([0u8; 32])
+    }
+    let relay_fast = AddrQuality {
+        addr: .Some(rm_addr("127.0.0.1:41641"))
+        latency_ms: 1u64
+        wire_mtu: 0u64
+        vni: udprelay.VirtualNetworkID.from_vni(42u32)
+        relay_server_disco: tskey.DiscoPublic.from_raw32([1u8; 32])
+    }
+    assert better_addr(direct_slow, relay_fast)
+    assert !better_addr(relay_fast, direct_slow)
+
+    // Between two relay paths, lower latency wins.
+    let relay_slower = AddrQuality {
+        addr: .Some(rm_addr("198.51.100.2:41641"))
+        latency_ms: 50u64
+        wire_mtu: 0u64
+        vni: udprelay.VirtualNetworkID.from_vni(43u32)
+        relay_server_disco: tskey.DiscoPublic.from_raw32([2u8; 32])
+    }
+    assert better_addr(relay_fast, relay_slower)
+    assert !better_addr(relay_slower, relay_fast)
+}
+
+test "RelayManager allocation retries at 3s and expires at 10s" {
+    provide { std.sys.Random.Live } {
+        let rm = RelayManager.new()
+        let (_, local_pub) = rm_disco_pair()?
+        let peer_nk = rm_node()?
+        let (_, peer_dk) = rm_disco_pair()?
+        let srv_nk = rm_node()?
+        let (_, srv_dk) = rm_disco_pair()?
+        rm.set_servers([CandidatePeerRelay { node_key: srv_nk, disco_key: srv_dk, derp_home_region_id: 1u32 }])
+
+        let acts = rm.start_discovery(1000u64, local_pub, peer_nk, peer_dk, AddrQuality.none(), false)
+        assert acts.len() == 1u64
+        assert rm.has_active_work()
+        assert rm.next_deadline() == .Some(1000u64 + ALLOCATE_UDP_RELAY_ENDPOINT_RETRY_MS)
+
+        // Duplicate discovery while active does not emit another allocation.
+        assert rm.start_discovery(1500u64, local_pub, peer_nk, peer_dk, AddrQuality.none(), false).len() == 0u64
+
+        // Retry fires at +3s.
+        let retries = rm.on_timer(1000u64 + ALLOCATE_UDP_RELAY_ENDPOINT_RETRY_MS)
+        assert retries.len() == 1u64
+        assert retries[0].req.generation == acts[0].req.generation
+        assert rm.next_deadline() == .Some(1000u64 + ALLOCATE_UDP_RELAY_ENDPOINT_TIMEOUT_MS)
+
+        // Expires at +10s.
+        assert rm.on_timer(1000u64 + ALLOCATE_UDP_RELAY_ENDPOINT_TIMEOUT_MS).len() == 0u64
+        assert !rm.has_active_work()
+        assert rm.next_deadline() is .None
+    }
+}
+
+test "Magicsock.send_raw_udp wraps only when a VNI is set" {
+    provide { std.sys.Random.Live } {
+        let (node, _) = real_node()?
+        let (disco, _) = real_disco()?
+        let m = make_core(node, disco, [])?
+        let to = rm_addr("198.51.100.50:40000")
+        let payload: [u8; 4] = [3u8, 1u8, 2u8, 3u8]
+
+        let out = Output.new()
+        let vni = udprelay.VirtualNetworkID.from_vni(9u32)
+        m.send_raw_udp(to, vni, payload, mut out)
+        assert out.udp.len() == 1u64
+        assert out.udp[0].to == to
+        let wire = out.udp_bytes(out.udp[0])
+        assert wire.len == udprelay.GENEVE_FIXED_HEADER_LEN + payload.len
+        let gh = udprelay.GeneveHeader.decode(wire)?
+        assert !gh.control
+        assert gh.protocol == udprelay.GENEVE_PROTOCOL_WIREGUARD
+        assert gh.vni == vni
+
+        out.clear()
+        let unset = udprelay.VirtualNetworkID.unset()
+        m.send_raw_udp(to, unset, payload, mut out)
+        assert out.udp.len() == 1u64
+        let raw = out.udp_bytes(out.udp[0])
+        assert raw.len == payload.len
+        assert raw == payload
+    }
+}
+
+test "Magicsock encapsulates and decapsulates Geneve WireGuard frames" {
+    provide { std.sys.Random.Live } {
+        let (a_node, a_node_pub) = real_node()?
+        let (a_disco, a_disco_pub) = real_disco()?
+        let (b_node, b_node_pub) = real_node()?
+        let (b_disco, b_disco_pub) = real_disco()?
+        let (_, srv_dk) = real_disco()?
+        let relay_addr = rm_addr("198.51.100.50:40000")
+        let vni = udprelay.VirtualNetworkID.from_vni(77u32)
+
+        let a = make_core(a_node, a_disco, [])?
+        let b = make_core(b_node, b_disco, [])?
+        a.set_peers(1000u64, [PeerInput { node_key: b_node_pub, disco_key: b_disco_pub, home_derp: 1u32, endpoints: [], cap_version: 121i64 }])
+        b.set_peers(1000u64, [PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1u32, endpoints: [], cap_version: 121i64 }])
+
+        // Install a trusted relay path on both sides.
+        let aq = AddrQuality { addr: .Some(relay_addr), latency_ms: 12u64, wire_mtu: 0u64, vni: vni, relay_server_disco: srv_dk }
+        let idx_a = peer_idx(mut a, b_node_pub) ?? 0u64
+        a.peers.with_value_mut(idx_a, |mut p| { let _ = p.udp_relay_endpoint_ready(1000u64, aq) })
+        sync_peer_relay_owner(mut a, b_node_pub, AddrQuality.none(), aq)
+        let idx_b = peer_idx(mut b, a_node_pub) ?? 0u64
+        b.peers.with_value_mut(idx_b, |mut p| { let _ = p.udp_relay_endpoint_ready(1000u64, aq) })
+        sync_peer_relay_owner(mut b, a_node_pub, AddrQuality.none(), aq)
+
+        let st = must_status(Magicsock.peer_status(a, b_node_pub, 1000u64))
+        assert st.kind == PathKind.PeerRelay
+        assert st.trusted
+        assert st.vni == .Some(77u32)
+
+        let wg_payload: [u8; 8] = [4u8, 0u8, 0u8, 0u8, 10u8, 20u8, 30u8, 40u8]
+        let out_a = Output.new()
+        a.send(1100u64, b_node_pub, wg_payload, mut out_a)
+        assert out_a.derp.len() == 0u64
+        let found = false
+        let wire_bytes: Vec<u8> = []
+        for pi in 0..out_a.udp.len() {
+            let p = out_a.udp[pi]
+            let b = out_a.udp_bytes(p)
+            if b.len >= udprelay.GENEVE_FIXED_HEADER_LEN {
+                let g = udprelay.GeneveHeader.decode(b) catch {
+                    udprelay.GeneveError.ShortBuffer => continue,
+                    udprelay.GeneveError.VniUnset => continue,
+                    udprelay.GeneveError.BadVersion => continue,
+                }
+                if g.protocol == udprelay.GENEVE_PROTOCOL_WIREGUARD {
+                    found = true
+                    wire_bytes.push_bytes(b)
+                }
+            }
+        }
+        assert found
+        let wire = wire_bytes.view_of()
+        assert wire.len == udprelay.GENEVE_FIXED_HEADER_LEN + wg_payload.len
+        let gh = udprelay.GeneveHeader.decode(wire)?
+        assert !gh.control
+        assert gh.protocol == udprelay.GENEVE_PROTOCOL_WIREGUARD
+        assert gh.vni.get() == 77u32
+
+        let out_b = Output.new()
+        b.on_udp(1105u64, relay_addr, wire, mut out_b)
+        assert out_b.recv.len() == 1u64
+        assert !out_b.recv[0].via_derp
+        assert out_b.recv[0].from == .Some(a_node_pub)
+        assert out_b.recv[0].vni == vni
+        assert out_b.recv_bytes(out_b.recv[0]) == wg_payload
+    }
+}

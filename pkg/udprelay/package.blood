@@ -1,0 +1,10 @@
+Package {
+    name: "udprelay"
+    version: "0.1.0"
+    caps: [.Random]
+    deps: [
+        Dep { name: "tskey", caps: [.Random] }
+        Dep { name: "disco", caps: [.Random] }
+        Dep { name: "stun", caps: [] }
+    ]
+}

@@ -1,0 +1,737 @@
+// Ported from tailscale.com/net/udprelay/server.go (BSD-3-Clause)
+// Ported from tailscale.com/net/udprelay/endpoint/endpoint.go (BSD-3-Clause)
+/// Sans-I/O UDP relay server (Tailscale Peer Relay).
+///
+/// Manages endpoint allocations, the 3-way BLAKE2s MAC bind handshake
+/// (`BindUDPRelayEndpoint` / `Challenge` / `Answer`), bidirectional Geneve
+/// forwarding keyed by VNI and bound client address, MAC secret rotation, and
+/// session expiry. Does no socket I/O, sleeping, or clock reads.
+namespace udprelay
+
+/// Default lifetime for completing the 3-way bind handshake (30 s).
+pub const DEFAULT_BIND_LIFETIME_MS: u64 = 30_000
+
+/// Default idle lifetime after both clients are bound (5 min).
+pub const DEFAULT_STEADY_STATE_LIFETIME_MS: u64 = 300_000
+
+/// Interval between BLAKE2s MAC secret rotations (2 min).
+pub const MAC_SECRET_ROTATION_INTERVAL_MS: u64 = 120_000
+
+/// Default retry delay when the relay server is not ready (3 s).
+pub const SERVER_RETRY_AFTER_MS: u64 = 3_000
+
+/// Nanoseconds per millisecond, for converting Go `time.Duration` wire fields.
+pub const NS_PER_MS: u64 = 1_000_000
+
+/// Errors returned by [[Server.new]], [[Server.allocate_endpoint]], and
+/// [[Server.handle_allocate_request]].
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    Closed
+    NotReady { retry_after_ms: u64 }
+    InvalidClientDisco
+    ClientDiscoEqualsServer
+    BadServerKey
+    VniPoolExhausted
+    RandomFailed
+}
+
+/// Relay endpoint metadata shared with clients via allocation responses and `CallMeMaybeVia`.
+@derive(Eq)
+pub struct ServerEndpoint {
+    pub server_disco: tskey.DiscoPublic
+    pub client_disco: [tskey.DiscoPublic; 2]
+    pub lamport_id: u64
+    pub addr_ports: Vec<std.sys.SocketAddr>
+    pub vni: u32
+    pub bind_lifetime_ms: u64
+    pub steady_state_lifetime_ms: u64
+}
+
+/// Converts a [[ServerEndpoint]] into its [[disco.UDPRelayEndpoint]] wire form.
+pub fn ServerEndpoint.to_disco(se: ServerEndpoint) -> disco.UDPRelayEndpoint {
+    disco.UDPRelayEndpoint {
+        server_disco: se.server_disco
+        client_disco: se.client_disco
+        lamport_id: se.lamport_id
+        vni: se.vni
+        bind_lifetime: se.bind_lifetime_ms * NS_PER_MS
+        steady_state_lifetime: se.steady_state_lifetime_ms * NS_PER_MS
+        addr_ports: se.addr_ports.clone()
+    }
+}
+
+/// Converts a [[disco.UDPRelayEndpoint]] wire form into a [[ServerEndpoint]].
+pub fn ServerEndpoint.from_disco(de: disco.UDPRelayEndpoint) -> ServerEndpoint {
+    ServerEndpoint {
+        server_disco: de.server_disco
+        client_disco: de.client_disco
+        lamport_id: de.lamport_id
+        addr_ports: de.addr_ports.clone()
+        vni: de.vni
+        bind_lifetime_ms: de.bind_lifetime / NS_PER_MS
+        steady_state_lifetime_ms: de.steady_state_lifetime / NS_PER_MS
+    }
+}
+
+/// Per-client status for a relay session.
+@derive(Copy, Eq)
+pub struct ClientStatus {
+    pub endpoint: Option<std.sys.SocketAddr>
+    pub disco: tskey.DiscoPublic
+    pub packets_tx: u64
+    pub bytes_tx: u64
+}
+
+/// Debugging/status snapshot of one active relay session.
+@derive(Copy, Eq)
+pub struct SessionStatus {
+    pub vni: u32
+    pub client1: ClientStatus
+    pub client2: ClientStatus
+}
+
+/// One outgoing UDP datagram emitted by [[Server.handle_udp]].
+@derive(Copy, Eq)
+pub struct UdpPacket {
+    pub to: std.sys.SocketAddr
+    pub off: u64
+    pub len: u64
+    pub is_data: bool
+}
+
+/// Reusable output arena for [[Server.handle_udp]].
+pub struct Output {
+    pub bytes: std.bytes.Bytes
+    pub udp: Vec<UdpPacket>
+}
+
+pub fn Output.new() -> Output {
+    Output {
+        bytes: std.bytes.Bytes.new()
+        udp: Vec.new<UdpPacket>()
+    }
+}
+
+pub fn Output.clear(mut o: Output) {
+    o.bytes.clear()
+    o.udp.clear()
+}
+
+pub fn Output.udp_bytes(o: Output, p: UdpPacket) -> [u8] {
+    o.bytes.view_range(p.off, p.off + p.len)
+}
+
+/// Configuration for [[Server.new]].
+pub struct ServerConfig {
+    pub disco_private: tskey.DiscoPrivate
+    pub bind_lifetime_ms: u64 = DEFAULT_BIND_LIFETIME_MS
+    pub steady_state_lifetime_ms: u64 = DEFAULT_STEADY_STATE_LIFETIME_MS
+    pub addr_ports: Vec<std.sys.SocketAddr>
+}
+
+@derive(Copy, Eq)
+priv enum EndpointState {
+    Closed
+    Connecting
+    Open
+}
+
+priv struct EndpointRecord {
+    disco_pub_keys: tskey.SortedPairOfDiscoPublic
+    disco_shared_secrets: [tskey.DiscoShared; 2]
+    lamport_id: u64
+    vni: u32
+    allocated_at_ms: u64
+    closed: bool = false
+    in_progress_generation: [u32; 2] = [0u32, 0u32]
+    bound_addr_ports: [Option<std.sys.SocketAddr>; 2] = [.None, .None]
+    last_seen_ms: [u64; 2] = [0u64, 0u64]
+    packets_rx: [u64; 2] = [0u64, 0u64]
+    bytes_rx: [u64; 2] = [0u64, 0u64]
+}
+
+priv fn now_since(now_ms: u64, then_ms: u64) -> u64 {
+    if now_ms >= then_ms { now_ms - then_ms } else { 0u64 }
+}
+
+priv fn record_is_bound(rec: EndpointRecord) -> bool {
+    rec.bound_addr_ports[0] is .Some(_) && rec.bound_addr_ports[1] is .Some(_)
+}
+
+priv fn record_state(rec: EndpointRecord) -> EndpointState {
+    if rec.closed { return .Closed }
+    if record_is_bound(rec) { return .Open }
+    .Connecting
+}
+
+priv fn record_is_expired(rec: EndpointRecord, now_ms: u64, bind_lifetime_ms: u64, steady_state_lifetime_ms: u64) -> bool {
+    if !record_is_bound(rec) {
+        return now_since(now_ms, rec.allocated_at_ms) >= bind_lifetime_ms
+    }
+    now_since(now_ms, rec.last_seen_ms[0]) > steady_state_lifetime_ms
+        || now_since(now_ms, rec.last_seen_ms[1]) > steady_state_lifetime_ms
+}
+
+priv fn record_deadline(rec: EndpointRecord, bind_lifetime_ms: u64, steady_state_lifetime_ms: u64) -> u64 {
+    if !record_is_bound(rec) {
+        return rec.allocated_at_ms + bind_lifetime_ms
+    }
+    let oldest = std.num.min(rec.last_seen_ms[0], rec.last_seen_ms[1])
+    oldest + steady_state_lifetime_ms + 1u64
+}
+
+priv fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail Error.RandomFailed }
+    if raw.len() != 16 {
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        fail Error.RandomFailed
+    }
+    let k16: [u8; 16] = [0u8; 16]
+    for i in 0..16 { k16[i] = raw[i] }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    std.crypto.SipKey.from_bytes(k16)
+}
+
+/// Computes the keyed BLAKE2s-256 MAC over `(vni BE, generation BE, remote_key, src.AppendBinary)`
+/// where `src.AppendBinary` encodes 4-byte IPv4 or 16-byte IPv6 followed by 2-byte little-endian port,
+/// matching Go `net/udprelay/server.go:blakeMACFromBindMsg`.
+pub fn blake_mac_from_bind_msg(
+    mac_secret: [u8; 32],
+    src: std.sys.SocketAddr,
+    msg: disco.BindUDPRelayEndpointCommon,
+) -> [u8; 32] {
+    let input = std.bytes.Bytes.with_capacity(58)
+    input.push_u32_be(msg.vni)
+    input.push_u32_be(msg.generation)
+    input.push_bytes(msg.remote_key.raw32())
+    match src {
+        .V4 { ip, port } => {
+            let o = ip.octets()
+            input.push_bytes(o)
+            input.push_byte((port & 0xFFu16).to_u8())
+            input.push_byte(((port >> 8u16) & 0xFFu16).to_u8())
+        }
+        .V6 { ip, port, .. } => {
+            let o = ip.octets()
+            input.push_bytes(o)
+            input.push_byte((port & 0xFFu16).to_u8())
+            input.push_byte(((port >> 8u16) & 0xFFu16).to_u8())
+        }
+    }
+    std.crypto.blake2s_256_keyed(mac_secret, input.view_of()) catch {
+        std.crypto.Blake2sError.InvalidOutputLength => [0u8; 32],
+        std.crypto.Blake2sError.InvalidKeyLength => [0u8; 32],
+    }
+}
+
+/// Sans-I/O UDP relay server state machine.
+pub struct Server {
+    priv disco_private: tskey.DiscoPrivate
+    priv disco_public: tskey.DiscoPublic
+    priv bind_lifetime_ms: u64
+    priv steady_state_lifetime_ms: u64
+    priv addr_ports: Vec<std.sys.SocketAddr>
+    priv mac_secrets: [[u8; 32]; 2]
+    priv mac_secret_count: u8 = 0u8
+    priv mac_secret_rotated_at_ms: Option<u64> = .None
+    priv closed: bool = false
+    priv lamport_id: u64 = 0u64
+    priv next_vni: u32 = MIN_VNI
+    priv slots: Vec<Option<EndpointRecord>>
+    priv free_slots: Vec<u64>
+    priv slot_by_vni: std.SecureMap<u32, u64>
+    priv slot_by_disco: Map<tskey.SortedPairOfDiscoPublic, u64>
+    priv active_count: u64 = 0u64
+}
+
+/// Constructs a new [[Server]], failing with [[Error.BadServerKey]] if `disco_private` is zero
+/// or low-order.
+pub fn Server.new(move config: ServerConfig) -> Server needs { std.sys.Random } fails { Error } {
+    let disco_pub = try { config.disco_private.public()? } catch {
+        tskey.Error.ZeroKey => fail Error.BadServerKey,
+        tskey.Error.LowOrderPoint => fail Error.BadServerKey,
+        tskey.Error.TooShort => fail Error.BadServerKey,
+        tskey.Error.BadTag => fail Error.BadServerKey,
+        tskey.Error.BadPrefix => fail Error.BadServerKey,
+        tskey.Error.BadLength => fail Error.BadServerKey,
+        tskey.Error.BadHex => fail Error.BadServerKey,
+    }
+    if disco_pub.is_low_order() { fail Error.BadServerKey }
+    let sip_key = random_sip_key()?
+    Server {
+        disco_private: config.disco_private
+        disco_public: disco_pub
+        bind_lifetime_ms: config.bind_lifetime_ms
+        steady_state_lifetime_ms: config.steady_state_lifetime_ms
+        addr_ports: config.addr_ports.clone()
+        mac_secrets: [[0u8; 32], [0u8; 32]]
+        slots: Vec.new<Option<EndpointRecord>>()
+        free_slots: Vec.new<u64>()
+        slot_by_vni: std.SecureMap.with_key<u32, u64>(sip_key)
+        slot_by_disco: Map.new<tskey.SortedPairOfDiscoPublic, u64>()
+    }
+}
+
+pub fn Server.disco_public(s: Server) -> tskey.DiscoPublic {
+    s.disco_public
+}
+
+pub fn Server.set_addr_ports(mut s: Server, addr_ports: Vec<std.sys.SocketAddr>) {
+    s.addr_ports = addr_ports.clone()
+}
+
+pub fn Server.addr_ports(s: Server) -> Vec<std.sys.SocketAddr> {
+    s.addr_ports.clone()
+}
+
+pub fn Server.session_count(s: Server) -> u64 {
+    s.active_count
+}
+
+/// Closes the server, zeroing MAC secrets and clearing all sessions.
+pub fn Server.close(mut s: Server) {
+    let z0 = s.mac_secrets[0]
+    std.mem.volatile_zero(mut z0)
+    s.mac_secrets[0] = z0
+    let z1 = s.mac_secrets[1]
+    std.mem.volatile_zero(mut z1)
+    s.mac_secrets[1] = z1
+    s.mac_secret_count = 0u8
+    s.mac_secret_rotated_at_ms = .None
+    std.SecureMap.clear(mut s.slot_by_vni)
+    s.slot_by_disco.clear()
+    s.slots.clear()
+    s.free_slots.clear()
+    s.active_count = 0u64
+    s.closed = true
+}
+
+/// Returns a snapshot of active relay sessions for status/debugging.
+pub fn Server.sessions(s: Server) -> Vec<SessionStatus> {
+    let out = Vec.new<SessionStatus>()
+    if s.closed { return out }
+    for slot_opt in s.slots {
+        match slot_opt {
+            .Some(rec) => {
+                if !rec.closed {
+                    let ks = rec.disco_pub_keys.get()
+                    out.push(SessionStatus {
+                        vni: rec.vni
+                        client1: ClientStatus {
+                            endpoint: rec.bound_addr_ports[0]
+                            disco: ks[0]
+                            packets_tx: rec.packets_rx[0]
+                            bytes_tx: rec.bytes_rx[0]
+                        }
+                        client2: ClientStatus {
+                            endpoint: rec.bound_addr_ports[1]
+                            disco: ks[1]
+                            packets_tx: rec.packets_rx[1]
+                            bytes_tx: rec.bytes_rx[1]
+                        }
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn maybe_rotate_mac_secret(mut s: Server, now_ms: u64) -> bool needs { std.sys.Random } {
+    match s.mac_secret_rotated_at_ms {
+        .Some(last) => {
+            if now_since(now_ms, last) < MAC_SECRET_ROTATION_INTERVAL_MS {
+                return true
+            }
+        }
+        .None => {}
+    }
+    let raw = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return false }
+    if raw.len() != 32 {
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        return false
+    }
+    let next_secret: [u8; 32] = [0u8; 32]
+    for i in 0..32 { next_secret[i] = raw[i] }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    if s.mac_secret_count == 0u8 {
+        s.mac_secrets[0] = next_secret
+        s.mac_secret_count = 1u8
+    } else {
+        s.mac_secrets[1] = s.mac_secrets[0]
+        s.mac_secrets[0] = next_secret
+        s.mac_secret_count = 2u8
+    }
+    std.mem.volatile_zero(mut next_secret)
+    s.mac_secret_rotated_at_ms = .Some(now_ms)
+    true
+}
+
+priv fn get_next_vni(mut s: Server) -> u32 fails { Error } {
+    let tries: u32 = 0u32
+    while tries < TOTAL_POSSIBLE_VNI {
+        let vni = s.next_vni
+        if vni == MAX_VNI {
+            s.next_vni = MIN_VNI
+        } else {
+            s.next_vni = vni + 1u32
+        }
+        if !s.slot_by_vni.contains(vni) {
+            return vni
+        }
+        tries += 1u32
+    }
+    fail Error.VniPoolExhausted
+}
+
+priv fn Server.remove_slot(mut s: Server, slot_idx: u64) {
+    if slot_idx >= s.slots.len() { return }
+    let removed = std.mem.replace(mut s.slots[slot_idx], .None)
+    match removed {
+        .Some(rec) => {
+            let _ = s.slot_by_disco.remove(rec.disco_pub_keys)
+            let _ = s.slot_by_vni.remove(rec.vni)
+            s.free_slots.push(slot_idx)
+            if s.active_count > 0u64 { s.active_count -= 1u64 }
+        }
+        .None => {}
+    }
+}
+
+priv fn Server.make_endpoint_view(s: Server, rec: EndpointRecord, now_ms: u64) -> ServerEndpoint {
+    let bind_life = if !record_is_bound(rec) {
+        let age = now_since(now_ms, rec.allocated_at_ms)
+        if s.bind_lifetime_ms > age { s.bind_lifetime_ms - age } else { 0u64 }
+    } else {
+        s.bind_lifetime_ms
+    }
+    ServerEndpoint {
+        server_disco: s.disco_public
+        client_disco: rec.disco_pub_keys.get()
+        lamport_id: rec.lamport_id
+        addr_ports: s.addr_ports.clone()
+        vni: rec.vni
+        bind_lifetime_ms: bind_life
+        steady_state_lifetime_ms: s.steady_state_lifetime_ms
+    }
+}
+
+priv fn derive_shared(server_priv: tskey.DiscoPrivate, client_pub: tskey.DiscoPublic) -> tskey.DiscoShared fails { Error } {
+    try { server_priv.shared(client_pub)? } catch {
+        tskey.Error.ZeroKey => fail Error.InvalidClientDisco,
+        tskey.Error.LowOrderPoint => fail Error.InvalidClientDisco,
+        tskey.Error.TooShort => fail Error.InvalidClientDisco,
+        tskey.Error.BadTag => fail Error.InvalidClientDisco,
+        tskey.Error.BadPrefix => fail Error.InvalidClientDisco,
+        tskey.Error.BadLength => fail Error.InvalidClientDisco,
+        tskey.Error.BadHex => fail Error.InvalidClientDisco,
+    }
+}
+
+/// Allocates (or returns the existing live) [[ServerEndpoint]] for `(disco_a, disco_b)`.
+pub fn Server.allocate_endpoint(
+    mut s: Server,
+    disco_a: tskey.DiscoPublic,
+    disco_b: tskey.DiscoPublic,
+    now_ms: u64,
+) -> ServerEndpoint fails { Error } {
+    if s.closed { fail Error.Closed }
+    if disco_a.is_low_order() || disco_b.is_low_order() {
+        fail Error.InvalidClientDisco
+    }
+    if s.addr_ports.len() == 0u64 {
+        fail Error.NotReady { retry_after_ms: SERVER_RETRY_AFTER_MS }
+    }
+    if disco_a == s.disco_public || disco_b == s.disco_public {
+        fail Error.ClientDiscoEqualsServer
+    }
+    let pair = tskey.SortedPairOfDiscoPublic.new(disco_a, disco_b)
+    match s.slot_by_disco.lookup(pair) {
+        .Some(slot_idx) => {
+            if slot_idx < s.slots.len() {
+                match s.slots[slot_idx] {
+                    .Some(rec) => {
+                        if !record_is_expired(rec, now_ms, s.bind_lifetime_ms, s.steady_state_lifetime_ms) {
+                            return s.make_endpoint_view(rec, now_ms)
+                        }
+                        s.remove_slot(slot_idx)
+                    }
+                    .None => {
+                        let _ = s.slot_by_disco.remove(pair)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let keys = pair.get()
+    let sh0 = derive_shared(s.disco_private, keys[0])?
+    let sh1 = derive_shared(s.disco_private, keys[1])?
+    let vni = get_next_vni(mut s)?
+    s.lamport_id += 1u64
+    let rec = EndpointRecord {
+        disco_pub_keys: pair
+        disco_shared_secrets: [sh0, sh1]
+        lamport_id: s.lamport_id
+        vni: vni
+        allocated_at_ms: now_ms
+    }
+    let popped: Option<u64> = try { .Some(s.free_slots.pop()?) } catch { std.NotFound { .. } => .None }
+    let slot_idx: u64 = match popped {
+        .Some(idx) => {
+            s.slots[idx] = .Some(rec)
+            idx
+        }
+        .None => {
+            let idx = s.slots.len()
+            s.slots.push(.Some(rec))
+            idx
+        }
+    }
+    s.slot_by_disco.insert(pair, slot_idx)
+    s.slot_by_vni.insert(vni, slot_idx)
+    s.active_count += 1u64
+    ServerEndpoint {
+        server_disco: s.disco_public
+        client_disco: keys
+        lamport_id: s.lamport_id
+        addr_ports: s.addr_ports.clone()
+        vni: vni
+        bind_lifetime_ms: s.bind_lifetime_ms
+        steady_state_lifetime_ms: s.steady_state_lifetime_ms
+    }
+}
+
+/// Validates and handles a [[disco.AllocateUDPRelayEndpointRequest]] received from `sender_disco`.
+pub fn Server.handle_allocate_request(
+    mut s: Server,
+    sender_disco: tskey.DiscoPublic,
+    req: disco.AllocateUDPRelayEndpointRequest,
+    now_ms: u64,
+) -> disco.AllocateUDPRelayEndpointResponse fails { Error } {
+    if sender_disco != req.client_disco[0] && sender_disco != req.client_disco[1] {
+        fail Error.InvalidClientDisco
+    }
+    let se = s.allocate_endpoint(req.client_disco[0], req.client_disco[1], now_ms)?
+    disco.AllocateUDPRelayEndpointResponse {
+        generation: req.generation
+        endpoint: se.to_disco()
+    }
+}
+
+priv fn validate_bind_common(rec: EndpointRecord, other_idx: u64, common: disco.BindUDPRelayEndpointCommon) -> bool {
+    let ks = rec.disco_pub_keys.get()
+    common.vni == rec.vni && common.remote_key == ks[other_idx]
+}
+
+priv fn mac_matches_any(
+    secrets: [[u8; 32]; 2],
+    count: u8,
+    from: std.sys.SocketAddr,
+    common: disco.BindUDPRelayEndpointCommon,
+) -> bool {
+    let i: u8 = 0u8
+    while i < count {
+        let mac = blake_mac_from_bind_msg(secrets[i.to_u64()], from, common)
+        if std.crypto.ct_eq_fixed(mac, common.challenge) {
+            return true
+        }
+        i += 1u8
+    }
+    false
+}
+
+/// Processes one incoming UDP datagram from `from`. Appends any response or forwarded frame to
+/// `out` and returns whether `pkt` was a forwarded data packet.
+pub fn Server.handle_udp(
+    mut s: Server,
+    from: std.sys.SocketAddr,
+    pkt: [u8],
+    now_ms: u64,
+    mut out: Output,
+) -> bool needs { std.sys.Random } {
+    if s.closed { return false }
+    if stun.is_stun(pkt) && pkt.len >= 2 && pkt[1] == 0x01u8 {
+        return false
+    }
+    let gh = GeneveHeader.decode(pkt) catch {
+        GeneveError.ShortBuffer => return false,
+        GeneveError.VniUnset => return false,
+        GeneveError.BadVersion => return false,
+    }
+    let slot_idx = s.slot_by_vni.get_cloned(gh.vni.get()) ?? return false
+    if slot_idx >= s.slots.len() { return false }
+    let rec = match s.slots[slot_idx] {
+        .Some(r) => r,
+        .None => return false,
+    }
+    if record_state(rec) == .Closed { return false }
+
+    if gh.control {
+        if gh.protocol != GENEVE_PROTOCOL_DISCO {
+            return false
+        }
+        let disco_frame = pkt[GENEVE_FIXED_HEADER_LEN..]
+        let sender = disco.source(disco_frame) ?? return false
+        let ks = rec.disco_pub_keys.get()
+        let sender_idx: u64 = if sender == ks[0] {
+            0u64
+        } else if sender == ks[1] {
+            1u64
+        } else {
+            return false
+        }
+        let other_idx: u64 = 1u64 - sender_idx
+        let shared = rec.disco_shared_secrets[sender_idx]
+        let plain = std.bytes.Bytes.new()
+        try {
+            disco.open_envelope(disco_frame, shared, mut plain)?
+        } catch {
+            disco.Error.Short => return false,
+            disco.Error.BadMagic => return false,
+            disco.Error.UnknownType(_) => return false,
+            disco.Error.TooManyEndpoints => return false,
+            tskey.Error.ZeroKey => return false,
+            tskey.Error.LowOrderPoint => return false,
+            tskey.Error.TooShort => return false,
+            tskey.Error.BadTag => return false,
+            tskey.Error.BadPrefix => return false,
+            tskey.Error.BadLength => return false,
+            tskey.Error.BadHex => return false,
+        }
+        let dm = disco.Message.parse(plain.view_of()) catch {
+            disco.Error.Short => return false,
+            disco.Error.BadMagic => return false,
+            disco.Error.UnknownType(_) => return false,
+            disco.Error.TooManyEndpoints => return false,
+        }
+        match dm {
+            .BindUDPRelayEndpoint(common) => {
+                if !validate_bind_common(rec, other_idx, common) { return false }
+                if common.generation == 0u32 { return false }
+                if !maybe_rotate_mac_secret(mut s, now_ms) { return false }
+                let mac = blake_mac_from_bind_msg(s.mac_secrets[0], from, common)
+                let chal = disco.BindUDPRelayEndpointCommon {
+                    vni: rec.vni
+                    generation: common.generation
+                    remote_key: ks[other_idx]
+                    challenge: mac
+                }
+                let reply_buf = std.bytes.Bytes.with_capacity(256)
+                let rgh = GeneveHeader {
+                    version: 0u8
+                    protocol: GENEVE_PROTOCOL_DISCO
+                    vni: VirtualNetworkID.from_vni(rec.vni)
+                    control: true
+                }
+                let gh_ok = try { rgh.append(mut reply_buf)?; true } catch {
+                    GeneveError.ShortBuffer => false,
+                    GeneveError.VniUnset => false,
+                    GeneveError.BadVersion => false,
+                }
+                if !gh_ok { return false }
+                let sealed_ok = try {
+                    disco.seal_envelope(shared, s.disco_public, .BindUDPRelayEndpointChallenge(chal), mut reply_buf)?
+                    true
+                } catch {
+                    tskey.Error.ZeroKey => false,
+                    tskey.Error.LowOrderPoint => false,
+                    tskey.Error.TooShort => false,
+                    tskey.Error.BadTag => false,
+                    tskey.Error.BadPrefix => false,
+                    tskey.Error.BadLength => false,
+                    tskey.Error.BadHex => false,
+                    std.os.Errno { .. } => false,
+                }
+                if !sealed_ok { return false }
+                rec.in_progress_generation[sender_idx] = common.generation
+                s.slots[slot_idx] = .Some(rec)
+                let off = out.bytes.len()
+                out.bytes.push_bytes(reply_buf.view_of())
+                out.udp.push(UdpPacket { to: from, off: off, len: reply_buf.len(), is_data: false })
+                return false
+            }
+            .BindUDPRelayEndpointAnswer(common) => {
+                if !validate_bind_common(rec, other_idx, common) { return false }
+                let expected_gen = rec.in_progress_generation[sender_idx]
+                if expected_gen == 0u32 || expected_gen != common.generation { return false }
+                if !mac_matches_any(s.mac_secrets, s.mac_secret_count, from, common) { return false }
+                rec.bound_addr_ports[sender_idx] = .Some(from)
+                rec.last_seen_ms[sender_idx] = now_ms
+                rec.in_progress_generation[sender_idx] = 0u32
+                s.slots[slot_idx] = .Some(rec)
+                return false
+            }
+            _ => return false,
+        }
+    }
+
+    // Data packet: require both clients bound and recognize the source endpoint.
+    if !record_is_bound(rec) { return false }
+    let from_idx: u64 = match rec.bound_addr_ports[0] {
+        .Some(a0) => {
+            if a0 == from {
+                0u64
+            } else {
+                match rec.bound_addr_ports[1] {
+                    .Some(a1) => if a1 == from { 1u64 } else { return false },
+                    .None => return false,
+                }
+            }
+        }
+        .None => return false,
+    }
+    let to_idx: u64 = 1u64 - from_idx
+    let dst = match rec.bound_addr_ports[to_idx] {
+        .Some(a) => a,
+        .None => return false,
+    }
+    rec.last_seen_ms[from_idx] = now_ms
+    rec.packets_rx[from_idx] += 1u64
+    rec.bytes_rx[from_idx] += pkt.len
+    s.slots[slot_idx] = .Some(rec)
+    let off = out.bytes.len()
+    out.bytes.push_bytes(pkt)
+    out.udp.push(UdpPacket { to: dst, off: off, len: pkt.len, is_data: true })
+    true
+}
+
+/// Garbage-collects all expired relay sessions at `now_ms`.
+pub fn Server.on_timer(mut s: Server, now_ms: u64) {
+    if s.closed || s.active_count == 0u64 { return }
+    let i: u64 = 0u64
+    while i < s.slots.len() {
+        let expired = match s.slots[i] {
+            .Some(rec) => record_is_expired(rec, now_ms, s.bind_lifetime_ms, s.steady_state_lifetime_ms),
+            .None => false,
+        }
+        if expired {
+            s.remove_slot(i)
+        }
+        i += 1u64
+    }
+}
+
+/// Returns the earliest session expiry timestamp, or `.None` when no sessions are active.
+pub fn Server.next_deadline(s: Server, now_ms: u64) -> Option<u64> {
+    let _ = now_ms
+    if s.closed || s.active_count == 0u64 { return .None }
+    let best: Option<u64> = .None
+    for slot_opt in s.slots {
+        match slot_opt {
+            .Some(rec) => {
+                if !rec.closed {
+                    let dl = record_deadline(rec, s.bind_lifetime_ms, s.steady_state_lifetime_ms)
+                    best = match best {
+                        .None => .Some(dl),
+                        .Some(prev) => if dl < prev { .Some(dl) } else { .Some(prev) },
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    best
+}

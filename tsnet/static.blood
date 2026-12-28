@@ -330,6 +330,17 @@ pub fn Node.peer_via(n: Node, peer: tskey.NodePublic, now_ms: u64) -> str {
                                 out
                             } else { "unknown" }
                         }
+                        magicsock.PathKind.PeerRelay => match ps.addr {
+                            .Some(a) => match ps.vni {
+                                .Some(v) => {
+                                    let out: str = "peer-relay:${a.text()}:vni:"
+                                    std.text.push_u64(mut out, v.to_u64())
+                                    out
+                                }
+                                .None => "unknown",
+                            },
+                            .None => "unknown",
+                        },
                         magicsock.PathKind.None => "unknown",
                     }
                     .None => "unknown",

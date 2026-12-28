@@ -1,0 +1,608 @@
+// Ported from tailscale.com/net/udprelay/server_test.go (BSD-3-Clause)
+/// Tests for the sans-I/O UDP relay server, BLAKE2s bind MACs, and Go golden vectors.
+namespace udprelay
+
+priv fn h32(s: str) -> [u8; 32] {
+    let v = std.enc.hex_decode_vec(s) catch { std.Malformed { .. } => return [0u8; 32] }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = v[i] }
+    out
+}
+
+priv fn must_addr(s: str) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.parse(s) ?? std.sys.SocketAddr.localhost(0)
+}
+
+priv fn must_hex_vec(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) catch { std.Malformed { .. } => Vec.new<u8>() }
+}
+
+priv fn alloc_err_kind(mut s: Server, a: tskey.DiscoPublic, b: tskey.DiscoPublic, now_ms: u64) -> u8 {
+    try { let _ = s.allocate_endpoint(a, b, now_ms)?; 0u8 } catch {
+        Error.Closed => 1u8,
+        Error.NotReady { .. } => 2u8,
+        Error.InvalidClientDisco => 3u8,
+        Error.ClientDiscoEqualsServer => 4u8,
+        Error.BadServerKey => 5u8,
+        Error.VniPoolExhausted => 6u8,
+        Error.RandomFailed => 7u8,
+    }
+}
+
+priv fn handle_alloc_err_kind(
+    mut s: Server,
+    sender: tskey.DiscoPublic,
+    req: disco.AllocateUDPRelayEndpointRequest,
+    now_ms: u64,
+) -> u8 {
+    try { let _ = s.handle_allocate_request(sender, req, now_ms)?; 0u8 } catch {
+        Error.Closed => 1u8,
+        Error.NotReady { .. } => 2u8,
+        Error.InvalidClientDisco => 3u8,
+        Error.ClientDiscoEqualsServer => 4u8,
+        Error.BadServerKey => 5u8,
+        Error.VniPoolExhausted => 6u8,
+        Error.RandomFailed => 7u8,
+    }
+}
+
+priv fn build_control_pkt(
+    vni: u32,
+    sender_priv: tskey.DiscoPrivate,
+    server_pub: tskey.DiscoPublic,
+    msg: disco.Message,
+) -> std.bytes.Bytes needs { std.sys.Random } fails { tskey.Error, GeneveError, std.os.Errno } {
+    let sender_pub = sender_priv.public()?
+    let shared = sender_priv.shared(server_pub)?
+    let pkt = std.bytes.Bytes.new()
+    let gh = GeneveHeader {
+        version: 0u8
+        protocol: GENEVE_PROTOCOL_DISCO
+        vni: VirtualNetworkID.from_vni(vni)
+        control: true
+    }
+    gh.append(mut pkt)?
+    disco.seal_envelope(shared, sender_pub, msg, mut pkt)?
+    pkt
+}
+
+priv fn build_data_pkt(vni: u32, payload: [u8]) -> std.bytes.Bytes fails { GeneveError } {
+    let pkt = std.bytes.Bytes.new()
+    let gh = GeneveHeader {
+        version: 0u8
+        protocol: GENEVE_PROTOCOL_WIREGUARD
+        vni: VirtualNetworkID.from_vni(vni)
+        control: false
+    }
+    gh.append(mut pkt)?
+    pkt.push_bytes(payload)
+    pkt
+}
+
+priv fn open_control_pkt(
+    pkt: [u8],
+    expect_vni: u32,
+    client_priv: tskey.DiscoPrivate,
+    server_pub: tskey.DiscoPublic,
+) -> Option<disco.Message> {
+    let gh = GeneveHeader.decode(pkt) catch {
+        GeneveError.ShortBuffer => return .None,
+        GeneveError.VniUnset => return .None,
+        GeneveError.BadVersion => return .None,
+    }
+    if !gh.control || gh.protocol != GENEVE_PROTOCOL_DISCO || gh.vni.get() != expect_vni {
+        return .None
+    }
+    let body = pkt[GENEVE_FIXED_HEADER_LEN..]
+    let src = disco.source(body) ?? return .None
+    if src != server_pub { return .None }
+    let shared = client_priv.shared(server_pub) catch {
+        tskey.Error.ZeroKey => return .None,
+        tskey.Error.LowOrderPoint => return .None,
+        tskey.Error.TooShort => return .None,
+        tskey.Error.BadTag => return .None,
+        tskey.Error.BadPrefix => return .None,
+        tskey.Error.BadLength => return .None,
+        tskey.Error.BadHex => return .None,
+    }
+    let plain = std.bytes.Bytes.new()
+    try { disco.open_envelope(body, shared, mut plain)? } catch {
+        disco.Error.Short => return .None,
+        disco.Error.BadMagic => return .None,
+        disco.Error.UnknownType(_) => return .None,
+        disco.Error.TooManyEndpoints => return .None,
+        tskey.Error.ZeroKey => return .None,
+        tskey.Error.LowOrderPoint => return .None,
+        tskey.Error.TooShort => return .None,
+        tskey.Error.BadTag => return .None,
+        tskey.Error.BadPrefix => return .None,
+        tskey.Error.BadLength => return .None,
+        tskey.Error.BadHex => return .None,
+    }
+    try { .Some(disco.Message.parse(plain.view_of())?) } catch {
+        disco.Error.Short => .None,
+        disco.Error.BadMagic => .None,
+        disco.Error.UnknownType(_) => .None,
+        disco.Error.TooManyEndpoints => .None,
+    }
+}
+
+priv fn do_handshake(
+    mut srv: Server,
+    vni: u32,
+    gen: u32,
+    from: std.sys.SocketAddr,
+    client_priv: tskey.DiscoPrivate,
+    remote_pub: tskey.DiscoPublic,
+    now_ms: u64,
+) needs { std.sys.Random } fails { tskey.Error, GeneveError, std.os.Errno } {
+    let common = disco.BindUDPRelayEndpointCommon {
+        vni: vni
+        generation: gen
+        remote_key: remote_pub
+        challenge: [0u8; 32]
+    }
+    let bind_pkt = build_control_pkt(vni, client_priv, srv.disco_public(), .BindUDPRelayEndpoint(common))?
+    let out = Output.new()
+    let is_data = srv.handle_udp(from, bind_pkt.view_of(), now_ms, mut out)
+    assert !is_data
+    assert out.udp.len() == 1
+    assert out.udp[0].to == from
+    assert !out.udp[0].is_data
+    let msg = open_control_pkt(out.udp_bytes(out.udp[0]), vni, client_priv, srv.disco_public())
+    let chal = match msg {
+        .Some(.BindUDPRelayEndpointChallenge(c)) => c,
+        _ => {
+            assert false
+            common
+        }
+    }
+    assert chal.vni == vni
+    assert chal.generation == gen
+    assert chal.remote_key == remote_pub
+
+    let ans_common = disco.BindUDPRelayEndpointCommon {
+        vni: vni
+        generation: gen
+        remote_key: remote_pub
+        challenge: chal.challenge
+    }
+    let ans_pkt = build_control_pkt(vni, client_priv, srv.disco_public(), .BindUDPRelayEndpointAnswer(ans_common))?
+    out.clear()
+    let is_data2 = srv.handle_udp(from, ans_pkt.view_of(), now_ms, mut out)
+    assert !is_data2
+    assert out.udp.len() == 0
+}
+
+priv fn make_test_server(addr_ports: Vec<std.sys.SocketAddr>) -> Server needs { std.sys.Random } fails { std.os.Errno, Error } {
+    let dk = tskey.DiscoPrivate.new()?
+    Server.new(ServerConfig {
+        disco_private: dk
+        addr_ports: addr_ports.clone()
+    })?
+}
+
+/// Golden vectors generated from Go tailscale.com/net/udprelay/server.go (interop/vectors/udprelay.json).
+test "blake_mac_from_bind_msg matches Go golden vectors" {
+    let mac_secret = h32("85c259373a6519f2216d0872d1dab9f4224c576b6b5adbffa69164e921cae288")
+
+    let mac1 = blake_mac_from_bind_msg(
+        mac_secret,
+        must_addr("192.0.2.10:41641"),
+        disco.BindUDPRelayEndpointCommon {
+            vni: 42u32
+            generation: 7u32
+            remote_key: tskey.DiscoPublic.from_raw32(h32("e5799a2bbc55abae4e009e0c93fa4db37bfa0a1380e794c2f81abd728b2f0610"))
+            challenge: [0u8; 32]
+        },
+    )
+    assert std.enc.hex_str(mac1) == "aa63fbd6c87600407b6fd253071e890138b6b0cceb5051a55b2a90b5383f2dbb"
+
+    let mac2 = blake_mac_from_bind_msg(
+        mac_secret,
+        must_addr("[2001:db8::1]:7"),
+        disco.BindUDPRelayEndpointCommon {
+            vni: 1u32
+            generation: 1u32
+            remote_key: tskey.DiscoPublic.from_raw32(h32("a43fc27ee1fb3002b6383d7a044a1751656ab27f0b7c31c522105fb1f620e953"))
+            challenge: [0u8; 32]
+        },
+    )
+    assert std.enc.hex_str(mac2) == "9c7894242ab0ca28110fa7d01b263f0cec1af091cc79e353d7d08f73e998aba9"
+
+    let mac3 = blake_mac_from_bind_msg(
+        mac_secret,
+        must_addr("198.51.100.99:65535"),
+        disco.BindUDPRelayEndpointCommon {
+            vni: 16777215u32
+            generation: 4294967295u32
+            remote_key: tskey.DiscoPublic.from_raw32(h32("7c9f468bb7cae7fadeb4e2b405db3fff0eb343308d31fb01cd43f9eb5d487be9"))
+            challenge: [0u8; 32]
+        },
+    )
+    assert std.enc.hex_str(mac3) == "df9529e36381500c058092b90552d63dd9503684c214b00c082e1018010f9c30"
+}
+
+/// Verifies full Go-generated Geneve+Disco Bind/Challenge/Answer packets decode and authenticate.
+test "Go golden bind handshake wire packets interoperate with Server" {
+    provide { std.sys.Random.Live } {
+        let srv_priv = tskey.DiscoPrivate.from_raw32(h32("4009173cc43d2ada761269e101cafbed2a439ee89f41c30b29eeeccc03313572"))
+        let cli_a_priv = tskey.DiscoPrivate.from_raw32(h32("188bc584434eeea58cee060d6d0fd4914f96d97200ba8d345eb2ca19ebb55c4e"))
+        let cli_a_pub = tskey.DiscoPublic.from_raw32(h32("585a3279ab0e454b1fec93c2a551990def11118600747c9897129a4ad1a36028"))
+        let cli_b_pub = tskey.DiscoPublic.from_raw32(h32("ea1e2c6df7095a930d8f49ed83fb6d7317dda84d7630169115bc60a9372da671"))
+        let mac_secret = h32("85c259373a6519f2216d0872d1dab9f4224c576b6b5adbffa69164e921cae288")
+        let cli_a_src = must_addr("198.51.100.10:41641")
+
+        let bind_pkt = must_hex_vec("00807a1100002a005453f09f92ac585a3279ab0e454b1fec93c2a551990def11118600747c9897129a4ad1a36028c558d924da6a0354eaa6a7cb70040d4d9b479e5c24b08bc34f7f0b092aff3353c35cc73a039591cd502c42ab3d8bc816273dc9bf2743e0c4964c55d059efafb9192b5e2011fafc1465e9bfc7e078afe9b7c9378d3bd47bc8d4628776115bafff9786b5418b549b2657abb069d1d5a435301b")
+        let chal_pkt = must_hex_vec("00807a1100002a005453f09f92ac00401fceb1bf51b7d53faa95d0d66e48c53d479042b6a16e2fc8e3d66830f13c63746ab7b083c1fc9b8178b48796d458a82e26700bae5004d35ae1f6e6d4a222032480979d77eb0f7e117d0d9fdec26b523a2298fcce77b5cbf5cb588f7e8c9766e6bdf5501e1753df8fc93dbfd74aafe922e0b6754a209d556ab20c4264f22f3d94425aae4769cad4014ea4c282a3daa727")
+        let ans_pkt = must_hex_vec("00807a1100002a005453f09f92ac585a3279ab0e454b1fec93c2a551990def11118600747c9897129a4ad1a360284f70aec63f65babaf9a95bfab43bb794e603a25f42b4793731ab12608f02f4f32485b95d3b3d53682c6b396e703690f1338a1e4467ab79b6ea429aacb045694923a03e268786c0b24d8b19a39936d00e0604bb6475c32c0e57dd309bbee483dd6f381bf1ffa352ce7d2acade936e4de61ce0")
+
+        let srv = Server.new(ServerConfig {
+            disco_private: srv_priv
+            addr_ports: [must_addr("127.0.0.1:40000")]
+        })?
+        // Pre-seed mac secret and force VNI 42 to match the Go vector.
+        srv.mac_secrets[0] = mac_secret
+        srv.mac_secret_count = 1u8
+        srv.mac_secret_rotated_at_ms = .Some(1000u64)
+        srv.next_vni = 42u32
+        let se = srv.allocate_endpoint(cli_a_pub, cli_b_pub, 1000u64)?
+        assert se.vni == 42u32
+
+        let out = Output.new()
+        assert !srv.handle_udp(cli_a_src, bind_pkt.view_of(), 1000u64, mut out)
+        assert out.udp.len() == 1
+        let server_chal = open_control_pkt(out.udp_bytes(out.udp[0]), 42u32, cli_a_priv, srv.disco_public())
+        let go_chal = open_control_pkt(chal_pkt.view_of(), 42u32, cli_a_priv, srv.disco_public())
+        assert server_chal == go_chal
+        match server_chal {
+            .Some(.BindUDPRelayEndpointChallenge(c)) => {
+                assert std.enc.hex_str(c.challenge) == "e73d7d0e2002c561fa205c8172c220ff5705f28f5d6142362b471a73d837ca79"
+            }
+            _ => assert false,
+        }
+
+        out.clear()
+        assert !srv.handle_udp(cli_a_src, ans_pkt.view_of(), 1000u64, mut out)
+        let sess = srv.sessions()
+        assert sess.len() == 1
+        assert sess[0].client1.endpoint == .Some(cli_a_src) || sess[0].client2.endpoint == .Some(cli_a_src)
+    }
+}
+
+/// Port of Go TestServer across IPv4, IPv6, and mixed address families plus re-handshake.
+test "Server bind handshake and bidirectional forwarding (Go TestServer)" {
+    provide { std.sys.Random.Live } {
+        let a_priv = tskey.DiscoPrivate.new()?
+        let b_priv = tskey.DiscoPrivate.new()?
+        let a_pub = a_priv.public()?
+        let b_pub = b_priv.public()?
+
+        let cases: [(std.sys.SocketAddr, std.sys.SocketAddr); 3] = [
+            (must_addr("192.0.2.1:50001"), must_addr("192.0.2.2:50002")),
+            (must_addr("[2001:db8::1]:50001"), must_addr("[2001:db8::2]:50002")),
+            (must_addr("192.0.2.1:50001"), must_addr("[2001:db8::2]:50002")),
+        ]
+        for c in cases {
+            let srv = make_test_server([must_addr("127.0.0.1:40000"), must_addr("[::1]:40000")])?
+            let ep = srv.allocate_endpoint(a_pub, b_pub, 1000u64)?
+            let dup = srv.allocate_endpoint(a_pub, b_pub, 2000u64)?
+            assert dup.vni == ep.vni
+            assert dup.lamport_id == ep.lamport_id
+            assert dup.bind_lifetime_ms == DEFAULT_BIND_LIFETIME_MS - 1000u64
+
+            do_handshake(mut srv, ep.vni, 1u32, c.0, a_priv, b_pub, 2000u64)?
+            // Data before B completes handshake is dropped.
+            let out = Output.new()
+            let pre_pkt = build_data_pkt(ep.vni, [1u8, 2u8, 3u8])?
+            assert !srv.handle_udp(c.0, pre_pkt.view_of(), 2000u64, mut out)
+            assert out.udp.len() == 0
+
+            do_handshake(mut srv, ep.vni, 1u32, c.1, b_priv, a_pub, 2000u64)?
+
+            // Bound duplicate allocation returns full bind lifetime.
+            let dup_bound = srv.allocate_endpoint(b_pub, a_pub, 3000u64)?
+            assert dup_bound.vni == ep.vni
+            assert dup_bound.lamport_id == ep.lamport_id
+            assert dup_bound.bind_lifetime_ms == DEFAULT_BIND_LIFETIME_MS
+
+            // A -> B
+            let pkt_ab = build_data_pkt(ep.vni, [1u8, 2u8, 3u8])?
+            out.clear()
+            assert srv.handle_udp(c.0, pkt_ab.view_of(), 3000u64, mut out)
+            assert out.udp.len() == 1
+            assert out.udp[0].to == c.1
+            assert out.udp[0].is_data
+            assert out.udp_bytes(out.udp[0]) == pkt_ab.view_of()
+
+            // B -> A
+            let pkt_ba = build_data_pkt(ep.vni, [4u8, 5u8, 6u8])?
+            out.clear()
+            assert srv.handle_udp(c.1, pkt_ba.view_of(), 3100u64, mut out)
+            assert out.udp.len() == 1
+            assert out.udp[0].to == c.0
+            assert out.udp_bytes(out.udp[0]) == pkt_ba.view_of()
+
+            // Unrecognized source is dropped.
+            out.clear()
+            let intruder = must_addr("203.0.113.99:9999")
+            assert !srv.handle_udp(intruder, pkt_ab.view_of(), 3200u64, mut out)
+            assert out.udp.len() == 0
+
+            // Re-handshake A on new port.
+            let a_new = must_addr("192.0.2.10:60001")
+            do_handshake(mut srv, ep.vni, 2u32, a_new, a_priv, b_pub, 3300u64)?
+            let pkt_a2 = build_data_pkt(ep.vni, [7u8, 8u8, 9u8])?
+            out.clear()
+            assert srv.handle_udp(a_new, pkt_a2.view_of(), 3400u64, mut out)
+            assert out.udp.len() == 1
+            assert out.udp[0].to == c.1
+            assert out.udp_bytes(out.udp[0]) == pkt_a2.view_of()
+
+            // Old A port is no longer accepted.
+            out.clear()
+            assert !srv.handle_udp(c.0, pkt_a2.view_of(), 3450u64, mut out)
+            assert out.udp.len() == 0
+
+            // Re-handshake B on new port.
+            let b_new = must_addr("198.51.100.20:60002")
+            do_handshake(mut srv, ep.vni, 2u32, b_new, b_priv, a_pub, 3500u64)?
+            out.clear()
+            assert srv.handle_udp(b_new, pkt_a2.view_of(), 3600u64, mut out)
+            assert out.udp.len() == 1
+            assert out.udp[0].to == a_new
+        }
+    }
+}
+
+/// Port of Go Test_blakeMACFromBindMsg.
+test "blake_mac_from_bind_msg sensitivity to each input field" {
+    let secret = h32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+    let src = must_addr("[2001:db8::1]:7")
+    let remote_a = tskey.DiscoPublic.from_raw32(h32("1010101010101010101010101010101010101010101010101010101010101010"))
+    let remote_b = tskey.DiscoPublic.from_raw32(h32("2020202020202020202020202020202020202020202020202020202020202020"))
+    let base = disco.BindUDPRelayEndpointCommon {
+        vni: 1u32
+        generation: 1u32
+        remote_key: remote_a
+        challenge: [0u8; 32]
+    }
+    let mac_a = blake_mac_from_bind_msg(secret, src, base)
+
+    let diff_vni = base
+    diff_vni.vni = 2u32
+    assert blake_mac_from_bind_msg(secret, src, diff_vni) != mac_a
+
+    let diff_gen = base
+    diff_gen.generation = 2u32
+    assert blake_mac_from_bind_msg(secret, src, diff_gen) != mac_a
+
+    let diff_remote = base
+    diff_remote.remote_key = remote_b
+    assert blake_mac_from_bind_msg(secret, src, diff_remote) != mac_a
+
+    let diff_chal = base
+    diff_chal.challenge = [1u8; 32]
+    assert blake_mac_from_bind_msg(secret, src, diff_chal) == mac_a
+
+    let diff_secret = secret
+    diff_secret[0] = diff_secret[0] ^ 0xFFu8
+    assert blake_mac_from_bind_msg(diff_secret, src, base) != mac_a
+
+    let diff_port = must_addr("[2001:db8::1]:8")
+    assert blake_mac_from_bind_msg(secret, diff_port, base) != mac_a
+}
+
+/// Port of Go TestServer_maybeRotateMACSecretLocked plus answer acceptance across one rotation.
+test "MAC secret rotation keeps one prior secret for grace period" {
+    provide { std.sys.Random.Live } {
+        let srv = make_test_server([must_addr("127.0.0.1:40000")])?
+        let t0: u64 = 10_000u64
+        assert maybe_rotate_mac_secret(mut srv, t0)
+        assert srv.mac_secret_count == 1u8
+        let s0 = srv.mac_secrets[0]
+
+        assert maybe_rotate_mac_secret(mut srv, t0 + MAC_SECRET_ROTATION_INTERVAL_MS - 1u64)
+        assert srv.mac_secret_count == 1u8
+        assert srv.mac_secrets[0] == s0
+
+        let t1 = t0 + MAC_SECRET_ROTATION_INTERVAL_MS
+        assert maybe_rotate_mac_secret(mut srv, t1)
+        assert srv.mac_secret_count == 2u8
+        assert srv.mac_secrets[1] == s0
+        assert srv.mac_secrets[0] != s0
+        let s1 = srv.mac_secrets[0]
+
+        // Answer computed with s0 still succeeds while s0 is in slot 1.
+        let a_priv = tskey.DiscoPrivate.new()?
+        let b_priv = tskey.DiscoPrivate.new()?
+        let a_pub = a_priv.public()?
+        let b_pub = b_priv.public()?
+        let ep = srv.allocate_endpoint(a_pub, b_pub, t1)?
+        let from_a = must_addr("192.0.2.1:5000")
+        let bind = build_control_pkt(ep.vni, a_priv, srv.disco_public(), .BindUDPRelayEndpoint(disco.BindUDPRelayEndpointCommon {
+            vni: ep.vni, generation: 1u32, remote_key: b_pub, challenge: [0u8; 32]
+        }))?
+        let out = Output.new()
+        let _ = srv.handle_udp(from_a, bind.view_of(), t1, mut out)
+        let old_mac = blake_mac_from_bind_msg(s0, from_a, disco.BindUDPRelayEndpointCommon {
+            vni: ep.vni, generation: 1u32, remote_key: b_pub, challenge: [0u8; 32]
+        })
+        let ans = build_control_pkt(ep.vni, a_priv, srv.disco_public(), .BindUDPRelayEndpointAnswer(disco.BindUDPRelayEndpointCommon {
+            vni: ep.vni, generation: 1u32, remote_key: b_pub, challenge: old_mac
+        }))?
+        out.clear()
+        let _ = srv.handle_udp(from_a, ans.view_of(), t1, mut out)
+        assert srv.sessions()[0].client1.endpoint == .Some(from_a) || srv.sessions()[0].client2.endpoint == .Some(from_a)
+
+        let t2 = t1 + MAC_SECRET_ROTATION_INTERVAL_MS
+        assert maybe_rotate_mac_secret(mut srv, t2)
+        assert srv.mac_secret_count == 2u8
+        assert srv.mac_secrets[1] == s1
+        assert srv.mac_secrets[0] != s0
+        assert srv.mac_secrets[0] != s1
+    }
+}
+
+/// Port of Go TestServer_endpointGC and TestAllocateEndpointBindLifetime.
+test "endpoint GC and bind lifetime expiry" {
+    provide { std.sys.Random.Live } {
+        let srv = make_test_server([must_addr("127.0.0.1:40000")])?
+        assert Server.next_deadline(srv, 0u64) is .None
+
+        let a_priv = tskey.DiscoPrivate.new()?
+        let b_priv = tskey.DiscoPrivate.new()?
+        let a_pub = a_priv.public()?
+        let b_pub = b_priv.public()?
+
+        // Unbound session expires at t0 + bind_lifetime_ms.
+        let first = srv.allocate_endpoint(a_pub, b_pub, 1000u64)?
+        assert Server.next_deadline(srv, 1000u64) == .Some(1000u64 + DEFAULT_BIND_LIFETIME_MS)
+        srv.on_timer(1000u64 + DEFAULT_BIND_LIFETIME_MS - 1u64)
+        assert srv.session_count() == 1u64
+
+        // Retry before deadline keeps identity and shrinks remaining bind lifetime.
+        let retry = srv.allocate_endpoint(b_pub, a_pub, 11_000u64)?
+        assert retry.vni == first.vni
+        assert retry.lamport_id == first.lamport_id
+        assert retry.bind_lifetime_ms == DEFAULT_BIND_LIFETIME_MS - 10_000u64
+
+        // Retry at bind deadline replaces expired allocation even before GC.
+        let replaced = srv.allocate_endpoint(a_pub, b_pub, 1000u64 + DEFAULT_BIND_LIFETIME_MS)?
+        assert replaced.vni != first.vni
+        assert replaced.lamport_id > first.lamport_id
+        assert !srv.slot_by_vni.contains(first.vni)
+
+        // GC removes unbound expired session.
+        srv.on_timer(1000u64 + 2u64 * DEFAULT_BIND_LIFETIME_MS)
+        assert srv.session_count() == 0u64
+        assert Server.next_deadline(srv, 1000u64 + 2u64 * DEFAULT_BIND_LIFETIME_MS) is .None
+
+        // Bound session stays alive while both legs speak, expires when either leg goes quiet.
+        let t_start = 100_000u64
+        let ep = srv.allocate_endpoint(a_pub, b_pub, t_start)?
+        let from_a = must_addr("192.0.2.1:5000")
+        let from_b = must_addr("192.0.2.2:5000")
+        do_handshake(mut srv, ep.vni, 1u32, from_a, a_priv, b_pub, t_start)?
+        do_handshake(mut srv, ep.vni, 1u32, from_b, b_priv, a_pub, t_start)?
+        assert Server.next_deadline(srv, t_start) == .Some(t_start + DEFAULT_STEADY_STATE_LIFETIME_MS + 1u64)
+
+        // A sends at t_start + 200s; B stays silent.
+        let out = Output.new()
+        let pkt = build_data_pkt(ep.vni, [1u8])?
+        assert srv.handle_udp(from_a, pkt.view_of(), t_start + 200_000u64, mut out)
+        assert Server.next_deadline(srv, t_start + 200_000u64) == .Some(t_start + DEFAULT_STEADY_STATE_LIFETIME_MS + 1u64)
+        srv.on_timer(t_start + DEFAULT_STEADY_STATE_LIFETIME_MS)
+        assert srv.session_count() == 1u64
+        srv.on_timer(t_start + DEFAULT_STEADY_STATE_LIFETIME_MS + 1u64)
+        assert srv.session_count() == 0u64
+    }
+}
+
+/// Port of Go TestAllocateEndpointZeroClientDisco plus server edge errors.
+test "allocate_endpoint rejects invalid keys, empty addr_ports, closed server, and bad sender" {
+    provide { std.sys.Random.Live } {
+        let srv_empty = make_test_server([])?
+        let a = tskey.DiscoPrivate.new()?.public()?
+        let b = tskey.DiscoPrivate.new()?.public()?
+        assert alloc_err_kind(mut srv_empty, a, b, 0u64) == 2u8
+
+        let srv = make_test_server([must_addr("127.0.0.1:40000")])?
+        let zero = tskey.DiscoPublic.from_raw32([0u8; 32])
+        let low_raw: [u8; 32] = [0u8; 32]
+        low_raw[0] = 1u8
+        let low = tskey.DiscoPublic.from_raw32(low_raw)
+
+        assert alloc_err_kind(mut srv, zero, b, 0u64) == 3u8
+        assert alloc_err_kind(mut srv, a, zero, 0u64) == 3u8
+        assert alloc_err_kind(mut srv, low, b, 0u64) == 3u8
+        assert alloc_err_kind(mut srv, a, low, 0u64) == 3u8
+        assert alloc_err_kind(mut srv, srv.disco_public(), b, 0u64) == 4u8
+        assert alloc_err_kind(mut srv, a, srv.disco_public(), 0u64) == 4u8
+
+        // Allocate request sender must be one of client_disco[0..2].
+        let c = tskey.DiscoPrivate.new()?.public()?
+        let req = disco.AllocateUDPRelayEndpointRequest { client_disco: [a, b], generation: 9u32 }
+        assert handle_alloc_err_kind(mut srv, c, req, 0u64) == 3u8
+        let resp = srv.handle_allocate_request(a, req, 0u64)?
+        assert resp.generation == 9u32
+        assert resp.endpoint.server_disco == srv.disco_public()
+
+        // Bad server key rejected.
+        let bad_srv = try {
+            let _ = Server.new(ServerConfig {
+                disco_private: tskey.DiscoPrivate.from_raw32([0u8; 32])
+                addr_ports: [must_addr("127.0.0.1:40000")]
+            })?
+            false
+        } catch {
+            Error.BadServerKey => true,
+            Error.Closed => false,
+            Error.NotReady { .. } => false,
+            Error.InvalidClientDisco => false,
+            Error.ClientDiscoEqualsServer => false,
+            Error.VniPoolExhausted => false,
+            Error.RandomFailed => false,
+        }
+        assert bad_srv
+
+        // Close rejects future allocations and ignores UDP packets.
+        srv.close()
+        assert alloc_err_kind(mut srv, a, b, 10u64) == 1u8
+        let out = Output.new()
+        assert !srv.handle_udp(must_addr("192.0.2.1:1"), [0u8; 16], 10u64, mut out)
+        assert out.udp.len() == 0
+    }
+}
+
+test "VNI wraps from MAX_VNI back to MIN_VNI" {
+    provide { std.sys.Random.Live } {
+        let srv = make_test_server([must_addr("127.0.0.1:40000")])?
+        srv.next_vni = MAX_VNI
+        let v1 = get_next_vni(mut srv)?
+        assert v1 == MAX_VNI
+        let v2 = get_next_vni(mut srv)?
+        assert v2 == MIN_VNI
+    }
+}
+
+test "untrusted packets never trap on handle_udp" {
+    provide { std.sys.Random.Live } {
+        let srv = make_test_server([must_addr("127.0.0.1:40000")])?
+        let a_priv = tskey.DiscoPrivate.new()?
+        let b_priv = tskey.DiscoPrivate.new()?
+        let ep = srv.allocate_endpoint(a_priv.public()?, b_priv.public()?, 0u64)?
+        let out = Output.new()
+        let src = must_addr("192.0.2.1:1234")
+
+        assert !srv.handle_udp(src, b"", 0u64, mut out)
+        assert !srv.handle_udp(src, [0u8; 3], 0u64, mut out)
+        assert !srv.handle_udp(src, [0u8; 7], 0u64, mut out)
+        // Control packet with wrong protocol (WireGuard instead of Disco).
+        let bad_proto: [u8; 12] = [0x00u8, 0x80u8, 0x7Au8, 0x12u8, 0u8, 0u8, ep.vni.to_u8(), 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert !srv.handle_udp(src, bad_proto, 0u64, mut out)
+        // Unknown VNI.
+        let unknown_vni = build_data_pkt(99999u32, [1u8, 2u8])?
+        assert !srv.handle_udp(src, unknown_vni.view_of(), 0u64, mut out)
+        // Bind with generation 0 dropped.
+        let zero_gen = build_control_pkt(ep.vni, a_priv, srv.disco_public(), .BindUDPRelayEndpoint(disco.BindUDPRelayEndpointCommon {
+            vni: ep.vni, generation: 0u32, remote_key: b_priv.public()?, challenge: [0u8; 32]
+        }))?
+        assert !srv.handle_udp(src, zero_gen.view_of(), 0u64, mut out)
+        // Bind with wrong remote_key dropped.
+        let c_pub = tskey.DiscoPrivate.new()?.public()?
+        let bad_remote = build_control_pkt(ep.vni, a_priv, srv.disco_public(), .BindUDPRelayEndpoint(disco.BindUDPRelayEndpointCommon {
+            vni: ep.vni, generation: 1u32, remote_key: c_pub, challenge: [0u8; 32]
+        }))?
+        assert !srv.handle_udp(src, bad_remote.view_of(), 0u64, mut out)
+        // Answer with no in-progress handshake dropped.
+        let stray_ans = build_control_pkt(ep.vni, a_priv, srv.disco_public(), .BindUDPRelayEndpointAnswer(disco.BindUDPRelayEndpointCommon {
+            vni: ep.vni, generation: 1u32, remote_key: b_priv.public()?, challenge: [0u8; 32]
+        }))?
+        assert !srv.handle_udp(src, stray_ans.view_of(), 0u64, mut out)
+        // STUN binding packet ignored.
+        let stun_pkt: [u8; 20] = [0u8, 1u8, 0u8, 0u8, 0x21u8, 0x12u8, 0xA4u8, 0x42u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+        assert !srv.handle_udp(src, stun_pkt, 0u64, mut out)
+        assert out.udp.len() == 0
+    }
+}

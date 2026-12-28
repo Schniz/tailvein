@@ -20,9 +20,10 @@ namespace tailcfg
 /// [[CAP_DISABLE_HYBRID_HANDSHAKES]] stay on classical Noise_IKpsk2.
 ///
 /// Advertising 152 also claims every intermediate capability 120..151. Known gaps:
-/// - 120/121: no peer relay client or server. Go peers treat us as relay-capable only when an
-///   operator grants `tailscale.com/cap/relay-target` on us; allocation requests time out and
-///   peers fall back to direct/DERP paths.
+/// - 120/121: peer relay client is implemented (`pkg/udprelay`, `pkg/magicsock`, tsnet hooks),
+///   but tsnet does not link or run a relay server endpoint, matching Go tsnet. Go peers may
+///   use us as a relay only when an operator grants `tailscale.com/cap/relay`; inbound
+///   allocation requests are ignored and peers fall back to direct/DERP paths.
 /// - 150: MagicIP (conn25) app connectors are not handled.
 /// 126 (seamless key renewal) is control-side and 130 (hardware attestation) only adds optional
 /// MapRequest fields; this port already sends OldNodeKey on key rotation and never claims

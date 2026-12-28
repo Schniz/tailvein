@@ -51,6 +51,7 @@ pub struct RxJob {
     pub via_derp: bool
     pub derp_region: u32
     pub src: Option<std.sys.SocketAddr>
+    pub vni: udprelay.VirtualNetworkID = udprelay.VirtualNetworkID.unset()
 }
 
 pub struct RxBatchReq {
@@ -72,6 +73,7 @@ pub struct RxDoneItem {
     pub via_derp: bool
     pub derp_region: u32
     pub src: Option<std.sys.SocketAddr>
+    pub vni: udprelay.VirtualNetworkID = udprelay.VirtualNetworkID.unset()
 }
 
 pub struct RxDoneBatch {
@@ -154,11 +156,12 @@ priv fn exec_rx_batch(move req: RxBatchReq) -> RxDoneBatch {
         let via_derp = job.via_derp
         let derp_region = job.derp_region
         let src = job.src
+        let vni = job.vni
         let off = out_plain.len()
         let c_slice = cipher.view_range(job.content_off, job.content_off + job.content_len)
         let ok = wg.open_prepared_rx(mut job.rx, c_slice, mut out_plain)
         let len = if ok { out_plain.len() - off } else { 0u64 }
-        out_items.push(RxDoneItem { peer, kid, local_index, counter, off, len, ok, via_derp, derp_region, src })
+        out_items.push(RxDoneItem { peer, kid, local_index, counter, off, len, ok, via_derp, derp_region, src, vni })
     }
     cipher.clear()
     jobs.clear()

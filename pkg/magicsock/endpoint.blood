@@ -74,6 +74,10 @@ pub struct AddrQuality {
     /// Path MTU in bytes. MTU probing is out of scope; this stays zero except in ported
     /// betterAddr tests.
     pub wire_mtu: u64 = 0
+    /// Geneve VNI when this address routes through a Peer Relay server.
+    pub vni: udprelay.VirtualNetworkID = udprelay.VirtualNetworkID.unset()
+    /// Relay server disco public key when `vni.is_set()`.
+    pub relay_server_disco: tskey.DiscoPublic = tskey.DiscoPublic.from_raw32([0; 32])
 }
 
 /// An address quality with no address.
@@ -83,7 +87,7 @@ pub fn AddrQuality.none() -> AddrQuality {
 
 /// Whether `a` is a better address to use than `b`. Port of Go `betterAddr`.
 pub fn better_addr(a: AddrQuality, b: AddrQuality) -> bool {
-    if a.addr == b.addr {
+    if a.addr == b.addr && a.vni == b.vni {
         return a.wire_mtu > b.wire_mtu
     }
     let b_sa = match b.addr {
@@ -94,6 +98,9 @@ pub fn better_addr(a: AddrQuality, b: AddrQuality) -> bool {
         .Some(x) => x,
         .None => return false,
     }
+    // Geneve-encapsulated Peer Relay paths are lower preference than direct paths.
+    if !a.vni.is_set() && b.vni.is_set() { return true }
+    if a.vni.is_set() && !b.vni.is_set() { return false }
     let a_ip = a_sa.ip()
     let b_ip = b_sa.ip()
 
@@ -203,12 +210,13 @@ pub fn EndpointState.should_delete(st: EndpointState, now_ms: u64) -> bool {
 /// One in-flight disco ping. TxID is the separate vector key in [[SentPingEntry]].
 @derive(Copy, Eq)
 pub struct SentPing {
-    /// Direct address pinged. Unspecified address when `via_derp`.
+    /// Direct or relay address pinged. Unspecified address when `via_derp`.
     pub to: std.sys.SocketAddr
     pub via_derp: bool
     pub derp_region: u32
     pub at_ms: u64
     pub purpose: PingPurpose
+    pub vni: udprelay.VirtualNetworkID = udprelay.VirtualNetworkID.unset()
 }
 
 /// A sent ping with its transaction ID.
@@ -230,6 +238,7 @@ pub struct PathStatus {
     pub active: bool
     pub last_send_ms: Option<u64>
     pub last_recv_ms: Option<u64>
+    pub vni: Option<u32> = .None
 }
 
 /// Path state for one peer. Everything is kept across netmap updates except path discovery,
@@ -243,6 +252,9 @@ pub struct Peer {
     pub home_derp: u32 = 0
     pub expired: bool = false
     pub heartbeat_disabled: bool = false
+    pub cap_version: i64 = 0
+    pub relay_capable: bool = false
+    pub is_peer_relay: bool = false
 
     pub endpoint_states: Map<std.sys.SocketAddr, EndpointState>
     priv netmap_eps: Vec<std.sys.SocketAddr>
@@ -256,6 +268,7 @@ pub struct Peer {
     pub last_send_ext_ms: Option<u64> = .None
     pub last_send_any_ms: Option<u64> = .None
     pub last_full_ping_ms: Option<u64> = .None
+    pub last_udp_relay_discovery_ms: Option<u64> = .None
     pub last_blind_cmm_ms: Option<u64> = .None
     pub next_heartbeat_ms: Option<u64> = .None
     pub last_recv_udp_ms: Option<u64> = .None
@@ -270,6 +283,7 @@ pub struct Peer {
     priv emitted_trusted: bool = false
     priv emitted_region: u32 = 0
     priv emitted_latency_ms: Option<u64> = .None
+    priv emitted_vni: Option<u32> = .None
 }
 
 /// Creates an empty peer.
@@ -287,11 +301,48 @@ pub fn Peer.new(node_key: tskey.NodePublic, disco_key: tskey.DiscoPublic, shared
     }
 }
 
-/// Whether `p`'s best direct address is currently trusted.
+/// Whether `p`'s best address is a direct (non-relayed) UDP path.
+pub fn Peer.best_is_direct(p: Peer) -> bool {
+    p.best.addr is .Some(_) && !p.best.vni.is_set()
+}
+
+/// Whether `p`'s best direct or relayed address is currently trusted.
 pub fn Peer.best_trusted(p: Peer, now_ms: u64) -> bool {
     if p.best.addr is .None { return false }
     match p.trust_until_ms {
         .Some(t) => now_ms <= t,
+        .None => false,
+    }
+}
+
+/// Determines whether a pong-verified relay endpoint should replace `p.best`.
+/// Port of Go `endpoint.udpRelayEndpointReady`.
+pub fn Peer.udp_relay_endpoint_ready(mut p: Peer, now_ms: u64, maybe_best: AddrQuality) -> bool {
+    let cur_trusted = p.best_trusted(now_ms)
+    let same_relay = p.best.vni.is_set() && maybe_best.relay_server_disco == p.best.relay_server_disco
+    if !cur_trusted || same_relay || better_addr(maybe_best, p.best) {
+        p.best = maybe_best
+        p.best_addr_at_ms = .Some(now_ms)
+        p.trust_until_ms = .Some(now_ms + TRUST_UDP_ADDR_MS)
+        return true
+    }
+    false
+}
+
+/// Whether UDP relay path discovery should start for `p`.
+/// Port of Go `endpoint.wantUDPRelayPathDiscoveryLocked`.
+pub fn Peer.want_udp_relay_discovery(p: Peer, now_ms: u64, has_relay_servers: bool) -> bool {
+    if !has_relay_servers || !p.relay_capable { return false }
+    if p.best_is_direct() && p.best_trusted(now_ms) { return false }
+    match p.last_udp_relay_discovery_ms {
+        .Some(t) => {
+            if now_since(now_ms, t) < DISCOVER_UDP_RELAY_PATHS_INTERVAL_MS { return false }
+        }
+        .None => {}
+    }
+    if !p.best_trusted(now_ms) { return true }
+    match p.last_udp_relay_discovery_ms {
+        .Some(t) => now_since(now_ms, t) >= UPGRADE_UDP_RELAY_INTERVAL_MS,
         .None => false,
     }
 }
@@ -445,17 +496,25 @@ pub fn Peer.handle_call_me_maybe(mut p: Peer, now_ms: u64, endpoints: Vec<std.sy
 /// Current path status of this peer.
 pub fn Peer.path_status(p: Peer, now_ms: u64, derp_region: u32) -> PathStatus {
     let trusted = p.best_trusted(now_ms)
+    let is_relay = p.best.vni.is_set()
     let kind = if trusted {
-        PathKind.Direct
+        if is_relay { PathKind.PeerRelay } else { PathKind.Direct }
     } else if derp_region != 0 {
         PathKind.Derp
     } else if p.best.addr is .Some(_) {
-        PathKind.Direct
+        if is_relay { PathKind.PeerRelay } else { PathKind.Direct }
     } else {
         PathKind.None
     }
     let addr: Option<std.sys.SocketAddr> = match kind {
         PathKind.Direct => p.best.addr,
+        PathKind.PeerRelay => p.best.addr,
+        PathKind.Derp => .None,
+        PathKind.None => .None,
+    }
+    let vni: Option<u32> = match kind {
+        PathKind.PeerRelay => .Some(p.best.vni.get()),
+        PathKind.Direct => .None,
         PathKind.Derp => .None,
         PathKind.None => .None,
     }
@@ -474,6 +533,7 @@ pub fn Peer.path_status(p: Peer, now_ms: u64, derp_region: u32) -> PathStatus {
         active: active
         last_send_ms: p.last_send_ext_ms
         last_recv_ms: p.last_recv_wg_ms
+        vni: vni
     }
 }
 
@@ -486,6 +546,7 @@ pub fn Peer.emit_path_if_changed(mut p: Peer, now_ms: u64, derp_region: u32, mut
         || p.emitted_trusted != st.trusted
         || p.emitted_region != st.derp_region
         || p.emitted_latency_ms != st.latency_ms
+        || p.emitted_vni != st.vni
     if changed {
         p.emitted_valid = true
         p.emitted_kind = st.kind
@@ -493,6 +554,7 @@ pub fn Peer.emit_path_if_changed(mut p: Peer, now_ms: u64, derp_region: u32, mut
         p.emitted_trusted = st.trusted
         p.emitted_region = st.derp_region
         p.emitted_latency_ms = st.latency_ms
+        p.emitted_vni = st.vni
         out.events.push(Event.PathChanged {
             peer: st.peer
             kind: st.kind
@@ -506,7 +568,7 @@ pub fn Peer.emit_path_if_changed(mut p: Peer, now_ms: u64, derp_region: u32, mut
 
 /// Whether a heartbeat should ping every candidate endpoint looking for a better path.
 pub fn Peer.want_full_ping(p: Peer, now_ms: u64) -> bool {
-    if p.best.addr is .None || p.last_full_ping_ms is .None { return true }
+    if !p.best_is_direct() || p.last_full_ping_ms is .None { return true }
     let trust = match p.trust_until_ms {
         .Some(t) => now_ms > t,
         .None => true,
