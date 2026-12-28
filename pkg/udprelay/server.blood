@@ -75,7 +75,7 @@ pub fn ServerEndpoint.from_disco(de: disco.UDPRelayEndpoint) -> ServerEndpoint {
 }
 
 /// Per-client status for a relay session.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct ClientStatus {
     pub endpoint: Option<std.sys.SocketAddr>
     pub disco: tskey.DiscoPublic
@@ -84,7 +84,7 @@ pub struct ClientStatus {
 }
 
 /// Debugging/status snapshot of one active relay session.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct SessionStatus {
     pub vni: u32
     pub client1: ClientStatus

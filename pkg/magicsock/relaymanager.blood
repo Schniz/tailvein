@@ -27,7 +27,7 @@ pub const MAX_HANDSHAKE_LIFETIME_MS: u64 = 30_000u64
 pub const MAX_RELAY_HANDSHAKE_PINGS: u64 = 10u64
 
 /// Identifiers and home DERP region for one candidate Peer Relay server.
-@derive(Copy, Eq, Hash)
+@derive(Eq, Hash)
 pub struct CandidatePeerRelay {
     pub node_key: tskey.NodePublic
     pub disco_key: tskey.DiscoPublic
@@ -46,13 +46,13 @@ pub fn CandidatePeerRelay.is_valid(c: CandidatePeerRelay) -> bool {
     !c.node_key.is_zero() && !c.disco_key.is_zero()
 }
 
-@derive(Copy, Eq, Hash)
+@derive(Eq, Hash)
 priv struct PeerServerKey {
     peer: tskey.NodePublic
     server: CandidatePeerRelay
 }
 
-@derive(Copy, Eq, Hash)
+@derive(Eq, Hash)
 priv struct ServerDiscoPairKey {
     server_node: tskey.NodePublic
     pair: tskey.SortedPairOfDiscoPublic
@@ -156,7 +156,7 @@ pub struct RelayChallengeAction {
 }
 
 /// Completed, pong-verified relay endpoint ready for installation on a [[Peer]].
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct RelayReady {
     pub peer: tskey.NodePublic
     pub quality: AddrQuality
@@ -227,7 +227,7 @@ pub fn RelayManager.set_servers(mut rm: RelayManager, servers: Vec<CandidatePeer
     rm.servers_by_node.clear()
     for s in servers {
         if s.is_valid() {
-            rm.servers_by_node.insert(s.node_key, s)
+            rm.servers_by_node.insert(s.node_key, move s)
         }
     }
 }
@@ -237,7 +237,7 @@ pub fn RelayManager.upsert_server(mut rm: RelayManager, cp: CandidatePeerRelay) 
         rm.remove_server(cp.node_key)
         return
     }
-    rm.servers_by_node.insert(cp.node_key, cp)
+    rm.servers_by_node.insert(cp.node_key, cp.clone())
 }
 
 pub fn RelayManager.remove_server(mut rm: RelayManager, node_key: tskey.NodePublic) {
@@ -349,9 +349,12 @@ priv fn remove_alloc_slot(mut rm: RelayManager, slot_idx: u64) {
     let removed = std.mem.replace(mut rm.alloc_slots[slot_idx], .None)
     match removed {
         .Some(w) => {
-            let _ = rm.alloc_by_peer_server.remove(PeerServerKey { peer: w.peer, server: w.server })
-            let _ = rm.alloc_by_server_disco.remove(ServerDiscoPairKey { server_node: w.server.node_key, pair: w.disco_keys })
-            peer_list_remove(mut rm.alloc_by_peer, w.peer, slot_idx)
+            let peer = w.peer
+            let server = w.server
+            let pair = w.disco_keys
+            let _ = rm.alloc_by_peer_server.remove(PeerServerKey { peer: peer, server: server.clone() })
+            let _ = rm.alloc_by_server_disco.remove(ServerDiscoPairKey { server_node: server.node_key, pair: pair })
+            peer_list_remove(mut rm.alloc_by_peer, peer, slot_idx)
             rm.alloc_free.push(slot_idx)
             if rm.alloc_count > 0u64 { rm.alloc_count -= 1u64 }
         }
@@ -415,13 +418,14 @@ pub fn RelayManager.start_discovery(
         if rm.alloc_by_server_disco.contains(sdk) { continue }
         rm.alloc_generation = next_nonzero_gen(rm.alloc_generation)
         let gen = rm.alloc_generation
+        let key_server = srv.clone()
         let w = RelayAllocWork {
             peer: peer
             peer_disco: peer_disco
-            last_best: last_best
+            last_best: last_best.clone()
             last_best_trusted: last_best_trusted
             disco_keys: disco_keys
-            server: srv
+            server: srv.clone()
             alloc_gen: gen
             retry_at_ms: .Some(now_ms + ALLOCATE_UDP_RELAY_ENDPOINT_RETRY_MS)
             timeout_at_ms: now_ms + ALLOCATE_UDP_RELAY_ENDPOINT_TIMEOUT_MS
@@ -438,7 +442,7 @@ pub fn RelayManager.start_discovery(
                 idx
             }
         }
-        rm.alloc_by_peer_server.insert(PeerServerKey { peer: peer, server: srv }, slot_idx)
+        rm.alloc_by_peer_server.insert(PeerServerKey { peer: peer, server: key_server }, slot_idx)
         rm.alloc_by_server_disco.insert(sdk, slot_idx)
         peer_list_add(mut rm.alloc_by_peer, peer, slot_idx)
         rm.alloc_count += 1u64
@@ -537,10 +541,10 @@ pub fn RelayManager.handle_new_server_endpoint(
     let w = RelayHandshakeWork {
         peer: peer
         peer_disco: peer_disco
-        last_best: last_best
+        last_best: last_best.clone()
         last_best_trusted: last_best_trusted
         se: se.clone()
-        server: server
+        server: server.clone()
         handshake_gen: gen
         state: .BindSent
         challenge_from: .None
@@ -779,7 +783,7 @@ pub fn RelayManager.on_timer(mut rm: RelayManager, now_ms: u64) -> Vec<RelayAllo
                                 let updated = w
                                 updated.retry_at_ms = .None
                                 retries.push(RelayAllocAction {
-                                    server: updated.server
+                                    server: updated.server.clone()
                                     req: disco.AllocateUDPRelayEndpointRequest {
                                         client_disco: updated.disco_keys.get()
                                         generation: updated.alloc_gen

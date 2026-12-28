@@ -154,7 +154,7 @@ test "RelayManager get_servers and handle_derp_home_change" {
         let nk = rm_node()?
         let (_, dk) = rm_disco_pair()?
         let c = CandidatePeerRelay { node_key: nk, disco_key: dk, derp_home_region_id: 1u32 }
-        rm.set_servers([c])
+        rm.set_servers([c.clone()])
         let got = rm.get_servers()
         assert got.len() == 1u64
         assert got[0] == c
