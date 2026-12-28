@@ -52,8 +52,8 @@ the direct upload benchmark. Overlapping ranges mean no clear difference.
   ACME DNS-01 certificates (obtain, persist under `<dir>/certs`, and renew). `ListenSSH` accepts
   none auth gated by the netmap `SSHPolicy` and fails closed; it persists an OpenSSH ed25519
   host key (`ssh/ssh_host_ed25519_key`, mode 0600) in the state directory, advertises it in
-  `Hostinfo.SSH_HostKeys`, and handshakes on a bounded worker pool so stalled peers do not
-  block other peers.
+  `Hostinfo.SSH_HostKeys`, and handshakes on a bounded worker pool with a per-peer pending cap
+  so stalled peers do not block other peers.
 - **`cmd/tailcat`**: `serve` (one-shot stdout, port sets, ranges, host:port and Unix-socket
   targets, catch-all Unix socket, proxy targets, `--allow`, `--psk`, `--log` and the idle-client
   sweep), `forward`, `ping` (`--until-direct`), `parse`, `resolve`, `genkey`, `printpub`,

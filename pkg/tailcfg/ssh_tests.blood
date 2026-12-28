@@ -28,6 +28,11 @@ test "policy principal node, nodeIP and userLogin match" {
     let eq = parse_ssh_policy(RawMessage.from_text("{\"rules\":[{\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true}}]}")) ?? SSHPolicy { rules: [] }
     assert eq.authorize("n1", ip("100.64.0.2")?, "u", "root", 0i64) is .Deny
     assert eq.authorize("n1", ip("100.64.0.2")?, "u", "alice", 0i64) is .Accept
+    // Syntactically valid names are accepted even without an OS lookup; ROOT is not root.
+    assert eq.authorize("n1", ip("100.64.0.2")?, "u", "no-such-user", 0i64) is .Accept
+    assert eq.authorize("n1", ip("100.64.0.2")?, "u", "ROOT", 0i64) is .Accept
+    assert eq.authorize("n1", ip("100.64.0.2")?, "u", "", 0i64) is .Deny
+    assert eq.authorize("n1", ip("100.64.0.2")?, "u", "0", 0i64) is .Deny
 }
 
 test "policy deny, check mode, expired and empty" {
@@ -102,6 +107,11 @@ test "ruleExpires out-of-range years never trap and compare safely" {
             assert d is .Accept
         } else {
             assert d is .Deny
+        }
+        if y == "9999" {
+            let ev = pol.evaluate("n1", ip, "u", "alice", now)
+            let exp = ev.rule_expires_ms ?? 0i64
+            assert exp > 250_000_000_000_000i64
         }
     }
     // Malformed dates fail closed with None, never a trap.

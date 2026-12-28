@@ -60,7 +60,8 @@ priv enum Phase {
 /// One SSH connection's complete state.
 pub struct Server {
     priv host_seed: [u8; 32]
-    priv policy: Option<tailcfg.RawMessage>
+    priv policy: Option<tailcfg.SSHPolicy>
+    priv policy_dirty: bool
     priv peer: Peer
     priv phase: Phase
     priv rx: std.bytes.Bytes
@@ -108,10 +109,7 @@ pub struct Server {
 }
 
 pub fn Server.new(host_seed: [u8; 32], policy: Option<tailcfg.RawMessage>, peer: Peer) -> Server {
-    let policy_copy: Option<tailcfg.RawMessage> = match policy {
-        .Some(r) => Option.Some(tailcfg.RawMessage { text: r.text.clone() }),
-        .None => Option.None,
-    }
+    let policy_copy: Option<tailcfg.SSHPolicy> = parse_policy_opt(policy)
     let peer_copy = Peer {
         stable_id: peer.stable_id.clone(),
         ip: peer.ip,
@@ -120,6 +118,7 @@ pub fn Server.new(host_seed: [u8; 32], policy: Option<tailcfg.RawMessage>, peer:
     Server {
         host_seed,
         policy: policy_copy,
+        policy_dirty: false,
         peer: peer_copy,
         phase: Phase.WaitVersion,
         rx: std.bytes.Bytes.with_capacity(4096u64),
@@ -227,13 +226,42 @@ pub fn Server.was_shell(s: Server) -> bool { s.shell }
 pub fn Server.peer_eof(s: Server) -> bool { s.peer_eof }
 pub fn Server.channel_closed(s: Server) -> bool { s.channel_closed }
 pub fn Server.revoked(s: Server) -> bool { s.revoked }
+pub fn Server.local_user(s: Server) -> str { s.latched_local_user.clone() }
+pub fn Server.session_duration_ns(s: Server) -> i64 { s.session_duration_ns }
+pub fn Server.rule_expires_wall_ms(s: Server) -> Option<i64> { s.rule_expires_ms }
+pub fn Server.session_expires_wall_ms(s: Server) -> Option<i64> { s.session_expires_wall_ms }
 
-/// Updates the current netmap `SSHPolicy` for later rechecks.
+/// Test seam: puts the state machine in an authenticated session with an open exec channel so
+/// transport tests can exercise policy and deadline enforcement without a full client handshake.
+pub fn Server.test_force_session_state(
+    mut s: Server,
+    user: str,
+    local_user: str,
+    rule_expires_ms: Option<i64>,
+    session_duration_ns: i64,
+    now_wall_ms: i64,
+) {
+    s.phase = Phase.Channel
+    s.auth_done = true
+    s.policy_dirty = false
+    s.user = user.clone()
+    s.latched_local_user = local_user.clone()
+    s.rule_expires_ms = rule_expires_ms
+    s.session_duration_ns = session_duration_ns
+    s.session_started = true
+    s.channel_opened = true
+    s.remote_channel = 1u32
+    s.local_channel = 0u32
+    s.remote_window = 100000u64
+    s.remote_max_packet = 32768u32
+    if session_duration_ns != 0i64 { start_session_timer(mut s, now_wall_ms) }
+}
+
+/// Updates the current netmap `SSHPolicy` for later rechecks. The JSON is parsed once here so
+/// packet feeding never parses policy text.
 pub fn Server.set_policy(mut s: Server, policy: Option<tailcfg.RawMessage>) {
-    s.policy = match policy {
-        .Some(r) => Option.Some(tailcfg.RawMessage { text: r.text.clone() }),
-        .None => Option.None,
-    }
+    s.policy = parse_policy_opt(policy)
+    s.policy_dirty = true
 }
 
 /// Earliest wall-clock deadline (rule expiry or sessionDuration) in milliseconds.
@@ -621,16 +649,18 @@ priv fn deny_eval() -> tailcfg.SSHAuthEvaluation {
     }
 }
 
+priv fn parse_policy_opt(policy: Option<tailcfg.RawMessage>) -> Option<tailcfg.SSHPolicy> {
+    match policy {
+        .Some(raw) => tailcfg.parse_ssh_policy(raw),
+        .None => Option.None,
+    }
+}
+
 priv fn evaluate_stored(s: Server, ssh_user: str, now_wall_ms: i64) -> tailcfg.SSHAuthEvaluation {
-    let raw: tailcfg.RawMessage = match s.policy {
-        .Some(r) => r,
-        .None => return deny_eval(),
+    match s.policy {
+        .Some(pol) => pol.evaluate(s.peer.stable_id, s.peer.ip, s.peer.user_login, ssh_user, now_wall_ms),
+        .None => deny_eval(),
     }
-    let pol: tailcfg.SSHPolicy = match tailcfg.parse_ssh_policy(raw) {
-        .Some(p) => p,
-        .None => return deny_eval(),
-    }
-    pol.evaluate(s.peer.stable_id, s.peer.ip, s.peer.user_login, ssh_user, now_wall_ms)
 }
 
 priv fn add_ms_saturating(base: i64, delta_ns: i64) -> i64 {
@@ -666,18 +696,27 @@ pub fn Server.enforce_policy(
     mut events: Vec<Event>,
 ) -> bool needs { std.sys.Random } fails { Error } {
     if !(s.phase is Phase.Channel) || s.revoked || !s.auth_done { return false }
-    let ev = evaluate_stored(s, s.user, now_wall_ms)
     let material = false
-    if !(ev.decision is .Accept) {
-        material = true
-    } else {
-        if ev.local_user != s.latched_local_user { material = true }
-        if ev.session_duration_ns != 0i64
-            && (s.session_duration_ns == 0i64 || ev.session_duration_ns < s.session_duration_ns) {
+    if s.policy_dirty {
+        s.policy_dirty = false
+        let ev = evaluate_stored(s, s.user, now_wall_ms)
+        if !(ev.decision is .Accept) {
             material = true
+        } else {
+            if ev.local_user != s.latched_local_user { material = true }
+            if ev.session_duration_ns != 0i64
+                && (s.session_duration_ns == 0i64 || ev.session_duration_ns < s.session_duration_ns) {
+                material = true
+            }
+            if !material {
+                s.rule_expires_ms = ev.rule_expires_ms
+            }
         }
-        if !material {
-            s.rule_expires_ms = ev.rule_expires_ms
+    }
+    if !material {
+        match s.rule_expires_ms {
+            .Some(exp) => if now_wall_ms >= exp { material = true }
+            .None => {}
         }
     }
     if !material {
@@ -726,6 +765,7 @@ priv fn handle_userauth(mut s: Server, payload: Vec<u8>, now_wall_ms: i64, mut o
         s.rule_expires_ms = ev.rule_expires_ms
         s.session_expires_wall_ms = Option.None
         s.auth_done = true
+        s.policy_dirty = false
         let rep: [u8; 1] = [MSG_USERAUTH_SUCCESS]
         emit_packet(mut s, rep[0..1], mut out)?
         s.phase = Phase.Channel

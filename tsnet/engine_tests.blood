@@ -61,6 +61,8 @@ priv struct FakeState {
     peer_via: str = "unknown"
     ssh_policy: Option<tailcfg.RawMessage> = Option.None
     ssh_host_seed: Option<[u8; 32]>
+    next_dial_src: Option<std.sys.IpAddr> = Option.None
+    extra_whois_peers: Vec<std.sys.IpAddr> = []
     listeners: Map<u64, FakeListener>
     conns: Map<u64, FakeConn>
     pending_dials: Vec<FakePendingDial>
@@ -168,6 +170,20 @@ pub fn FakeBackend.set_ssh_policy(b: FakeBackend, raw: str) {
     })
 }
 
+/// Test control: use this source IP for connections created by later `server.dial` calls.
+pub fn FakeBackend.set_next_dial_source(b: FakeBackend, ip: std.sys.IpAddr) {
+    Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+        s.next_dial_src = Option.Some(ip)
+    })
+}
+
+/// Test control: make `whois` resolve this peer IP in addition to the default 100.64.0.2.
+pub fn FakeBackend.add_whois_peer(b: FakeBackend, ip: std.sys.IpAddr) {
+    Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
+        s.extra_whois_peers.push(ip)
+    })
+}
+
 /// Test control: fail a pending or future `Up` permanently.
 pub fn FakeBackend.fail_up(b: FakeBackend, err: Error) {
     Shared.with_mutex<FakeState, ()>(b.state, |mut s: FakeState| {
@@ -177,12 +193,12 @@ pub fn FakeBackend.fail_up(b: FakeBackend, err: Error) {
     })
 }
 
-priv fn fake_pair(mut s: FakeState, ip: std.sys.IpAddr, port: u16, local_port: u16) -> (u64, u64, std.sys.SocketAddr, std.sys.SocketAddr) {
+priv fn fake_pair(mut s: FakeState, ip: std.sys.IpAddr, client_ip: std.sys.IpAddr, port: u16, local_port: u16) -> (u64, u64, std.sys.SocketAddr, std.sys.SocketAddr) {
     let a_id = s.next_conn
     s.next_conn += 1u64
     let b_id = s.next_conn
     s.next_conn += 1u64
-    let client_addr = std.sys.SocketAddr.from_ip(ip, local_port)
+    let client_addr = std.sys.SocketAddr.from_ip(client_ip, local_port)
     let server_addr = std.sys.SocketAddr.from_ip(ip, port)
     let a = FakeConn { kind: NetKind.Tcp, peer: b_id, local: client_addr, remote: server_addr, rx: [], tx_closed: false, closed: false, udp_addr: Option.None, inbox: [] }
     let b = FakeConn { kind: NetKind.Tcp, peer: a_id, local: server_addr, remote: client_addr, rx: [], tx_closed: false, closed: false, udp_addr: Option.None, inbox: [] }
@@ -215,7 +231,11 @@ priv fn fake_complete_pending(mut s: FakeState, lid: u64) {
         let d = matched[i]
         if kind is NetKind.Tcp {
             let lp = 45000u16 + s.next_conn.to_u16()
-            let pair = fake_pair(mut s, d.ip, lport, lp)
+            let client_ip = match s.next_dial_src {
+                .Some(cip) => cip,
+                .None => d.ip,
+            }
+            let pair = fake_pair(mut s, d.ip, client_ip, lport, lp)
             let cid = pair.0
             let sid = pair.1
             let local = pair.2
@@ -470,7 +490,11 @@ impl Backend for FakeBackend {
                 match fake_find_listener(s, NetKind.Tcp, ip, port) {
                     .Some(lid) => {
                         let lp = 45000u16 + s.next_conn.to_u16()
-                        let pair = fake_pair(mut s, ip, port, lp)
+                        let client_ip = match s.next_dial_src {
+                            .Some(cip) => cip,
+                            .None => ip,
+                        }
+                        let pair = fake_pair(mut s, ip, client_ip, port, lp)
                         let cid = pair.0
                         let sid = pair.1
                         let local = pair.2
@@ -717,8 +741,8 @@ impl Backend for FakeBackend {
     }
     fn whois(b: FakeBackend, ip: std.sys.IpAddr) -> Option<PeerIdentity> {
         Shared.with_mutex<FakeState, Option<PeerIdentity>>(b.state, |mut s: FakeState| -> Option<PeerIdentity> {
-            let _ = s
-            if ip.text() == "100.64.0.2" {
+            let known = ip.text() == "100.64.0.2" || s.extra_whois_peers.contains(ip)
+            if known {
                 let ips: Vec<std.sys.IpAddr> = [ip]
                 return Option.Some(PeerIdentity { user_login: "peer@example.com", node_name: "peer-node", tailscale_ips: ips, node_key: tskey.NodePublic.from_raw32([0u8; 32]) })
             }

@@ -1324,20 +1324,22 @@ def check_item12(t, live_bin, ready, tmp):
                             rbig.get("output_len"), rbig.get("output_sha256"),
                             want_sha, rbig.get("error"))))
 
-        # Several stalled clients (connect, send no SSH bytes) must not lock out a good client.
-        stalls_ok = True
-        for _ in range(8):
-            stall = t.cmd("ssh-stall %s 22 20" % ip)
-            stalls_ok = stalls_ok and bool(stall.get("ok"))
+        # 20 silent connections from one peer: the per-peer cap admits only a few handshakes
+        # (the rest close immediately) and the allowed ones stay pending until client close.
+        stalls = t.cmd("ssh-grace-many %s 22 20 1500" % ip, timeout=15)
+        results.append(("item12 20 silent conns from one peer are per-peer capped",
+                        bool(stalls.get("ok")) and stalls.get("closed") == 16
+                        and stalls.get("timeouts") == 4,
+                        json.dumps(stalls)[:300]))
+        time.sleep(0.6)
         started = time.time()
-        rgood = ssh_try("test", "good-while-stalled")
+        rgood = ssh_try("test", "good-after-stall-cap")
         elapsed = time.time() - started
-        results.append(("item12 good session promptly while 8 peers stall",
-                        stalls_ok and bool(rgood.get("ok"))
-                        and "cmd=good-while-stalled" in (rgood.get("output") or "")
+        results.append(("item12 good session after capped stalls",
+                        bool(rgood.get("ok"))
+                        and "cmd=good-after-stall-cap" in (rgood.get("output") or "")
                         and elapsed < 5.0,
-                        "stalls_ok=%s elapsed=%.2fs ssherr=%r" % (
-                            stalls_ok, elapsed, rgood.get("error"))))
+                        "elapsed=%.2fs ssherr=%r" % (elapsed, rgood.get("error"))))
 
         # deny, check (HoldAndDelegate), expired and empty policies all fail closed.
         for mode in ("deny", "check", "expired", "empty"):
