@@ -1,0 +1,524 @@
+// SSH listener transport tests: policy cache, deadline enforcement independent of app I/O,
+// partial-write/cancel bounds and per-peer handshake limits.
+namespace tsnet
+
+priv fn sl_ip(s: str) -> std.sys.IpAddr fails { std.Malformed } {
+    std.sys.IpAddr.parse(s)?
+}
+
+priv fn sl_allow() -> str {
+    "{\"rules\":[{\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true}}]}"
+}
+
+priv fn sl_deny() -> str {
+    "{\"rules\":[{\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"reject\":true}}]}"
+}
+
+priv fn sl_nap(ms: i64) needs { std.tasks.Tasks } {
+    let r: Result<(), std.tasks.Cancelled> = try { std.tasks.sleep(std.time.millis(ms))? }
+    match r {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn sl_now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+priv fn sl_peer() -> PeerIdentity fails { std.Malformed } {
+    PeerIdentity {
+        user_login: "u@example.com",
+        node_name: "peer.tailnet.",
+        tailscale_ips: [sl_ip("100.64.0.2")?],
+        node_key: tskey.NodePublic.from_raw32([0u8; 32]),
+        stable_id: "n1",
+    }
+}
+
+priv fn sl_start(policy: str) -> (Server, std.sys.Thread<()>, FakeBackend) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Stdio, std.sys.Threads } fails { Error, std.Malformed } {
+    let backend = FakeBackend.new(sl_ip("100.64.0.1")?, sl_ip("fd7a:115c:a1e0::1")?, true, "t")
+    let bctl = FakeBackend.share(backend)
+    FakeBackend.set_ssh_policy(bctl, policy)
+    let cfg = Config { dir: "/mem", ephemeral: true, store: StoreKind.Memory, write_buffer_bytes: 65536u64 }
+    let started_res: Result<(Server, std.sys.Thread<()>), Error> = try { Server.start_with_backend(cfg, move backend)? }
+    let started = match move started_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            FakeBackend.release(move bctl)
+            fail e
+        }
+    }
+    let (server, thread) = started
+    (server, thread, bctl)
+}
+
+priv fn sl_pair(server: Server, address: str) -> (Conn, Conn) fails { Error } {
+    let listener = server.listen("tcp", address)?
+    defer Listener.close(move listener)
+    let client = server.dial("tcp", address, 1_000_000_000u64)?
+    let acc: Result<Conn, Error> = try { listener.accept()? }
+    let sconn = match move acc {
+        .Ok(c) => c,
+        .Err(e) => {
+            Conn.close(move client)
+            fail e
+        }
+    }
+    (client, sconn)
+}
+
+priv fn sl_stop_watch(move cancel: Shared<std.sync.Atomic<bool>>, move thread: std.sys.Thread<()>) {
+    cancel_set(cancel)
+    Shared.release_atomic<bool>(move cancel)
+    let _ = std.sys.Thread.join(move thread)
+}
+
+priv struct SSHWatchHandle {
+    cancel: Shared<std.sync.Atomic<bool>>
+    thread: std.sys.Thread<()>
+}
+
+priv fn sl_spawn_watch(watch: Shared<Mutex<SSHWatchState>>, server: Server) -> Result<SSHWatchHandle, Error> needs { std.sys.Threads, std.sys.Clock } {
+    let cancel = Shared.new_atomic<bool>(false)
+    let args = SSHWatchArgs {
+        watch: Shared.share<Mutex<SSHWatchState>>(watch),
+        cancel: Shared.share<std.sync.Atomic<bool>>(cancel),
+        server: Server.share(server),
+    }
+    let opts = std.sys.Thread.Options {
+        name: Option.Some("tsnet-ssh-watch-test"),
+        stack_bytes: Option.Some(SSH_WORKER_STACK_BYTES),
+    }
+    let spawned = std.sys.Thread.spawn<SSHWatchArgs, ()>(move args, opts, { move a => ssh_watch_entry(move a) })
+    match move spawned {
+        .Ok(t) => Result.Ok(SSHWatchHandle { cancel, thread: t }),
+        .Err(e) => {
+            let SSHWatchArgs { watch: ww, cancel: wc, server: ws } = move e.arg
+            release_watch_handle(move ww)
+            Shared.release_atomic<bool>(move wc)
+            Server.release(move ws)
+            Shared.release_atomic<bool>(move cancel)
+            Result.Err(Error.ThreadSpawn)
+        }
+    }
+}
+
+priv fn sl_make_watched_session(
+    server: Server,
+    address: str,
+    duration_ns: i64,
+    rule_expires_ms: Option<i64>,
+    now_wall_ms: i64,
+) -> (SSHSession, Conn, SSHWatchHandle) needs { std.sys.Threads, std.sys.Clock } fails { Error, std.Malformed } {
+    let peer_id = sl_peer()?
+    let (client, sconn) = sl_pair(server, address)?
+    let peer = ssh.Peer { stable_id: "n1", ip: peer_id.tailscale_ips[0], user_login: "u@example.com" }
+    let raw = tailcfg.RawMessage.from_text(sl_allow())
+    let srv = ssh.Server.new([7u8; 32], Option.Some(raw), peer)
+    ssh.Server.test_force_session_state(mut srv, "alice", "alice", rule_expires_ms, duration_ns, now_wall_ms)
+    let init_raw = tailcfg.RawMessage.from_text(sl_allow())
+    let watch_state = SSHWatchState {
+        next_id: 1u64,
+        free: [],
+        tokens: Map.new<u64, u64>(),
+        watches: Vec.new_linear<Option<SSHWatchEntry>>(),
+        policy_gen: 1u64,
+        policy_raw: Option.Some(tailcfg.RawMessage.from_text(sl_allow())),
+        policy_parsed: tailcfg.parse_ssh_policy(init_raw),
+    }
+    let watch = Shared.new_mutex<SSHWatchState>(watch_state)
+    let watch_id = register_ssh_watch(watch, Conn.share(sconn), peer_id, peer_id.tailscale_ips[0], srv, 1u64)
+    let sess = SSHSession {
+        inner: sconn,
+        ssh: srv,
+        server: Server.share(server),
+        tx: std.bytes.Bytes.with_capacity(64u64),
+        rx: std.bytes.Bytes.with_capacity(64u64),
+        peer: peer_id,
+        watch: Shared.share<Mutex<SSHWatchState>>(watch),
+        watch_id,
+        policy_gen: 1u64,
+        closed: false,
+        write_closed: false,
+        io_error: false,
+    }
+    let spawned = sl_spawn_watch(watch, server)
+    let wh = match move spawned {
+        .Ok(v) => v,
+        .Err(e) => {
+            release_watch_handle(move watch)
+            discard_session(move sess)
+            Conn.close(move client)
+            fail e
+        }
+    }
+    release_watch_handle(move watch)
+    (sess, client, wh)
+}
+
+test "session_wait_ns clamps far future ruleExpires without overflow" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let exp_ms: Option<i64> = Option.Some(253_402_300_799_000i64)
+        let (sess, client, wh) = sl_make_watched_session(server, "100.64.0.1:9597", 0i64, exp_ms, sl_now_ms())?
+        defer sl_stop_watch(move wh.cancel, move wh.thread)
+        defer Conn.close(move client)
+        defer SSHSession.close(move sess)
+        let ns = session_wait_ns(sess)
+        assert ns == SSH_POLICY_POLL_NS
+    }
+}
+
+test "sessionDuration is enforced without any application I/O" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let (sess, client, wh) = sl_make_watched_session(server, "100.64.0.1:9598", 50_000_000i64, Option.None, sl_now_ms())?
+        defer sl_stop_watch(move wh.cancel, move wh.thread)
+        defer Conn.close(move client)
+        defer SSHSession.close(move sess)
+        sl_nap(400)
+        // The transport must be closed by background enforcement, before the app calls any API.
+        let got = std.bytes.Bytes.with_capacity(16u64)
+        let seen_eof = false
+        let rr: Result<u64, Error> = try { client.read_timeout(mut got, 16u64, 200_000_000u64)? }
+        match move rr {
+            .Ok(n) => if n == 0u64 { seen_eof = true }
+            .Err(Error.Closed) => seen_eof = true
+            .Err(_) => {}
+        }
+        assert seen_eof
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        let n = sess.read(mut buf, 16u64)?
+        assert n == 0u64
+        assert sess.closed
+    }
+}
+
+test "policy change revokes a live session without application I/O" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let (sess, client, wh) = sl_make_watched_session(server, "100.64.0.1:9599", 0i64, Option.None, sl_now_ms())?
+        defer sl_stop_watch(move wh.cancel, move wh.thread)
+        defer Conn.close(move client)
+        defer SSHSession.close(move sess)
+        FakeBackend.set_ssh_policy(bctl, sl_deny())
+        sl_nap(400)
+        let got = std.bytes.Bytes.with_capacity(16u64)
+        let seen_eof = false
+        let rr: Result<u64, Error> = try { client.read_timeout(mut got, 16u64, 200_000_000u64)? }
+        match move rr {
+            .Ok(n) => if n == 0u64 { seen_eof = true }
+            .Err(Error.Closed) => seen_eof = true
+            .Err(_) => {}
+        }
+        assert seen_eof
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        let n = sess.read(mut buf, 16u64)?
+        assert n == 0u64
+    }
+}
+
+test "blocked read wakes at sessionDuration deadline and revokes" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let (sess, client, wh) = sl_make_watched_session(server, "100.64.0.1:9600", 50_000_000i64, Option.None, sl_now_ms())?
+        defer sl_stop_watch(move wh.cancel, move wh.thread)
+        defer Conn.close(move client)
+        defer SSHSession.close(move sess)
+        let timer = std.time.Timer.start()
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        let n = sess.read(mut buf, 16u64)?
+        let ms = std.time.Timer.elapsed_ms(timer)
+        assert n == 0u64
+        assert sess.closed
+        assert ms < 1_500u64
+    }
+}
+
+test "partial write_some_timeout retries do not corrupt data" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let (client, sconn) = sl_pair(server, "100.64.0.1:9601")?
+        defer Conn.close(move client)
+        defer Conn.close(move sconn)
+        let big = std.bytes.Bytes.with_capacity(20000u64)
+        for i in 0..20000u64 { big.push_byte(((i * 7u64 + 3u64) & 0xffu64).to_u8()) }
+        let off: u64 = 0u64
+        let ok = true
+        while off < 20000u64 && ok {
+            let w: Result<u64, Error> = try { Conn.write_some_timeout(sconn, big.view_of()[off..], 30_000_000u64)? }
+            let k = match move w { .Ok(v) => v, .Err(_) => 0u64 }
+            if k == 0u64 { ok = false } else {
+                let got = std.bytes.Bytes.with_capacity(8192u64)
+                let read_ok = true
+                while got.len() < k && read_ok {
+                    let r: Result<u64, Error> = try { client.read_timeout(mut got, k - got.len(), 200_000_000u64)? }
+                    match move r {
+                        .Ok(_) => {}
+                        .Err(_) => read_ok = false
+                    }
+                    if got.len() == 0u64 { read_ok = false }
+                }
+                if got.len() != k { ok = false } else {
+                    for i in 0..k {
+                        if got.byte(i) != big.byte(off + i) { ok = false }
+                    }
+                }
+                off += k
+            }
+        }
+        assert ok && off == 20000u64
+    }
+}
+
+test "conn_write_cancel bounds blocked handshake write and returns false" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let (client, sconn) = sl_pair(server, "100.64.0.1:9602")?
+        defer Conn.close(move client)
+        defer Conn.close(move sconn)
+        let big = std.bytes.Bytes.with_capacity(20000u64)
+        for i in 0..20000u64 { big.push_byte((i & 0xffu64).to_u8()) }
+        let cancel = Shared.new_atomic<bool>(false)
+        let timer = std.time.Timer.start()
+        let deadline = std.sys.Clock.now() + 150_000_000u64
+        let ok = conn_write_cancel(sconn, big.view_of(), deadline, cancel)
+        let ms = std.time.Timer.elapsed_ms(timer)
+        Shared.release_atomic<bool>(move cancel)
+        assert !ok && ms < 1_500u64
+    }
+}
+
+test "pending handshakes are capped per source peer" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let peer_a = sl_ip("100.64.0.2")?
+        let peer_b = sl_ip("100.64.0.3")?
+        FakeBackend.add_whois_peer(bctl, peer_b)
+        let listener = server.listen_ssh(":2222")?
+        defer SSHListener.close(move listener)
+        FakeBackend.set_next_dial_source(bctl, peer_a)
+        let stalled: Vec<Conn> = Vec.new_linear<Conn>()
+        for _ in 0..20u64 {
+            let dr: Result<Conn, Error> = try { server.dial("tcp", "100.64.0.1:2222", 1_000_000_000u64)? }
+            let c = match move dr {
+                .Ok(v) => v,
+                .Err(e) => {
+                    std.Vec.drain_with<Conn>(move stalled) { move x: Conn => Conn.close(move x) }
+                    fail e
+                }
+            }
+            stalled.push_linear(move c)
+        }
+        sl_nap(300)
+        let closed_count: u64 = 0u64
+        let n_clients = stalled.len()
+        for i in 0..n_clients {
+            let buf = std.bytes.Bytes.with_capacity(64u64)
+            let rr: Result<u64, Error> = try { stalled[i].read_timeout(mut buf, 64u64, 80_000_000u64)? }
+            match move rr {
+                .Ok(n) => if n == 0u64 { closed_count += 1u64 }
+                .Err(Error.Closed) => closed_count += 1u64
+                .Err(_) => {}
+            }
+        }
+        std.Vec.drain_with<Conn>(move stalled) { move c: Conn => Conn.close(move c) }
+        assert closed_count >= 16u64
+        assert closed_count < 20u64
+        // A second source peer still gets a worker and the server banner.
+        FakeBackend.set_next_dial_source(bctl, peer_b)
+        let good = server.dial("tcp", "100.64.0.1:2222", 1_000_000_000u64)?
+        defer Conn.close(move good)
+        let buf = std.bytes.Bytes.with_capacity(128u64)
+        let n = good.read_timeout(mut buf, 128u64, 1_000_000_000u64)?
+        assert n > 0u64
+        let banner = std.text.from_utf8_slice(buf.view_of()) ?? ""
+        assert banner.starts_with("SSH-2.0-")
+    }
+}
+
+priv fn sl_build_session(
+    server: Server,
+    move inner: Conn,
+    move peer_id: PeerIdentity,
+    dur_ns: i64,
+    now_wall_ms: i64,
+    watch: Shared<Mutex<SSHWatchState>>,
+    gen: u64,
+) -> (SSHSession, u64) {
+    let peer = ssh.Peer { stable_id: "n1", ip: peer_id.tailscale_ips[0], user_login: "u@example.com" }
+    let raw = tailcfg.RawMessage.from_text(sl_allow())
+    let srv = ssh.Server.new([7u8; 32], Option.Some(raw), peer)
+    ssh.Server.test_force_session_state(mut srv, "alice", "alice", Option.None, dur_ns, now_wall_ms)
+    let wid = register_ssh_watch(watch, Conn.share(inner), peer_id, peer_id.tailscale_ips[0], srv, gen)
+    let sess = SSHSession {
+        inner,
+        ssh: srv,
+        server: Server.share(server),
+        tx: std.bytes.Bytes.with_capacity(64u64),
+        rx: std.bytes.Bytes.with_capacity(64u64),
+        peer: peer_id,
+        watch: Shared.share<Mutex<SSHWatchState>>(watch),
+        watch_id: wid,
+        policy_gen: gen,
+        closed: false,
+        write_closed: false,
+        io_error: false,
+    }
+    (sess, wid)
+}
+
+priv fn sl_watch_state_allow() -> SSHWatchState {
+    let init_raw = tailcfg.RawMessage.from_text(sl_allow())
+    SSHWatchState {
+        next_id: 1u64,
+        free: [],
+        tokens: Map.new<u64, u64>(),
+        watches: Vec.new_linear<Option<SSHWatchEntry>>(),
+        policy_gen: 1u64,
+        policy_raw: Option.Some(tailcfg.RawMessage.from_text(sl_allow())),
+        policy_parsed: tailcfg.parse_ssh_policy(init_raw),
+    }
+}
+
+test "watch ids are never reused so closing a revoked session keeps newer watches" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let peer_a = sl_peer()?
+        let peer_b = sl_peer()?
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let (client, sconn) = sl_pair(server, "100.64.0.1:9610")?
+        defer Conn.close(move client)
+        let watch = Shared.new_mutex<SSHWatchState>(sl_watch_state_allow())
+        let now = sl_now_ms()
+        let sconn_b = Conn.share(sconn)
+        let (sess_a, id_a) = sl_build_session(server, move sconn, move peer_a, 50_000_000i64, now, watch, 1u64)
+        // Revoke A via the watch tick; A's token is gone, its slot may be reused.
+        let rev = ssh_watch_tick(watch, Option.None, now + 200i64)
+        close_conn_vec(move rev)
+        let (sess_b, id_b) = sl_build_session(server, move sconn_b, move peer_b, 0i64, now, watch, 1u64)
+        assert id_b != id_a
+        // Closing revoked session A must not unregister B.
+        SSHSession.close(move sess_a)
+        let alive_b = Shared.with_mutex<SSHWatchState, bool>(watch, |mut ws: SSHWatchState| -> bool { watch_contains(ws, id_b) })
+        assert alive_b
+        SSHSession.close(move sess_b)
+        release_watch_handle(move watch)
+    }
+}
+
+test "watcher policy change revokes multiple entries" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let peer_a = sl_peer()?
+        let peer_b = sl_peer()?
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let (client, sconn) = sl_pair(server, "100.64.0.1:9612")?
+        defer Conn.close(move client)
+        defer Conn.close(move sconn)
+        let watch = Shared.new_mutex<SSHWatchState>(sl_watch_state_allow())
+        let peer_obj_a = ssh.Peer { stable_id: "n1", ip: peer_a.tailscale_ips[0], user_login: "u@example.com" }
+        let srv_a = ssh.Server.new([1u8; 32], Option.Some(tailcfg.RawMessage.from_text(sl_allow())), peer_obj_a)
+        ssh.Server.test_force_session_state(mut srv_a, "alice", "alice", Option.None, 0i64, 0i64)
+        let peer_obj_b = ssh.Peer { stable_id: "n1", ip: peer_b.tailscale_ips[0], user_login: "u@example.com" }
+        let srv_b = ssh.Server.new([2u8; 32], Option.Some(tailcfg.RawMessage.from_text(sl_allow())), peer_obj_b)
+        ssh.Server.test_force_session_state(mut srv_b, "alice", "alice", Option.None, 0i64, 0i64)
+        let id_a = register_ssh_watch(watch, Conn.share(sconn), peer_a, peer_a.tailscale_ips[0], srv_a, 1u64)
+        let id_b = register_ssh_watch(watch, Conn.share(sconn), peer_b, peer_b.tailscale_ips[0], srv_b, 1u64)
+        let deny = tailcfg.RawMessage.from_text(sl_deny())
+        let rev = ssh_watch_tick(watch, Option.Some(Option.Some(deny)), sl_now_ms())
+        let count = rev.len()
+        close_conn_vec(move rev)
+        let alive_a = Shared.with_mutex<SSHWatchState, bool>(watch, |mut ws: SSHWatchState| -> bool { watch_contains(ws, id_a) })
+        let alive_b = Shared.with_mutex<SSHWatchState, bool>(watch, |mut ws: SSHWatchState| -> bool { watch_contains(ws, id_b) })
+        release_watch_handle(move watch)
+        assert count == 2u64
+        assert !alive_a && !alive_b
+    }
+}
+
+test "watch tick fails closed when policy status is unavailable" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let peer_a = sl_peer()?
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let (client, sconn) = sl_pair(server, "100.64.0.1:9613")?
+        defer Conn.close(move client)
+        let watch = Shared.new_mutex<SSHWatchState>(sl_watch_state_allow())
+        let (sess, id_a) = sl_build_session(server, move sconn, move peer_a, 0i64, sl_now_ms(), watch, 1u64)
+        let rev = ssh_watch_tick(watch, Option.Some(Option.None), sl_now_ms())
+        let count = rev.len()
+        close_conn_vec(move rev)
+        let alive_a = Shared.with_mutex<SSHWatchState, bool>(watch, |mut ws: SSHWatchState| -> bool { watch_contains(ws, id_a) })
+        let policy_now = watch_policy_raw(watch)
+        let gen = watch_policy_generation(watch)
+        assert count == 1u64
+        assert !alive_a
+        assert policy_now is .None
+        assert gen == 2u64
+        SSHSession.close(move sess)
+        release_watch_handle(move watch)
+    }
+}
+
+test "watcher fails closed and exits when the server closes" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let (sess, client, wh) = sl_make_watched_session(server, "100.64.0.1:9614", 0i64, Option.None, sl_now_ms())?
+        defer Conn.close(move client)
+        defer SSHSession.close(move sess)
+        let watch_id = sess.watch_id
+        let closer = Server.share(server)
+        Server.close(move closer)
+        let _ = std.sys.Thread.join(move wh.thread)
+        Shared.release_atomic<bool>(move wh.cancel)
+        let alive = Shared.with_mutex<SSHWatchState, bool>(sess.watch, |mut ws: SSHWatchState| -> bool { watch_contains(ws, watch_id) })
+        assert !alive
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        let n = sess.read(mut buf, 16u64)?
+        assert n == 0u64
+    }
+}
+
+test "pending peer key falls back from stable id to node key then source IP" {
+    let ip_a = sl_ip("100.64.0.2")?
+    let ip_b = sl_ip("100.64.0.3")?
+    let p_s1 = sl_peer()?
+    let p_s2 = sl_peer()?
+    p_s2.node_key = tskey.NodePublic.from_raw32([9u8; 32])
+    assert pending_peer_key(p_s1, ip_a) == pending_peer_key(p_s2, ip_b)
+
+    let p_nk1 = sl_peer()?
+    p_nk1.stable_id = ""
+    p_nk1.node_key = tskey.NodePublic.from_raw32([1u8; 32])
+    let p_nk2 = sl_peer()?
+    p_nk2.stable_id = ""
+    p_nk2.node_key = tskey.NodePublic.from_raw32([2u8; 32])
+    assert pending_peer_key(p_nk1, ip_a) != pending_peer_key(p_nk2, ip_a)
+
+    let p_z1 = sl_peer()?
+    p_z1.stable_id = ""
+    let p_z2 = sl_peer()?
+    p_z2.stable_id = ""
+    assert pending_peer_key(p_z1, ip_a) != pending_peer_key(p_z2, ip_b)
+}

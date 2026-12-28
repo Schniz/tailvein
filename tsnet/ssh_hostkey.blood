@@ -1,0 +1,355 @@
+// Ported from tailscale.com/ssh/tailssh/hostkeys.go (hostKeyFileOrCreate, getHostKeys)
+// and golang.org/x/crypto/ssh/keys.go (OpenSSH ed25519 private key format) (BSD-3-Clause)
+/// Persistent SSH host key: OpenSSH ed25519 private key PEM at `<state dir>/ssh/ssh_host_ed25519_key`
+/// with mode 0600, matching the file name and format Go's tailssh reads and writes. Also accepts a
+/// raw 32-byte seed file for fixtures.
+namespace tsnet
+
+/// Relative file path of the host key under `root_path`.
+pub fn ssh_host_key_path(root_path: str) -> str {
+    let p: str = root_path.clone()
+    if p.len == 0u64 { return "ssh/ssh_host_ed25519_key" }
+    p.push("/ssh/ssh_host_ed25519_key")
+    p
+}
+
+priv const PEM_BEGIN: str = "-----BEGIN OPENSSH PRIVATE KEY-----"
+priv const PEM_END: str = "-----END OPENSSH PRIVATE KEY-----"
+priv const OPENSSH_MAGIC: str = "openssh-key-v1\x00"
+
+@derive(Copy)
+priv struct HKCursor {
+    b: [u8]
+    at: u64
+}
+
+priv fn hk_cursor(b: [u8]) -> HKCursor {
+    HKCursor { b, at: 0u64 }
+}
+
+priv fn hk_remaining(c: HKCursor) -> u64 {
+    if c.at >= c.b.len { 0u64 } else { c.b.len - c.at }
+}
+
+priv fn hk_read_u8(mut c: HKCursor) -> Option<u8> {
+    if hk_remaining(c) < 1u64 { return Option.None }
+    let v = c.b[c.at]
+    c.at += 1u64
+    Option.Some(v)
+}
+
+priv fn hk_read_u32(mut c: HKCursor) -> Option<u32> {
+    if hk_remaining(c) < 4u64 { return Option.None }
+    let v = std.bytes.load_u32_be(c.b, c.at)
+    c.at += 4u64
+    Option.Some(v)
+}
+
+/// Reads an SSH string and returns its `(start, length)` inside the cursor bytes.
+priv fn hk_read_string_span(mut c: HKCursor) -> Option<(u64, u64)> {
+    let len = hk_read_u32(mut c)?.to_u64()
+    if len > hk_remaining(c) { return Option.None }
+    let start = c.at
+    c.at += len
+    Option.Some((start, len))
+}
+
+priv fn hk_span_eq(b: [u8], span: (u64, u64), want: str) -> bool {
+    if span.1 != want.len { return false }
+    for i in 0..span.1 {
+        if b[span.0 + i] != want.byte(i) { return false }
+    }
+    true
+}
+
+priv fn hk_span_eq_bytes(b: [u8], span: (u64, u64), want: [u8]) -> bool {
+    if span.1 != want.len { return false }
+    for i in 0..span.1 {
+        if b[span.0 + i] != want[i] { return false }
+    }
+    true
+}
+
+priv fn hk_append_u32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_be(v)
+}
+
+priv fn hk_append_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_be(s.len.to_u32())
+    out.push_str(s)
+}
+
+priv fn hk_append_bytes(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_u32_be(b.len.to_u32())
+    out.push_bytes(b)
+}
+
+/// Parses an OpenSSH ed25519 private key blob (after PEM base64 decode).
+priv fn decode_openssh_ed25519_blob(blob: [u8]) -> Option<[u8; 32]> {
+    let magic = std.bytes.of_str(OPENSSH_MAGIC)
+    if blob.len < magic.len() || !hk_span_eq_bytes(blob, (0u64, magic.len()), magic.view_of()) { return Option.None }
+    let c = hk_cursor(blob)
+    c.at = magic.len()
+
+    let cipher = match hk_read_string_span(mut c) { .Some(s) => s, .None => return Option.None }
+    if !hk_span_eq(blob, cipher, "none") { return Option.None }
+    let kdf = match hk_read_string_span(mut c) { .Some(s) => s, .None => return Option.None }
+    if !hk_span_eq(blob, kdf, "none") { return Option.None }
+    let kdfopts = match hk_read_string_span(mut c) { .Some(s) => s, .None => return Option.None }
+    if kdfopts.1 != 0u64 { return Option.None }
+    let numkeys = match hk_read_u32(mut c) { .Some(v) => v, .None => return Option.None }
+    if numkeys != 1u32 { return Option.None }
+    let pub_blob = match hk_read_string_span(mut c) { .Some(s) => s, .None => return Option.None }
+    let priv_block = match hk_read_string_span(mut c) { .Some(s) => s, .None => return Option.None }
+    if hk_remaining(c) != 0u64 { return Option.None }
+
+    // Public key blob: string keytype "ssh-ed25519", string pubkey(32).
+    let pub_slice: [u8] = blob[pub_blob.0..pub_blob.0 + pub_blob.1]
+    let pc = hk_cursor(pub_slice)
+    let kt = match hk_read_string_span(mut pc) { .Some(s) => s, .None => return Option.None }
+    if !hk_span_eq(pub_slice, kt, "ssh-ed25519") { return Option.None }
+    let pk = match hk_read_string_span(mut pc) { .Some(s) => s, .None => return Option.None }
+    if pk.1 != 32u64 || hk_remaining(pc) != 0u64 { return Option.None }
+    let pub: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { pub[i] = pub_slice[pk.0 + i] }
+
+    // Private section.
+    let priv_slice: [u8] = blob[priv_block.0..priv_block.0 + priv_block.1]
+    let c2 = hk_cursor(priv_slice)
+    let check1 = match hk_read_u32(mut c2) { .Some(v) => v, .None => return Option.None }
+    let check2 = match hk_read_u32(mut c2) { .Some(v) => v, .None => return Option.None }
+    if check1 != check2 { return Option.None }
+    let kt2 = match hk_read_string_span(mut c2) { .Some(s) => s, .None => return Option.None }
+    if !hk_span_eq(priv_slice, kt2, "ssh-ed25519") { return Option.None }
+    let pk2 = match hk_read_string_span(mut c2) { .Some(s) => s, .None => return Option.None }
+    if pk2.1 != 32u64 || !hk_span_eq_bytes(priv_slice, pk2, pub) { return Option.None }
+    let priv64 = match hk_read_string_span(mut c2) { .Some(s) => s, .None => return Option.None }
+    if priv64.1 != 64u64 { return Option.None }
+    let _comment = match hk_read_string_span(mut c2) { .Some(s) => s, .None => return Option.None }
+    // Padding bytes must be 1..n.
+    let pad_len = hk_remaining(c2)
+    for i in 0..pad_len {
+        if priv_slice[c2.at + i] != (i + 1u64).to_u8() { return Option.None }
+    }
+
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = priv_slice[priv64.0 + i] }
+    for i in 0..32u64 {
+        if priv_slice[priv64.0 + 32u64 + i] != pub[i] { return Option.None }
+    }
+    // Verify the public key matches the seed.
+    let derived = ssh.host_key_public(seed)
+    if !std.crypto.ct_eq_fixed(derived[0..32], pub[0..32]) { return Option.None }
+    Option.Some(seed)
+}
+
+priv fn der_read_len(mut c: HKCursor) -> Option<u64> {
+    let b = hk_read_u8(mut c)?
+    if b < 0x80u8 { return Option.Some(b.to_u64()) }
+    let n = (b & 0x7fu8).to_u64()
+    if n == 0u64 || n > 4u64 { return Option.None }
+    let len: u64 = 0u64
+    for _ in 0..n {
+        let v = hk_read_u8(mut c)?
+        len = (len << 8u8) | v.to_u64()
+    }
+    Option.Some(len)
+}
+
+priv fn der_expect(mut c: HKCursor, tag: u8) -> Option<(u64, u64)> {
+    let t = hk_read_u8(mut c)?
+    if t != tag { return Option.None }
+    let len = der_read_len(mut c)?
+    if len > hk_remaining(c) { return Option.None }
+    let start = c.at
+    c.at += len
+    Option.Some((start, len))
+}
+
+/// Parses RFC 8410 PKCS#8 Ed25519 DER (`SEQUENCE { INTEGER 0, SEQUENCE { OID 1.3.101.112 },
+/// OCTET STRING { OCTET STRING seed } }`), as written by Go's `x509.MarshalPKCS8PrivateKey`.
+priv fn decode_pkcs8_ed25519_der(der: [u8]) -> Option<[u8; 32]> {
+    let c = hk_cursor(der)
+    let seq = match der_expect(mut c, 0x30u8) { .Some(s) => s, .None => return Option.None }
+    if hk_remaining(c) != 0u64 { return Option.None }
+    let body: [u8] = der[seq.0..seq.0 + seq.1]
+    let c2 = hk_cursor(body)
+    let ver = match der_expect(mut c2, 0x02u8) { .Some(s) => s, .None => return Option.None }
+    if ver.1 != 1u64 || body[ver.0] != 0u8 { return Option.None }
+    let alg = match der_expect(mut c2, 0x30u8) { .Some(s) => s, .None => return Option.None }
+    let alg_body: [u8] = body[alg.0..alg.0 + alg.1]
+    let c3 = hk_cursor(alg_body)
+    let oid = match der_expect(mut c3, 0x06u8) { .Some(s) => s, .None => return Option.None }
+    if oid.1 != 3u64 || hk_remaining(c3) != 0u64 { return Option.None }
+    let oid_bytes: [u8; 3] = [0x2bu8, 0x65u8, 0x70u8]
+    if !hk_span_eq_bytes(alg_body, oid, oid_bytes[0..3]) { return Option.None }
+    let outer = match der_expect(mut c2, 0x04u8) { .Some(s) => s, .None => return Option.None }
+    if hk_remaining(c2) != 0u64 { return Option.None }
+    let inner_slice: [u8] = body[outer.0..outer.0 + outer.1]
+    let c4 = hk_cursor(inner_slice)
+    let seed_span = match der_expect(mut c4, 0x04u8) { .Some(s) => s, .None => return Option.None }
+    if seed_span.1 != 32u64 || hk_remaining(c4) != 0u64 { return Option.None }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = inner_slice[seed_span.0 + i] }
+    Option.Some(seed)
+}
+
+/// Decodes a PEM block body (`-----BEGIN <label>-----` ... `-----END <label>-----`) to bytes.
+priv fn decode_pem_body(data: [u8], begin_label: str, end_label: str) -> Option<Vec<u8>> {
+    let begin = std.bytes.of_str(begin_label)
+    let end = std.bytes.of_str(end_label)
+    if data.len < begin.len() + end.len() || !hk_span_eq_bytes(data, (0u64, begin.len()), begin.view_of()) {
+        return Option.None
+    }
+    let b64 = std.bytes.Bytes.with_capacity(data.len)
+    let at: u64 = begin.len()
+    let footer_start: u64 = data.len
+    while at < data.len {
+        if data.len - at >= end.len() && hk_span_eq_bytes(data, (at, end.len()), end.view_of()) {
+            footer_start = at
+            break
+        }
+        let ch = data[at]
+        if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '+' || ch == '/' || ch == '=' {
+            b64.push_byte(ch)
+        }
+        at += 1u64
+    }
+    if footer_start == data.len || b64.len() == 0u64 { return Option.None }
+    try { Option.Some(std.enc.base64_decode_vec(b64.view_of(), .Standard)?) } catch {
+        std.Malformed { at: _ } => Option.None,
+    }
+}
+
+/// Encodes an ed25519 seed as an OpenSSH `OPENSSH PRIVATE KEY` PEM (unencrypted, comment empty).
+pub fn encode_ssh_host_key(seed: [u8; 32]) -> str {
+    let pub = ssh.host_key_public(seed)
+    let pub_blob = std.bytes.Bytes.with_capacity(64u64)
+    hk_append_string(mut pub_blob, "ssh-ed25519")
+    hk_append_bytes(mut pub_blob, pub[0..32])
+
+    let digest = std.crypto.sha256(seed[0..32])
+    let check: u32 = std.bytes.load_u32_be(digest[0..32], 0u64)
+    let mut_priv = std.bytes.Bytes.with_capacity(128u64)
+    hk_append_u32(mut mut_priv, check)
+    hk_append_u32(mut mut_priv, check)
+    hk_append_string(mut mut_priv, "ssh-ed25519")
+    hk_append_bytes(mut mut_priv, pub[0..32])
+    let priv64 = std.bytes.Bytes.with_capacity(64u64)
+    priv64.push_bytes(seed[0..32])
+    priv64.push_bytes(pub[0..32])
+    hk_append_bytes(mut mut_priv, priv64.view_of())
+    hk_append_string(mut mut_priv, "")
+    let rem = mut_priv.len() % 8u64
+    if rem != 0u64 {
+        let pad = 8u64 - rem
+        for i in 0..pad { mut_priv.push_byte((i + 1u64).to_u8()) }
+    }
+
+    let blob = std.bytes.Bytes.with_capacity(256u64)
+    blob.push_str(OPENSSH_MAGIC)
+    hk_append_string(mut blob, "none")
+    hk_append_string(mut blob, "none")
+    hk_append_string(mut blob, "")
+    hk_append_u32(mut blob, 1u32)
+    hk_append_bytes(mut blob, pub_blob.view_of())
+    hk_append_bytes(mut blob, mut_priv.view_of())
+
+    let b64: str = std.enc.base64_str(blob.view_of(), .Standard)
+    let pem: str = PEM_BEGIN
+    pem.push("\n")
+    let off: u64 = 0u64
+    while off < b64.len {
+        let n = std.num.min<u64>(64u64, b64.len - off)
+        pem.push(b64[off..off + n])
+        pem.push("\n")
+        off += n
+    }
+    pem.push(PEM_END)
+    pem.push("\n")
+    std.bytes.Bytes.zeroize(mut blob)
+    std.bytes.Bytes.zeroize(mut mut_priv)
+    std.bytes.Bytes.zeroize(mut priv64)
+    std.text.zeroize(mut b64)
+    pem
+}
+
+/// Decodes raw 32-byte seed, OpenSSH PEM (`OPENSSH PRIVATE KEY`) or PKCS#8 PEM
+/// (`PRIVATE KEY`, RFC 8410 ed25519) as used by Go's `ssh.ParsePrivateKey` / x509.
+pub fn decode_ssh_host_key(data: [u8]) -> Option<[u8; 32]> {
+    if data.len == 32u64 {
+        let seed: [u8; 32] = [0u8; 32]
+        for i in 0..32u64 { seed[i] = data[i] }
+        return Option.Some(seed)
+    }
+    let pem_begin = std.bytes.of_str(PEM_BEGIN)
+    if data.len >= pem_begin.len() && hk_span_eq_bytes(data, (0u64, pem_begin.len()), pem_begin.view_of()) {
+        let decoded = match decode_pem_body(data, PEM_BEGIN, PEM_END) {
+            .Some(v) => v
+            .None => return Option.None,
+        }
+        let result = decode_openssh_ed25519_blob(decoded.view_of())
+        decoded.zeroize()
+        return result
+    }
+    let pkcs8_begin = std.bytes.of_str("-----BEGIN PRIVATE KEY-----")
+    let pkcs8_end = "-----END PRIVATE KEY-----"
+    if data.len >= pkcs8_begin.len() && hk_span_eq_bytes(data, (0u64, pkcs8_begin.len()), pkcs8_begin.view_of()) {
+        let decoded = match decode_pem_body(data, "-----BEGIN PRIVATE KEY-----", pkcs8_end) {
+            .Some(v) => v
+            .None => return Option.None,
+        }
+        let result = decode_pkcs8_ed25519_der(decoded.view_of())
+        decoded.zeroize()
+        return result
+    }
+    Option.None
+}
+
+priv fn hk_random_seed() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let v: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch {
+        std.os.Errno { code: _ } => fail Error.Io,
+    }
+    if v.len() != 32u64 { fail Error.Io }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = v[i] }
+    seed
+}
+
+/// Random host key seed for static-mode nodes that have no persistent state directory.
+pub fn random_ssh_host_seed() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    hk_random_seed()?
+}
+
+/// Loads the host key from `<root_path>/ssh/ssh_host_ed25519_key` (creating it with mode 0600
+/// and directory mode 0700 on first use). A corrupt existing file fails `Error.StoreCorrupt`
+/// and is never overwritten.
+pub fn load_or_create_ssh_host_key(root_path: str) -> [u8; 32] needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let path = ssh_host_key_path(root_path)
+    let exists = std.sys.Fs.exists(path) ?? false
+    if exists {
+        let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind: _, path: _ } => fail Error.StoreIo,
+        }
+        let decoded = decode_ssh_host_key(data.view_of())
+        data.zeroize()
+        match decoded {
+            .Some(seed) => return seed
+            .None => fail Error.StoreCorrupt,
+        }
+    }
+    let seed = hk_random_seed()?
+    let pem = encode_ssh_host_key(seed)
+    let pem_bytes = std.bytes.of_str(pem)
+    let wrote: Result<(), Error> = try { atomic_write_0600(path, pem_bytes.view_of())? }
+    pem_bytes.zeroize()
+    std.text.zeroize(mut pem)
+    match move wrote {
+        .Ok(()) => seed,
+        .Err(e) => {
+            let mut_seed = seed
+            std.mem.volatile_zero(mut mut_seed)
+            fail e
+        }
+    }
+}

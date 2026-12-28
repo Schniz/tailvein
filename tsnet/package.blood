@@ -17,6 +17,7 @@ Package {
         Dep { name: "netcheck", caps: [.Random] }
         Dep { name: "control", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "magicsock", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "ssh", caps: [.Random] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "acme", caps: [.Fs, .Random] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

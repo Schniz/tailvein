@@ -1,0 +1,1195 @@
+// Ported from golang.org/x/crypto/ssh/handshake.go, server.go, channel.go and RFC 4251-4254,
+// RFC 8731, RFC 8709 (BSD-3-Clause)
+/// Sans-I/O SSH-2 server state machine: version exchange, `curve25519-sha256` key exchange,
+/// `ssh-ed25519` host key, `chacha20-poly1305@openssh.com`, strict KEX (Terrapin mitigation)
+/// and a single `session` channel with `none` authentication against the netmap SSHPolicy.
+namespace ssh
+
+/// Bytes of the initial channel window advertised to the client (Go `channelWindowSize`).
+pub const LOCAL_WINDOW: u64 = 2_097_152u64
+/// Maximum channel data payload we advertise and accept.
+pub const LOCAL_MAX_PACKET: u32 = 32768u32
+/// Disconnect well before the 32-bit sequence number wraps (no rekey support; nonce reuse).
+pub const MAX_PACKETS_PER_KEY: u32 = 1_073_741_824u32
+
+/// The connecting peer's Tailscale identity as seen by the netmap.
+@derive(Eq)
+pub struct Peer {
+    pub stable_id: str
+    pub ip: std.sys.IpAddr
+    pub user_login: str
+}
+
+/// One state machine notification for the caller.
+@derive(Copy, Eq, std.Show)
+pub enum EventKind {
+    AuthAccepted
+    AuthDenied
+    SessionOpened
+    SessionEof
+    SessionClosed
+    Disconnected
+    PolicyRevoked
+}
+
+@derive(Copy, Eq)
+pub struct Event {
+    pub kind: EventKind
+}
+
+/// Result of [[Server.write_session_data]].
+@derive(Copy, Eq, std.Show)
+pub enum WriteResult {
+    Sent(u64)
+    Blocked
+    Closed
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    WaitVersion
+    WaitKexInit
+    WaitKexEcdh
+    WaitNewKeys
+    WaitService
+    WaitAuth
+    Channel
+    Closed
+}
+
+/// One SSH connection's complete state.
+pub struct Server {
+    priv host_seed: [u8; 32]
+    priv policy: Option<tailcfg.SSHPolicy>
+    priv policy_dirty: bool
+    priv peer: Peer
+    priv phase: Phase
+    priv rx: std.bytes.Bytes
+    priv banner_sent: bool
+    priv preamble_lines: u64
+    priv client_version: str
+    priv server_kexinit: Vec<u8>
+    priv client_kexinit: Vec<u8>
+    priv ignore_next_kex_packet: bool
+    priv strict_kex: bool
+    priv ext_info_c: bool
+    priv kex_algo: str
+    priv rx_seq: u32
+    priv tx_seq: u32
+    priv rx_key: Option<[u8; 64]>
+    priv tx_key: Option<[u8; 64]>
+    priv pending_rx_key: Option<[u8; 64]>
+    priv pending_tx_key: Option<[u8; 64]>
+    priv has_rx_cipher: bool
+    priv has_tx_cipher: bool
+    priv session_id: [u8; 32]
+    priv session_id_set: bool
+    priv user: str
+    priv channel_opened: bool
+    priv local_channel: u32
+    priv remote_channel: u32
+    priv remote_window: u64
+    priv remote_max_packet: u32
+    priv local_window: u64
+    priv rx_data: std.bytes.Bytes
+    priv peer_eof: bool
+    priv channel_closed: bool
+    priv sent_eof: bool
+    priv sent_close: bool
+    priv session_started: bool
+    priv command: str
+    priv shell: bool
+    priv exit_sent: bool
+    priv session_duration_ns: i64
+    priv session_expires_wall_ms: Option<i64>
+    priv latched_local_user: str
+    priv rule_expires_ms: Option<i64>
+    priv revoked: bool
+    priv auth_done: bool
+}
+
+pub fn Server.new(host_seed: [u8; 32], policy: Option<tailcfg.RawMessage>, peer: Peer) -> Server {
+    let policy_copy: Option<tailcfg.SSHPolicy> = parse_policy_opt(policy)
+    let peer_copy = Peer {
+        stable_id: peer.stable_id.clone(),
+        ip: peer.ip,
+        user_login: peer.user_login.clone(),
+    }
+    Server {
+        host_seed,
+        policy: policy_copy,
+        policy_dirty: false,
+        peer: peer_copy,
+        phase: Phase.WaitVersion,
+        rx: std.bytes.Bytes.with_capacity(4096u64),
+        banner_sent: false,
+        preamble_lines: 0u64,
+        client_version: "",
+        server_kexinit: [],
+        client_kexinit: [],
+        ignore_next_kex_packet: false,
+        strict_kex: false,
+        ext_info_c: false,
+        kex_algo: "",
+        rx_seq: 0u32,
+        tx_seq: 0u32,
+        rx_key: Option.None,
+        tx_key: Option.None,
+        pending_rx_key: Option.None,
+        pending_tx_key: Option.None,
+        has_rx_cipher: false,
+        has_tx_cipher: false,
+        session_id: [0u8; 32],
+        session_id_set: false,
+        user: "",
+        channel_opened: false,
+        local_channel: 0u32,
+        remote_channel: 0u32,
+        remote_window: 0u64,
+        remote_max_packet: 0u32,
+        local_window: LOCAL_WINDOW,
+        rx_data: std.bytes.Bytes.new(),
+        peer_eof: false,
+        channel_closed: false,
+        sent_eof: false,
+        sent_close: false,
+        session_started: false,
+        command: "",
+        shell: false,
+        exit_sent: false,
+        session_duration_ns: 0i64,
+        session_expires_wall_ms: Option.None,
+        latched_local_user: "",
+        rule_expires_ms: Option.None,
+        revoked: false,
+        auth_done: false,
+    }
+}
+
+/// Clears secrets held by the state machine.
+pub fn Server.wipe(mut s: Server) {
+    std.mem.volatile_zero(mut s.host_seed)
+    match s.rx_key {
+        .Some(k) => {
+            s.rx_key = Option.Some([0u8; 64])
+            let z = k
+            let mut_z = z
+            std.mem.volatile_zero(mut mut_z)
+        }
+        .None => {}
+    }
+    match s.tx_key {
+        .Some(k) => {
+            s.tx_key = Option.Some([0u8; 64])
+            let z = k
+            let mut_z = z
+            std.mem.volatile_zero(mut mut_z)
+        }
+        .None => {}
+    }
+    match s.pending_rx_key {
+        .Some(k) => {
+            s.pending_rx_key = Option.Some([0u8; 64])
+            let z = k
+            let mut_z = z
+            std.mem.volatile_zero(mut mut_z)
+        }
+        .None => {}
+    }
+    match s.pending_tx_key {
+        .Some(k) => {
+            s.pending_tx_key = Option.Some([0u8; 64])
+            let z = k
+            let mut_z = z
+            std.mem.volatile_zero(mut mut_z)
+        }
+        .None => {}
+    }
+    s.pending_rx_key = Option.None
+    s.pending_tx_key = Option.None
+    s.session_id = [0u8; 32]
+}
+
+/// True once the client's `exec` or `shell` request has been accepted.
+pub fn Server.session_open(s: Server) -> bool {
+    s.session_started
+}
+
+/// True after the transport or channel closed.
+pub fn Server.is_closed(s: Server) -> bool {
+    s.phase is Phase.Closed
+}
+
+pub fn Server.user(s: Server) -> str { s.user.clone() }
+pub fn Server.command(s: Server) -> str { s.command.clone() }
+pub fn Server.was_shell(s: Server) -> bool { s.shell }
+pub fn Server.peer_eof(s: Server) -> bool { s.peer_eof }
+pub fn Server.channel_closed(s: Server) -> bool { s.channel_closed }
+pub fn Server.revoked(s: Server) -> bool { s.revoked }
+pub fn Server.local_user(s: Server) -> str { s.latched_local_user.clone() }
+pub fn Server.session_duration_ns(s: Server) -> i64 { s.session_duration_ns }
+pub fn Server.rule_expires_wall_ms(s: Server) -> Option<i64> { s.rule_expires_ms }
+pub fn Server.session_expires_wall_ms(s: Server) -> Option<i64> { s.session_expires_wall_ms }
+
+/// Test seam: puts the state machine in an authenticated session with an open exec channel so
+/// transport tests can exercise policy and deadline enforcement without a full client handshake.
+pub fn Server.test_force_session_state(
+    mut s: Server,
+    user: str,
+    local_user: str,
+    rule_expires_ms: Option<i64>,
+    session_duration_ns: i64,
+    now_wall_ms: i64,
+) {
+    s.phase = Phase.Channel
+    s.auth_done = true
+    s.policy_dirty = false
+    s.user = user.clone()
+    s.latched_local_user = local_user.clone()
+    s.rule_expires_ms = rule_expires_ms
+    s.session_duration_ns = session_duration_ns
+    s.session_started = true
+    s.channel_opened = true
+    s.remote_channel = 1u32
+    s.local_channel = 0u32
+    s.remote_window = 100000u64
+    s.remote_max_packet = 32768u32
+    if session_duration_ns != 0i64 { start_session_timer(mut s, now_wall_ms) }
+}
+
+/// Updates the current netmap `SSHPolicy` for later rechecks. The JSON is parsed once here so
+/// packet feeding never parses policy text.
+pub fn Server.set_policy(mut s: Server, policy: Option<tailcfg.RawMessage>) {
+    s.policy = parse_policy_opt(policy)
+    s.policy_dirty = true
+}
+
+/// Earliest wall-clock deadline (rule expiry or sessionDuration) in milliseconds.
+pub fn Server.next_deadline_wall_ms(s: Server) -> Option<i64> {
+    if !(s.phase is Phase.Channel) || s.revoked || !s.auth_done { return Option.None }
+    let best: Option<i64> = Option.None
+    match s.rule_expires_ms {
+        .Some(v) => best = Option.Some(v)
+        .None => {}
+    }
+    match s.session_expires_wall_ms {
+        .Some(v) => {
+            match best {
+                .None => best = Option.Some(v)
+                .Some(cur) => if v < cur { best = Option.Some(v) }
+            }
+        }
+        .None => {}
+    }
+    best
+}
+
+/// SANS-I/O timer hook: SSH has no protocol timers beyond policy/session deadlines checked by
+/// [[Server.enforce_policy]] and [[Server.next_deadline_wall_ms]].
+pub fn Server.next_deadline(s: Server) -> Option<u64> {
+    let _ = s
+    Option.None
+}
+
+fn random_32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let v: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch {
+        std.os.Errno { code: _ } => fail Error.Random,
+    }
+    if v.len() != 32u64 { fail Error.Random }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = v[i] }
+    v.zeroize()
+    out
+}
+
+priv fn slice_starts_with(b: [u8], s: str) -> bool {
+    if b.len < s.len { return false }
+    for i in 0..s.len {
+        if b[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+priv fn hash_update_string(mut h: std.crypto.Sha256, bytes: [u8]) {
+    let len: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_be_slice(mut len, 0u64, bytes.len.to_u32())
+    h.update(len)
+    h.update(bytes)
+}
+
+priv fn hash_update_str(mut h: std.crypto.Sha256, s: str) {
+    let b = std.bytes.of_str(s)
+    hash_update_string(mut h, b.view_of())
+}
+
+priv fn derive_key64(k_mpint: [u8], h: [u8; 32], session: [u8; 32], tag: u8) -> [u8; 64] {
+    let tag_b: [u8; 1] = [tag]
+    let h1 = std.crypto.Sha256.new()
+    h1.update(k_mpint)
+    h1.update(h)
+    h1.update(tag_b)
+    h1.update(session)
+    let d1: [u8; 32] = h1.finish()
+
+    let h2 = std.crypto.Sha256.new()
+    h2.update(k_mpint)
+    h2.update(h)
+    h2.update(d1)
+    let d2: [u8; 32] = h2.finish()
+
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..32u64 {
+        out[i] = d1[i]
+        out[32u64 + i] = d2[i]
+    }
+    let mut_d1 = d1
+    let mut_d2 = d2
+    std.mem.volatile_zero(mut mut_d1)
+    std.mem.volatile_zero(mut mut_d2)
+    out
+}
+
+priv fn emit_packet(mut s: Server, payload: [u8], mut out: std.bytes.Bytes) needs { std.sys.Random } fails { Error } {
+    if payload.len() == 0u64 { fail Error.Protocol }
+    if s.tx_seq >= MAX_PACKETS_PER_KEY { fail Error.Protocol }
+    let msg: u8 = payload[0]
+    if s.has_tx_cipher {
+        let key: [u8; 64] = match s.tx_key {
+            .Some(k) => k,
+            .None => fail Error.Protocol,
+        }
+        seal_chacha(key, s.tx_seq, payload, mut out)?
+    } else {
+        seal_none(payload, mut out)?
+    }
+    s.tx_seq = s.tx_seq.wrapping_add(1u32)
+    if msg == MSG_NEWKEYS {
+        let pk = std.mem.replace<Option<[u8; 64]>>(mut s.pending_tx_key, Option.None)
+        match move pk {
+            .Some(k) => {
+                s.tx_key = Option.Some(k)
+                s.has_tx_cipher = true
+                if s.strict_kex { s.tx_seq = 0u32 }
+            }
+            .None => fail Error.Protocol,
+        }
+    }
+}
+
+priv fn next_packet(mut s: Server) -> Option<Vec<u8>> fails { Error } {
+    if s.rx_seq >= MAX_PACKETS_PER_KEY { fail Error.Protocol }
+    let parsed: Option<(Vec<u8>, u64)> = if s.has_rx_cipher {
+        let key: [u8; 64] = match s.rx_key {
+            .Some(k) => k,
+            .None => fail Error.Protocol,
+        }
+        open_chacha(s.rx.view_of(), key, s.rx_seq)?
+    } else {
+        open_none(s.rx.view_of())?
+    }
+    match move parsed {
+        .None => Option.None
+        .Some((payload, used)) => {
+            if payload.len() == 0u64 { fail Error.BadPacket }
+            s.rx.consume(used)
+            s.rx_seq += 1u32
+            if payload[0] == MSG_NEWKEYS {
+                let pk = std.mem.replace<Option<[u8; 64]>>(mut s.pending_rx_key, Option.None)
+                match move pk {
+                    .Some(k) => {
+                        s.rx_key = Option.Some(k)
+                        s.has_rx_cipher = true
+                        if s.strict_kex { s.rx_seq = 0u32 }
+                    }
+                    .None => fail Error.Protocol,
+                }
+            }
+            Option.Some(payload)
+        }
+    }
+}
+
+priv fn emit_server_kexinit(mut s: Server, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { Error } {
+    let payload = std.bytes.Bytes.with_capacity(256u64)
+    payload.push_byte(MSG_KEXINIT)
+    let v: Vec<u8> = try { std.sys.Random.bytes(16u64)? } catch {
+        std.os.Errno { code: _ } => fail Error.Random,
+    }
+    if v.len() != 16u64 { fail Error.Random }
+    let cookie: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { cookie[i] = v[i] }
+    payload.push_bytes(cookie[0..16])
+    let kex_names: Vec<str> = [KEX_CURVE25519_SHA256, KEX_CURVE25519_SHA256_LIBSSH, KEX_STRICT_SERVER]
+    push_name_list(mut payload, kex_names.view_of())
+    let host_names: Vec<str> = [HOSTKEY_ED25519]
+    push_name_list(mut payload, host_names.view_of())
+    let ciphers: Vec<str> = [CIPHER_CHACHA20_POLY1305]
+    push_name_list(mut payload, ciphers.view_of())
+    push_name_list(mut payload, ciphers.view_of())
+    let macs: Vec<str> = ["hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com", "hmac-sha2-256", "hmac-sha2-512"]
+    push_name_list(mut payload, macs.view_of())
+    push_name_list(mut payload, macs.view_of())
+    let comp: Vec<str> = [COMPRESSION_NONE]
+    push_name_list(mut payload, comp.view_of())
+    push_name_list(mut payload, comp.view_of())
+    let empty: Vec<str> = []
+    push_name_list(mut payload, empty.view_of())
+    push_name_list(mut payload, empty.view_of())
+    payload.push_byte(0u8)
+    payload.push_u32_be(0u32)
+    s.server_kexinit = payload.view_of().to_vec()
+    emit_packet(mut s, payload.view_of(), mut out)?
+}
+
+priv fn handle_version(mut s: Server, mut out: std.bytes.Bytes, mut events: Vec<Event>) -> bool needs { std.sys.Random } fails { Error } {
+    let _ = events
+    loop {
+        let view = s.rx.view_of()
+        let n = view.len
+        if n == 0u64 { return false }
+        let nl: u64 = n
+        let found: bool = for i in 0..n {
+            if view[i] == '\n' {
+                nl = i
+                break true
+            }
+        } else { false }
+        if !found {
+            if n > MAX_VERSION_LINE { fail Error.BadVersion }
+            return false
+        }
+        let line_end: u64 = if nl > 0u64 && view[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        if line_end > MAX_VERSION_LINE { fail Error.BadVersion }
+        if line_end >= 4u64 && view[0] == 'S' && view[1] == 'S' && view[2] == 'H' && view[3] == '-' {
+            // Validate printable US-ASCII and an SSH-2 version prefix.
+            for i in 0..line_end {
+                if view[i] < 32u8 || view[i] > 126u8 { fail Error.BadVersion }
+            }
+            if !(slice_starts_with(view, "SSH-2.0-") || slice_starts_with(view, "SSH-1.99-")) {
+                fail Error.BadVersion
+            }
+            let vstr: str = std.text.from_utf8_slice(view[0..line_end]) catch { std.Malformed { at: _ } => fail Error.BadVersion }
+            s.client_version = vstr
+            s.rx.consume(nl + 1u64)
+            emit_server_kexinit(mut s, mut out)?
+            s.phase = Phase.WaitKexInit
+            return true
+        }
+        // Preamble line before the client version: ignore, bounded.
+        s.preamble_lines += 1u64
+        if s.preamble_lines > MAX_PREAMBLE_LINES { fail Error.BadVersion }
+        s.rx.consume(nl + 1u64)
+    }
+    false
+}
+
+priv fn choose_name(client_list: Vec<str>, supported: Vec<str>) -> str {
+    for name in client_list {
+        if list_contains(supported.view_of(), name) { return name.clone() }
+    }
+    ""
+}
+
+priv fn handle_kexinit(mut s: Server, payload: Vec<u8>, mut out: std.bytes.Bytes, mut events: Vec<Event>) fails { Error } {
+    let _ = events
+    let r = reader(payload.view_of())
+    let _ = read_u8(mut r)?
+    for _ in 0..16u64 { let _ = read_u8(mut r)? }
+    let kex_list: Vec<str> = read_name_list(mut r)?
+    let host_list: Vec<str> = read_name_list(mut r)?
+    let c2s_ciphers: Vec<str> = read_name_list(mut r)?
+    let s2c_ciphers: Vec<str> = read_name_list(mut r)?
+    let _macs_c2s: Vec<str> = read_name_list(mut r)?
+    let _macs_s2c: Vec<str> = read_name_list(mut r)?
+    let c2s_comp: Vec<str> = read_name_list(mut r)?
+    let s2c_comp: Vec<str> = read_name_list(mut r)?
+    let _lang_c2s: Vec<str> = read_name_list(mut r)?
+    let _lang_s2c: Vec<str> = read_name_list(mut r)?
+    let first_follows: bool = read_bool(mut r)?
+    let reserved: u32 = read_u32(mut r)?
+    if remaining(r) != 0u64 { fail Error.Protocol }
+
+    if list_contains(kex_list.view_of(), KEX_STRICT_CLIENT) {
+        // The client's KEXINIT must be the first packet.
+        if s.rx_seq != 1u32 { fail Error.Protocol }
+        s.strict_kex = true
+    }
+    if s.strict_kex && (first_follows || reserved != 0u32) { fail Error.Protocol }
+
+    let supported_kex: Vec<str> = [KEX_CURVE25519_SHA256, KEX_CURVE25519_SHA256_LIBSSH]
+    let kex_chosen = choose_name(kex_list, supported_kex)
+    if kex_chosen.len == 0u64 { fail Error.NoCommonAlgorithm }
+    let supported_host: Vec<str> = [HOSTKEY_ED25519]
+    let host_chosen = choose_name(host_list, supported_host)
+    if host_chosen.len == 0u64 { fail Error.NoCommonAlgorithm }
+    let supported_ciphers: Vec<str> = [CIPHER_CHACHA20_POLY1305]
+    let c2s_chosen = choose_name(c2s_ciphers, supported_ciphers)
+    let s2c_chosen = choose_name(s2c_ciphers, supported_ciphers)
+    if c2s_chosen.len == 0u64 || s2c_chosen.len == 0u64 { fail Error.NoCommonAlgorithm }
+    if !list_contains(c2s_comp.view_of(), COMPRESSION_NONE) || !list_contains(s2c_comp.view_of(), COMPRESSION_NONE) {
+        fail Error.NoCommonAlgorithm
+    }
+
+    s.kex_algo = kex_chosen
+    s.ext_info_c = list_contains(kex_list.view_of(), EXT_INFO_CLIENT)
+    s.client_kexinit = payload.view_of().to_vec()
+
+    if first_follows {
+        // Ignore the client's guessed KEX packet when its first choices differ from ours.
+        if kex_list.len() == 0u64 || host_list.len() == 0u64 { fail Error.Protocol }
+        if kex_list[0] != s.kex_algo || host_list[0] != HOSTKEY_ED25519 {
+            s.ignore_next_kex_packet = true
+        }
+    }
+    s.phase = Phase.WaitKexEcdh
+}
+
+priv fn handle_kex_ecdh(mut s: Server, payload: Vec<u8>, mut out: std.bytes.Bytes, mut events: Vec<Event>) needs { std.sys.Random } fails { Error } {
+    let _ = events
+    let r = reader(payload.view_of())
+    let _ = read_u8(mut r)?
+    let q_len: u64 = read_u32(mut r)?.to_u64()
+    if q_len > remaining(r) { fail Error.Truncated }
+    let q_start: u64 = r.at
+    r.at += q_len
+    if remaining(r) != 0u64 || q_len != 32u64 { fail Error.Protocol }
+    let q_c: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { q_c[i] = payload[q_start + i] }
+
+    let eph: [u8; 32] = random_32()?
+    let q_s: [u8; 32] = std.crypto.x25519_public(eph)
+    let shared: [u8; 32] = std.crypto.x25519_shared(eph, q_c) catch {
+        std.crypto.X25519Error.LowOrderPoint => {
+            std.mem.volatile_zero(mut eph)
+            fail Error.LowOrderPoint
+        }
+    }
+    let host_pub: [u8; 32] = std.crypto.ed25519_public(s.host_seed)
+
+    let host_blob = std.bytes.Bytes.with_capacity(64u64)
+    push_string_str(mut host_blob, HOSTKEY_ED25519)
+    push_string(mut host_blob, host_pub[0..32])
+
+    let k_bytes: Vec<u8> = mpint_le_bytes(shared)
+
+    let h = std.crypto.Sha256.new()
+    hash_update_str(mut h, s.client_version)
+    hash_update_str(mut h, SERVER_VERSION)
+    hash_update_string(mut h, s.client_kexinit.view_of())
+    hash_update_string(mut h, s.server_kexinit.view_of())
+    hash_update_string(mut h, host_blob.view_of())
+    hash_update_string(mut h, q_c[0..32])
+    hash_update_string(mut h, q_s[0..32])
+    h.update(k_bytes.view_of())
+    let H: [u8; 32] = h.finish()
+
+    let sig: [u8; 64] = std.crypto.ed25519_sign_bytes(s.host_seed, H)
+    let sig_blob = std.bytes.Bytes.with_capacity(96u64)
+    push_string_str(mut sig_blob, HOSTKEY_ED25519)
+    push_string(mut sig_blob, sig[0..64])
+
+    let reply = std.bytes.Bytes.with_capacity(256u64)
+    reply.push_byte(MSG_KEX_ECDH_REPLY)
+    push_string(mut reply, host_blob.view_of())
+    push_string(mut reply, q_s[0..32])
+    push_string(mut reply, sig_blob.view_of())
+    emit_packet(mut s, reply.view_of(), mut out)?
+
+    if !s.session_id_set {
+        s.session_id = H
+        s.session_id_set = true
+    }
+    let rx_k = derive_key64(k_bytes.view_of(), H, s.session_id, 'C')
+    let tx_k = derive_key64(k_bytes.view_of(), H, s.session_id, 'D')
+    s.pending_rx_key = Option.Some(rx_k)
+    s.pending_tx_key = Option.Some(tx_k)
+
+    let nk: [u8; 1] = [MSG_NEWKEYS]
+    emit_packet(mut s, nk[0..1], mut out)?
+
+    if s.ext_info_c {
+        let ext = std.bytes.Bytes.with_capacity(8u64)
+        ext.push_byte(MSG_EXT_INFO)
+        ext.push_u32_be(0u32)
+        emit_packet(mut s, ext.view_of(), mut out)?
+    }
+    s.phase = Phase.WaitNewKeys
+    std.mem.volatile_zero(mut eph)
+    std.mem.volatile_zero(mut shared)
+    k_bytes.zeroize()
+}
+
+priv fn handle_service_request(mut s: Server, payload: Vec<u8>, mut out: std.bytes.Bytes, mut events: Vec<Event>) needs { std.sys.Random } fails { Error } {
+    let _ = events
+    let r = reader(payload.view_of())
+    let _ = read_u8(mut r)?
+    let service: str = read_string_str(mut r)?
+    if remaining(r) != 0u64 || service != "ssh-userauth" { fail Error.Protocol }
+    let rep = std.bytes.Bytes.with_capacity(32u64)
+    rep.push_byte(MSG_SERVICE_ACCEPT)
+    push_string_str(mut rep, "ssh-userauth")
+    emit_packet(mut s, rep.view_of(), mut out)?
+    s.phase = Phase.WaitAuth
+}
+
+priv fn send_auth_failure(mut s: Server, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { Error } {
+    let rep = std.bytes.Bytes.with_capacity(8u64)
+    rep.push_byte(MSG_USERAUTH_FAILURE)
+    rep.push_u32_be(0u32)
+    rep.push_byte(0u8)
+    emit_packet(mut s, rep.view_of(), mut out)?
+}
+
+priv fn deny_eval() -> tailcfg.SSHAuthEvaluation {
+    tailcfg.SSHAuthEvaluation {
+        decision: tailcfg.SSHAuthDecision.Deny,
+        local_user: "",
+        session_duration_ns: 0i64,
+        rule_expires_ms: Option.None,
+    }
+}
+
+priv fn parse_policy_opt(policy: Option<tailcfg.RawMessage>) -> Option<tailcfg.SSHPolicy> {
+    match policy {
+        .Some(raw) => tailcfg.parse_ssh_policy(raw),
+        .None => Option.None,
+    }
+}
+
+priv fn evaluate_stored(s: Server, ssh_user: str, now_wall_ms: i64) -> tailcfg.SSHAuthEvaluation {
+    match s.policy {
+        .Some(pol) => pol.evaluate(s.peer.stable_id, s.peer.ip, s.peer.user_login, ssh_user, now_wall_ms),
+        .None => deny_eval(),
+    }
+}
+
+priv fn add_ms_saturating(base: i64, delta_ns: i64) -> i64 {
+    if delta_ns <= 0i64 { return base }
+    let q: i64 = delta_ns / 1_000_000i64
+    let r: i64 = delta_ns % 1_000_000i64
+    let ms: i64 = if r > 0i64 { q + 1i64 } else { q }
+    if base > 9_000_000_000_000_000_000i64 - ms {
+        return 9_000_000_000_000_000_000i64
+    }
+    base + ms
+}
+
+priv fn start_session_timer(mut s: Server, now_wall_ms: i64) {
+    if s.session_duration_ns == 0i64 {
+        s.session_expires_wall_ms = Option.None
+        return
+    }
+    if s.session_duration_ns < 0i64 {
+        s.session_expires_wall_ms = Option.Some(now_wall_ms)
+        return
+    }
+    s.session_expires_wall_ms = Option.Some(add_ms_saturating(now_wall_ms, s.session_duration_ns))
+}
+
+/// Re-evaluates the stored policy and session deadline. A material change (deny, check mode,
+/// recording requirement, changed local user, shortened sessionDuration, expired rule, or
+/// elapsed sessionDuration) closes the channel/connection and emits `PolicyRevoked`.
+pub fn Server.enforce_policy(
+    mut s: Server,
+    now_wall_ms: i64,
+    mut out: std.bytes.Bytes,
+    mut events: Vec<Event>,
+) -> bool needs { std.sys.Random } fails { Error } {
+    if !(s.phase is Phase.Channel) || s.revoked || !s.auth_done { return false }
+    let material = false
+    if s.policy_dirty {
+        s.policy_dirty = false
+        let ev = evaluate_stored(s, s.user, now_wall_ms)
+        if !(ev.decision is .Accept) {
+            material = true
+        } else {
+            if ev.local_user != s.latched_local_user { material = true }
+            if ev.session_duration_ns != 0i64
+                && (s.session_duration_ns == 0i64 || ev.session_duration_ns < s.session_duration_ns) {
+                material = true
+            }
+            if !material {
+                s.rule_expires_ms = ev.rule_expires_ms
+            }
+        }
+    }
+    if !material {
+        match s.rule_expires_ms {
+            .Some(exp) => if now_wall_ms >= exp { material = true }
+            .None => {}
+        }
+    }
+    if !material {
+        match s.session_expires_wall_ms {
+            .Some(exp) => if now_wall_ms >= exp { material = true }
+            .None => {}
+        }
+    }
+    if !material { return false }
+    s.revoked = true
+    if s.channel_opened && !s.channel_closed && !s.sent_close {
+        let rep = std.bytes.Bytes.with_capacity(5u64)
+        rep.push_byte(MSG_CHANNEL_CLOSE)
+        rep.push_u32_be(s.remote_channel)
+        emit_packet(mut s, rep.view_of(), mut out)?
+        s.sent_close = true
+    } else if !s.channel_opened {
+        let payload = disconnect_payload(DISCONNECT_BY_APPLICATION, "policy revoked")
+        emit_packet(mut s, payload.view_of(), mut out)?
+    }
+    s.channel_closed = true
+    s.peer_eof = true
+    s.phase = Phase.Closed
+    events.push(Event { kind: EventKind.PolicyRevoked })
+    true
+}
+
+priv fn handle_userauth(mut s: Server, payload: Vec<u8>, now_wall_ms: i64, mut out: std.bytes.Bytes, mut events: Vec<Event>) needs { std.sys.Random } fails { Error } {
+    let r = reader(payload.view_of())
+    let _ = read_u8(mut r)?
+    let user: str = read_string_str(mut r)?
+    let service: str = read_string_str(mut r)?
+    let method: str = read_string_str(mut r)?
+    if service != "ssh-connection" { fail Error.Protocol }
+    if method != "none" {
+        send_auth_failure(mut s, mut out)?
+        events.push(Event { kind: EventKind.AuthDenied })
+        s.phase = Phase.Closed
+        return
+    }
+    let ev = evaluate_stored(s, user, now_wall_ms)
+    if ev.decision is .Accept {
+        s.user = user
+        s.latched_local_user = ev.local_user
+        s.session_duration_ns = ev.session_duration_ns
+        s.rule_expires_ms = ev.rule_expires_ms
+        s.session_expires_wall_ms = Option.None
+        s.auth_done = true
+        s.policy_dirty = false
+        let rep: [u8; 1] = [MSG_USERAUTH_SUCCESS]
+        emit_packet(mut s, rep[0..1], mut out)?
+        s.phase = Phase.Channel
+        events.push(Event { kind: EventKind.AuthAccepted })
+    } else {
+        send_auth_failure(mut s, mut out)?
+        events.push(Event { kind: EventKind.AuthDenied })
+        s.phase = Phase.Closed
+    }
+}
+
+priv fn send_channel_reply(mut s: Server, recipient: u32, ok: bool, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { Error } {
+    let rep = std.bytes.Bytes.with_capacity(5u64)
+    if ok { rep.push_byte(MSG_CHANNEL_SUCCESS) } else { rep.push_byte(MSG_CHANNEL_FAILURE) }
+    rep.push_u32_be(recipient)
+    emit_packet(mut s, rep.view_of(), mut out)?
+}
+
+priv fn send_open_failure(mut s: Server, sender: u32, reason: u32, message: str, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { Error } {
+    let rep = std.bytes.Bytes.with_capacity(64u64)
+    rep.push_byte(MSG_CHANNEL_OPEN_FAILURE)
+    rep.push_u32_be(sender)
+    rep.push_u32_be(reason)
+    push_string_str(mut rep, message)
+    push_string_str(mut rep, "")
+    emit_packet(mut s, rep.view_of(), mut out)?
+}
+
+priv fn handle_channel_open(mut s: Server, payload: Vec<u8>, mut out: std.bytes.Bytes, mut events: Vec<Event>) needs { std.sys.Random } fails { Error } {
+    let _ = events
+    let r = reader(payload.view_of())
+    let _ = read_u8(mut r)?
+    let chan_type: str = read_string_str(mut r)?
+    let sender: u32 = read_u32(mut r)?
+    let window: u32 = read_u32(mut r)?
+    let max_packet: u32 = read_u32(mut r)?
+    if chan_type != "session" {
+        send_open_failure(mut s, sender, OPEN_UNKNOWN_CHANNEL_TYPE, "unknown channel type", mut out)?
+        return
+    }
+    if s.channel_opened || max_packet < 9u32 {
+        send_open_failure(mut s, sender, OPEN_ADMINISTRATIVELY_PROHIBITED, "session channel unavailable", mut out)?
+        return
+    }
+    s.channel_opened = true
+    s.local_channel = 0u32
+    s.remote_channel = sender
+    s.remote_window = window.to_u64()
+    s.remote_max_packet = max_packet
+    s.local_window = LOCAL_WINDOW
+    s.rx_data.clear()
+    let rep = std.bytes.Bytes.with_capacity(32u64)
+    rep.push_byte(MSG_CHANNEL_OPEN_CONFIRMATION)
+    rep.push_u32_be(sender)
+    rep.push_u32_be(s.local_channel)
+    rep.push_u32_be(LOCAL_WINDOW.to_u32())
+    rep.push_u32_be(LOCAL_MAX_PACKET)
+    emit_packet(mut s, rep.view_of(), mut out)?
+}
+
+priv fn handle_channel_request(mut s: Server, payload: Vec<u8>, now_wall_ms: i64, mut out: std.bytes.Bytes, mut events: Vec<Event>) needs { std.sys.Random } fails { Error } {
+    let r = reader(payload.view_of())
+    let _ = read_u8(mut r)?
+    let recipient: u32 = read_u32(mut r)?
+    let request: str = read_string_str(mut r)?
+    let want_reply: bool = read_bool(mut r)?
+    let data = read_rest(r)
+    if recipient != s.local_channel { fail Error.Protocol }
+    if request == "exec" {
+        if s.session_started {
+            if want_reply { send_channel_reply(mut s, s.remote_channel, false, mut out)? }
+            return
+        }
+        let rr = reader(data)
+        let cmd: str = read_string_str(mut rr)?
+        if remaining(rr) != 0u64 { fail Error.Protocol }
+        s.command = cmd
+        s.shell = false
+        s.session_started = true
+        start_session_timer(mut s, now_wall_ms)
+        if want_reply { send_channel_reply(mut s, s.remote_channel, true, mut out)? }
+        events.push(Event { kind: EventKind.SessionOpened })
+        return
+    }
+    if request == "shell" {
+        if s.session_started {
+            if want_reply { send_channel_reply(mut s, s.remote_channel, false, mut out)? }
+            return
+        }
+        s.command = ""
+        s.shell = true
+        s.session_started = true
+        start_session_timer(mut s, now_wall_ms)
+        if want_reply { send_channel_reply(mut s, s.remote_channel, true, mut out)? }
+        events.push(Event { kind: EventKind.SessionOpened })
+        return
+    }
+    // env, pty-req, window-change, signal, subsystem and others are not implemented.
+    if want_reply { send_channel_reply(mut s, s.remote_channel, false, mut out)? }
+}
+
+priv fn handle_channel_data(mut s: Server, payload: Vec<u8>) fails { Error } {
+    let r = reader(payload.view_of())
+    let _ = read_u8(mut r)?
+    let recipient: u32 = read_u32(mut r)?
+    let data_len: u64 = read_u32(mut r)?.to_u64()
+    if data_len > remaining(r) { fail Error.Truncated }
+    let data_start: u64 = r.at
+    r.at += data_len
+    if remaining(r) != 0u64 { fail Error.Protocol }
+    if recipient != s.local_channel { fail Error.Protocol }
+    if data_len > LOCAL_MAX_PACKET.to_u64() { fail Error.WindowExceeded }
+    if data_len > s.local_window { fail Error.WindowExceeded }
+    s.rx_data.push_bytes(payload[data_start..data_start + data_len])
+    s.local_window -= data_len
+}
+
+priv fn handle_channel_window_adjust(mut s: Server, payload: Vec<u8>) fails { Error } {
+    let r = reader(payload.view_of())
+    let _ = read_u8(mut r)?
+    let recipient: u32 = read_u32(mut r)?
+    let additional: u32 = read_u32(mut r)?
+    if remaining(r) != 0u64 { fail Error.Protocol }
+    if recipient != s.local_channel { fail Error.Protocol }
+    let next = s.remote_window + additional.to_u64()
+    if next > 0xffff_ffffu64 { fail Error.WindowExceeded }
+    s.remote_window = next
+}
+
+priv fn handle_channel_close(mut s: Server, payload: Vec<u8>, mut out: std.bytes.Bytes, mut events: Vec<Event>) needs { std.sys.Random } fails { Error } {
+    let r = reader(payload.view_of())
+    let _ = read_u8(mut r)?
+    let recipient: u32 = read_u32(mut r)?
+    if remaining(r) != 0u64 { fail Error.Protocol }
+    if recipient != s.local_channel { fail Error.Protocol }
+    s.peer_eof = true
+    s.channel_closed = true
+    if !s.sent_close {
+        let rep = std.bytes.Bytes.with_capacity(5u64)
+        rep.push_byte(MSG_CHANNEL_CLOSE)
+        rep.push_u32_be(s.remote_channel)
+        emit_packet(mut s, rep.view_of(), mut out)?
+        s.sent_close = true
+    }
+    events.push(Event { kind: EventKind.SessionClosed })
+    s.phase = Phase.Closed
+}
+
+priv fn handle_channel_eof(mut s: Server, payload: Vec<u8>, mut events: Vec<Event>) fails { Error } {
+    let r = reader(payload.view_of())
+    let _ = read_u8(mut r)?
+    let recipient: u32 = read_u32(mut r)?
+    if remaining(r) != 0u64 { fail Error.Protocol }
+    if recipient != s.local_channel { fail Error.Protocol }
+    s.peer_eof = true
+    events.push(Event { kind: EventKind.SessionEof })
+}
+
+priv fn handle_global_request(mut s: Server, payload: Vec<u8>, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { Error } {
+    let r = reader(payload.view_of())
+    let _ = read_u8(mut r)?
+    let req_type: str = read_string_str(mut r)?
+    let want_reply: bool = read_bool(mut r)?
+    if !want_reply { return }
+    let rep = std.bytes.Bytes.with_capacity(8u64)
+    if req_type == "no-more-sessions@openssh.com" || req_type == "ping@openssh.com" {
+        rep.push_byte(MSG_REQUEST_SUCCESS)
+    } else {
+        rep.push_byte(MSG_REQUEST_FAILURE)
+    }
+    emit_packet(mut s, rep.view_of(), mut out)?
+}
+
+priv fn dispatch(mut s: Server, payload: Vec<u8>, now_wall_ms: i64, mut out: std.bytes.Bytes, mut events: Vec<Event>) needs { std.sys.Random } fails { Error } {
+    let msg: u8 = payload[0]
+    if msg == MSG_DISCONNECT {
+        s.phase = Phase.Closed
+        events.push(Event { kind: EventKind.Disconnected })
+        return
+    }
+    if s.ignore_next_kex_packet && s.phase is Phase.WaitKexEcdh {
+        s.ignore_next_kex_packet = false
+        return
+    }
+    if msg == MSG_IGNORE || msg == MSG_DEBUG || msg == MSG_UNIMPLEMENTED {
+        if s.strict_kex && (s.phase is Phase.WaitKexInit || s.phase is Phase.WaitKexEcdh || s.phase is Phase.WaitNewKeys) {
+            fail Error.Protocol
+        }
+        return
+    }
+    match s.phase {
+        .WaitKexInit => {
+            if msg != MSG_KEXINIT { fail Error.Protocol }
+            handle_kexinit(mut s, payload, mut out, mut events)?
+        }
+        .WaitKexEcdh => {
+            if msg != MSG_KEX_ECDH_INIT { fail Error.Protocol }
+            handle_kex_ecdh(mut s, payload, mut out, mut events)?
+        }
+        .WaitNewKeys => {
+            if msg != MSG_NEWKEYS { fail Error.Protocol }
+            // [[next_packet]] already switched the receive cipher and reset the strict sequence.
+            s.phase = Phase.WaitService
+        }
+        .WaitService => {
+            if msg == MSG_SERVICE_REQUEST {
+                handle_service_request(mut s, payload, mut out, mut events)?
+            } else if msg == MSG_EXT_INFO {
+                // Ignore unexpected client EXT_INFO.
+            } else {
+                fail Error.Protocol
+            }
+        }
+        .WaitAuth => {
+            if msg == MSG_USERAUTH_REQUEST {
+                handle_userauth(mut s, payload, now_wall_ms, mut out, mut events)?
+            } else if msg == MSG_EXT_INFO {
+                // Already negotiated; ignore.
+            } else {
+                fail Error.Protocol
+            }
+        }
+        .Channel => {
+            if msg == MSG_CHANNEL_OPEN {
+                handle_channel_open(mut s, payload, mut out, mut events)?
+            } else if !s.channel_opened {
+                if msg == MSG_GLOBAL_REQUEST { handle_global_request(mut s, payload, mut out)? }
+                else if msg == MSG_REQUEST_SUCCESS || msg == MSG_REQUEST_FAILURE { }
+                else { fail Error.Protocol }
+            } else if msg == MSG_CHANNEL_REQUEST {
+                handle_channel_request(mut s, payload, now_wall_ms, mut out, mut events)?
+            } else if msg == MSG_CHANNEL_DATA {
+                handle_channel_data(mut s, payload)?
+            } else if msg == MSG_CHANNEL_EXTENDED_DATA {
+                fail Error.Unsupported
+            } else if msg == MSG_CHANNEL_WINDOW_ADJUST {
+                handle_channel_window_adjust(mut s, payload)?
+            } else if msg == MSG_CHANNEL_EOF {
+                handle_channel_eof(mut s, payload, mut events)?
+            } else if msg == MSG_CHANNEL_CLOSE {
+                handle_channel_close(mut s, payload, mut out, mut events)?
+            } else if msg == MSG_GLOBAL_REQUEST {
+                handle_global_request(mut s, payload, mut out)?
+            } else if msg == MSG_REQUEST_SUCCESS || msg == MSG_REQUEST_FAILURE {
+                // Ignore responses to server requests.
+            } else if msg == MSG_EXT_INFO {
+                // Ignore.
+            } else {
+                fail Error.Protocol
+            }
+        }
+        .WaitVersion | .Closed => fail Error.Protocol
+    }
+}
+
+priv fn emit_disconnect_quiet(mut s: Server, mut out: std.bytes.Bytes) needs { std.sys.Random } {
+    if s.phase is Phase.WaitVersion || s.phase is Phase.Closed { return }
+    let payload = disconnect_payload(DISCONNECT_PROTOCOL_ERROR, "protocol error")
+    let r: Result<(), Error> = try { emit_packet(mut s, payload.view_of(), mut out)? }
+    match move r {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Feeds raw bytes from the client. Appends server output to `out` and notifications to
+/// `events`. On protocol errors a DISCONNECT packet is appended to `out` before failing.
+pub fn Server.feed(
+    mut s: Server,
+    input: [u8],
+    now_wall_ms: i64,
+    mut out: std.bytes.Bytes,
+    mut events: Vec<Event>,
+) needs { std.sys.Random } fails { Error } {
+    if s.phase is Phase.Closed { return }
+    if input.len > 0u64 { s.rx.push_bytes(input) }
+    if !s.banner_sent {
+        out.push_str(SERVER_VERSION)
+        out.push_bytes(b"\r\n")
+        s.banner_sent = true
+    }
+    while true {
+        if s.phase is Phase.Closed { break }
+        if s.phase is Phase.WaitVersion {
+            let vr: Result<bool, Error> = try { handle_version(mut s, mut out, mut events)? }
+            match move vr {
+                .Ok(progressed) => {
+                    if !progressed { break }
+                    continue
+                }
+                .Err(e) => {
+                    emit_disconnect_quiet(mut s, mut out)
+                    fail e
+                }
+            }
+        }
+        if s.phase is Phase.Channel {
+            let er: Result<bool, Error> = try { Server.enforce_policy(mut s, now_wall_ms, mut out, mut events)? }
+            match move er {
+                .Ok(revoked) => if revoked { break }
+                .Err(e) => {
+                    emit_disconnect_quiet(mut s, mut out)
+                    fail e
+                }
+            }
+        }
+        let pkt_res: Result<Option<Vec<u8>>, Error> = try { next_packet(mut s)? }
+        let pkt = match move pkt_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                emit_disconnect_quiet(mut s, mut out)
+                fail e
+            }
+        }
+        match move pkt {
+            .None => break
+            .Some(payload) => {
+                let dr: Result<(), Error> = try { dispatch(mut s, payload, now_wall_ms, mut out, mut events)? }
+                match move dr {
+                    .Ok(()) => {}
+                    .Err(e) => {
+                        emit_disconnect_quiet(mut s, mut out)
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reads up to `max` bytes of channel data into `buf` and replenishes the client's window.
+pub fn Server.read_session_data(mut s: Server, mut buf: std.bytes.Bytes, max: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Random } fails { Error } {
+    if s.rx_data.len() == 0u64 { return 0u64 }
+    let want: u64 = if max == 0u64 { 1u64 } else { max }
+    let take: u64 = if s.rx_data.len() < want { s.rx_data.len() } else { want }
+    let view = s.rx_data.view_range(0u64, take)
+    buf.push_bytes(view)
+    s.rx_data.consume(take)
+    s.local_window += take
+    if s.channel_opened && !s.channel_closed && !s.sent_close {
+        let adj = std.bytes.Bytes.with_capacity(9u64)
+        adj.push_byte(MSG_CHANNEL_WINDOW_ADJUST)
+        adj.push_u32_be(s.remote_channel)
+        adj.push_u32_be(take.to_u32())
+        emit_packet(mut s, adj.view_of(), mut out)?
+    }
+    take
+}
+
+/// Sends up to one channel data packet, bounded by the peer's window and max packet size.
+pub fn Server.write_session_data(mut s: Server, data: [u8], mut out: std.bytes.Bytes) -> WriteResult needs { std.sys.Random } fails { Error } {
+    if !s.channel_opened || !s.session_started || s.channel_closed || s.sent_close { return WriteResult.Closed }
+    if data.len == 0u64 { return WriteResult.Sent(0u64) }
+    if s.remote_window == 0u64 || s.remote_max_packet == 0u32 { return WriteResult.Blocked }
+    let n: u64 = data.len
+    if n > s.remote_window { n = s.remote_window }
+    if n > s.remote_max_packet.to_u64() { n = s.remote_max_packet.to_u64() }
+    if n > LOCAL_MAX_PACKET.to_u64() { n = LOCAL_MAX_PACKET.to_u64() }
+    if n == 0u64 { return WriteResult.Blocked }
+    let p = std.bytes.Bytes.with_capacity(9u64 + n)
+    p.push_byte(MSG_CHANNEL_DATA)
+    p.push_u32_be(s.remote_channel)
+    push_string(mut p, data[0..n])
+    emit_packet(mut s, p.view_of(), mut out)?
+    s.remote_window -= n
+    WriteResult.Sent(n)
+}
+
+/// Sends an `exit-status` channel request (does not close the channel).
+pub fn Server.exit_session(mut s: Server, code: u32, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { Error } {
+    if s.exit_sent || !s.channel_opened || s.channel_closed { return }
+    let p = std.bytes.Bytes.with_capacity(32u64)
+    p.push_byte(MSG_CHANNEL_REQUEST)
+    p.push_u32_be(s.remote_channel)
+    push_string_str(mut p, "exit-status")
+    p.push_byte(0u8)
+    p.push_u32_be(code)
+    emit_packet(mut s, p.view_of(), mut out)?
+    s.exit_sent = true
+}
+
+/// Sends CHANNEL_EOF and CHANNEL_CLOSE, then marks the connection closed.
+pub fn Server.close_session(mut s: Server, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { Error } {
+    if s.channel_opened && !s.channel_closed {
+        if !s.sent_eof {
+            let e = std.bytes.Bytes.with_capacity(5u64)
+            e.push_byte(MSG_CHANNEL_EOF)
+            e.push_u32_be(s.remote_channel)
+            emit_packet(mut s, e.view_of(), mut out)?
+            s.sent_eof = true
+        }
+        if !s.sent_close {
+            let c = std.bytes.Bytes.with_capacity(5u64)
+            c.push_byte(MSG_CHANNEL_CLOSE)
+            c.push_u32_be(s.remote_channel)
+            emit_packet(mut s, c.view_of(), mut out)?
+            s.sent_close = true
+        }
+    }
+    s.channel_closed = true
+    s.phase = Phase.Closed
+}
+
+/// Ed25519 public key derived from a host key seed.
+pub fn host_key_public(seed: [u8; 32]) -> [u8; 32] {
+    std.crypto.ed25519_public(seed)
+}
+
+/// SSH host key blob (`string "ssh-ed25519" || string pubkey`), as used in KEX replies and
+/// Hostinfo SSH host keys.
+pub fn host_key_blob(seed: [u8; 32]) -> Vec<u8> {
+    let pub = host_key_public(seed)
+    let blob = std.bytes.Bytes.with_capacity(64u64)
+    push_string_str(mut blob, HOSTKEY_ED25519)
+    push_string(mut blob, pub[0..32])
+    std.bytes.Bytes.into_vec(move blob)
+}
+
+/// Authorized-keys text for the host key, the exact `Hostinfo.SSH_HostKeys` string Go advertises
+/// (`ssh-ed25519 <base64(blob)>`).
+pub fn host_key_public_line(seed: [u8; 32]) -> str {
+    let blob = host_key_blob(seed)
+    let b64: str = std.enc.base64_str(blob.view_of(), .Standard)
+    let line: str = "ssh-ed25519 "
+    line.push(b64)
+    line
+}

@@ -1,0 +1,1468 @@
+// Ported from tailscale.com/tsnet/tsnet.go (ListenSSH), tailscale.com/ssh/tailssh/listen.go and
+// session.go (BSD-3-Clause)
+/// `Server.listen_ssh`: a tailnet TCP listener that accepts SSH-2 connections using the netmap
+/// `SSHPolicy` with `none` authentication. Accepted connections are handshaked by a bounded
+/// worker pool off the accept path with a deadline measured from accept, bounded queues and
+/// cancellable timed I/O. The current policy is evaluated at authentication completion and
+/// rechecked while sessions are live; policy changes, rule expiry and sessionDuration terminate
+/// the session.
+///
+/// There is no OS user switching, no PTY spawning and no session incubator. A session whose
+/// policy action is reject, missing, malformed, recording-requiring or HoldAndDelegate (check
+/// mode) is refused.
+namespace tsnet
+
+/// Go `TS_SSH_LOGIN_GRACE_TIME` default: 120 seconds between accept and handshake completion.
+pub const SSH_HANDSHAKE_TIMEOUT_NS: u64 = 120_000_000_000u64
+/// Concurrent handshake workers. Several idle peers must not lock out a good peer.
+priv const SSH_WORKER_COUNT: u64 = 16u64
+/// Pending handshake jobs waiting for a worker (bounded; extra connections are closed).
+priv const SSH_JOB_QUEUE_CAP: u64 = 16u64
+/// Completed sessions waiting for `Accept` (bounded; extra sessions are closed).
+priv const SSH_RESULT_QUEUE_CAP: u64 = 16u64
+/// How often a blocked handshake read/write checks the listener's cancel flag.
+priv const SSH_CANCEL_POLL_NS: u64 = 100_000_000u64
+/// How often the listener watch thread checks policy changes, rule expiry and sessionDuration.
+priv const SSH_POLICY_POLL_NS: u64 = 100_000_000u64
+/// Maximum queued or handshaking connections from one source peer.
+priv const SSH_MAX_PENDING_PER_PEER: u64 = 4u64
+/// Deadline for one session write call (bytes are retried with partial-write accounting).
+priv const SSH_SESSION_WRITE_TIMEOUT_NS: u64 = 120_000_000_000u64
+/// Worker thread stack (smaller than the 8 MiB default for a bounded pool).
+priv const SSH_WORKER_STACK_BYTES: u64 = 524_288u64
+
+/// SSH listener handle. Linear: consume with [[SSHListener.close]].
+pub struct SSHListener {
+    priv inner: Listener
+    priv server: Server
+    priv cancel: Shared<std.sync.Atomic<bool>>
+    priv results: Option<std.sync.Channel<SSHSession>>
+    priv job_ch: Option<std.sync.Channel<SSHHandshakeJob>>
+    priv results_rx: std.sync.Receiver<SSHSession>
+    priv acceptor: Option<std.sys.Thread<()>>
+    priv workers: Vec<std.sys.Thread<()>>
+    priv watcher: Option<std.sys.Thread<()>>
+    priv watch: Shared<Mutex<SSHWatchState>>
+    priv pending: Shared<Mutex<SSHPendingPeers>>
+    priv host_seed: [u8; 32]
+}
+
+/// SSH session handle. Linear: consume with [[SSHSession.close]].
+pub struct SSHSession {
+    priv inner: Conn
+    priv ssh: ssh.Server
+    priv server: Server
+    priv tx: std.bytes.Bytes
+    priv rx: std.bytes.Bytes
+    priv peer: PeerIdentity
+    priv watch: Shared<Mutex<SSHWatchState>>
+    priv watch_id: u64
+    priv policy_gen: u64
+    priv closed: bool
+    priv write_closed: bool
+    priv io_error: bool
+}
+
+priv struct SSHHandshakeJob {
+    conn: Conn
+    seed: [u8; 32]
+    peer: PeerIdentity
+    peer_ip: std.sys.IpAddr
+    deadline_ns: u64
+}
+
+/// Per-peer pending handshake counts keyed by peer stable node ID (queued plus running).
+priv struct SSHPendingPeers {
+    counts: Map<str, u64>
+}
+
+/// One live or queued session watched by the listener thread so revocation does not depend on
+/// application I/O.
+priv struct SSHWatchEntry {
+    token: u64
+    conn: Conn
+    peer_stable_id: str
+    peer_ip: std.sys.IpAddr
+    peer_login: str
+    ssh_user: str
+    local_user: str
+    session_duration_ns: i64
+    rule_expires_ms: Option<i64>
+    session_expires_ms: Option<i64>
+    policy_gen: u64
+}
+
+/// Shared policy cache (keyed by generation) and session watch table.
+priv struct SSHWatchState {
+    next_id: u64
+    free: Vec<u64>
+    tokens: Map<u64, u64>
+    watches: Vec<Option<SSHWatchEntry>>
+    policy_gen: u64
+    policy_raw: Option<tailcfg.RawMessage>
+    policy_parsed: Option<tailcfg.SSHPolicy>
+}
+
+priv struct SSHWatchArgs {
+    watch: Shared<Mutex<SSHWatchState>>
+    cancel: Shared<std.sync.Atomic<bool>>
+    server: Server
+}
+
+priv struct SSHWorkerArgs {
+    job_rx: std.sync.Receiver<SSHHandshakeJob>
+    result_tx: std.sync.Sink<SSHSession>
+    cancel: Shared<std.sync.Atomic<bool>>
+    server: Server
+    watch: Shared<Mutex<SSHWatchState>>
+    pending: Shared<Mutex<SSHPendingPeers>>
+}
+
+priv struct SSHAcceptArgs {
+    raw_listener: Listener
+    server: Server
+    host_seed: [u8; 32]
+    cancel: Shared<std.sync.Atomic<bool>>
+    job_tx: std.sync.Sink<SSHHandshakeJob>
+    grace_ns: u64
+    watch: Shared<Mutex<SSHWatchState>>
+    pending: Shared<Mutex<SSHPendingPeers>>
+}
+
+pub fn SSHListener.share(listener: SSHListener) -> SSHListener {
+    SSHListener {
+        inner: Listener.share(listener.inner),
+        server: Server.share(listener.server),
+        cancel: Shared.share<std.sync.Atomic<bool>>(listener.cancel),
+        results: Option.None,
+        job_ch: Option.None,
+        results_rx: std.sync.Receiver.share<SSHSession>(listener.results_rx),
+        acceptor: Option.None,
+        workers: Vec.new_linear<std.sys.Thread<()>>(),
+        watcher: Option.None,
+        watch: Shared.share<Mutex<SSHWatchState>>(listener.watch),
+        pending: Shared.share<Mutex<SSHPendingPeers>>(listener.pending),
+        host_seed: listener.host_seed,
+    }
+}
+
+pub fn SSHListener.addr(listener: SSHListener) -> ListenAddr {
+    Listener.addr(listener.inner)
+}
+
+pub fn SSHListener.network(listener: SSHListener) -> str {
+    Listener.network(listener.inner)
+}
+
+pub fn SSHListener.close(move listener: SSHListener) {
+    Shared.with<std.sync.Atomic<bool>, ()>(listener.cancel, |a: std.sync.Atomic<bool>| {
+        std.sync.Atomic.store(a, true, std.sync.Ordering.Release)
+    })
+    Listener.close(move listener.inner)
+    match move listener.acceptor {
+        .Some(t) => { let _ = std.sys.Thread.join(move t) }
+        .None => {}
+    }
+    std.Vec.drain_with<std.sys.Thread<()>>(move listener.workers, |move t: std.sys.Thread<()>| {
+        let _ = std.sys.Thread.join(move t)
+    })
+    match move listener.watcher {
+        .Some(t) => { let _ = std.sys.Thread.join(move t) }
+        .None => {}
+    }
+    Server.release(move listener.server)
+    Shared.release_atomic<bool>(move listener.cancel)
+    std.sync.Receiver.release<SSHSession>(move listener.results_rx)
+    match move listener.job_ch {
+        .Some(ch) => {
+            std.sync.Channel.close_drain<SSHHandshakeJob>(move ch, |move j: SSHHandshakeJob| {
+                let SSHHandshakeJob { conn, seed, peer: _, peer_ip: _, deadline_ns: _ } = move j
+                let mut_seed = seed
+                std.mem.volatile_zero(mut mut_seed)
+                Conn.close(move conn)
+            })
+        }
+        .None => {}
+    }
+    match move listener.results {
+        .Some(ch) => {
+            std.sync.Channel.close_drain<SSHSession>(move ch, |move s: SSHSession| {
+                discard_session(move s)
+            })
+        }
+        .None => {}
+    }
+    release_watch_handle(move listener.watch)
+    Shared.release_mutex<SSHPendingPeers>(move listener.pending)
+    let mut_hs = listener.host_seed
+    std.mem.volatile_zero(mut mut_hs)
+}
+
+pub fn SSHSession.local_addr(sess: SSHSession) -> std.sys.SocketAddr {
+    Conn.local_addr(sess.inner)
+}
+
+pub fn SSHSession.remote_addr(sess: SSHSession) -> std.sys.SocketAddr {
+    Conn.remote_addr(sess.inner)
+}
+
+pub fn SSHSession.user(sess: SSHSession) -> str {
+    sess.ssh.user()
+}
+
+pub fn SSHSession.raw_command(sess: SSHSession) -> str {
+    sess.ssh.command()
+}
+
+pub fn SSHSession.was_shell(sess: SSHSession) -> bool {
+    sess.ssh.was_shell()
+}
+
+pub fn SSHSession.peer(sess: SSHSession) -> PeerIdentity {
+    let ips: Vec<std.sys.IpAddr> = []
+    for ip in sess.peer.tailscale_ips { ips.push(ip) }
+    PeerIdentity {
+        user_login: sess.peer.user_login.clone(),
+        node_name: sess.peer.node_name.clone(),
+        tailscale_ips: ips,
+        node_key: sess.peer.node_key,
+        stable_id: sess.peer.stable_id.clone(),
+    }
+}
+
+pub fn SSHSession.user_login(sess: SSHSession) -> str {
+    sess.peer.user_login.clone()
+}
+
+pub fn SSHSession.stable_id(sess: SSHSession) -> str {
+    sess.peer.stable_id.clone()
+}
+
+priv fn map_ssh_error(e: ssh.Error) -> Error {
+    match e {
+        .Truncated => Error.Closed
+        .BadVersion => Error.Closed
+        .Protocol => Error.Closed
+        .BadPacket => Error.Closed
+        .MacFailure => Error.Closed
+        .LowOrderPoint => Error.Closed
+        .NoCommonAlgorithm => Error.Closed
+        .AuthFailed => Error.Closed
+        .Closed => Error.Closed
+        .Random => Error.Io
+        .WindowExceeded => Error.Closed
+        .NotOpen => Error.Closed
+        .Unsupported => Error.Closed
+    }
+}
+
+priv fn cancel_requested(cancel: Shared<std.sync.Atomic<bool>>) -> bool {
+    Shared.with<std.sync.Atomic<bool>, bool>(cancel, |a: std.sync.Atomic<bool>| -> bool {
+        std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn parse_grace_ns(raw: str) -> Option<u64> {
+    if raw.len == 0u64 { return Option.None }
+    let mult_ns: u64 = 1_000_000_000u64
+    let num: str = raw.clone()
+    if raw.ends_with("ms") { mult_ns = 1_000_000u64; num = raw[0..raw.len - 2u64].clone() }
+    else if raw.ends_with("s") { mult_ns = 1_000_000_000u64; num = raw[0..raw.len - 1u64].clone() }
+    else if raw.ends_with("m") { mult_ns = 60_000_000_000u64; num = raw[0..raw.len - 1u64].clone() }
+    let secs: u64 = std.num.parse_u64(num) catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    if secs == 0u64 { return Option.None }
+    if secs > std.u64.MAX / mult_ns { return Option.None }
+    Option.Some(secs * mult_ns)
+}
+
+/// Go `TS_SSH_LOGIN_GRACE_TIME` (seconds or s/ms/m duration), default 120 s.
+pub fn ssh_login_grace_ns() -> u64 needs { std.sys.Env } {
+    match std.sys.Env.var("TS_SSH_LOGIN_GRACE_TIME") {
+        .Some(raw) => match parse_grace_ns(raw) {
+            .Some(v) => v,
+            .None => SSH_HANDSHAKE_TIMEOUT_NS,
+        },
+        .None => SSH_HANDSHAKE_TIMEOUT_NS,
+    }
+}
+
+priv fn conn_write_until(conn: Conn, data: [u8], deadline_ns: u64) -> bool needs { std.sys.Clock } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return false }
+        let rem = deadline_ns - now
+        let wait = if rem < SSH_CANCEL_POLL_NS { rem } else { SSH_CANCEL_POLL_NS }
+        let n = Conn.write_some_timeout(conn, data[off..], wait) catch {
+            Error.Closed => return false,
+            Error.Timeout => return false,
+            Error.BadNetwork => return false,
+            Error.BadAddress => return false,
+            Error.BadPort => return false,
+            Error.ListenerExists => return false,
+            Error.NoFreePort => return false,
+            Error.ConnectionRefused => return false,
+            Error.NotRunning => return false,
+            Error.Busy => return false,
+            Error.BadConfig => return false,
+            Error.MemoryStoreNeedsEphemeral => return false,
+            Error.OAuthUnsupported => return false,
+            Error.IdentityFederationUnsupported => return false,
+            Error.StoreCorrupt => return false,
+            Error.StoreIo => return false,
+            Error.TailnetMismatch => return false,
+            Error.Unsupported => return false,
+            Error.WouldBlock => return false,
+            Error.Io => return false,
+            Error.ThreadSpawn => return false,
+            Error.LoginFailed => return false,
+            Error.MagicDNSDisabled => return false,
+            Error.NoCertDomains => return false,
+            Error.CertUnavailable => return false,
+            Error.Tls => return false,
+        }
+        off += n
+    }
+    true
+}
+
+priv fn conn_write_cancel(conn: Conn, data: [u8], deadline_ns: u64, cancel: Shared<std.sync.Atomic<bool>>) -> bool needs { std.sys.Clock } {
+    let off: u64 = 0u64
+    while off < data.len() {
+        if cancel_requested(cancel) { return false }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return false }
+        let rem = deadline_ns - now
+        let wait = if rem < SSH_CANCEL_POLL_NS { rem } else { SSH_CANCEL_POLL_NS }
+        let n = Conn.write_some_timeout(conn, data[off..], wait) catch {
+            Error.Closed => return false,
+            Error.Timeout => return false,
+            Error.BadNetwork => return false,
+            Error.BadAddress => return false,
+            Error.BadPort => return false,
+            Error.ListenerExists => return false,
+            Error.NoFreePort => return false,
+            Error.ConnectionRefused => return false,
+            Error.NotRunning => return false,
+            Error.Busy => return false,
+            Error.BadConfig => return false,
+            Error.MemoryStoreNeedsEphemeral => return false,
+            Error.OAuthUnsupported => return false,
+            Error.IdentityFederationUnsupported => return false,
+            Error.StoreCorrupt => return false,
+            Error.StoreIo => return false,
+            Error.TailnetMismatch => return false,
+            Error.Unsupported => return false,
+            Error.WouldBlock => return false,
+            Error.Io => return false,
+            Error.ThreadSpawn => return false,
+            Error.LoginFailed => return false,
+            Error.MagicDNSDisabled => return false,
+            Error.NoCertDomains => return false,
+            Error.CertUnavailable => return false,
+            Error.Tls => return false,
+        }
+        off += n
+    }
+    true
+}
+
+priv fn SSHPendingPeers.new() -> SSHPendingPeers {
+    SSHPendingPeers { counts: Map.new<str, u64>() }
+}
+
+priv fn release_watch_handle(move watch: Shared<Mutex<SSHWatchState>>) {
+    Shared.release_mutex_with<SSHWatchState>(move watch) { move ws: SSHWatchState => close_watch_state(move ws) }
+}
+
+priv fn cancel_set(cancel: Shared<std.sync.Atomic<bool>>) {
+    Shared.with<std.sync.Atomic<bool>, ()>(cancel, |a: std.sync.Atomic<bool>| {
+        std.sync.Atomic.store(a, true, std.sync.Ordering.Release)
+    })
+}
+
+priv fn policy_opt_equal(a: Option<tailcfg.RawMessage>, b: Option<tailcfg.RawMessage>) -> bool {
+    match a {
+        .Some(ra) => match b {
+            .Some(rb) => ra.text == rb.text,
+            .None => false,
+        }
+        .None => b is .None
+    }
+}
+
+priv fn parse_policy_opt(raw: Option<tailcfg.RawMessage>) -> Option<tailcfg.SSHPolicy> {
+    match raw {
+        .Some(r) => tailcfg.parse_ssh_policy(r),
+        .None => Option.None,
+    }
+}
+
+priv fn SSHWatchState.new(initial: Option<tailcfg.RawMessage>) -> SSHWatchState {
+    let gen: u64 = if initial is .Some(_) { 1u64 } else { 0u64 }
+    SSHWatchState {
+        next_id: 1u64,
+        free: [],
+        tokens: Map.new<u64, u64>(),
+        watches: Vec.new_linear<Option<SSHWatchEntry>>(),
+        policy_gen: gen,
+        policy_raw: clone_policy(initial),
+        policy_parsed: parse_policy_opt(initial),
+    }
+}
+
+priv fn close_watch_state(move ws: SSHWatchState) {
+    let SSHWatchState { next_id: _, free, tokens: _, watches, policy_gen: _, policy_raw: _, policy_parsed: _ } = move ws
+    let mut_watches = watches
+    let conns: Vec<Conn> = []
+    let n = mut_watches.len()
+    for k in 0..n {
+        let got = std.mem.replace<Option<SSHWatchEntry>>(mut mut_watches[k], Option.None)
+        match got {
+            .Some(e) => {
+                let SSHWatchEntry { token: _, conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = e
+                conns.push(conn)
+            }
+            .None => {}
+        }
+    }
+    std.Vec.drain_with<Option<SSHWatchEntry>>(move mut_watches) { move o: Option<SSHWatchEntry> =>
+        match move o {
+            .Some(e) => discard_watch_entry(move e),
+            .None => {}
+        }
+    }
+    std.Vec.drain_with<u64>(move free) { move _x: u64 => {} }
+    close_conn_vec(move conns)
+}
+
+priv fn close_conn_vec(move conns: Vec<Conn>) {
+    std.Vec.drain_with<Conn>(move conns) { move c: Conn => Conn.close(move c) }
+}
+
+priv fn discard_watch_entry(move e: SSHWatchEntry) {
+    let SSHWatchEntry { token: _, conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = move e
+    Conn.close(move conn)
+}
+
+priv fn watch_drain_conns(watch: Shared<Mutex<SSHWatchState>>) -> Vec<Conn> {
+    Shared.with_mutex<SSHWatchState, Vec<Conn>>(watch, |mut ws: SSHWatchState| -> Vec<Conn> {
+        let conns: Vec<Conn> = []
+        let n = ws.watches.len()
+        for k in 0..n {
+            let got = std.mem.replace<Option<SSHWatchEntry>>(mut ws.watches[k], Option.None)
+            match got {
+                .Some(e) => {
+                    let SSHWatchEntry { token: _, conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = e
+                    conns.push(conn)
+                }
+                .None => {}
+            }
+        }
+        ws.tokens = Map.new<u64, u64>()
+        conns
+    })
+}
+
+priv fn watch_contains(ws: SSHWatchState, watch_id: u64) -> bool {
+    ws.tokens.contains(watch_id)
+}
+
+priv fn take_watch(mut ws: SSHWatchState, watch_id: u64) -> Option<SSHWatchEntry> {
+    let slot_opt: Option<u64> = ws.tokens.remove(watch_id)
+    let slot = match slot_opt {
+        .Some(v) => v,
+        .None => return Option.None
+    }
+    if slot >= ws.watches.len() { return Option.None }
+    let got = std.mem.replace<Option<SSHWatchEntry>>(mut ws.watches[slot], Option.None)
+    match got {
+        .Some(e) => {
+            ws.free.push(slot)
+            Option.Some(e)
+        }
+        .None => Option.None,
+    }
+}
+
+priv fn alloc_watch(mut ws: SSHWatchState) -> (u64, u64) {
+    let token = ws.next_id
+    ws.next_id += 1u64
+    let slot: u64 = ws.free.pop() ?? ws.watches.len()
+    if ws.watches.len() <= slot {
+        ws.watches.reserve(slot + 1u64 - ws.watches.len())
+        while ws.watches.len() <= slot {
+            ws.watches.push_linear(Option.None)
+        }
+    }
+    (token, slot)
+}
+
+priv fn watch_policy_generation(watch: Shared<Mutex<SSHWatchState>>) -> u64 {
+    Shared.with_mutex<SSHWatchState, u64>(watch, |mut ws: SSHWatchState| -> u64 { ws.policy_gen })
+}
+
+priv fn watch_policy_raw(watch: Shared<Mutex<SSHWatchState>>) -> Option<tailcfg.RawMessage> {
+    Shared.with_mutex<SSHWatchState, Option<tailcfg.RawMessage>>(watch, |mut ws: SSHWatchState| -> Option<tailcfg.RawMessage> {
+        clone_policy(ws.policy_raw)
+    })
+}
+
+priv fn watch_session_check(watch: Shared<Mutex<SSHWatchState>>, watch_id: u64, known_gen: u64) -> (bool, u64, Option<tailcfg.RawMessage>) {
+    Shared.with_mutex<SSHWatchState, (bool, u64, Option<tailcfg.RawMessage>)>(watch, |mut ws: SSHWatchState| -> (bool, u64, Option<tailcfg.RawMessage>) {
+        let alive = watch_contains(ws, watch_id)
+        let gen = ws.policy_gen
+        let raw: Option<tailcfg.RawMessage> = if gen != known_gen { clone_policy(ws.policy_raw) } else { Option.None }
+        (alive, gen, raw)
+    })
+}
+
+priv fn session_watch_alive(watch: Shared<Mutex<SSHWatchState>>, watch_id: u64) -> bool {
+    Shared.with_mutex<SSHWatchState, bool>(watch, |mut ws: SSHWatchState| -> bool { watch_contains(ws, watch_id) })
+}
+
+priv fn register_ssh_watch(
+    watch: Shared<Mutex<SSHWatchState>>,
+    move conn: Conn,
+    peer: PeerIdentity,
+    peer_ip: std.sys.IpAddr,
+    srv: ssh.Server,
+    policy_gen: u64,
+) -> u64 {
+    let stable = peer.stable_id.clone()
+    let login = peer.user_login.clone()
+    let ssh_user: str = ssh.Server.user(srv)
+    let local_user: str = ssh.Server.local_user(srv)
+    let dur: i64 = ssh.Server.session_duration_ns(srv)
+    let rule_exp: Option<i64> = ssh.Server.rule_expires_wall_ms(srv)
+    let sess_exp: Option<i64> = ssh.Server.session_expires_wall_ms(srv)
+    Shared.with_mutex<SSHWatchState, u64>(watch, |mut ws: SSHWatchState| -> u64 {
+        let alloc = alloc_watch(mut ws)
+        let token = alloc.0
+        let slot = alloc.1
+        ws.tokens.insert(token, slot)
+        let entry = SSHWatchEntry {
+            token,
+            conn,
+            peer_stable_id: stable,
+            peer_ip,
+            peer_login: login,
+            ssh_user,
+            local_user,
+            session_duration_ns: dur,
+            rule_expires_ms: rule_exp,
+            session_expires_ms: sess_exp,
+            policy_gen,
+        }
+        let old = std.mem.replace<Option<SSHWatchEntry>>(mut ws.watches[slot], Option.Some(entry))
+        match move old {
+            .Some(e) => discard_watch_entry(move e),
+            .None => {}
+        }
+        token
+    })
+}
+
+priv fn unregister_ssh_watch(watch: Shared<Mutex<SSHWatchState>>, watch_id: u64) {
+    let old: Option<Conn> = Shared.with_mutex<SSHWatchState, Option<Conn>>(watch, |mut ws: SSHWatchState| -> Option<Conn> {
+        match take_watch(mut ws, watch_id) {
+            .Some(e) => {
+                let SSHWatchEntry { token: _, conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = e
+                Option.Some(conn)
+            }
+            .None => Option.None
+        }
+    })
+    match old {
+        .Some(c) => Conn.close(move c)
+        .None => {}
+    }
+}
+
+priv fn watch_entry_should_revoke(mut e: SSHWatchEntry, policy: Option<tailcfg.SSHPolicy>, policy_gen: u64, now_wall_ms: i64) -> bool {
+    match policy {
+        .None => return true,
+        .Some(pol) => {
+            if e.policy_gen != policy_gen {
+                e.policy_gen = policy_gen
+                let ev = pol.evaluate(e.peer_stable_id, e.peer_ip, e.peer_login, e.ssh_user, now_wall_ms)
+                if !(ev.decision is .Accept) { return true }
+                if ev.local_user != e.local_user { return true }
+                if ev.session_duration_ns != 0i64
+                    && (e.session_duration_ns == 0i64 || ev.session_duration_ns < e.session_duration_ns) {
+                    return true
+                }
+                e.rule_expires_ms = ev.rule_expires_ms
+            }
+        }
+    }
+    match e.rule_expires_ms {
+        .Some(exp) => if now_wall_ms >= exp { return true }
+        .None => {}
+    }
+    match e.session_expires_ms {
+        .Some(exp) => if now_wall_ms >= exp { return true }
+        .None => {}
+    }
+    false
+}
+
+priv fn ssh_watch_tick(watch: Shared<Mutex<SSHWatchState>>, policy_now: Option<Option<tailcfg.RawMessage>>, now_wall_ms: i64) -> Vec<Conn> {
+    Shared.with_mutex<SSHWatchState, Vec<Conn>>(watch, |mut ws: SSHWatchState| -> Vec<Conn> {
+        match policy_now {
+            .Some(newp) => {
+                if !policy_opt_equal(ws.policy_raw, newp) {
+                    ws.policy_gen += 1u64
+                    ws.policy_raw = clone_policy(newp)
+                    ws.policy_parsed = parse_policy_opt(newp)
+                }
+            }
+            .None => {}
+        }
+        let conns: Vec<Conn> = []
+        let gen = ws.policy_gen
+        let n = ws.watches.len()
+        for k in 0..n {
+            let got = std.mem.replace<Option<SSHWatchEntry>>(mut ws.watches[k], Option.None)
+            match got {
+                .Some(entry) => {
+                    let e = entry
+                    let revoke = watch_entry_should_revoke(mut e, ws.policy_parsed, gen, now_wall_ms)
+                    if revoke {
+                        let SSHWatchEntry { token, conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = e
+                        let _ = ws.tokens.remove(token)
+                        conns.push(conn)
+                        ws.free.push(k)
+                    } else {
+                        let old = std.mem.replace<Option<SSHWatchEntry>>(mut ws.watches[k], Option.Some(e))
+                        match move old {
+                            .Some(old_e) => discard_watch_entry(move old_e),
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        conns
+    })
+}
+
+/// Bucket key for the pending handshake cap: stable node ID, then node key, then source IP.
+priv fn pending_peer_key(peer: PeerIdentity, peer_ip: std.sys.IpAddr) -> str {
+    if peer.stable_id.len > 0u64 {
+        let k: str = "sid:"
+        k.push(peer.stable_id)
+        return k
+    }
+    if !tskey.NodePublic.is_zero(peer.node_key) {
+        let k: str = "nkey:"
+        k.push(peer.node_key.to_text())
+        return k
+    }
+    let k: str = "ip:"
+    k.push(peer_ip.text())
+    k
+}
+
+priv fn pending_reserve(pending: Shared<Mutex<SSHPendingPeers>>, peer_id: str) -> bool {
+    let key: str = peer_id.clone()
+    Shared.with_mutex<SSHPendingPeers, bool>(pending, |mut ps: SSHPendingPeers| -> bool {
+        let cur = ps.counts.lookup(key) ?? 0u64
+        if cur >= SSH_MAX_PENDING_PER_PEER { return false }
+        ps.counts.insert(key, cur + 1u64)
+        true
+    })
+}
+
+priv fn pending_release(pending: Shared<Mutex<SSHPendingPeers>>, peer_id: str) {
+    let key: str = peer_id.clone()
+    Shared.with_mutex<SSHPendingPeers, ()>(pending, |mut ps: SSHPendingPeers| {
+        let cur = ps.counts.lookup(key) ?? 0u64
+        if cur <= 1u64 {
+            let _ = ps.counts.remove(key)
+        } else {
+            ps.counts.insert(key, cur - 1u64)
+        }
+    })
+}
+
+priv fn cancel_sleep(cancel: Shared<std.sync.Atomic<bool>>, ms: i64) needs { std.sys.Clock } {
+    let left = ms
+    while left > 0i64 {
+        if cancel_requested(cancel) { return }
+        let step = if left < 5i64 { left } else { 5i64 }
+        std.sys.Clock.sleep(std.time.millis(step))
+        left -= step
+    }
+}
+
+priv fn ssh_watch_entry(move a: SSHWatchArgs) needs { std.sys.Clock } {
+    let SSHWatchArgs { watch, cancel, server } = move a
+    let running = true
+    while running && !cancel_requested(cancel) {
+        let st_res: Result<Status, Error> = try { Server.status(server)? }
+        let now_wall = wall_ms_i64()
+        match move st_res {
+            .Ok(st) => {
+                let conns = ssh_watch_tick(watch, Option.Some(st.ssh_policy), now_wall)
+                close_conn_vec(move conns)
+                cancel_sleep(cancel, SSH_POLICY_POLL_NS.to_i64() / 1_000_000i64)
+            }
+            .Err(err) => {
+                // A failed status read fails closed: deny new logins and revoke all watches.
+                let conns = ssh_watch_tick(watch, Option.Some(Option.None), now_wall)
+                close_conn_vec(move conns)
+                match err {
+                    Error.Closed => break,
+                    Error.NotRunning => break,
+                    _ => cancel_sleep(cancel, SSH_POLICY_POLL_NS.to_i64() / 1_000_000i64)
+                }
+            }
+        }
+    }
+    let left = watch_drain_conns(watch)
+    close_conn_vec(move left)
+    Shared.release_atomic<bool>(move cancel)
+    Server.release(move server)
+    Shared.release_mutex_with<SSHWatchState>(move watch) { move ws: SSHWatchState => close_watch_state(move ws) }
+}
+
+/// ListenSSH announces on the Tailscale network and returns an SSH acceptor. Fails when the node
+/// has no persistent host key instead of silently generating a second key.
+pub fn Server.listen_ssh(server: Server, address: str) -> SSHListener
+    needs { std.sys.Random, std.sys.Clock, std.sys.Threads, std.sys.Env } fails { Error } {
+    let inner = Server.listen(server, "tcp", address)?
+    let seed = match fetch_ssh_host_seed(server) {
+        .Some(s) => s,
+        .None => {
+            Listener.close(move inner)
+            fail Error.StoreIo
+        }
+    }
+    let grace_ns = ssh_login_grace_ns()
+    let init_policy: Option<tailcfg.RawMessage> = match status_q(server) {
+        .Some(st) => st.ssh_policy,
+        .None => Option.None,
+    }
+    let watch_ch = Shared.new_mutex<SSHWatchState>(SSHWatchState.new(init_policy))
+    let pending_ch = Shared.new_mutex<SSHPendingPeers>(SSHPendingPeers.new())
+
+    let results_ch = std.sync.Channel.new<SSHSession>(SSH_RESULT_QUEUE_CAP)
+    let results_rx = std.sync.Channel.with_receiver<SSHSession, std.sync.Receiver<SSHSession>>(results_ch, |r: std.sync.Receiver<SSHSession>| -> std.sync.Receiver<SSHSession> {
+        std.sync.Receiver.share<SSHSession>(r)
+    })
+    let base_result_tx = std.sync.Channel.sink<SSHSession>(results_ch)
+    let job_ch = std.sync.Channel.new<SSHHandshakeJob>(SSH_JOB_QUEUE_CAP)
+    let job_tx = std.sync.Channel.sink<SSHHandshakeJob>(job_ch)
+    let cancel = Shared.new_atomic<bool>(false)
+    let workers: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let opts = std.sys.Thread.Options {
+        name: Option.Some("tsnet-ssh-hs"),
+        stack_bytes: Option.Some(SSH_WORKER_STACK_BYTES),
+    }
+
+    let spawn_failed: bool = for _ in 0..SSH_WORKER_COUNT {
+        let job_rx = std.sync.Channel.with_receiver<SSHHandshakeJob, std.sync.Receiver<SSHHandshakeJob>>(job_ch, |r: std.sync.Receiver<SSHHandshakeJob>| -> std.sync.Receiver<SSHHandshakeJob> {
+            std.sync.Receiver.share<SSHHandshakeJob>(r)
+        })
+        let args = SSHWorkerArgs {
+            job_rx,
+            result_tx: std.sync.Sink.share<SSHSession>(base_result_tx),
+            cancel: Shared.share<std.sync.Atomic<bool>>(cancel),
+            server: Server.share(server),
+            watch: Shared.share<Mutex<SSHWatchState>>(watch_ch),
+            pending: Shared.share<Mutex<SSHPendingPeers>>(pending_ch),
+        }
+        let spawned = std.sys.Thread.spawn<SSHWorkerArgs, ()>(move args, opts, { move a => ssh_worker_entry(move a) })
+        match move spawned {
+            .Ok(t) => workers.push_linear(t),
+            .Err(e) => {
+                let SSHWorkerArgs { job_rx: rx, result_tx: rtx, cancel: wc, server: ws, watch: ww, pending: wp } = move e.arg
+                Shared.release_atomic<bool>(move wc)
+                std.sync.Sink.release<SSHSession>(move rtx)
+                std.sync.Receiver.release<SSHHandshakeJob>(move rx)
+                Server.release(move ws)
+                release_watch_handle(move ww)
+                Shared.release_mutex<SSHPendingPeers>(move wp)
+                break true
+            }
+        }
+    } else { false }
+
+    if spawn_failed || workers.len() < SSH_WORKER_COUNT {
+        std.sync.Sink.release<SSHSession>(move base_result_tx)
+        std.sync.Sink.release<SSHHandshakeJob>(move job_tx)
+        cancel_set(cancel)
+        Shared.release_atomic<bool>(move cancel)
+        std.Vec.drain_with<std.sys.Thread<()>>(move workers, |move t: std.sys.Thread<()>| { let _ = std.sys.Thread.join(move t) })
+        std.sync.Receiver.release<SSHSession>(move results_rx)
+        std.sync.Channel.close_drain<SSHSession>(move results_ch, |move s: SSHSession| discard_session(move s))
+        std.sync.Channel.close_drain<SSHHandshakeJob>(move job_ch, |move j: SSHHandshakeJob| {
+            let SSHHandshakeJob { conn, seed, peer: _, peer_ip: _, deadline_ns: _ } = move j
+            let mut_seed = seed
+            std.mem.volatile_zero(mut mut_seed)
+            Conn.close(move conn)
+        })
+        release_watch_handle(move watch_ch)
+        Shared.release_mutex<SSHPendingPeers>(move pending_ch)
+        Listener.close(move inner)
+        fail Error.ThreadSpawn
+    }
+
+    std.sync.Sink.release<SSHSession>(move base_result_tx)
+    let watch_args = SSHWatchArgs {
+        watch: Shared.share<Mutex<SSHWatchState>>(watch_ch),
+        cancel: Shared.share<std.sync.Atomic<bool>>(cancel),
+        server: Server.share(server),
+    }
+    let watcher_res = std.sys.Thread.spawn<SSHWatchArgs, ()>(
+        move watch_args,
+        std.sys.Thread.Options { name: Option.Some("tsnet-ssh-watch"), stack_bytes: Option.Some(SSH_WORKER_STACK_BYTES) },
+        { move a => ssh_watch_entry(move a) },
+    )
+    let watcher = match move watcher_res {
+        .Ok(t) => Option.Some(t),
+        .Err(e) => {
+            let SSHWatchArgs { watch: ww, cancel: wc, server: ws } = move e.arg
+            release_watch_handle(move ww)
+            Shared.release_atomic<bool>(move wc)
+            Server.release(move ws)
+            std.sync.Sink.release<SSHHandshakeJob>(move job_tx)
+            cancel_set(cancel)
+            Shared.release_atomic<bool>(move cancel)
+            std.Vec.drain_with<std.sys.Thread<()>>(move workers, |move t: std.sys.Thread<()>| { let _ = std.sys.Thread.join(move t) })
+            std.sync.Receiver.release<SSHSession>(move results_rx)
+            std.sync.Channel.close_drain<SSHSession>(move results_ch, |move s: SSHSession| discard_session(move s))
+            std.sync.Channel.close_drain<SSHHandshakeJob>(move job_ch, |move j: SSHHandshakeJob| {
+                let SSHHandshakeJob { conn, seed, peer: _, peer_ip: _, deadline_ns: _ } = move j
+                let mut_seed = seed
+                std.mem.volatile_zero(mut mut_seed)
+                Conn.close(move conn)
+            })
+            release_watch_handle(move watch_ch)
+            Shared.release_mutex<SSHPendingPeers>(move pending_ch)
+            Listener.close(move inner)
+            fail Error.ThreadSpawn
+        }
+    }
+
+    let accept_args = SSHAcceptArgs {
+        raw_listener: Listener.share(inner),
+        server: Server.share(server),
+        host_seed: seed,
+        cancel: Shared.share<std.sync.Atomic<bool>>(cancel),
+        job_tx,
+        grace_ns,
+        watch: Shared.share<Mutex<SSHWatchState>>(watch_ch),
+        pending: Shared.share<Mutex<SSHPendingPeers>>(pending_ch),
+    }
+    let acceptor_res = std.sys.Thread.spawn<SSHAcceptArgs, ()>(
+        move accept_args,
+        std.sys.Thread.Options { name: Option.Some("tsnet-ssh-accept"), stack_bytes: Option.Some(SSH_WORKER_STACK_BYTES) },
+        { move a => ssh_accept_entry(move a) },
+    )
+    let acceptor = match move acceptor_res {
+        .Ok(t) => Option.Some(t),
+        .Err(e) => {
+            let SSHAcceptArgs { raw_listener, server: srv, host_seed: hs, cancel: ac, job_tx: jt, grace_ns: _, watch: aw, pending: ap } = move e.arg
+            let mut_hs = hs
+            std.mem.volatile_zero(mut mut_hs)
+            std.sync.Sink.release<SSHHandshakeJob>(move jt)
+            Shared.release_atomic<bool>(move ac)
+            Server.release(move srv)
+            Listener.close(move raw_listener)
+            release_watch_handle(move aw)
+            Shared.release_mutex<SSHPendingPeers>(move ap)
+            Listener.close(move inner)
+            cancel_set(cancel)
+            Shared.release_atomic<bool>(move cancel)
+            std.Vec.drain_with<std.sys.Thread<()>>(move workers, |move t: std.sys.Thread<()>| { let _ = std.sys.Thread.join(move t) })
+            match move watcher {
+                .Some(t) => { let _ = std.sys.Thread.join(move t) }
+                .None => {}
+            }
+            std.sync.Receiver.release<SSHSession>(move results_rx)
+            std.sync.Channel.close_drain<SSHSession>(move results_ch, |move s: SSHSession| discard_session(move s))
+            std.sync.Channel.close_drain<SSHHandshakeJob>(move job_ch, |move j: SSHHandshakeJob| {
+                let SSHHandshakeJob { conn, seed, peer: _, peer_ip: _, deadline_ns: _ } = move j
+                let mut_seed = seed
+                std.mem.volatile_zero(mut mut_seed)
+                Conn.close(move conn)
+            })
+            release_watch_handle(move watch_ch)
+            Shared.release_mutex<SSHPendingPeers>(move pending_ch)
+            fail Error.ThreadSpawn
+        }
+    }
+
+    let srv = Server.share(server)
+    SSHListener {
+        inner,
+        server: srv,
+        cancel,
+        results: Option.Some(results_ch),
+        job_ch: Option.Some(job_ch),
+        results_rx,
+        acceptor,
+        workers,
+        watcher,
+        watch: watch_ch,
+        pending: pending_ch,
+        host_seed: seed,
+    }
+}
+
+priv fn ssh_accept_entry(move a: SSHAcceptArgs) needs { std.sys.Clock } {
+    let SSHAcceptArgs { raw_listener, server, host_seed, cancel, job_tx, grace_ns, watch, pending } = move a
+    let running = true
+    while running {
+        if cancel_requested(cancel) { break }
+        let raw_res = conn_accept_q(raw_listener, 0u64)
+        let inner = match move raw_res {
+            .Ok(c) => c,
+            .Err(Error.Timeout) => continue,
+            .Err(_) => break,
+        }
+        let accepted_ns = std.sys.Clock.now()
+        let deadline_ns = accepted_ns + grace_ns
+        if std.sys.Clock.now() >= deadline_ns {
+            Conn.close(move inner)
+            continue
+        }
+        let peer_ip = Conn.remote_addr(inner).ip()
+        let peer = match whois_q(server, peer_ip) {
+            .Some(p) => p,
+            .None => {
+                Conn.close(move inner)
+                continue
+            }
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            Conn.close(move inner)
+            continue
+        }
+        let cap_key = pending_peer_key(peer, peer_ip)
+        if !pending_reserve(pending, cap_key) {
+            Conn.close(move inner)
+            continue
+        }
+        let job = SSHHandshakeJob {
+            conn: inner,
+            seed: host_seed,
+            peer,
+            peer_ip,
+            deadline_ns,
+        }
+        let sent = std.sync.Sink.try_send<SSHHandshakeJob>(job_tx, move job)
+        match move sent {
+            .Ok(()) => {}
+            .Err(.Full { item }) => {
+                let SSHHandshakeJob { conn, seed, peer: jpeer, peer_ip: jip, deadline_ns: _ } = move item
+                let jkey = pending_peer_key(jpeer, jip)
+                pending_release(pending, jkey)
+                let mut_seed = seed
+                std.mem.volatile_zero(mut mut_seed)
+                Conn.close(move conn)
+            }
+            .Err(.Closed { item }) => {
+                let SSHHandshakeJob { conn, seed, peer: jpeer, peer_ip: jip, deadline_ns: _ } = move item
+                let jkey = pending_peer_key(jpeer, jip)
+                pending_release(pending, jkey)
+                let mut_seed = seed
+                std.mem.volatile_zero(mut mut_seed)
+                Conn.close(move conn)
+                break
+            }
+        }
+    }
+    std.sync.Sink.release<SSHHandshakeJob>(move job_tx)
+    Shared.release_atomic<bool>(move cancel)
+    Server.release(move server)
+    release_watch_handle(move watch)
+    Shared.release_mutex<SSHPendingPeers>(move pending)
+    Listener.close(move raw_listener)
+    let mut_hs = host_seed
+    std.mem.volatile_zero(mut mut_hs)
+}
+
+priv fn ssh_worker_entry(move a: SSHWorkerArgs) needs { std.sys.Clock, std.sys.Random } {
+    let SSHWorkerArgs { job_rx, result_tx, cancel, server, watch, pending } = move a
+    let running = true
+    while running {
+        if cancel_requested(cancel) { break }
+        let got: Result<SSHHandshakeJob, std.sync.ChannelClosed> = try { job_rx.recv()? }
+        let job = match move got {
+            .Ok(j) => j,
+            .Err(_) => break,
+        }
+        let SSHHandshakeJob { conn, seed, peer, peer_ip, deadline_ns } = move job
+        let peer_id: str = pending_peer_key(peer, peer_ip)
+        if cancel_requested(cancel) || std.sys.Clock.now() >= deadline_ns {
+            pending_release(pending, peer_id)
+            let mut_seed = seed
+            std.mem.volatile_zero(mut mut_seed)
+            Conn.close(move conn)
+            continue
+        }
+        let session_res = ssh_handshake(move conn, seed, move peer, peer_ip, deadline_ns, cancel, server, watch)
+        pending_release(pending, peer_id)
+        let mut_seed = seed
+        std.mem.volatile_zero(mut mut_seed)
+        match move session_res {
+            .Ok(sess) => {
+                if cancel_requested(cancel) {
+                    SSHSession.close(move sess)
+                } else {
+                    let sent = std.sync.Sink.try_send<SSHSession>(result_tx, move sess)
+                    match move sent {
+                        .Ok(()) => {}
+                        .Err(.Full { item }) => SSHSession.close(move item),
+                        .Err(.Closed { item }) => {
+                            SSHSession.close(move item)
+                            break
+                        }
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    Shared.release_atomic<bool>(move cancel)
+    std.sync.Sink.release<SSHSession>(move result_tx)
+    std.sync.Receiver.release<SSHHandshakeJob>(move job_rx)
+    Server.release(move server)
+    release_watch_handle(move watch)
+    Shared.release_mutex<SSHPendingPeers>(move pending)
+}
+
+priv fn conn_read_timeout_q(conn: Conn, mut rx: std.bytes.Bytes, max: u64, timeout_ns: u64) -> Result<u64, Error> {
+    try { Conn.read_timeout(conn, mut rx, max, timeout_ns)? }
+}
+
+priv fn conn_accept_q(listener: Listener, timeout_ns: u64) -> Result<Conn, Error> {
+    try { Listener.accept_timeout(listener, timeout_ns)? }
+}
+
+priv fn wall_ms_i64() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+priv fn clone_policy(p: Option<tailcfg.RawMessage>) -> Option<tailcfg.RawMessage> {
+    match p {
+        .Some(r) => Option.Some(tailcfg.RawMessage { text: r.text.clone() }),
+        .None => Option.None,
+    }
+}
+
+priv fn whois_q(server: Server, ip: std.sys.IpAddr) -> Option<PeerIdentity> {
+    let r: Result<Option<PeerIdentity>, Error> = try { Server.whois(server, ip)? }
+    match move r {
+        .Ok(v) => v,
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn status_q(server: Server) -> Option<Status> {
+    let r: Result<Status, Error> = try { Server.status(server)? }
+    match move r {
+        .Ok(v) => Option.Some(v)
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn ssh_handshake(
+    move inner: Conn,
+    seed: [u8; 32],
+    move peer: PeerIdentity,
+    peer_ip: std.sys.IpAddr,
+    deadline_ns: u64,
+    cancel: Shared<std.sync.Atomic<bool>>,
+    server: Server,
+    watch: Shared<Mutex<SSHWatchState>>,
+) -> Result<SSHSession, Error> needs { std.sys.Clock, std.sys.Random } {
+    let ssh_peer = ssh.Peer {
+        stable_id: peer.stable_id.clone(),
+        ip: peer_ip,
+        user_login: peer.user_login.clone(),
+    }
+    let srv = ssh.Server.new(seed, Option.None, ssh_peer)
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let events: Vec<ssh.Event> = []
+    let policy_gen: u64 = 0u64
+    loop {
+        if cancel_requested(cancel) || std.sys.Clock.now() >= deadline_ns {
+            ssh.Server.wipe(mut srv)
+            Conn.close(move inner)
+            return Result.Err(Error.Closed)
+        }
+        let gen_now = watch_policy_generation(watch)
+        if gen_now != policy_gen {
+            let raw_new = watch_policy_raw(watch)
+            ssh.Server.set_policy(mut srv, raw_new)
+            policy_gen = gen_now
+        }
+        let now_wall = wall_ms_i64()
+        out.clear()
+        events.clear()
+        let input_view = rx.view_of()
+        let feed_res: Result<(), ssh.Error> = try {
+            ssh.Server.feed(mut srv, input_view, now_wall, mut out, mut events)?
+        }
+        rx.clear()
+        if out.len() > 0u64 {
+            if !conn_write_cancel(inner, out.view_of(), deadline_ns, cancel) {
+                ssh.Server.wipe(mut srv)
+                Conn.close(move inner)
+                return Result.Err(Error.Closed)
+            }
+            out.clear()
+        }
+        match move feed_res {
+            .Ok(()) => {}
+            .Err(e) => {
+                ssh.Server.wipe(mut srv)
+                Conn.close(move inner)
+                return Result.Err(map_ssh_error(e))
+            }
+        }
+        if srv.session_open() {
+            let gen2 = watch_policy_generation(watch)
+            if gen2 != policy_gen {
+                let raw2 = watch_policy_raw(watch)
+                ssh.Server.set_policy(mut srv, raw2)
+                policy_gen = gen2
+            }
+            let now2 = wall_ms_i64()
+            out.clear()
+            events.clear()
+            let er: Result<bool, ssh.Error> = try { ssh.Server.enforce_policy(mut srv, now2, mut out, mut events)? }
+            let revoked = match move er {
+                .Ok(v) => v
+                .Err(e) => {
+                    ssh.Server.wipe(mut srv)
+                    Conn.close(move inner)
+                    return Result.Err(map_ssh_error(e))
+                }
+            }
+            if out.len() > 0u64 {
+                if !conn_write_cancel(inner, out.view_of(), deadline_ns, cancel) {
+                    ssh.Server.wipe(mut srv)
+                    Conn.close(move inner)
+                    return Result.Err(Error.Closed)
+                }
+                out.clear()
+            }
+            if revoked || srv.is_closed() {
+                ssh.Server.wipe(mut srv)
+                Conn.close(move inner)
+                return Result.Err(Error.Closed)
+            }
+            let watch_id = register_ssh_watch(watch, Conn.share(inner), peer, peer_ip, srv, policy_gen)
+            let sess_watch = Shared.share<Mutex<SSHWatchState>>(watch)
+            let session = SSHSession {
+                inner,
+                ssh: srv,
+                server: Server.share(server),
+                tx: std.bytes.Bytes.with_capacity(4096u64),
+                rx,
+                peer,
+                watch: sess_watch,
+                watch_id,
+                policy_gen,
+                closed: false,
+                write_closed: false,
+                io_error: false,
+            }
+            return Result.Ok(session)
+        }
+        if srv.is_closed() {
+            ssh.Server.wipe(mut srv)
+            Conn.close(move inner)
+            return Result.Err(Error.Closed)
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            ssh.Server.wipe(mut srv)
+            Conn.close(move inner)
+            return Result.Err(Error.Timeout)
+        }
+        let rem = deadline_ns - now
+        let wait = if rem < SSH_CANCEL_POLL_NS { rem } else { SSH_CANCEL_POLL_NS }
+        rx.clear()
+        let r = conn_read_timeout_q(inner, mut rx, 65536u64, wait)
+        match move r {
+            .Ok(n) => {
+                if n == 0u64 {
+                    ssh.Server.wipe(mut srv)
+                    Conn.close(move inner)
+                    return Result.Err(Error.Closed)
+                }
+            }
+            .Err(Error.Timeout) => {}
+            .Err(e) => {
+                ssh.Server.wipe(mut srv)
+                Conn.close(move inner)
+                return Result.Err(e)
+            }
+        }
+    }
+    Result.Err(Error.Closed)
+}
+
+/// Accepts the next completed SSH session. Stalled peers handshake on worker threads and do not
+/// block this call. Fails `Closed` when the listener closes.
+pub fn SSHListener.accept(listener: SSHListener) -> SSHSession fails { Error } {
+    let r: Result<SSHSession, std.sync.ChannelClosed> = try { listener.results_rx.recv()? }
+    match move r {
+        .Ok(sess) => sess,
+        .Err(_) => fail Error.Closed,
+    }
+}
+
+/// Accepts the next completed SSH session, waiting up to `timeout_ns` (0 means no timeout).
+pub fn SSHListener.accept_timeout(listener: SSHListener, timeout_ns: u64) -> SSHSession fails { Error } {
+    if timeout_ns == 0u64 { return SSHListener.accept(listener)? }
+    let r = listener.results_rx.recv_timeout(timeout_ns)
+    match move r {
+        .Ok(sess) => sess,
+        .Err(.Timeout) => fail Error.Timeout,
+        .Err(.Closed) => fail Error.Closed,
+    }
+}
+
+priv fn flush_session_tx(mut sess: SSHSession) -> bool needs { std.sys.Clock } {
+    if sess.tx.len() == 0u64 { return true }
+    let deadline = std.sys.Clock.now() + SSH_SESSION_WRITE_TIMEOUT_NS
+    let ok = conn_write_until(sess.inner, sess.tx.view_of(), deadline)
+    sess.tx.clear()
+    if !ok {
+        sess.closed = true
+        sess.io_error = true
+    }
+    ok
+}
+
+/// Refreshes the cached policy generation and enforces policy/rule/session deadlines. The
+/// listener watch thread also enforces them independently of application I/O. Flushes any close
+/// frames into `tx`. Returns false after revocation or closure.
+priv fn session_refresh(mut sess: SSHSession) -> bool needs { std.sys.Clock, std.sys.Random } {
+    if sess.closed { return false }
+    let chk = watch_session_check(sess.watch, sess.watch_id, sess.policy_gen)
+    let alive = chk.0
+    let gen = chk.1
+    let raw_new = chk.2
+    if !alive {
+        sess.closed = true
+        return false
+    }
+    if gen != sess.policy_gen {
+        ssh.Server.set_policy(mut sess.ssh, raw_new)
+        sess.policy_gen = gen
+    }
+    sess.tx.clear()
+    let events: Vec<ssh.Event> = []
+    let now_wall = wall_ms_i64()
+    let er: Result<bool, ssh.Error> = try { ssh.Server.enforce_policy(mut sess.ssh, now_wall, mut sess.tx, mut events)? }
+    let ran = match move er {
+        .Ok(v) => v
+        .Err(_) => {
+            unregister_ssh_watch(sess.watch, sess.watch_id)
+            sess.closed = true
+            sess.io_error = true
+            return false
+        }
+    }
+    if sess.tx.len() > 0u64 {
+        if !flush_session_tx(mut sess) { return false }
+    }
+    if ran || sess.ssh.is_closed() || sess.ssh.revoked() {
+        unregister_ssh_watch(sess.watch, sess.watch_id)
+        sess.closed = true
+        return false
+    }
+    true
+}
+
+priv fn session_wait_ns(sess: SSHSession) -> u64 needs { std.sys.Clock } {
+    let max_wait = SSH_POLICY_POLL_NS
+    let max_ms = max_wait / 1_000_000u64
+    let now_wall = wall_ms_i64()
+    match ssh.Server.next_deadline_wall_ms(sess.ssh) {
+        .Some(deadline) => {
+            let diff_ms = deadline - now_wall
+            if diff_ms <= 0i64 { return 1_000_000u64 }
+            // Compare before converting to nanoseconds so far-future ruleExpires cannot overflow.
+            if diff_ms.to_u64() >= max_ms { return max_wait }
+            let ns = diff_ms.to_u64() * 1_000_000u64
+            if ns < max_wait { ns } else { max_wait }
+        }
+        .None => max_wait,
+    }
+}
+
+priv fn session_read_step(mut sess: SSHSession, wait_ns: u64) -> bool needs { std.sys.Clock, std.sys.Random } {
+    sess.rx.clear()
+    let r = conn_read_timeout_q(sess.inner, mut sess.rx, 65536u64, wait_ns)
+    let n = match move r {
+        .Ok(v) => v
+        .Err(Error.Timeout) => return true
+        .Err(_) => {
+            sess.closed = true
+            if !session_watch_alive(sess.watch, sess.watch_id) { return false }
+            sess.io_error = true
+            return false
+        }
+    }
+    if n == 0u64 {
+        sess.closed = true
+        return false
+    }
+    sess.tx.clear()
+    let events: Vec<ssh.Event> = []
+    let input_view = sess.rx.view_of()
+    let now_wall = wall_ms_i64()
+    let feed_res: Result<(), ssh.Error> = try {
+        ssh.Server.feed(mut sess.ssh, input_view, now_wall, mut sess.tx, mut events)?
+    }
+    sess.rx.clear()
+    if sess.tx.len() > 0u64 {
+        if !flush_session_tx(mut sess) {
+            if !session_watch_alive(sess.watch, sess.watch_id) { sess.io_error = false }
+            return false
+        }
+    }
+    match move feed_res {
+        .Ok(()) => true,
+        .Err(_) => {
+            sess.closed = true
+            sess.io_error = true
+            false
+        }
+    }
+}
+
+/// Reads up to `max` bytes of session stdin. Returns 0 at peer EOF, close or policy revocation.
+pub fn SSHSession.read(mut sess: SSHSession, mut buf: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let want: u64 = if max == 0u64 { 1u64 } else { max }
+    loop {
+        if !session_refresh(mut sess) {
+            if sess.io_error { fail Error.Closed }
+            return 0u64
+        }
+        sess.tx.clear()
+        let got_res: Result<u64, ssh.Error> = try {
+            ssh.Server.read_session_data(mut sess.ssh, mut buf, want, mut sess.tx)?
+        }
+        if sess.tx.len() > 0u64 {
+            if !flush_session_tx(mut sess) { fail Error.Closed }
+        }
+        let got = match move got_res {
+            .Ok(n) => n
+            .Err(_) => {
+                sess.closed = true
+                fail Error.Closed
+            }
+        }
+        if got > 0u64 { return got }
+        if sess.closed || sess.ssh.peer_eof() || sess.ssh.is_closed() { return 0u64 }
+        let wait = session_wait_ns(sess)
+        if !session_read_step(mut sess, wait) {
+            if sess.io_error { fail Error.Closed }
+            return 0u64
+        }
+    }
+    0u64
+}
+
+/// Writes session stdout. Waits for window updates when the peer's receive window is full, with
+/// bounded write deadlines and periodic policy checks.
+pub fn SSHSession.write(mut sess: SSHSession, data: [u8]) needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    if sess.write_closed || sess.closed { fail Error.Closed }
+    let off: u64 = 0u64
+    while off < data.len() {
+        if !session_refresh(mut sess) { fail Error.Closed }
+        sess.tx.clear()
+        let res: Result<ssh.WriteResult, ssh.Error> = try {
+            ssh.Server.write_session_data(mut sess.ssh, data[off..], mut sess.tx)?
+        }
+        if sess.tx.len() > 0u64 {
+            if !flush_session_tx(mut sess) { fail Error.Closed }
+        }
+        let wr = match move res {
+            .Ok(v) => v
+            .Err(_) => fail Error.Closed,
+        }
+        match wr {
+            .Sent(n) => {
+                if n == 0u64 { fail Error.Closed }
+                off += n
+            }
+            .Closed => fail Error.Closed,
+            .Blocked => {
+                let wait = session_wait_ns(sess)
+                if !session_read_step(mut sess, wait) { fail Error.Closed }
+            }
+        }
+    }
+}
+
+/// Sends an SSH exit status. The caller closes the session separately.
+pub fn SSHSession.exit(mut sess: SSHSession, code: u32) needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    if sess.closed || sess.ssh.channel_closed() { return }
+    if !session_refresh(mut sess) { return }
+    sess.tx.clear()
+    let res: Result<(), ssh.Error> = try { ssh.Server.exit_session(mut sess.ssh, code, mut sess.tx)? }
+    if sess.tx.len() > 0u64 {
+        if !flush_session_tx(mut sess) { fail Error.Closed }
+    }
+    match move res {
+        .Ok(()) => {}
+        .Err(_) => fail Error.Closed,
+    }
+}
+
+priv fn discard_session(move sess: SSHSession) {
+    let SSHSession { inner, ssh: srv, server, tx, rx, peer, watch, watch_id, policy_gen: _, closed, write_closed, io_error } = move sess
+    let _ = tx
+    let _ = rx
+    let _ = peer
+    let _ = closed
+    let _ = write_closed
+    let _ = io_error
+    unregister_ssh_watch(watch, watch_id)
+    release_watch_handle(move watch)
+    ssh.Server.wipe(mut srv)
+    Server.release(move server)
+    Conn.close(move inner)
+}
+
+/// Sends CHANNEL_EOF, CHANNEL_CLOSE and closes the underlying connection.
+pub fn SSHSession.close(move sess: SSHSession) needs { std.sys.Clock, std.sys.Random } {
+    let SSHSession { inner, ssh: srv, server, tx, rx, peer, watch, watch_id, policy_gen: _, closed, write_closed, io_error } = move sess
+    let _ = rx
+    let _ = peer
+    let _ = closed
+    let _ = write_closed
+    let _ = io_error
+    tx.clear()
+    let r: Result<(), ssh.Error> = try { ssh.Server.close_session(mut srv, mut tx)? }
+    match move r {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+    if tx.len() > 0u64 {
+        let deadline = std.sys.Clock.now() + SSH_SESSION_WRITE_TIMEOUT_NS
+        let _ = conn_write_until(inner, tx.view_of(), deadline)
+        tx.clear()
+    }
+    unregister_ssh_watch(watch, watch_id)
+    release_watch_handle(move watch)
+    ssh.Server.wipe(mut srv)
+    Server.release(move server)
+    Conn.close(move inner)
+}

@@ -1,0 +1,253 @@
+// Ported from golang.org/x/crypto/ssh/messages.go and RFC 4251-4254 (BSD-3-Clause)
+/// SSH-2 wire primitives: bounds-checked readers, string/name-list/mpint encoders and message
+/// numbers. Every read is bounds-checked; malformed input returns a typed error and never traps.
+namespace ssh
+
+/// Server identification line without CRLF.
+pub const SERVER_VERSION: str = "SSH-2.0-tailvein_0.1"
+
+/// Maximum packet payload we ever create or accept (Go x/crypto/ssh `maxPacket = 256 KiB`).
+pub const MAX_PACKET: u64 = 256u64 * 1024u64
+/// Maximum payload length we write in one SSH packet.
+pub const MAX_PAYLOAD: u64 = MAX_PACKET - 512u64
+
+/// Maximum SSH version line length, RFC 4253 section 4.2.
+pub const MAX_VERSION_LINE: u64 = 255u64
+/// Maximum preamble lines before the client version line.
+pub const MAX_PREAMBLE_LINES: u64 = 1024u64
+
+/// SSH message numbers (RFC 4253, 4252, 4254, 8308).
+pub const MSG_DISCONNECT: u8 = 1u8
+pub const MSG_IGNORE: u8 = 2u8
+pub const MSG_UNIMPLEMENTED: u8 = 3u8
+pub const MSG_DEBUG: u8 = 4u8
+pub const MSG_SERVICE_REQUEST: u8 = 5u8
+pub const MSG_SERVICE_ACCEPT: u8 = 6u8
+pub const MSG_EXT_INFO: u8 = 7u8
+pub const MSG_KEXINIT: u8 = 20u8
+pub const MSG_NEWKEYS: u8 = 21u8
+pub const MSG_KEX_ECDH_INIT: u8 = 30u8
+pub const MSG_KEX_ECDH_REPLY: u8 = 31u8
+pub const MSG_USERAUTH_REQUEST: u8 = 50u8
+pub const MSG_USERAUTH_FAILURE: u8 = 51u8
+pub const MSG_USERAUTH_SUCCESS: u8 = 52u8
+pub const MSG_USERAUTH_BANNER: u8 = 53u8
+pub const MSG_GLOBAL_REQUEST: u8 = 80u8
+pub const MSG_REQUEST_SUCCESS: u8 = 81u8
+pub const MSG_REQUEST_FAILURE: u8 = 82u8
+pub const MSG_CHANNEL_OPEN: u8 = 90u8
+pub const MSG_CHANNEL_OPEN_CONFIRMATION: u8 = 91u8
+pub const MSG_CHANNEL_OPEN_FAILURE: u8 = 92u8
+pub const MSG_CHANNEL_WINDOW_ADJUST: u8 = 93u8
+pub const MSG_CHANNEL_DATA: u8 = 94u8
+pub const MSG_CHANNEL_EXTENDED_DATA: u8 = 95u8
+pub const MSG_CHANNEL_EOF: u8 = 96u8
+pub const MSG_CHANNEL_CLOSE: u8 = 97u8
+pub const MSG_CHANNEL_REQUEST: u8 = 98u8
+pub const MSG_CHANNEL_SUCCESS: u8 = 99u8
+pub const MSG_CHANNEL_FAILURE: u8 = 100u8
+
+/// Disconnect reason codes (RFC 4253 section 11.1).
+pub const DISCONNECT_PROTOCOL_ERROR: u32 = 2u32
+pub const DISCONNECT_KEY_EXCHANGE_FAILED: u32 = 3u32
+pub const DISCONNECT_BY_APPLICATION: u32 = 11u32
+
+/// Channel open failure reason codes (RFC 4254 section 5.1).
+pub const OPEN_ADMINISTRATIVELY_PROHIBITED: u32 = 1u32
+pub const OPEN_UNKNOWN_CHANNEL_TYPE: u32 = 3u32
+
+/// KEXINIT algorithm names.
+pub const KEX_CURVE25519_SHA256: str = "curve25519-sha256"
+pub const KEX_CURVE25519_SHA256_LIBSSH: str = "curve25519-sha256@libssh.org"
+pub const KEX_STRICT_CLIENT: str = "kex-strict-c-v00@openssh.com"
+pub const KEX_STRICT_SERVER: str = "kex-strict-s-v00@openssh.com"
+pub const EXT_INFO_CLIENT: str = "ext-info-c"
+pub const HOSTKEY_ED25519: str = "ssh-ed25519"
+pub const CIPHER_CHACHA20_POLY1305: str = "chacha20-poly1305@openssh.com"
+pub const COMPRESSION_NONE: str = "none"
+
+/// SSH-2 protocol failures. No variant echoes remote bytes.
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    /// Input ended or a field is shorter than its declared length.
+    Truncated
+    /// The client version line is missing, too long, or not SSH-2.
+    BadVersion
+    /// A field is malformed or a message is not allowed in the current phase.
+    Protocol
+    /// A packet length is larger than [[MAX_PACKET]] or too small.
+    BadPacket
+    /// A ChaCha20-Poly1305 tag did not verify.
+    MacFailure
+    /// X25519 produced an all-zero secret (low-order peer key).
+    LowOrderPoint
+    /// No common key exchange, host key or cipher algorithm.
+    NoCommonAlgorithm
+    /// The `none` auth request was denied by policy or its method is unsupported.
+    AuthFailed
+    /// The SSH transport or channel is closed.
+    Closed
+    /// The random source failed.
+    Random
+    /// A channel window would overflow or was exceeded by the peer.
+    WindowExceeded
+    /// A channel is not open.
+    NotOpen
+    /// The peer requested an unimplemented feature (rekey, extra channels, checksum).
+    Unsupported
+}
+
+/// A bounds-checked cursor over one SSH payload string.
+@derive(Copy)
+priv struct Reader {
+    b: [u8]
+    at: u64
+}
+
+priv fn reader(b: [u8]) -> Reader {
+    Reader { b, at: 0u64 }
+}
+
+priv fn remaining(r: Reader) -> u64 {
+    if r.at >= r.b.len { 0u64 } else { r.b.len - r.at }
+}
+
+priv fn read_u8(mut r: Reader) -> u8 fails { Error } {
+    if remaining(r) < 1u64 { fail Error.Truncated }
+    let v: u8 = r.b[r.at]
+    r.at += 1u64
+    v
+}
+
+priv fn read_bool(mut r: Reader) -> bool fails { Error } {
+    let v = read_u8(mut r)?
+    if v == 0u8 { return false }
+    if v == 1u8 { return true }
+    fail Error.Protocol
+}
+
+priv fn read_u32(mut r: Reader) -> u32 fails { Error } {
+    if remaining(r) < 4u64 { fail Error.Truncated }
+    let v: u32 = std.bytes.load_u32_be(r.b, r.at)
+    r.at += 4u64
+    v
+}
+
+/// Reads an SSH `string` and returns a view into the reader bytes.
+priv fn read_string_raw(mut r: Reader) -> [u8] fails { Error } {
+    let len: u64 = read_u32(mut r)?.to_u64()
+    if len > remaining(r) { fail Error.Truncated }
+    let start: u64 = r.at
+    r.at += len
+    r.b[start..start + len]
+}
+
+/// Reads an SSH `string` as owned UTF-8 text.
+priv fn read_string_str(mut r: Reader) -> str fails { Error } {
+    let raw = read_string_raw(mut r)?
+    std.text.from_utf8_slice(raw) catch { std.Malformed { at: _ } => fail Error.Protocol }
+}
+
+/// Reads one name-list. Names are printable ASCII without commas; empty list is allowed.
+priv fn read_name_list(mut r: Reader) -> Vec<str> fails { Error } {
+    let raw = read_string_raw(mut r)?
+    let out: Vec<str> = []
+    if raw.len == 0u64 { return out }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len {
+        if i == raw.len || raw[i] == ',' {
+            if i == start { fail Error.Protocol }
+            for j in start..i {
+                let c = raw[j]
+                if c < 0x21u8 || c > 0x7eu8 || c == ',' { fail Error.Protocol }
+            }
+            let name: str = std.text.from_utf8_slice(raw[start..i]) catch { std.Malformed { at: _ } => fail Error.Protocol }
+            out.push(name)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Reads the rest of the payload as a view.
+priv fn read_rest(r: Reader) -> [u8] {
+    if r.at >= r.b.len { return r.b[r.b.len..r.b.len] }
+    r.b[r.at..r.b.len]
+}
+
+/// True when `name` appears in `list`.
+pub fn list_contains(list: [str], name: str) -> bool {
+    for item in list {
+        if item == name { return true }
+    }
+    false
+}
+
+/// Appends an SSH `string` with `raw` bytes.
+pub fn push_string(mut out: std.bytes.Bytes, raw: [u8]) {
+    out.push_u32_be(raw.len.to_u32())
+    out.push_bytes(raw)
+}
+
+/// Appends an SSH `string` with UTF-8 `text`.
+pub fn push_string_str(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_be(text.len.to_u32())
+    out.push_str(text)
+}
+
+/// Appends a name-list.
+pub fn push_name_list(mut out: std.bytes.Bytes, names: [str]) {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..names.len() {
+        if i > 0u64 { body.push_byte(',') }
+        body.push_str(names[i])
+    }
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body.view_of())
+}
+
+/// Appends `secret` (raw X25519 little-endian output) as an SSH `mpint`, matching Go's
+/// `new(big.Int).SetBytes(secret)` and OpenSSH: bytes are read as a big-endian unsigned
+/// integer, leading zero bytes are dropped, and a leading 0x00 pads a high bit.
+pub fn push_mpint_le(mut out: std.bytes.Bytes, secret: [u8; 32]) {
+    let start: u64 = 0u64
+    while start < 32u64 && secret[start] == 0u8 { start += 1u64 }
+    if start == 32u64 {
+        out.push_u32_be(0u32)
+        return
+    }
+    let body_len: u64 = 32u64 - start
+    let pad: u64 = if (secret[start] & 0x80u8) != 0u8 { 1u64 } else { 0u64 }
+    out.push_u32_be((body_len + pad).to_u32())
+    if pad == 1u64 { out.push_byte(0u8) }
+    out.push_bytes(secret[start..32u64])
+}
+
+/// Returns the encoded mpint bytes for `secret` as [[push_mpint_le]] writes them.
+pub fn mpint_le_bytes(secret: [u8; 32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    push_mpint_le(mut out, secret)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds a DISCONNECT payload (unframed).
+pub fn disconnect_payload(reason: u32, message: str) -> Vec<u8> {
+    let payload = std.bytes.Bytes.with_capacity(64u64)
+    payload.push_byte(MSG_DISCONNECT)
+    payload.push_u32_be(reason)
+    push_string_str(mut payload, message)
+    push_string_str(mut payload, "")
+    std.bytes.Bytes.into_vec(move payload)
+}
+
+/// Reads a channel-open failure message (for client-side tests).
+pub fn parse_channel_open_failure(payload: [u8]) -> Option<(u32, u32)> {
+    if payload.len < 1u64 || payload[0] != MSG_CHANNEL_OPEN_FAILURE { return Option.None }
+    let r = reader(payload)
+    let _ = read_u8(mut r) ?? 0u8
+    let recipient = read_u32(mut r) ?? 0u32
+    let reason = read_u32(mut r) ?? 0u32
+    Option.Some((recipient, reason))
+}

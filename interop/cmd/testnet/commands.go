@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	gossh "golang.org/x/crypto/ssh"
 	"tailscale.com/envknob"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
@@ -402,6 +403,7 @@ func (h *cmdHandler) cmdPing(ipStr string) any {
 
 type nodeInfo struct {
 	ID          string   `json:"id"`
+	SSHHostKeys []string `json:"ssh_host_keys,omitempty"`
 	StableID    string   `json:"stable_id"`
 	Name        string   `json:"name"`
 	Hostname    string   `json:"hostname"`
@@ -443,6 +445,9 @@ func (h *cmdHandler) cmdNodes() any {
 		}
 		for _, pfx := range n.AllowedIPs {
 			ni.AllowedIPs = append(ni.AllowedIPs, pfx.String())
+		}
+		if n.Hostinfo.Valid() {
+			ni.SSHHostKeys = append(ni.SSHHostKeys, n.Hostinfo.SSH_HostKeys().AsSlice()...)
 		}
 		out.Nodes = append(out.Nodes, ni)
 	}
@@ -967,12 +972,289 @@ func (h *cmdHandler) cmdCompleteAuth(url string) any {
 	return completeAuthResp{baseResp: failResp(errors.New("unknown auth path")), Completed: false}
 }
 
+type sshResp struct {
+	baseResp
+	Output       string `json:"output"`
+	OutputHex    string `json:"output_hex"`
+	OutputLen    int    `json:"output_len"`
+	OutputSHA256 string `json:"output_sha256"`
+	ExitStatus   int    `json:"exit_status"`
+	Stage        string `json:"stage,omitempty"`
+}
+
+// cmdSSH dials the Blood node from the Go peer and runs one command with the Go
+// x/crypto/ssh client (none auth, no client keys).
+func (h *cmdHandler) cmdSSH(ipStr, portStr, user, command string) any {
+	ip, port, err := parseAddrPort(ipStr, portStr)
+	if err != nil {
+		return sshResp{baseResp: failResp(err), Stage: "addr"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	addr := net.JoinHostPort(ip.String(), strconv.Itoa(int(port)))
+	raw, err := h.p.s.Dial(ctx, "tcp", addr)
+	if err != nil {
+		return sshResp{baseResp: failResp(fmt.Errorf("dial: %w", err)), Stage: "dial"}
+	}
+	defer raw.Close()
+	raw.SetDeadline(time.Now().Add(20 * time.Second))
+	cc, chans, reqs, err := gossh.NewClientConn(raw, addr, &gossh.ClientConfig{
+		User:            user,
+		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+		Timeout:         15 * time.Second,
+	})
+	if err != nil {
+		return sshResp{baseResp: failResp(fmt.Errorf("handshake: %w", err)), Stage: "handshake"}
+	}
+	client := gossh.NewClient(cc, chans, reqs)
+	defer client.Close()
+	sess, err := client.NewSession()
+	if err != nil {
+		return sshResp{baseResp: failResp(fmt.Errorf("session: %w", err)), Stage: "session"}
+	}
+	defer sess.Close()
+	out, runErr := sess.CombinedOutput(command)
+	exit := 0
+	if runErr != nil {
+		var exitErr *gossh.ExitError
+		if errors.As(runErr, &exitErr) {
+			exit = exitErr.ExitStatus()
+			runErr = nil
+		}
+	}
+	sum := sha256.Sum256(out)
+	resp := sshResp{
+		baseResp:     baseResp{OK: runErr == nil},
+		Output:       string(out),
+		OutputHex:    hex.EncodeToString(out),
+		OutputLen:    len(out),
+		OutputSHA256: hex.EncodeToString(sum[:]),
+		ExitStatus:   exit,
+	}
+	if runErr != nil {
+		resp.Error = runErr.Error()
+		resp.Stage = "run"
+	}
+	return resp
+}
+
+type sshPolicyResp struct {
+	baseResp
+	Mode string `json:"mode"`
+}
+
+// cmdSSHPolicy publishes a tailnet SSH policy to all nodes through testcontrol.
+func (h *cmdHandler) cmdSSHPolicy(mode string) any {
+	var pol *tailcfg.SSHPolicy
+	now := time.Now()
+	switch mode {
+	case "allow-any":
+		pol = &tailcfg.SSHPolicy{Rules: []*tailcfg.SSHRule{{
+			Principals: []*tailcfg.SSHPrincipal{{Any: true}},
+			SSHUsers:   map[string]string{"*": "="},
+			Action:     &tailcfg.SSHAction{Accept: true},
+		}}}
+	case "deny":
+		pol = &tailcfg.SSHPolicy{Rules: []*tailcfg.SSHRule{{
+			Principals: []*tailcfg.SSHPrincipal{{Any: true}},
+			SSHUsers:   map[string]string{"*": "="},
+			Action:     &tailcfg.SSHAction{Reject: true},
+		}}}
+	case "check":
+		pol = &tailcfg.SSHPolicy{Rules: []*tailcfg.SSHRule{{
+			Principals: []*tailcfg.SSHPrincipal{{Any: true}},
+			SSHUsers:   map[string]string{"*": "="},
+			Action:     &tailcfg.SSHAction{HoldAndDelegate: "https://unused/ssh-action/allow"},
+		}}}
+	case "expired":
+		past := now.Add(-time.Hour)
+		pol = &tailcfg.SSHPolicy{Rules: []*tailcfg.SSHRule{{
+			RuleExpires: &past,
+			Principals:  []*tailcfg.SSHPrincipal{{Any: true}},
+			SSHUsers:    map[string]string{"*": "="},
+			Action:      &tailcfg.SSHAction{Accept: true},
+		}}}
+	case "empty":
+		pol = &tailcfg.SSHPolicy{}
+	default:
+		return sshPolicyResp{baseResp: failResp(errors.New("usage: ssh-policy allow-any|deny|check|expired|empty")), Mode: mode}
+	}
+	h.ln.control.SetSSHPolicy(pol)
+	return sshPolicyResp{baseResp: baseResp{OK: true}, Mode: mode}
+}
+
+type sshStallResp struct {
+	baseResp
+	Seconds int `json:"seconds"`
+}
+
+// cmdSSHStall opens a TCP connection to the Blood node and sends no SSH bytes,
+// holding it open for the requested number of seconds. It simulates a stalled
+// peer to check that another client can complete an SSH handshake promptly.
+func (h *cmdHandler) cmdSSHStall(ipStr, portStr, secStr string) any {
+	ip, port, err := parseAddrPort(ipStr, portStr)
+	if err != nil {
+		return sshStallResp{baseResp: failResp(err)}
+	}
+	secs, err := strconv.Atoi(secStr)
+	if err != nil || secs < 1 || secs > 120 {
+		return sshStallResp{baseResp: failResp(fmt.Errorf("bad seconds %q", secStr))}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := h.p.s.Dial(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
+	if err != nil {
+		return sshStallResp{baseResp: failResp(fmt.Errorf("dial: %w", err))}
+	}
+	go func() {
+		time.Sleep(time.Duration(secs) * time.Second)
+		c.Close()
+	}()
+	return sshStallResp{baseResp: baseResp{OK: true}, Seconds: secs}
+}
+
+type sshKeyParseResp struct {
+	baseResp
+	Key   string `json:"key"`
+	Type  string `json:"type"`
+	Lines int    `json:"lines"`
+}
+
+// cmdSSHKeyParse parses a Go/OpenSSH private key file with x/crypto/ssh and
+// returns its authorized-keys public line.
+func (h *cmdHandler) cmdSSHKeyParse(path string) any {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return sshKeyParseResp{baseResp: failResp(fmt.Errorf("read: %w", err))}
+	}
+	signer, err := gossh.ParsePrivateKey(raw)
+	if err != nil {
+		return sshKeyParseResp{baseResp: failResp(fmt.Errorf("parse: %w", err))}
+	}
+	line := strings.TrimSpace(string(gossh.MarshalAuthorizedKey(signer.PublicKey())))
+	lines := strings.Count(string(raw), "\n")
+	return sshKeyParseResp{
+		baseResp: baseResp{OK: true},
+		Key:      line,
+		Type:     signer.PublicKey().Type(),
+		Lines:    lines,
+	}
+}
+
+type sshGraceResp struct {
+	baseResp
+	Total    int   `json:"total"`
+	Closed   int   `json:"closed"`
+	MaxMs    int64 `json:"max_ms"`
+	Timeouts int   `json:"timeouts"`
+}
+
+// cmdSSHGraceMany opens count silent SSH TCP connections, drains until EOF, and
+// reports how many the server closed within waitMs. It proves login grace starts
+// at accept and queued handshakes do not outlive it.
+func (h *cmdHandler) cmdSSHGraceMany(ipStr, portStr, countStr, waitStr string) any {
+	ip, port, err := parseAddrPort(ipStr, portStr)
+	if err != nil {
+		return sshGraceResp{baseResp: failResp(err)}
+	}
+	count, err := strconv.Atoi(countStr)
+	if err != nil || count < 1 || count > 64 {
+		return sshGraceResp{baseResp: failResp(fmt.Errorf("bad count %q", countStr))}
+	}
+	waitMs, err := strconv.Atoi(waitStr)
+	if err != nil || waitMs < 100 || waitMs > 60000 {
+		return sshGraceResp{baseResp: failResp(fmt.Errorf("bad wait %q", waitStr))}
+	}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	closedCount := 0
+	timeouts := 0
+	var maxElapsed int64
+	start := time.Now()
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			c, err := h.p.s.Dial(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
+			if err != nil {
+				mu.Lock()
+				timeouts++
+				mu.Unlock()
+				return
+			}
+			defer c.Close()
+			c.SetReadDeadline(time.Now().Add(time.Duration(waitMs) * time.Millisecond))
+			buf := make([]byte, 64)
+			closed := false
+			for {
+				n, err := c.Read(buf)
+				if err == nil && n > 0 {
+					continue
+				}
+				if err == io.EOF {
+					closed = true
+				}
+				break
+			}
+			elapsed := time.Since(start).Milliseconds()
+			mu.Lock()
+			if closed {
+				closedCount++
+			} else {
+				timeouts++
+			}
+			if elapsed > maxElapsed {
+				maxElapsed = elapsed
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	return sshGraceResp{
+		baseResp: baseResp{OK: true},
+		Total:    count,
+		Closed:   closedCount,
+		MaxMs:    maxElapsed,
+		Timeouts: timeouts,
+	}
+}
+
 // runLine executes one stdin command line and returns the JSON-serializable
 // answer and whether the server should quit.
 func (h *cmdHandler) runLine(line string) (answer any, quit bool) {
 	line = strings.TrimRight(line, "\r\n")
 	if line == "" {
 		return baseResp{OK: false, Error: "empty command"}, false
+	}
+	if strings.HasPrefix(line, "ssh-grace-many ") {
+		mp := strings.SplitN(line, " ", 5)
+		if len(mp) < 5 {
+			return sshGraceResp{baseResp: failResp(errors.New("usage: ssh-grace-many <ip> <port> <count> <wait_ms>"))}, false
+		}
+		return h.cmdSSHGraceMany(mp[1], mp[2], mp[3], mp[4]), false
+	}
+	if strings.HasPrefix(line, "ssh-stall ") {
+		mp := strings.SplitN(line, " ", 4)
+		if len(mp) < 4 {
+			return sshStallResp{baseResp: failResp(errors.New("usage: ssh-stall <ip> <port> <seconds>"))}, false
+		}
+		return h.cmdSSHStall(mp[1], mp[2], mp[3]), false
+	}
+	if strings.HasPrefix(line, "ssh-key-parse ") {
+		mp := strings.SplitN(line, " ", 2)
+		if len(mp) < 2 || mp[1] == "" {
+			return sshKeyParseResp{baseResp: failResp(errors.New("usage: ssh-key-parse <path>"))}, false
+		}
+		return h.cmdSSHKeyParse(mp[1]), false
+	}
+	if strings.HasPrefix(line, "ssh ") {
+		mp := strings.SplitN(line, " ", 5)
+		if len(mp) < 5 {
+			return sshResp{baseResp: failResp(errors.New("usage: ssh <ip> <port> <user> <command>"))}, false
+		}
+		return h.cmdSSH(mp[1], mp[2], mp[3], mp[4]), false
 	}
 	if strings.HasPrefix(line, "dial-many ") {
 		mp := strings.SplitN(line, " ", 5)
@@ -1079,6 +1361,11 @@ func (h *cmdHandler) runLine(line string) (answer any, quit bool) {
 		return h.cmdTKAInvalidateGoPeer(), false
 	case "tka-restore-go-peer":
 		return h.cmdTKARestoreGoPeer(), false
+	case "ssh-policy":
+		if len(parts) < 2 {
+			return sshPolicyResp{baseResp: failResp(errors.New("usage: ssh-policy allow-any|deny|check|expired|empty"))}, false
+		}
+		return h.cmdSSHPolicy(parts[1]), false
 	case "gobaseline":
 		return h.cmdGoBaseline(parts[1:]), false
 	case "derp-drops":

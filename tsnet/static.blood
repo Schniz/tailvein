@@ -98,6 +98,7 @@ pub fn Node.new_static(move resolved: Resolved, move store: EngineStore, move id
         events_sink: Option.Some(events_sink)
         initial_netmap: Option.None
         cert_cache: Shared.new_mutex<CertCache>(CertCache.new())
+        ssh_host_seed: Option.None
     }
     Node { inner: Shared.new_mutex<NodeState>(st) }
 }

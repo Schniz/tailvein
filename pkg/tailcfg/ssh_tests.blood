@@ -1,0 +1,119 @@
+/// SSHPolicy parsing and none-auth matching tests (Go tailcfg.SSHPolicy JSON shapes).
+namespace tailcfg
+
+priv fn ip(s: str) -> std.sys.IpAddr fails { std.Malformed } {
+    std.sys.IpAddr.parse(s)?
+}
+
+test "parse and authorize allow-any policy" {
+    let raw: RawMessage = RawMessage.from_text("{\"rules\":[{\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true}}]}")
+    let pol: SSHPolicy = parse_ssh_policy(raw) ?? SSHPolicy { rules: [] }
+    assert pol.rules.len() == 1u64
+    assert pol.rules[0].principals.len() == 1u64
+    assert pol.rules[0].principals[0].any
+    assert pol.rules[0].ssh_users.lookup("*") == Option.Some("=")
+    assert pol.rules[0].action.accept
+    let d = pol.authorize("n123", ip("100.64.0.2")?, "user-1@example.net", "test", 0i64)
+    assert d is .Accept
+}
+
+test "policy principal node, nodeIP and userLogin match" {
+    let raw = RawMessage.from_text("{\"rules\":[{\"principals\":[{\"node\":\"n7\",\"nodeIP\":\"100.64.0.2\",\"userLogin\":\"alice@example.com\"}],\"sshUsers\":{\"alice\":\"alice\"},\"action\":{\"accept\":true}}]}")
+    let pol = parse_ssh_policy(raw) ?? SSHPolicy { rules: [] }
+    assert pol.authorize("n7", ip("100.64.0.99")?, "bob", "alice", 0i64) is .Accept
+    assert pol.authorize("n8", ip("100.64.0.2")?, "bob", "alice", 0i64) is .Accept
+    assert pol.authorize("n8", ip("100.64.0.99")?, "alice@example.com", "alice", 0i64) is .Accept
+    assert pol.authorize("n8", ip("100.64.0.99")?, "bob", "alice", 0i64) is .Deny
+    assert pol.authorize("n7", ip("100.64.0.99")?, "bob", "bob", 0i64) is .Deny
+    let eq = parse_ssh_policy(RawMessage.from_text("{\"rules\":[{\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true}}]}")) ?? SSHPolicy { rules: [] }
+    assert eq.authorize("n1", ip("100.64.0.2")?, "u", "root", 0i64) is .Deny
+    assert eq.authorize("n1", ip("100.64.0.2")?, "u", "alice", 0i64) is .Accept
+    // Syntactically valid names are accepted even without an OS lookup; ROOT is not root.
+    assert eq.authorize("n1", ip("100.64.0.2")?, "u", "no-such-user", 0i64) is .Accept
+    assert eq.authorize("n1", ip("100.64.0.2")?, "u", "ROOT", 0i64) is .Accept
+    assert eq.authorize("n1", ip("100.64.0.2")?, "u", "", 0i64) is .Deny
+    assert eq.authorize("n1", ip("100.64.0.2")?, "u", "0", 0i64) is .Deny
+}
+
+test "policy deny, check mode, expired and empty" {
+    let deny = (parse_ssh_policy(RawMessage.from_text("{\"rules\":[{\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"reject\":true}}]}")) ?? SSHPolicy { rules: [] })
+    assert deny.authorize("", ip("100.64.0.2")?, "", "u", 0i64) is .Deny
+    let check = (parse_ssh_policy(RawMessage.from_text("{\"rules\":[{\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"holdAndDelegate\":\"https://x\"}}]}")) ?? SSHPolicy { rules: [] })
+    assert check.authorize("", ip("100.64.0.2")?, "", "u", 0i64) is .CheckMode
+    let expired = (parse_ssh_policy(RawMessage.from_text("{\"rules\":[{\"ruleExpires\":\"2020-01-01T00:00:00Z\",\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true}}]}")) ?? SSHPolicy { rules: [] })
+    assert expired.authorize("", ip("100.64.0.2")?, "", "u", 1_700_000_000_000i64) is .Deny
+    let future = (parse_ssh_policy(RawMessage.from_text("{\"rules\":[{\"ruleExpires\":\"2030-01-01T00:00:00Z\",\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true}}]}")) ?? SSHPolicy { rules: [] })
+    assert future.authorize("", ip("100.64.0.2")?, "", "u", 1_700_000_000_000i64) is .Accept
+    let empty = (parse_ssh_policy(RawMessage.from_text("{\"rules\":[]}")) ?? SSHPolicy { rules: [] })
+    assert empty.authorize("", ip("100.64.0.2")?, "", "u", 0i64) is .Deny
+    assert parse_ssh_policy(RawMessage.empty()) is .None
+    assert parse_ssh_policy(RawMessage.from_text("{bad")) is .None
+    let null_principals = (parse_ssh_policy(RawMessage.from_text("{\"rules\":[{\"principals\":null,\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true}}]}")) ?? SSHPolicy { rules: [] })
+    assert null_principals.authorize("", ip("100.64.0.2")?, "", "u", 0i64) is .Deny
+}
+
+test "sshUsers '=' rejects empty root numeric UID and invalid names" {
+    let raw = RawMessage.from_text("{\"rules\":[{\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true}}]}")
+    let pol = parse_ssh_policy(raw) ?? SSHPolicy { rules: [] }
+    let ip = ip("100.64.0.2")?
+    assert pol.authorize("n1", ip, "u@example.com", "", 0i64) is .Deny
+    assert pol.authorize("n1", ip, "u@example.com", "0", 0i64) is .Deny
+    assert pol.authorize("n1", ip, "u@example.com", "00", 0i64) is .Deny
+    assert pol.authorize("n1", ip, "u@example.com", "000", 0i64) is .Deny
+    assert pol.authorize("n1", ip, "u@example.com", "1000", 0i64) is .Deny
+    assert pol.authorize("n1", ip, "u@example.com", "root", 0i64) is .Deny
+    assert pol.authorize("n1", ip, "u@example.com", "-bad", 0i64) is .Deny
+    assert pol.authorize("n1", ip, "u@example.com", "bad/name", 0i64) is .Deny
+    assert pol.authorize("n1", ip, "u@example.com", "alice", 0i64) is .Accept
+    // Explicit mapping is used verbatim (Go returns the map value without lookup).
+    let mapped = parse_ssh_policy(RawMessage.from_text("{\"rules\":[{\"principals\":[{\"any\":true}],\"sshUsers\":{\"svc\":\"service-user\"},\"action\":{\"accept\":true}}]}")) ?? SSHPolicy { rules: [] }
+    let ev = mapped.evaluate("n1", ip, "u@example.com", "svc", 0i64)
+    assert ev.decision is .Accept && ev.local_user == "service-user"
+}
+
+test "sessionDuration parsed and recording-requiring rules rejected" {
+    let dur = parse_ssh_policy(RawMessage.from_text("{\"rules\":[{\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true,\"sessionDuration\":1000000000}}]}")) ?? SSHPolicy { rules: [] }
+    let ip = ip("100.64.0.2")?
+    let ev = dur.evaluate("n1", ip, "u", "alice", 0i64)
+    assert ev.decision is .Accept
+    assert ev.session_duration_ns == 1_000_000_000i64
+
+    let rec = RawMessage.from_text("{\"rules\":[{\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true,\"sessionDuration\":1000000000,\"recorders\":[\"1.2.3.4:80\"],\"onRecordingFailure\":{\"RejectSessionWithMessage\":\"nope\"}}}]}")
+    let rpol = parse_ssh_policy(rec) ?? SSHPolicy { rules: [] }
+    assert rpol.rules.len() == 1u64
+    assert rpol.rules[0].action.recorders.len() == 1u64
+    assert rpol.rules[0].action.on_recording_failure
+    assert rpol.authorize("n1", ip, "u", "alice", 0i64) is .Deny
+
+    let rec_only = parse_ssh_policy(RawMessage.from_text("{\"rules\":[{\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true,\"recorders\":[\"1.2.3.4:80\"]}}]}")) ?? SSHPolicy { rules: [] }
+    assert rec_only.authorize("n1", ip, "u", "alice", 0i64) is .Deny
+    let fail_only = parse_ssh_policy(RawMessage.from_text("{\"rules\":[{\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true,\"onRecordingFailure\":{\"TerminateSessionWithMessage\":\"bye\"}}}]}")) ?? SSHPolicy { rules: [] }
+    assert fail_only.authorize("n1", ip, "u", "alice", 0i64) is .Deny
+}
+
+test "ruleExpires out-of-range years never trap and compare safely" {
+    let years: Vec<str> = ["0000", "0001", "1677", "1678", "2261", "2262", "2263", "9999"]
+    for y in years {
+        let json: str = "{\"rules\":[{\"ruleExpires\":\""
+        json.push(y)
+        json.push("-06-15T12:00:00Z\",\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true}}]}")
+        let p = parse_ssh_policy(RawMessage.from_text(json))
+        assert p is .Some
+        let pol = p ?? SSHPolicy { rules: [] }
+        let ip = ip("100.64.0.2")?
+        let now = 1_700_000_000_000i64
+        let d = pol.authorize("n1", ip, "u", "alice", now)
+        if y == "2261" || y == "2262" || y == "2263" || y == "9999" {
+            assert d is .Accept
+        } else {
+            assert d is .Deny
+        }
+        if y == "9999" {
+            let ev = pol.evaluate("n1", ip, "u", "alice", now)
+            let exp = ev.rule_expires_ms ?? 0i64
+            assert exp > 250_000_000_000_000i64
+        }
+    }
+    // Malformed dates fail closed with None, never a trap.
+    assert parse_ssh_policy(RawMessage.from_text("{\"rules\":[{\"ruleExpires\":\"not-a-time\",\"principals\":[{\"any\":true}],\"sshUsers\":{\"*\":\"=\"},\"action\":{\"accept\":true}}]}")) is .None
+}
