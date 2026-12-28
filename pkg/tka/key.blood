@@ -1,0 +1,265 @@
+// Ported from tailscale.com/tka/key.go, tka/verify.go, types/tkatype/tkatype.go (BSD-3-Clause)
+/// Public keys, signatures and verification primitives for Tailnet Lock (TKA).
+namespace tka
+
+/// Upper bound on key metadata bytes (`maxMetaBytes` in `tka/limits.go`).
+pub const MAX_META_BYTES: u64 = 512u64
+/// Upper bound on a single key's vote weight (`Key.StaticValidate`).
+pub const MAX_KEY_VOTES: u64 = 4096u64
+
+/// Kind of TKA signing key (Go `tka.KeyKind`). Unknown wire values stay as `Unknown(u8)`.
+@derive(Copy, Eq)
+pub enum KeyKind {
+    Invalid
+    Key25519
+    Unknown(u8)
+}
+
+pub fn KeyKind.to_u8(k: KeyKind) -> u8 {
+    match k {
+        .Invalid => 0u8
+        .Key25519 => 1u8
+        .Unknown(v) => v
+    }
+}
+
+pub fn KeyKind.from_u8(v: u8) -> KeyKind {
+    match v {
+        0u8 => .Invalid
+        1u8 => .Key25519
+        _ => .Unknown(v)
+    }
+}
+
+pub fn KeyKind.to_str(k: KeyKind) -> str {
+    match k {
+        .Invalid => "invalid"
+        .Key25519 => "25519"
+        .Unknown(v) => {
+            let s: str = "Key?<"
+            std.text.push_u64(mut s, v.to_u64())
+            s.push(">")
+            s
+        }
+    }
+}
+
+/// Signature over an AUM (Go `tkatype.Signature`).
+@derive(Eq)
+pub struct Signature {
+    pub key_id: Option<Vec<u8>>
+    pub signature: Option<Vec<u8>>
+}
+
+pub fn Signature.empty() -> Signature {
+    Signature { key_id: .None, signature: .None }
+}
+
+pub fn Signature.encode_cbor(s: Signature, mut out: std.bytes.Bytes) {
+    cbor_put_head(mut out, 5u8, 2u64)
+    cbor_put_uint(mut out, 1u64)
+    cbor_put_opt_bytes(mut out, s.key_id)
+    cbor_put_uint(mut out, 2u64)
+    cbor_put_opt_bytes(mut out, s.signature)
+}
+
+pub fn Signature.decode_cbor(data: [u8], mut r: CborReader) -> Signature fails { Error } {
+    let count: u64 = cbor_enter_map(data, mut r)?
+    let seen = cbor_new_seen(r)
+    let out = Signature.empty()
+    for _i in 0..count {
+        let key_opt = cbor_read_int_key(data, mut r, mut seen)?
+        match key_opt {
+            .Some(1u64) => out.key_id = cbor_read_opt_bytes(data, mut r)?
+            .Some(2u64) => out.signature = cbor_read_opt_bytes(data, mut r)?
+            _ => cbor_skip_value(data, mut r)?
+        }
+    }
+    cbor_leave_container(mut r)
+    out
+}
+
+/// Public components of a key known to Tailnet Lock (Go `tka.Key`).
+@derive(Eq)
+pub struct Key {
+    pub kind: KeyKind
+    pub votes: u64
+    pub public: Option<Vec<u8>>
+    pub meta: Option<Map<str, str>>
+}
+
+pub fn Key.empty() -> Key {
+    Key { kind: .Invalid, votes: 0u64, public: .None, meta: .None }
+}
+
+pub fn Key.new_25519(public: [u8; 32], votes: u64) -> Key {
+    let p: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    p.push_bytes(public[..])
+    Key { kind: .Key25519, votes, public: .Some(p), meta: .None }
+}
+
+pub fn Key.clone_exact(k: Key) -> Key {
+    let pub_c: Option<Vec<u8>> = match k.public {
+        .Some(v) => {
+            let c: Vec<u8> = Vec.with_capacity<u8>(v.len())
+            c.push_bytes(v.view_of())
+            .Some(c)
+        }
+        .None => .None
+    }
+    let meta_c: Option<Map<str, str>> = match k.meta {
+        .Some(m) => {
+            let cm: Map<str, str> = Map.new<str, str>()
+            for mk in m.keys() {
+                if m.lookup(mk) is .Some(mv) { cm.insert(mk.clone(), mv) }
+            }
+            .Some(cm)
+        }
+        .None => .None
+    }
+    Key { kind: k.kind, votes: k.votes, public: pub_c, meta: meta_c }
+}
+
+/// Returns the KeyID for `k`. For 25519 keys this is the raw 32-byte public key.
+pub fn Key.id(k: Key) -> Vec<u8> fails { Error } {
+    match k.kind {
+        .Key25519 => {
+            match k.public {
+                .Some(p) => {
+                    let out: Vec<u8> = Vec.with_capacity<u8>(p.len())
+                    out.push_bytes(p.view_of())
+                    out
+                }
+                .None => Vec.new<u8>()
+            }
+        }
+        .Invalid | .Unknown(_) => fail Error.BadKey
+    }
+}
+
+/// Returns the 32-byte Ed25519 public key for `k`.
+pub fn Key.ed25519_public(k: Key) -> [u8; 32] fails { Error } {
+    match k.kind {
+        .Key25519 => {
+            match k.public {
+                .Some(p) => {
+                    if p.len() != 32u64 { fail Error.BadKey }
+                    let out: [u8; 32] = [0u8; 32]
+                    for i in 0..32u64 { out[i] = p[i] }
+                    out
+                }
+                .None => fail Error.BadKey
+            }
+        }
+        .Invalid | .Unknown(_) => fail Error.BadKey
+    }
+}
+
+/// Checks static validity rules matching Go `Key.StaticValidate()`.
+pub fn Key.static_validate(k: Key) fails { Error } {
+    if k.votes > MAX_KEY_VOTES { fail Error.BadKey }
+    if k.votes == 0u64 { fail Error.BadKey }
+    let meta_bytes: u64 = 0u64
+    match k.meta {
+        .Some(m) => {
+            for mk in m.keys() {
+                let mv: str = match m.lookup(mk) {
+                    .Some(s) => s
+                    .None => ""
+                }
+                meta_bytes += mk.len() + mv.len()
+            }
+        }
+        .None => {}
+    }
+    if meta_bytes > MAX_META_BYTES { fail Error.BadKey }
+    match k.kind {
+        .Key25519 => {}
+        .Invalid | .Unknown(_) => fail Error.BadKey
+    }
+}
+
+pub fn Key.encode_cbor(k: Key, mut out: std.bytes.Bytes) {
+    let has_meta: bool = match k.meta {
+        .Some(m) => m.len() > 0u64
+        .None => false
+    }
+    let fields: u64 = if has_meta { 4u64 } else { 3u64 }
+    cbor_put_head(mut out, 5u8, fields)
+    cbor_put_uint(mut out, 1u64)
+    cbor_put_uint(mut out, k.kind.to_u8().to_u64())
+    cbor_put_uint(mut out, 2u64)
+    cbor_put_uint(mut out, k.votes)
+    cbor_put_uint(mut out, 3u64)
+    cbor_put_opt_bytes(mut out, k.public)
+    if has_meta {
+        cbor_put_uint(mut out, 12u64)
+        match k.meta {
+            .Some(m) => cbor_put_str_map(mut out, m)
+            .None => {}
+        }
+    }
+}
+
+pub fn Key.decode_cbor(data: [u8], mut r: CborReader) -> Key fails { Error } {
+    let count: u64 = cbor_enter_map(data, mut r)?
+    let seen = cbor_new_seen(r)
+    let out = Key.empty()
+    for _i in 0..count {
+        let key_opt = cbor_read_int_key(data, mut r, mut seen)?
+        match key_opt {
+            .Some(1u64) => {
+                let v = cbor_read_uint(data, mut r)?
+                if v > 255u64 { fail Error.BadCbor }
+                out.kind = KeyKind.from_u8(v.to_u8())
+            }
+            .Some(2u64) => out.votes = cbor_read_uint(data, mut r)?
+            .Some(3u64) => out.public = cbor_read_opt_bytes(data, mut r)?
+            .Some(12u64) => out.meta = cbor_read_opt_str_map(data, mut r)?
+            _ => cbor_skip_value(data, mut r)?
+        }
+    }
+    cbor_leave_container(mut r)
+    out
+}
+
+/// Verifies an AUM signature against `digest` using `key` (strict RFC 8032 Ed25519).
+pub fn signature_verify(sig: Signature, digest: [u8; 32], key: Key) fails { Error } {
+    let pub_key: [u8; 32] = key.ed25519_public()?
+    let sig_bytes: Vec<u8> = match sig.signature {
+        .Some(v) => v
+        .None => fail Error.BadSignature
+    }
+    if sig_bytes.len() != 64u64 { fail Error.BadSignature }
+    let ok = std.crypto.ed25519_verify_bytes(pub_key, digest[..], sig_bytes.view_of()) is .Valid
+    if !ok { fail Error.BadSignature }
+}
+
+/// Signer interface for Authority Update Messages (Go `tka.Signer`).
+pub trait Signer {
+    fn sign_aum(s: Self, sig_hash: [u8; 32]) -> Vec<Signature> fails { Error };
+}
+
+/// Wrapper implementing [[Signer]] for a [[tskey.TLPrivate]].
+@derive(Copy)
+pub struct TlSigner {
+    pub key: tskey.TLPrivate
+}
+
+impl Signer for TlSigner {
+    fn sign_aum(s: TlSigner, sig_hash: [u8; 32]) -> Vec<Signature> fails { Error } {
+        let kid = s.key.key_id() catch {
+            tskey.Error.ZeroKey | tskey.Error.LowOrderPoint | tskey.Error.TooShort
+                | tskey.Error.BadTag | tskey.Error.BadPrefix | tskey.Error.BadLength
+                | tskey.Error.BadHex => fail Error.BadKey,
+        }
+        let raw_sig = s.key.sign_raw(sig_hash[..]) catch {
+            tskey.Error.ZeroKey | tskey.Error.LowOrderPoint | tskey.Error.TooShort
+                | tskey.Error.BadTag | tskey.Error.BadPrefix | tskey.Error.BadLength
+                | tskey.Error.BadHex => fail Error.BadSignature,
+        }
+        let sig_v: Vec<u8> = Vec.with_capacity<u8>(64u64)
+        sig_v.push_bytes(raw_sig[..])
+        [Signature { key_id: .Some(kid), signature: .Some(sig_v) }]
+    }
+}

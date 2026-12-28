@@ -506,8 +506,27 @@ pub fn TLPublic.zero() -> TLPublic {
     TLPublic { k: [0u8; 32] }
 }
 
+pub fn TLPublic.from_raw32(raw: [u8; 32]) -> TLPublic {
+    TLPublic { k: raw }
+}
+
+pub fn TLPublic.raw32(k: TLPublic) -> [u8; 32] {
+    k.k
+}
+
+pub fn TLPublic.is_zero(k: TLPublic) -> bool {
+    let zero: [u8; 32] = [0u8; 32]
+    std.crypto.ct_eq_fixed(k.k, zero)
+}
+
 pub fn TLPublic.to_text(k: TLPublic) -> str {
     let s: str = "nlpub:"
+    std.enc.push_hex(mut s, k.k, 32)
+    s
+}
+
+pub fn TLPublic.cli_string(k: TLPublic) -> str {
+    let s: str = "tlpub:"
     std.enc.push_hex(mut s, k.k, 32)
     s
 }

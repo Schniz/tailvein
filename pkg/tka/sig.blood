@@ -1,0 +1,486 @@
+// Ported from tailscale.com/tka/sig.go (BSD-3-Clause)
+/// NodeKeySignature verification, rotation chains, credential signing and wrapped auth keys.
+namespace tka
+
+/// Kind of NodeKeySignature (Go `tka.SigKind`).
+@derive(Copy, Eq)
+pub enum SigKind {
+    Invalid
+    Direct
+    Rotation
+    Credential
+    Unknown(u8)
+}
+
+pub fn SigKind.to_u8(k: SigKind) -> u8 {
+    match k {
+        .Invalid => 0u8
+        .Direct => 1u8
+        .Rotation => 2u8
+        .Credential => 3u8
+        .Unknown(v) => v
+    }
+}
+
+pub fn SigKind.from_u8(v: u8) -> SigKind {
+    match v {
+        0u8 => .Invalid
+        1u8 => .Direct
+        2u8 => .Rotation
+        3u8 => .Credential
+        _ => .Unknown(v)
+    }
+}
+
+pub fn SigKind.to_str(k: SigKind) -> str {
+    match k {
+        .Invalid => "invalid"
+        .Direct => "direct"
+        .Rotation => "rotation"
+        .Credential => "credential"
+        .Unknown(v) => {
+            let s: str = "Sig?<"
+            std.text.push_u64(mut s, v.to_u64())
+            s.push(">")
+            s
+        }
+    }
+}
+
+/// Signature authorizing a node key under a TKA authority (Go `tka.NodeKeySignature`).
+/// `nested` holds 0 entries when absent or 1 entry when a nested signature is attached.
+@derive(Eq)
+pub struct NodeKeySignature {
+    pub sig_kind: SigKind
+    pub pubkey: Vec<u8>
+    pub key_id: Vec<u8>
+    pub signature: Vec<u8>
+    pub nested: Vec<NodeKeySignature>
+    pub wrapping_pubkey: Vec<u8>
+}
+
+pub fn NodeKeySignature.empty(kind: SigKind) -> NodeKeySignature {
+    NodeKeySignature {
+        sig_kind: kind
+        pubkey: []
+        key_id: []
+        signature: []
+        nested: []
+        wrapping_pubkey: []
+    }
+}
+
+pub fn NodeKeySignature.clone_exact(s: NodeKeySignature) -> NodeKeySignature {
+    let pk: Vec<u8> = Vec.with_capacity<u8>(s.pubkey.len())
+    pk.push_bytes(s.pubkey.view_of())
+    let kid: Vec<u8> = Vec.with_capacity<u8>(s.key_id.len())
+    kid.push_bytes(s.key_id.view_of())
+    let sig: Vec<u8> = Vec.with_capacity<u8>(s.signature.len())
+    sig.push_bytes(s.signature.view_of())
+    let wp: Vec<u8> = Vec.with_capacity<u8>(s.wrapping_pubkey.len())
+    wp.push_bytes(s.wrapping_pubkey.view_of())
+    let nest: Vec<NodeKeySignature> = Vec.with_capacity<NodeKeySignature>(s.nested.len())
+    for i in 0..s.nested.len() {
+        nest.push(s.nested[i].clone_exact())
+    }
+    NodeKeySignature {
+        sig_kind: s.sig_kind
+        pubkey: pk
+        key_id: kid
+        signature: sig
+        nested: nest
+        wrapping_pubkey: wp
+    }
+}
+
+pub fn NodeKeySignature.has_nested(s: NodeKeySignature) -> bool {
+    s.nested.len() > 0u64
+}
+
+pub fn NodeKeySignature.encode_cbor(s: NodeKeySignature, mut out: std.bytes.Bytes) {
+    let fields: u64 = 1u64
+    if s.pubkey.len() > 0u64 { fields += 1u64 }
+    if s.key_id.len() > 0u64 { fields += 1u64 }
+    if s.signature.len() > 0u64 { fields += 1u64 }
+    if s.nested.len() > 0u64 { fields += 1u64 }
+    if s.wrapping_pubkey.len() > 0u64 { fields += 1u64 }
+    cbor_put_head(mut out, 5u8, fields)
+    cbor_put_uint(mut out, 1u64)
+    cbor_put_uint(mut out, s.sig_kind.to_u8().to_u64())
+    if s.pubkey.len() > 0u64 {
+        cbor_put_uint(mut out, 2u64)
+        cbor_put_bytes(mut out, s.pubkey.view_of())
+    }
+    if s.key_id.len() > 0u64 {
+        cbor_put_uint(mut out, 3u64)
+        cbor_put_bytes(mut out, s.key_id.view_of())
+    }
+    if s.signature.len() > 0u64 {
+        cbor_put_uint(mut out, 4u64)
+        cbor_put_bytes(mut out, s.signature.view_of())
+    }
+    if s.nested.len() > 0u64 {
+        cbor_put_uint(mut out, 5u64)
+        s.nested[0].encode_cbor(mut out)
+    }
+    if s.wrapping_pubkey.len() > 0u64 {
+        cbor_put_uint(mut out, 6u64)
+        cbor_put_bytes(mut out, s.wrapping_pubkey.view_of())
+    }
+}
+
+pub fn NodeKeySignature.serialize(s: NodeKeySignature) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    s.encode_cbor(mut out)
+    out.into_vec()
+}
+
+pub fn NodeKeySignature.decode_cbor(data: [u8], mut r: CborReader) -> NodeKeySignature fails { Error } {
+    let count: u64 = cbor_enter_map(data, mut r)?
+    let seen = cbor_new_seen(r)
+    let out = NodeKeySignature.empty(.Invalid)
+    for _i in 0..count {
+        let key_opt = cbor_read_int_key(data, mut r, mut seen)?
+        match key_opt {
+            .Some(1u64) => {
+                let v = cbor_read_uint(data, mut r)?
+                if v > 255u64 { fail Error.BadCbor }
+                out.sig_kind = SigKind.from_u8(v.to_u8())
+            }
+            .Some(2u64) => {
+                match cbor_read_opt_bytes(data, mut r)? {
+                    .Some(b) => out.pubkey = b
+                    .None => out.pubkey = []
+                }
+            }
+            .Some(3u64) => {
+                match cbor_read_opt_bytes(data, mut r)? {
+                    .Some(b) => out.key_id = b
+                    .None => out.key_id = []
+                }
+            }
+            .Some(4u64) => {
+                match cbor_read_opt_bytes(data, mut r)? {
+                    .Some(b) => out.signature = b
+                    .None => out.signature = []
+                }
+            }
+            .Some(5u64) => {
+                if cbor_peek_is_null(data, r) {
+                    r.at += 1u64
+                    out.nested = []
+                } else {
+                    let inner = NodeKeySignature.decode_cbor(data, mut r)?
+                    out.nested = [inner]
+                }
+            }
+            .Some(6u64) => {
+                match cbor_read_opt_bytes(data, mut r)? {
+                    .Some(b) => out.wrapping_pubkey = b
+                    .None => out.wrapping_pubkey = []
+                }
+            }
+            _ => cbor_skip_value(data, mut r)?
+        }
+    }
+    cbor_leave_container(mut r)
+    out
+}
+
+pub fn NodeKeySignature.unserialize(data: [u8]) -> NodeKeySignature fails { Error } {
+    let r = CborReader.new(data)
+    let out = NodeKeySignature.decode_cbor(data, mut r)?
+    if r.at != data.len { fail Error.TrailingBytes }
+    out
+}
+
+/// BLAKE2s-256 hash over the serialized NodeKeySignature with `signature` cleared.
+pub fn NodeKeySignature.sig_hash(s: NodeKeySignature) -> [u8; 32] {
+    let dupe = s.clone_exact()
+    dupe.signature = []
+    let raw = dupe.serialize()
+    std.crypto.blake2s_256(raw.view_of())
+}
+
+/// Returns the wrapping public key that must sign an enclosing SigRotation, if present.
+pub fn NodeKeySignature.unverified_wrapping_public(s: NodeKeySignature) -> Option<Vec<u8>> {
+    if s.wrapping_pubkey.len() > 0u64 {
+        let out: Vec<u8> = Vec.with_capacity<u8>(s.wrapping_pubkey.len())
+        out.push_bytes(s.wrapping_pubkey.view_of())
+        return .Some(out)
+    }
+    match s.sig_kind {
+        .Rotation => {
+            if s.nested.len() == 0u64 { return .None }
+            s.nested[0].unverified_wrapping_public()
+        }
+        .Invalid | .Direct | .Credential | .Unknown(_) => .None
+    }
+}
+
+/// Returns the KeyID of the root authorizing TKA key.
+pub fn NodeKeySignature.unverified_authorizing_key_id(s: NodeKeySignature) -> Vec<u8> fails { Error } {
+    match s.sig_kind {
+        .Direct | .Credential => {
+            if s.key_id.len() == 0u64 { fail Error.BadSignature }
+            let out: Vec<u8> = Vec.with_capacity<u8>(s.key_id.len())
+            out.push_bytes(s.key_id.view_of())
+            out
+        }
+        .Rotation => {
+            if s.nested.len() == 0u64 { fail Error.BadSignature }
+            s.nested[0].unverified_authorizing_key_id()?
+        }
+        .Invalid | .Unknown(_) => fail Error.BadSignature
+    }
+}
+
+priv fn decode_node_pub_binary(b: [u8]) -> tskey.NodePublic fails { Error } {
+    tskey.NodePublic.from_binary(b) catch {
+        tskey.Error.ZeroKey | tskey.Error.LowOrderPoint | tskey.Error.TooShort
+            | tskey.Error.BadTag | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex => fail Error.BadKey,
+    }
+}
+
+/// Verifies `s` against `node_key` and `verification_key` (Go `verifySignature`).
+pub fn NodeKeySignature.verify_signature(
+    s: NodeKeySignature,
+    node_key: tskey.NodePublic,
+    verification_key: Key,
+) fails { Error } {
+    if !(s.sig_kind is .Credential) {
+        let nb = node_key.to_binary()
+        if !bytes_eq(nb.view_of(), s.pubkey.view_of()) {
+            fail Error.BadSignature
+        }
+    }
+    let sh = s.sig_hash()
+    match s.sig_kind {
+        .Rotation => {
+            if s.nested.len() == 0u64 { fail Error.BadSignature }
+            let inner = s.nested[0]
+            let wp_opt = inner.unverified_wrapping_public()
+            let .Some(wp) = wp_opt else { fail Error.BadSignature }
+            if wp.len() != 32u64 || s.signature.len() != 64u64 { fail Error.BadSignature }
+            let rot_pub: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 { rot_pub[i] = wp[i] }
+            let outer_ok = std.crypto.ed25519_verify_bytes(rot_pub, sh[..], s.signature.view_of()) is .Valid
+            if !outer_ok { fail Error.BadSignature }
+            let nested_pub = tskey.NodePublic.from_raw32([0u8; 32])
+            if !(inner.sig_kind is .Credential) {
+                nested_pub = decode_node_pub_binary(inner.pubkey.view_of())?
+            }
+            inner.verify_signature(nested_pub, verification_key)?
+        }
+        .Direct | .Credential => {
+            if s.nested.len() > 0u64 { fail Error.BadSignature }
+            let pk = verification_key.ed25519_public()?
+            if s.signature.len() != 64u64 { fail Error.BadSignature }
+            let ok = std.crypto.ed25519_verify_bytes(pk, sh[..], s.signature.view_of()) is .Valid
+            if !ok { fail Error.BadSignature }
+        }
+        .Invalid | .Unknown(_) => fail Error.BadSignature
+    }
+}
+
+/// Details returned when a valid NodeKeySignature is a `SigRotation` chain.
+pub struct RotationDetails {
+    pub prev_node_keys: Vec<tskey.NodePublic>
+    pub initial_sig: NodeKeySignature
+}
+
+/// Extracts `RotationDetails` for a `SigRotation` signature, or `None` for other kinds.
+pub fn NodeKeySignature.rotation_details(s: NodeKeySignature) -> Option<RotationDetails> fails { Error } {
+    if !(s.sig_kind is .Rotation) { return .None }
+    let prev: Vec<tskey.NodePublic> = []
+    if s.nested.len() == 0u64 { fail Error.RotationChainError }
+    let cur = s.nested[0].clone_exact()
+    let depth: u64 = 0u64
+    loop {
+        if depth > MAX_NESTED_LEVELS { fail Error.MaxNestingExceeded }
+        depth += 1u64
+        if cur.pubkey.len() > 0u64 {
+            prev.push(decode_node_pub_binary(cur.pubkey.view_of())?)
+        }
+        if !(cur.sig_kind is .Rotation) {
+            break
+        }
+        if cur.nested.len() == 0u64 {
+            break
+        }
+        cur = cur.nested[0].clone_exact()
+    }
+    .Some(RotationDetails { prev_node_keys: prev, initial_sig: cur })
+}
+
+priv fn maybe_trim_rotation_chain(sig: NodeKeySignature, nl_priv: tskey.TLPrivate) -> NodeKeySignature fails { Error } {
+    if !(sig.sig_kind is .Rotation) { return sig.clone_exact() }
+    let prev_pubkeys: Vec<Vec<u8>> = []
+    let p0: Vec<u8> = Vec.with_capacity<u8>(sig.pubkey.len())
+    p0.push_bytes(sig.pubkey.view_of())
+    prev_pubkeys.push(p0)
+    let cur_opt: Option<NodeKeySignature> = if sig.nested.len() > 0u64 { .Some(sig.nested[0].clone_exact()) } else { .None }
+    let initial: Option<NodeKeySignature> = .None
+    let depth: u64 = 0u64
+    loop {
+        match cur_opt {
+            .None => break
+            .Some(nested) => {
+                if depth > MAX_NESTED_LEVELS { fail Error.MaxNestingExceeded }
+                depth += 1u64
+                if nested.pubkey.len() > 0u64 {
+                    let pk: Vec<u8> = Vec.with_capacity<u8>(nested.pubkey.len())
+                    pk.push_bytes(nested.pubkey.view_of())
+                    prev_pubkeys.push(pk)
+                }
+                if !(nested.sig_kind is .Rotation) {
+                    initial = .Some(nested)
+                    break
+                }
+                cur_opt = if nested.nested.len() > 0u64 { .Some(nested.nested[0].clone_exact()) } else { .None }
+            }
+        }
+    }
+    let max_prev_keys: u64 = 15u64
+    if prev_pubkeys.len() <= max_prev_keys {
+        return sig.clone_exact()
+    }
+    let .Some(init_sig) = initial else { fail Error.RotationChainError }
+    let result = init_sig
+    let i: u64 = max_prev_keys - 1u64
+    while i > 0u64 {
+        let idx = i - 1u64
+        let next_pk: Vec<u8> = Vec.with_capacity<u8>(prev_pubkeys[idx].len())
+        next_pk.push_bytes(prev_pubkeys[idx].view_of())
+        let wrap = NodeKeySignature {
+            sig_kind: .Rotation
+            pubkey: next_pk
+            key_id: []
+            signature: []
+            nested: [result]
+            wrapping_pubkey: []
+        }
+        let sh = wrap.sig_hash()
+        let raw_sig = nl_priv.sign_raw(sh[..]) catch {
+            tskey.Error.ZeroKey | tskey.Error.LowOrderPoint | tskey.Error.TooShort
+                | tskey.Error.BadTag | tskey.Error.BadPrefix | tskey.Error.BadLength
+                | tskey.Error.BadHex => fail Error.BadSignature,
+        }
+        let sig_v: Vec<u8> = Vec.with_capacity<u8>(64u64)
+        sig_v.push_bytes(raw_sig[..])
+        wrap.signature = sig_v
+        result = wrap
+        i -= 1u64
+    }
+    result
+}
+
+/// Re-signs `old_nks` for a rotated `node_key` using `nl_priv` (Go `tka.ResignNKS`).
+pub fn resign_nks(nl_priv: tskey.TLPrivate, node_key: tskey.NodePublic, old_nks: [u8]) -> Vec<u8> fails { Error } {
+    let old_sig = NodeKeySignature.unserialize(old_nks)?
+    let nk = node_key.to_binary()
+    if bytes_eq(nk.view_of(), old_sig.pubkey.view_of()) {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(old_nks.len)
+        copy.push_bytes(old_nks)
+        return copy
+    }
+    let nested = maybe_trim_rotation_chain(old_sig, nl_priv)?
+    let new_sig = NodeKeySignature {
+        sig_kind: .Rotation
+        pubkey: nk
+        key_id: []
+        signature: []
+        nested: [nested]
+        wrapping_pubkey: []
+    }
+    let sh = new_sig.sig_hash()
+    let raw_sig = nl_priv.sign_raw(sh[..]) catch {
+        tskey.Error.ZeroKey | tskey.Error.LowOrderPoint | tskey.Error.TooShort
+            | tskey.Error.BadTag | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex => fail Error.BadSignature,
+    }
+    let sig_v: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    sig_v.push_bytes(raw_sig[..])
+    new_sig.signature = sig_v
+    new_sig.serialize()
+}
+
+/// Signs `node_key` using a credential private key (64-byte Go Ed25519 private key or 32-byte
+/// seed) delegated by a `SigCredential` signature (Go `tka.SignByCredential`).
+pub fn sign_by_credential(
+    priv_bytes: [u8],
+    wrapped: NodeKeySignature,
+    node_key: tskey.NodePublic,
+) -> Vec<u8> fails { Error } {
+    if !(wrapped.sig_kind is .Credential) { fail Error.BadSignature }
+    if priv_bytes.len != 64u64 && priv_bytes.len != 32u64 { fail Error.BadKey }
+    let seed: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut seed)
+    for i in 0..32u64 { seed[i] = priv_bytes[i] }
+    let sig = NodeKeySignature {
+        sig_kind: .Rotation
+        pubkey: node_key.to_binary()
+        key_id: []
+        signature: []
+        nested: [wrapped.clone_exact()]
+        wrapping_pubkey: []
+    }
+    let sh = sig.sig_hash()
+    let raw_sig = std.crypto.ed25519_sign_bytes(seed, sh[..])
+    let sig_v: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    sig_v.push_bytes(raw_sig[..])
+    sig.signature = sig_v
+    sig.serialize()
+}
+
+/// Result of parsing a Tailnet-Lock wrapped pre-auth key (Go `tka.DecodeWrappedAuthkey`).
+pub struct WrappedAuthKey {
+    pub auth_key: str
+    pub is_wrapped: bool
+    pub sig: Option<NodeKeySignature>
+    pub priv_bytes: Vec<u8>
+}
+
+pub fn WrappedAuthKey.wipe(mut w: WrappedAuthKey) {
+    if w.priv_bytes.len() > 0u64 {
+        std.crypto.Wipe.wipe_in_place(mut w.priv_bytes)
+    }
+}
+
+/// Separates Tailnet Lock wrapping data (`--TL<b64sig>-<b64priv>`) from an auth key.
+/// Never traps; malformed suffixes leave `is_wrapped = false`.
+pub fn decode_wrapped_authkey(wrapped: str) -> WrappedAuthKey {
+    let sep_opt = std.text.find_sub_in(wrapped, 0u64, wrapped.len(), "--TL")
+    let .Some(sep) = sep_opt else {
+        return WrappedAuthKey { auth_key: wrapped.clone(), is_wrapped: false, sig: .None, priv_bytes: [] }
+    }
+    let auth_key: str = wrapped[..sep].clone()
+    let suffix: view str = wrapped[sep + 4u64..]
+    let dash_opt = std.text.find_sub_in(suffix, 0u64, suffix.len(), "-")
+    let .Some(dash) = dash_opt else {
+        return WrappedAuthKey { auth_key: wrapped.clone(), is_wrapped: false, sig: .None, priv_bytes: [] }
+    }
+    let sig_b64: view str = suffix[..dash]
+    let priv_b64: view str = suffix[dash + 1u64..]
+    let raw_sig: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(sig_b64).view_of(), std.enc.Base64.StandardNoPad) catch {
+        std.Malformed { at: _ } => return WrappedAuthKey { auth_key: wrapped.clone(), is_wrapped: false, sig: .None, priv_bytes: [] },
+    }
+    let raw_priv: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(priv_b64).view_of(), std.enc.Base64.StandardNoPad) catch {
+        std.Malformed { at: _ } => return WrappedAuthKey { auth_key: wrapped.clone(), is_wrapped: false, sig: .None, priv_bytes: [] },
+    }
+    let sig_res: Result<NodeKeySignature, Error> = try { NodeKeySignature.unserialize(raw_sig.view_of())? }
+    let sig = match move sig_res {
+        .Ok(s) => s
+        .Err(_) => {
+            std.crypto.Wipe.wipe_in_place(mut raw_priv)
+            return WrappedAuthKey { auth_key: wrapped.clone(), is_wrapped: false, sig: .None, priv_bytes: [] }
+        }
+    }
+    WrappedAuthKey {
+        auth_key
+        is_wrapped: true
+        sig: .Some(sig)
+        priv_bytes: raw_priv
+    }
+}

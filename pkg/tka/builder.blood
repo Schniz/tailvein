@@ -1,0 +1,156 @@
+// Ported from tailscale.com/tka/builder.go (BSD-3-Clause)
+/// Builder for authoring signed Authority Update Messages (AUMs) on top of an Authority head.
+namespace tka
+
+/// Generate a checkpoint AUM at least once every `CHECKPOINT_EVERY` updates.
+pub const CHECKPOINT_EVERY: u64 = 50u64
+
+/// Builds a linear chain of updates starting at an authority's current head.
+pub struct UpdateBuilder<S: Signer> {
+    priv base_head: AUMHash
+    priv base_state: State
+    priv signer: Option<S>
+    priv cur_state: State
+    priv parent: AUMHash
+    priv out: Vec<AUM>
+}
+
+/// Creates a new `UpdateBuilder` anchored at `a.head()`.
+pub fn Authority.new_updater<S: Signer>(a: Authority, move signer: Option<S>) -> UpdateBuilder<S> {
+    UpdateBuilder {
+        base_head: a.head()
+        base_state: a.state_val.clone_exact()
+        signer
+        cur_state: a.state_val.clone_exact()
+        parent: a.head()
+        out: []
+    }
+}
+
+priv fn builder_mk_update<S: Signer>(mut b: UpdateBuilder<S>, move update: AUM) fails { Error } {
+    let prev: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    prev.push_bytes(b.parent.bytes[..])
+    update.prev_aum_hash = .Some(prev)
+    match b.signer {
+        .Some(s) => {
+            let sigs = s.sign_aum(update.sig_hash())?
+            for i in 0..sigs.len() { update.signatures.push(sigs[i].clone()) }
+        }
+        .None => {}
+    }
+    update.static_validate()?
+    let next_state = b.cur_state.apply_verified_aum(update.clone_exact())?
+    b.cur_state = next_state
+    b.parent = update.hash()
+    b.out.push(update)
+}
+
+pub fn UpdateBuilder.add_key<S: Signer>(mut b: UpdateBuilder<S>, key: Key) fails { Error } {
+    let kid = key.id()?
+    let exists: bool = try {
+        let _ = b.cur_state.get_key(kid.view_of())?
+        true
+    } catch {
+        Error.NoSuchKey => false,
+        Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+            | Error.TagForbidden | Error.MaxNestingExceeded
+            | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+            | Error.TrailingBytes | Error.BadHash | Error.BadKey
+            | Error.BadSignature | Error.KeyAlreadyExists | Error.InvalidAum
+            | Error.InvalidState | Error.ParentMismatch | Error.UnsignedAum
+            | Error.CannotRemoveLastKey | Error.NotFound | Error.NotEmpty
+            | Error.NoIntersection | Error.IterationLimit
+            | Error.MultipleDistinctChains | Error.NoChainCandidates
+            | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+            | Error.RotationChainError | Error.CorruptChonk
+            | Error.RandomFailed | Error.Argon2Failed => fail Error.BadKey,
+    }
+    if exists { fail Error.KeyAlreadyExists }
+    let count: u64 = match b.cur_state.keys {
+        .Some(ks) => ks.len()
+        .None => 0u64
+    }
+    if count >= MAX_KEYS { fail Error.InvalidState }
+    let u = AUM.empty(.AddKey)
+    u.key = .Some(key.clone_exact())
+    builder_mk_update(mut b, move u)?
+}
+
+pub fn UpdateBuilder.remove_key<S: Signer>(mut b: UpdateBuilder<S>, key_id: [u8]) fails { Error } {
+    let _ = b.cur_state.get_key(key_id)?
+    let kid: Vec<u8> = Vec.with_capacity<u8>(key_id.len)
+    kid.push_bytes(key_id)
+    let u = AUM.empty(.RemoveKey)
+    u.key_id = .Some(kid)
+    builder_mk_update(mut b, move u)?
+}
+
+pub fn UpdateBuilder.set_key_vote<S: Signer>(mut b: UpdateBuilder<S>, key_id: [u8], votes: u64) fails { Error } {
+    let _ = b.cur_state.get_key(key_id)?
+    let kid: Vec<u8> = Vec.with_capacity<u8>(key_id.len)
+    kid.push_bytes(key_id)
+    let u = AUM.empty(.UpdateKey)
+    u.key_id = .Some(kid)
+    u.votes = .Some(votes)
+    builder_mk_update(mut b, move u)?
+}
+
+pub fn UpdateBuilder.set_key_meta<S: Signer>(mut b: UpdateBuilder<S>, key_id: [u8], meta: Map<str, str>) fails { Error } {
+    let _ = b.cur_state.get_key(key_id)?
+    let kid: Vec<u8> = Vec.with_capacity<u8>(key_id.len)
+    kid.push_bytes(key_id)
+    let u = AUM.empty(.UpdateKey)
+    u.key_id = .Some(kid)
+    u.meta = opt_str_map_clone(.Some(meta.clone()))
+    builder_mk_update(mut b, move u)?
+}
+
+priv fn builder_generate_checkpoint<S: Signer>(mut b: UpdateBuilder<S>) fails { Error } {
+    let st = b.base_state.clone_exact()
+    for i in 0..b.out.len() {
+        st = st.apply_verified_aum(b.out[i].clone_exact())?
+    }
+    st.last_aum_hash = .None
+    let u = AUM.empty(.Checkpoint)
+    u.state = .Some(st)
+    builder_mk_update(mut b, move u)?
+}
+
+/// Finalizes the built AUMs, appending a checkpoint if more than `CHECKPOINT_EVERY` AUMs
+/// have elapsed since the previous checkpoint.
+pub fn UpdateBuilder.finalize<S: Signer, C: Chonk>(mut b: UpdateBuilder<S>, storage: C) -> Vec<AUM> fails { Error } {
+    let need_checkpoint = true
+    let cursor = b.base_head
+    let i = b.out.len()
+    while i < CHECKPOINT_EVERY {
+        let ar: Result<AUM, Error> = try { storage.aum(cursor)? }
+        let aum = match move ar {
+            .Ok(v) => v
+            .Err(Error.NotFound) => {
+                need_checkpoint = false
+                break
+            }
+            .Err(e) => fail e
+        }
+        if aum.message_kind is .Checkpoint {
+            need_checkpoint = false
+            break
+        }
+        match aum.parent() {
+            .Some(p) => cursor = p
+            .None => {
+                need_checkpoint = false
+                break
+            }
+        }
+        i += 1u64
+    }
+    if need_checkpoint {
+        builder_generate_checkpoint(mut b)?
+    }
+    let out: Vec<AUM> = Vec.with_capacity<AUM>(b.out.len())
+    for j in 0..b.out.len() {
+        out.push(b.out[j].clone_exact())
+    }
+    out
+}

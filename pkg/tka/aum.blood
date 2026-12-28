@@ -1,0 +1,478 @@
+// Ported from tailscale.com/tka/aum.go (BSD-3-Clause)
+/// Authority Update Messages (AUMs), BLAKE2s-256 digests and fork-resolution weights.
+namespace tka
+
+/// BLAKE2s-256 digest of a serialized AUM (Go `tka.AUMHash`).
+@derive(Copy, Eq, Hash)
+pub struct AUMHash {
+    pub bytes: [u8; 32]
+}
+
+impl std.SipHash for AUMHash {
+    fn sip_hash(x: AUMHash, key: std.crypto.SipKey) -> u64 {
+        key.hash13(x.bytes[..])
+    }
+}
+
+pub fn AUMHash.zero() -> AUMHash {
+    AUMHash { bytes: [0u8; 32] }
+}
+
+pub fn AUMHash.from_bytes(b: [u8; 32]) -> AUMHash {
+    AUMHash { bytes: b }
+}
+
+pub fn AUMHash.is_zero(h: AUMHash) -> bool {
+    let z: [u8; 32] = [0u8; 32]
+    h.bytes == z
+}
+
+pub fn AUMHash.compare(a: AUMHash, b: AUMHash) -> std.Ordering {
+    for i in 0..32u64 {
+        if a.bytes[i] < b.bytes[i] { return .Less }
+        if a.bytes[i] > b.bytes[i] { return .Greater }
+    }
+    .Equal
+}
+
+/// Unpadded standard base32 encoding matching Go `tka.AUMHash.String()`.
+pub fn AUMHash.to_text(h: AUMHash) -> str {
+    std.enc.base32_str(h.bytes[..], std.enc.Base32.StandardNoPad)
+}
+
+/// Parses unpadded standard base32 encoding of a 32-byte AUMHash.
+pub fn AUMHash.from_text(text: str) -> AUMHash fails { Error } {
+    let raw: Vec<u8> = std.enc.base32_decode_vec(std.bytes.of_str(text).view_of(), std.enc.Base32.StandardNoPad) catch {
+        std.Malformed { at: _ } => fail Error.BadHash,
+    }
+    if raw.len() != 32u64 { fail Error.BadHash }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = raw[i] }
+    AUMHash { bytes: out }
+}
+
+/// Valid AUM kinds (Go `tka.AUMKind`). Unknown values preserve their wire byte for forward
+/// compatibility.
+@derive(Copy, Eq)
+pub enum AUMKind {
+    Invalid
+    AddKey
+    RemoveKey
+    NoOp
+    UpdateKey
+    Checkpoint
+    Unknown(u8)
+}
+
+pub fn AUMKind.to_u8(k: AUMKind) -> u8 {
+    match k {
+        .Invalid => 0u8
+        .AddKey => 1u8
+        .RemoveKey => 2u8
+        .NoOp => 3u8
+        .UpdateKey => 4u8
+        .Checkpoint => 5u8
+        .Unknown(v) => v
+    }
+}
+
+pub fn AUMKind.from_u8(v: u8) -> AUMKind {
+    match v {
+        0u8 => .Invalid
+        1u8 => .AddKey
+        2u8 => .RemoveKey
+        3u8 => .NoOp
+        4u8 => .UpdateKey
+        5u8 => .Checkpoint
+        _ => .Unknown(v)
+    }
+}
+
+pub fn AUMKind.to_str(k: AUMKind) -> str {
+    match k {
+        .Invalid => "invalid"
+        .AddKey => "add-key"
+        .RemoveKey => "remove-key"
+        .NoOp => "no-op"
+        .UpdateKey => "update-key"
+        .Checkpoint => "checkpoint"
+        .Unknown(v) => {
+            let s: str = "AUM?<"
+            std.text.push_u64(mut s, v.to_u64())
+            s.push(">")
+            s
+        }
+    }
+}
+
+/// Authority Update Message (Go `tka.AUM`).
+@derive(Eq)
+pub struct AUM {
+    pub message_kind: AUMKind
+    pub prev_aum_hash: Option<Vec<u8>>
+    pub key: Option<Key>
+    pub key_id: Option<Vec<u8>>
+    pub state: Option<State>
+    pub votes: Option<u64>
+    pub meta: Option<Map<str, str>>
+    pub signatures: Vec<Signature>
+}
+
+pub fn AUM.empty(kind: AUMKind) -> AUM {
+    AUM {
+        message_kind: kind
+        prev_aum_hash: .None
+        key: .None
+        key_id: .None
+        state: .None
+        votes: .None
+        meta: .None
+        signatures: []
+    }
+}
+
+pub fn AUM.clone_exact(a: AUM) -> AUM {
+    let prev_c: Option<Vec<u8>> = opt_bytes_clone(a.prev_aum_hash)
+    let key_c: Option<Key> = match a.key {
+        .Some(k) => .Some(k.clone_exact())
+        .None => .None
+    }
+    let kid_c: Option<Vec<u8>> = opt_bytes_clone(a.key_id)
+    let st_c: Option<State> = match a.state {
+        .Some(s) => .Some(s.clone_exact())
+        .None => .None
+    }
+    let meta_c: Option<Map<str, str>> = opt_str_map_clone(a.meta)
+    let sigs_c: Vec<Signature> = Vec.with_capacity<Signature>(a.signatures.len())
+    for i in 0..a.signatures.len() {
+        sigs_c.push(Signature {
+            key_id: opt_bytes_clone(a.signatures[i].key_id)
+            signature: opt_bytes_clone(a.signatures[i].signature)
+        })
+    }
+    AUM {
+        message_kind: a.message_kind
+        prev_aum_hash: prev_c
+        key: key_c
+        key_id: kid_c
+        state: st_c
+        votes: a.votes
+        meta: meta_c
+        signatures: sigs_c
+    }
+}
+
+pub fn opt_bytes_clone(b: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match b {
+        .Some(v) => {
+            let c: Vec<u8> = Vec.with_capacity<u8>(v.len())
+            c.push_bytes(v.view_of())
+            .Some(c)
+        }
+        .None => .None
+    }
+}
+
+pub fn opt_str_map_clone(m: Option<Map<str, str>>) -> Option<Map<str, str>> {
+    match m {
+        .Some(src) => {
+            let dst: Map<str, str> = Map.new<str, str>()
+            for k in src.keys() {
+                if src.lookup(k) is .Some(v) { dst.insert(k.clone(), v) }
+            }
+            .Some(dst)
+        }
+        .None => .None
+    }
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn has_nonempty_bytes(opt: Option<Vec<u8>>) -> bool {
+    match opt {
+        .Some(v) => v.len() > 0u64
+        .None => false
+    }
+}
+
+priv fn has_nonempty_map(opt: Option<Map<str, str>>) -> bool {
+    match opt {
+        .Some(m) => m.len() > 0u64
+        .None => false
+    }
+}
+
+/// Validates structural invariants matching Go `AUM.StaticValidate()`.
+pub fn AUM.static_validate(a: AUM) fails { Error } {
+    match a.key {
+        .Some(k) => k.static_validate()?
+        .None => {}
+    }
+    match a.prev_aum_hash {
+        .Some(p) => {
+            if p.len() == 0u64 { fail Error.InvalidAum }
+        }
+        .None => {}
+    }
+    for i in 0..a.signatures.len() {
+        let kid_len: u64 = match a.signatures[i].key_id {
+            .Some(v) => v.len()
+            .None => 0u64
+        }
+        let sig_len: u64 = match a.signatures[i].signature {
+            .Some(v) => v.len()
+            .None => 0u64
+        }
+        if kid_len != 32u64 || sig_len != 64u64 {
+            fail Error.InvalidAum
+        }
+    }
+    match a.state {
+        .Some(s) => s.static_validate_checkpoint()?
+        .None => {}
+    }
+    match a.message_kind {
+        .AddKey => {
+            if a.key is .None { fail Error.InvalidAum }
+            if a.key_id is .Some(_) || a.state is .Some(_) || a.votes is .Some(_) || a.meta is .Some(_) {
+                fail Error.InvalidAum
+            }
+        }
+        .RemoveKey => {
+            if !has_nonempty_bytes(a.key_id) { fail Error.InvalidAum }
+            if a.key is .Some(_) || a.state is .Some(_) || a.votes is .Some(_) || a.meta is .Some(_) {
+                fail Error.InvalidAum
+            }
+        }
+        .UpdateKey => {
+            if !has_nonempty_bytes(a.key_id) { fail Error.InvalidAum }
+            if a.meta is .None && a.votes is .None { fail Error.InvalidAum }
+            if a.key is .Some(_) || a.state is .Some(_) { fail Error.InvalidAum }
+        }
+        .Checkpoint => {
+            if a.state is .None { fail Error.InvalidAum }
+            if a.key_id is .Some(_) || a.key is .Some(_) || a.votes is .Some(_) || a.meta is .Some(_) {
+                fail Error.InvalidAum
+            }
+        }
+        .NoOp | .Invalid | .Unknown(_) => {}
+    }
+}
+
+pub fn AUM.encode_cbor(a: AUM, mut out: std.bytes.Bytes) {
+    let has_key: bool = a.key is .Some(_)
+    let has_kid: bool = has_nonempty_bytes(a.key_id)
+    let has_state: bool = a.state is .Some(_)
+    let has_votes: bool = a.votes is .Some(_)
+    let has_meta: bool = has_nonempty_map(a.meta)
+    let has_sigs: bool = a.signatures.len() > 0u64
+
+    let fields: u64 = 2u64
+    if has_key { fields += 1u64 }
+    if has_kid { fields += 1u64 }
+    if has_state { fields += 1u64 }
+    if has_votes { fields += 1u64 }
+    if has_meta { fields += 1u64 }
+    if has_sigs { fields += 1u64 }
+
+    cbor_put_head(mut out, 5u8, fields)
+    cbor_put_uint(mut out, 1u64)
+    cbor_put_uint(mut out, a.message_kind.to_u8().to_u64())
+    cbor_put_uint(mut out, 2u64)
+    cbor_put_opt_bytes(mut out, a.prev_aum_hash)
+    if has_key {
+        cbor_put_uint(mut out, 3u64)
+        match a.key {
+            .Some(k) => k.encode_cbor(mut out)
+            .None => {}
+        }
+    }
+    if has_kid {
+        cbor_put_uint(mut out, 4u64)
+        cbor_put_opt_bytes(mut out, a.key_id)
+    }
+    if has_state {
+        cbor_put_uint(mut out, 5u64)
+        match a.state {
+            .Some(s) => s.encode_cbor(mut out)
+            .None => {}
+        }
+    }
+    if has_votes {
+        cbor_put_uint(mut out, 6u64)
+        match a.votes {
+            .Some(v) => cbor_put_uint(mut out, v)
+            .None => {}
+        }
+    }
+    if has_meta {
+        cbor_put_uint(mut out, 7u64)
+        match a.meta {
+            .Some(m) => cbor_put_str_map(mut out, m)
+            .None => {}
+        }
+    }
+    if has_sigs {
+        cbor_put_uint(mut out, 23u64)
+        cbor_put_head(mut out, 4u8, a.signatures.len())
+        for i in 0..a.signatures.len() {
+            a.signatures[i].encode_cbor(mut out)
+        }
+    }
+}
+
+/// Serializes `a` using CTAP2 canonical CBOR.
+pub fn AUM.serialize(a: AUM) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    a.encode_cbor(mut out)
+    out.into_vec()
+}
+
+pub fn AUM.decode_cbor(data: [u8], mut r: CborReader) -> AUM fails { Error } {
+    let count: u64 = cbor_enter_map(data, mut r)?
+    let seen = cbor_new_seen(r)
+    let out = AUM.empty(.Invalid)
+    for _i in 0..count {
+        let key_opt = cbor_read_int_key(data, mut r, mut seen)?
+        match key_opt {
+            .Some(1u64) => {
+                let v = cbor_read_uint(data, mut r)?
+                if v > 255u64 { fail Error.BadCbor }
+                out.message_kind = AUMKind.from_u8(v.to_u8())
+            }
+            .Some(2u64) => out.prev_aum_hash = cbor_read_opt_bytes(data, mut r)?
+            .Some(3u64) => {
+                if cbor_peek_is_null(data, r) {
+                    r.at += 1u64
+                    out.key = .None
+                } else {
+                    out.key = .Some(Key.decode_cbor(data, mut r)?)
+                }
+            }
+            .Some(4u64) => out.key_id = cbor_read_opt_bytes(data, mut r)?
+            .Some(5u64) => {
+                if cbor_peek_is_null(data, r) {
+                    r.at += 1u64
+                    out.state = .None
+                } else {
+                    out.state = .Some(State.decode_cbor(data, mut r)?)
+                }
+            }
+            .Some(6u64) => {
+                if cbor_peek_is_null(data, r) {
+                    r.at += 1u64
+                    out.votes = .None
+                } else {
+                    out.votes = .Some(cbor_read_uint(data, mut r)?)
+                }
+            }
+            .Some(7u64) => out.meta = cbor_read_opt_str_map(data, mut r)?
+            .Some(23u64) => {
+                if cbor_peek_is_null(data, r) {
+                    r.at += 1u64
+                    out.signatures = []
+                } else {
+                    let n = cbor_enter_array(data, mut r)?
+                    let sigs: Vec<Signature> = Vec.with_capacity<Signature>(n)
+                    for _j in 0..n {
+                        sigs.push(Signature.decode_cbor(data, mut r)?)
+                    }
+                    cbor_leave_container(mut r)
+                    out.signatures = sigs
+                }
+            }
+            _ => cbor_skip_value(data, mut r)?
+        }
+    }
+    cbor_leave_container(mut r)
+    out
+}
+
+/// Decodes a marshaled AUM using strict CBOR checks and rejects trailing bytes.
+pub fn AUM.unserialize(data: [u8]) -> AUM fails { Error } {
+    let r = CborReader.new(data)
+    let out = AUM.decode_cbor(data, mut r)?
+    if r.at != data.len { fail Error.TrailingBytes }
+    out
+}
+
+/// BLAKE2s-256 hash over the entire serialized AUM including signatures.
+pub fn AUM.hash(a: AUM) -> AUMHash {
+    let raw = a.serialize()
+    AUMHash { bytes: std.crypto.blake2s_256(raw.view_of()) }
+}
+
+/// BLAKE2s-256 hash over the serialized AUM with signatures omitted.
+pub fn AUM.sig_hash(a: AUM) -> [u8; 32] {
+    let dupe = a.clone_exact()
+    dupe.signatures = []
+    let raw = dupe.serialize()
+    std.crypto.blake2s_256(raw.view_of())
+}
+
+/// Returns the parent AUMHash if `prev_aum_hash` is non-empty.
+pub fn AUM.parent(a: AUM) -> Option<AUMHash> {
+    match a.prev_aum_hash {
+        .Some(p) => {
+            if p.len() == 0u64 { return .None }
+            let h: [u8; 32] = [0u8; 32]
+            let n: u64 = if p.len() < 32u64 { p.len() } else { 32u64 }
+            for i in 0..n { h[i] = p[i] }
+            .Some(AUMHash { bytes: h })
+        }
+        .None => .None
+    }
+}
+
+/// Appends an Ed25519 signature over `a.sig_hash()` using `nl_priv`.
+pub fn AUM.sign_25519(mut a: AUM, nl_priv: tskey.TLPrivate) fails { Error } {
+    let kid = nl_priv.key_id() catch {
+        tskey.Error.ZeroKey | tskey.Error.LowOrderPoint | tskey.Error.TooShort
+            | tskey.Error.BadTag | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex => fail Error.BadKey,
+    }
+    let sh = a.sig_hash()
+    let raw_sig = nl_priv.sign_raw(sh[..]) catch {
+        tskey.Error.ZeroKey | tskey.Error.LowOrderPoint | tskey.Error.TooShort
+            | tskey.Error.BadTag | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex => fail Error.BadSignature,
+    }
+    let sig_v: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    sig_v.push_bytes(raw_sig[..])
+    a.signatures.push(Signature { key_id: .Some(kid), signature: .Some(sig_v) })
+}
+
+/// Computes the deduplicated signature weight of `a` against `state`.
+/// Caller must have verified all signatures.
+pub fn AUM.weight(a: AUM, state: State) -> u64 {
+    let weight: u64 = 0u64
+    let seen: Vec<AUMHash> = []
+    for i in 0..a.signatures.len() {
+        let kid_bytes: Vec<u8> = match a.signatures[i].key_id {
+            .Some(v) => v
+            .None => continue
+        }
+        if kid_bytes.len() != 32u64 { continue }
+        let karr: [u8; 32] = [0u8; 32]
+        for j in 0..32u64 { karr[j] = kid_bytes[j] }
+        let key_tag = AUMHash { bytes: karr }
+        let k_res: Result<Key, Error> = try { state.get_key(kid_bytes.view_of())? }
+        let k = match move k_res {
+            .Ok(v) => v
+            .Err(_) => continue
+        }
+        let dup = for s_idx in 0..seen.len() {
+            if seen[s_idx] == key_tag { break true }
+        } else { false }
+        if dup { continue }
+        weight += k.votes
+        seen.push(key_tag)
+    }
+    weight
+}

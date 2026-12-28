@@ -161,6 +161,17 @@ priv fn release_main(mut c: Client, emit: bool) needs { std.sys.Net } {
             c.events.push(Event.SetDnsDone { id: req_id, ok: false, status: 0u16, message: "connection closed" })
         }
     }
+    c.tka_stream = 0
+    c.tka_deadline = .None
+    let tka_kind = std.mem.take(mut c.tka_active)
+    match move tka_kind {
+        .Some(kind) => {
+            if emit {
+                c.events.push(Event.TkaResponse { kind, status: 0u16, body: [], failed: true })
+            }
+        }
+        .None => {}
+    }
     c.map_stream = 0
     c.watchdog_at = .None
 }

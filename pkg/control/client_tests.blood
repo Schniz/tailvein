@@ -1089,6 +1089,7 @@ priv fn drain_client(
                         obs.set_dns_statuses.push(status)
                     }
                 },
+                .TkaResponse { kind: _, status: _, body: _, failed: _ } => (),
                 .Error { error, retry_at_ms } => {
                     obs.errors.push(error)
                     obs.error_retry.push(retry_at_ms)

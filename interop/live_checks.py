@@ -1081,6 +1081,92 @@ def check_item9(t, live_bin, ready, tmp):
     return results
 
 
+def tka_state_keys(state_dir):
+    """Returns state store keys belonging to the persisted Tailnet Lock chonk."""
+    path = os.path.join(state_dir, "tailscaled.state")
+    try:
+        raw = json.load(open(path))
+    except Exception:
+        return []
+    return [k for k in raw.keys() if k.startswith("tka-profiles/")]
+
+
+def check_item10(t, live_bin, ready, tmp):
+    """Tailnet Lock: control sync, chonk persistence, fail-closed peer filtering and restart."""
+    results = []
+    state = os.path.join(tmp, "state-item9")
+    os.makedirs(state, exist_ok=True)
+    b = Blood(live_bin, ready, state, mode="serve")
+    ip = ""
+    try:
+        assert b.line(timeout=10) == "SERVE ok"
+        ip = b.ip4
+        assert wait_go_peer_known(t, ip), "go-peer did not learn blood-node in time"
+        ok_d, r = retry_dial_echo(t, ip, "pre-tka")
+        results.append(("item10 TCP echo before Tailnet Lock", ok_d, json.dumps(r)[:200]))
+
+        init = t.cmd("tka-init", timeout=60)
+        results.append(("item10 Go peer initializes Tailnet Lock",
+                        bool(init.get("ok")) and bool(init.get("enabled")) and bool(init.get("node_key_signed")),
+                        json.dumps(init)[:240]))
+
+        keys = []
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            keys = tka_state_keys(state)
+            if len(keys) >= 1:
+                break
+            time.sleep(0.25)
+        results.append(("item10 Blood persists TKA chonk in state store",
+                        len(keys) >= 1 and any("/aum/" in k for k in keys),
+                        "keys=%s" % (keys[:4],)))
+
+        ok_d, r = retry_dial_echo(t, ip, "locked-echo", attempts=5)
+        results.append(("item10 TCP echo in locked tailnet", ok_d, json.dumps(r)[:200]))
+
+        inv = t.cmd("tka-invalidate-go-peer")
+        time.sleep(1.0)
+        r_fail = t.cmd("dial %s 7 should-drop" % ip, timeout=25)
+        results.append(("item10 Blood drops unsigned Go peer (dial fails)",
+                        bool(inv.get("ok")) and not r_fail.get("ok"),
+                        json.dumps(r_fail)[:240]))
+
+        rest = t.cmd("tka-restore-go-peer")
+        results.append(("item10 Go peer re-signs node key", bool(rest.get("ok")), json.dumps(rest)[:200]))
+        ok_d2, r2 = retry_dial_echo(t, ip, "restored-echo", attempts=12)
+        results.append(("item10 traffic recovers after re-sign", ok_d2, json.dumps(r2)[:200]))
+
+        mod = t.cmd("tka-modify", timeout=40)
+        n_aums = 0
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            keys_now = tka_state_keys(state)
+            n_aums = len([k for k in keys_now if "/aum/" in k])
+            if n_aums >= 2:
+                break
+            time.sleep(0.25)
+        ok_d3, r3 = retry_dial_echo(t, ip, "after-aum", attempts=8)
+        results.append(("item10 Blood syncs a new authority AUM and persists it",
+                        bool(mod.get("ok")) and n_aums >= 2 and ok_d3,
+                        "aums=%d mod=%s echo=%s" % (n_aums, json.dumps(mod)[:160], json.dumps(r3)[:160])))
+    finally:
+        b.stop()
+
+    # Restart with the same state: persisted TKA chonk loads, no second bootstrap, traffic works.
+    b2 = Blood(live_bin, ready, state, mode="serve")
+    try:
+        sv = b2.line(timeout=15)
+        ip2 = b2.ip4
+        assert sv == "SERVE ok", "restart not ready: %r" % (sv,)
+        wait_go_peer_known(t, ip2, timeout=20.0)
+        ok_r, r_r = retry_dial_echo(t, ip2, "restart-locked", attempts=12)
+        results.append(("item10 restart with persisted TKA state works",
+                        ok_r and ip2 == ip, "ip=%s/%s %s" % (ip, ip2, json.dumps(r_r)[:200])))
+    finally:
+        b2.stop()
+    return results
+
+
 CHECKS = [
     ("item1", check_item1),
     ("item2", check_item2),
@@ -1091,6 +1177,7 @@ CHECKS = [
     ("item7", check_item7),
     ("item8", check_item8),
     ("item9", check_item9),
+    ("item10", check_item10),
 ]
 
 

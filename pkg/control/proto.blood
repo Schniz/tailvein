@@ -16,6 +16,7 @@ pub enum ProtoStreamKind {
     Update
     SetDns
     Head
+    Tka
 }
 
 /// High-level protocol events. Small responses (`Register`, `Update`, and a rejected `Map`
@@ -591,7 +592,7 @@ pub fn Proto.open_request(
     let method_v: Vec<u8> = std.bytes.of_str(method)
     let auth_v: Vec<u8> = std.bytes.of_str(p.authority)
     let path_v: Vec<u8> = std.bytes.of_str(path)
-    let has_body_ct: bool = (kind is .Register) || (kind is .Map) || (kind is .Update) || (kind is .SetDns)
+    let has_body_ct: bool = (kind is .Register) || (kind is .Map) || (kind is .Update) || (kind is .SetDns) || (kind is .Tka)
     let headers: Vec<http.H2Field> = []
     headers.push(http.H2Field.new(b":method", method_v.view_of()))
     headers.push(http.H2Field.new(b":scheme", b"http"))

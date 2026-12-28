@@ -1,0 +1,552 @@
+// Ported from tailscale.com/tka/tka.go (BSD-3-Clause)
+/// Tailnet Key Authority (TKA) Merkle DAG state machine. SANS-I/O: takes `now_ms: u64`
+/// for storage timestamps and exposes `next_deadline`.
+namespace tka
+
+/// A linear sequence of updates from `oldest` to `head` with its computed state at `head`.
+pub struct Chain {
+    pub oldest: AUM
+    pub head: AUM
+    pub state: State
+    pub chains_through_active: bool
+}
+
+/// Tailnet Key Authority (Go `tka.Authority`).
+pub struct Authority {
+    priv head_aum: AUM
+    priv oldest_aum: AUM
+    priv state_val: State
+}
+
+pub fn Authority.clone_exact(a: Authority) -> Authority {
+    Authority {
+        head_aum: a.head_aum.clone_exact()
+        oldest_aum: a.oldest_aum.clone_exact()
+        state_val: a.state_val.clone_exact()
+    }
+}
+
+/// Returns the AUMHash of the latest update applied to the state machine.
+pub fn Authority.head(a: Authority) -> AUMHash {
+    match a.state_val.last_aum_hash {
+        .Some(h) => h
+        .None => a.head_aum.hash()
+    }
+}
+
+/// Returns the oldest known ancestor AUM in the active chain.
+pub fn Authority.oldest_ancestor(a: Authority) -> AUM {
+    a.oldest_aum.clone_exact()
+}
+
+/// Returns a copy of the current authority state.
+pub fn Authority.state(a: Authority) -> State {
+    a.state_val.clone_exact()
+}
+
+/// Returns the fixed `(StateID1, StateID2)` nonce pair of this authority.
+pub fn Authority.state_ids(a: Authority) -> (u64, u64) {
+    (a.state_val.state_id1, a.state_val.state_id2)
+}
+
+/// Returns all keys currently trusted by this authority.
+pub fn Authority.keys(a: Authority) -> Vec<Key> {
+    match a.state_val.keys {
+        .Some(ks) => {
+            let out: Vec<Key> = Vec.with_capacity<Key>(ks.len())
+            for i in 0..ks.len() { out.push(ks[i].clone_exact()) }
+            out
+        }
+        .None => []
+    }
+}
+
+/// Returns true if `key_id` is trusted by the authority.
+pub fn Authority.key_trusted(a: Authority, key_id: [u8]) -> bool {
+    let r: Result<Key, Error> = try { a.state_val.get_key(key_id)? }
+    match move r {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Returns true if `secret` matches any stored disablement value.
+pub fn Authority.valid_disablement(a: Authority, secret: [u8]) -> bool {
+    a.state_val.check_disablement(secret)
+}
+
+/// SANS-I/O timer hook (TKA has no autonomous protocol timers).
+pub fn Authority.next_deadline(a: Authority, now_ms: u64) -> Option<u64> {
+    let _ = a
+    let _ = now_ms
+    .None
+}
+
+priv fn sort_chains_by_oldest_hash(mut chains: Vec<Chain>) {
+    let i: u64 = 1u64
+    while i < chains.len() {
+        let j: u64 = i
+        while j > 0u64 {
+            let lh = chains[j - 1u64].oldest.hash()
+            let rh = chains[j].oldest.hash()
+            if AUMHash.compare(lh, rh) is .Greater {
+                let tmp = Chain {
+                    oldest: chains[j - 1u64].oldest.clone_exact()
+                    head: chains[j - 1u64].head.clone_exact()
+                    state: chains[j - 1u64].state.clone_exact()
+                    chains_through_active: chains[j - 1u64].chains_through_active
+                }
+                chains[j - 1u64] = Chain {
+                    oldest: chains[j].oldest.clone_exact()
+                    head: chains[j].head.clone_exact()
+                    state: chains[j].state.clone_exact()
+                    chains_through_active: chains[j].chains_through_active
+                }
+                chains[j] = tmp
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Computes all candidate chains by walking backwards from every leaf in `storage`.
+pub fn compute_chain_candidates<C: Chonk>(
+    storage: C,
+    last_known_oldest: Option<AUMHash>,
+    max_iter: u64,
+) -> Vec<Chain> fails { Error } {
+    let heads = storage.heads()?
+    let candidates: Vec<Chain> = Vec.with_capacity<Chain>(heads.len())
+    for i in 0..heads.len() {
+        candidates.push(Chain {
+            oldest: heads[i].clone_exact()
+            head: heads[i].clone_exact()
+            state: State.empty()
+            chains_through_active: false
+        })
+    }
+    sort_chains_by_oldest_hash(mut candidates)
+    let iter_again = true
+    let i: u64 = 0u64
+    while iter_again {
+        if i >= max_iter { fail Error.IterationLimit }
+        i += 1u64
+        iter_again = false
+        for j in 0..candidates.len() {
+            match candidates[j].oldest.parent() {
+                .Some(parent_hash) => {
+                    let pr: Result<AUM, Error> = try { storage.aum(parent_hash)? }
+                    let p_opt: Option<AUM> = match move pr {
+                        .Ok(parent) => .Some(parent.clone_exact())
+                        .Err(Error.NotFound) => .None
+                        .Err(e) => fail e
+                    }
+                    match move p_opt {
+                        .Some(parent) => {
+                            let hit = match last_known_oldest {
+                                .Some(want) => parent.hash() == want
+                                .None => false
+                            }
+                            candidates[j].oldest = parent
+                            if hit { candidates[j].chains_through_active = true }
+                            iter_again = true
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    candidates
+}
+
+/// Deterministic fork resolution rule (Go `pickNextAUM`):
+/// 1. Highest deduplicated signature weight.
+/// 2. `RemoveKey` beats non-`RemoveKey`.
+/// 3. Lowest `AUMHash`.
+pub fn pick_next_aum(state: State, candidates: Vec<AUM>) -> AUM fails { Error } {
+    if candidates.len() == 0u64 { fail Error.NoChainCandidates }
+    let best_idx: u64 = 0u64
+    for i in 1..candidates.len() {
+        let cur_w = candidates[i].weight(state)
+        let best_w = candidates[best_idx].weight(state)
+        if cur_w != best_w {
+            if cur_w > best_w { best_idx = i }
+            continue
+        }
+        let cur_rem = candidates[i].message_kind is .RemoveKey
+        let best_rem = candidates[best_idx].message_kind is .RemoveKey
+        if cur_rem != best_rem {
+            if cur_rem { best_idx = i }
+            continue
+        }
+        if AUMHash.compare(candidates[i].hash(), candidates[best_idx].hash()) is .Less {
+            best_idx = i
+        }
+    }
+    candidates[best_idx].clone_exact()
+}
+
+priv fn advance_by_primary(state: State, candidates: Vec<AUM>) -> Option<(AUM, State)> fails { Error } {
+    if candidates.len() == 0u64 { return .None }
+    let next_aum = pick_next_aum(state, candidates)?
+    let next_state = state.apply_verified_aum(next_aum.clone_exact())?
+    .Some((next_aum, next_state))
+}
+
+priv fn fast_forward<C: Chonk>(
+    storage: C,
+    max_iter: u64,
+    start_state: State,
+    stop_at: Option<AUMHash>,
+) -> (AUM, State) fails { Error } {
+    let .Some(start_hash) = start_state.last_aum_hash else { fail Error.InvalidState }
+    let curs = storage.aum(start_hash)?
+    let state = start_state.clone_exact()
+    for _i in 0..max_iter {
+        match stop_at {
+            .Some(want) => {
+                if curs.hash() == want { return (curs, state) }
+            }
+            .None => {}
+        }
+        let children = storage.child_aums(curs.hash())?
+        let next_opt = advance_by_primary(state, children)?
+        match move next_opt {
+            .None => return (curs, state)
+            .Some((next_aum, next_state)) => {
+                curs = next_aum
+                state = next_state
+            }
+        }
+    }
+    fail Error.IterationLimit
+}
+
+priv fn fast_forward_along_path<C: Chonk>(
+    storage: C,
+    max_iter: u64,
+    start_state: State,
+    path: Map<AUMHash, bool>,
+    want_hash: AUMHash,
+) -> State fails { Error } {
+    let .Some(start_hash) = start_state.last_aum_hash else { fail Error.InvalidState }
+    let curs = storage.aum(start_hash)?
+    let state = start_state.clone_exact()
+    for _i in 0..max_iter {
+        if curs.hash() == want_hash { return state }
+        let children = storage.child_aums(curs.hash())?
+        let found: Option<AUM> = .None
+        for j in 0..children.len() {
+            if path.contains(children[j].hash()) {
+                found = .Some(children[j].clone_exact())
+                break
+            }
+        }
+        let .Some(next_aum) = found else { fail Error.NoChainCandidates }
+        state = state.apply_verified_aum(next_aum.clone_exact())?
+        curs = next_aum
+    }
+    fail Error.IterationLimit
+}
+
+/// Computes the state at `want_hash` by walking back to a checkpoint or genesis AUM.
+pub fn compute_state_at<C: Chonk>(storage: C, max_iter: u64, want_hash: AUMHash) -> State fails { Error } {
+    let curs = storage.aum(want_hash)?
+    let path: Map<AUMHash, bool> = Map.new<AUMHash, bool>()
+    let start_state = State.empty()
+    let i: u64 = 0u64
+    loop {
+        if i > max_iter { fail Error.IterationLimit }
+        i += 1u64
+        path.insert(curs.hash(), true)
+        if curs.message_kind is .Checkpoint {
+            let st = match curs.state {
+                .Some(s) => s
+                .None => fail Error.InvalidState
+            }
+            let cloned = st.clone_exact()
+            cloned.last_aum_hash = .Some(curs.hash())
+            start_state = cloned
+            break
+        }
+        match curs.parent() {
+            .None => {
+                if curs.message_kind is .NoOp || curs.message_kind is .AddKey {
+                    start_state = State.empty().apply_verified_aum(curs.clone_exact())?
+                    break
+                }
+                fail Error.InvalidAum
+            }
+            .Some(parent) => {
+                curs = storage.aum(parent)?
+            }
+        }
+    }
+    let final_state = fast_forward_along_path(storage, max_iter, start_state, path, want_hash)?
+    match final_state.last_aum_hash {
+        .Some(h) => {
+            if !(h == want_hash) { fail Error.InvalidState }
+        }
+        .None => fail Error.InvalidState
+    }
+    final_state
+}
+
+priv fn compute_active_ancestor(chains: Vec<Chain>) -> AUMHash fails { Error } {
+    let ancestors: Map<AUMHash, bool> = Map.new<AUMHash, bool>()
+    for i in 0..chains.len() {
+        ancestors.insert(chains[i].oldest.hash(), chains[i].chains_through_active)
+    }
+    let keys = ancestors.keys()
+    if keys.len() == 1u64 {
+        return keys[0]
+    }
+    for i in 0..keys.len() {
+        if ancestors.lookup(keys[i]) == .Some(true) {
+            return keys[i]
+        }
+    }
+    fail Error.MultipleDistinctChains
+}
+
+/// Computes the active chain starting from the last active ancestor hint.
+pub fn compute_active_chain<C: Chonk>(
+    storage: C,
+    last_known_oldest: Option<AUMHash>,
+    max_iter: u64,
+) -> Chain fails { Error } {
+    let chains = compute_chain_candidates(storage, last_known_oldest, max_iter)?
+    if chains.len() == 0u64 { fail Error.NoChainCandidates }
+    let oldest_hash = compute_active_ancestor(chains)?
+    let ancestor = storage.aum(oldest_hash)?
+    let start_state = compute_state_at(storage, max_iter, oldest_hash)?
+    let (head_aum, final_state) = fast_forward(storage, max_iter, start_state, .None)?
+    Chain {
+        oldest: ancestor
+        head: head_aum
+        state: final_state
+        chains_through_active: false
+    }
+}
+
+priv fn check_parent(aum: AUM, state: State) fails { Error } {
+    let .Some(parent) = aum.parent() else { fail Error.ParentMismatch }
+    let .Some(last) = state.last_aum_hash else { fail Error.ParentMismatch }
+    if !(last == parent) { fail Error.ParentMismatch }
+}
+
+/// Verifies structural validity, parent chaining, and all signatures on `aum`.
+pub fn aum_verify(aum: AUM, state: State, is_genesis: bool) fails { Error } {
+    aum.static_validate()?
+    if !is_genesis {
+        check_parent(aum, state)?
+    }
+    if aum.signatures.len() == 0u64 { fail Error.UnsignedAum }
+    let sh = aum.sig_hash()
+    for i in 0..aum.signatures.len() {
+        let sig = aum.signatures[i]
+        let kid = match sig.key_id {
+            .Some(v) => v
+            .None => fail Error.BadSignature
+        }
+        let key = state.get_key(kid.view_of())?
+        signature_verify(sig, sh, key)?
+    }
+    if aum.message_kind is .RemoveKey {
+        match (state.keys, aum.key_id) {
+            (.Some(ks), .Some(rem_id)) => {
+                if ks.len() == 1u64 {
+                    let kid_res: Result<Vec<u8>, Error> = try { ks[0].id()? }
+                    match move kid_res {
+                        .Ok(only_id) => {
+                            if bytes_eq(only_id.view_of(), rem_id.view_of()) {
+                                fail Error.CannotRemoveLastKey
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Opens an existing authority from a non-empty `storage`.
+pub fn Authority.open<C: Chonk>(storage: C) -> Authority fails { Error } {
+    let last = storage.last_active_ancestor()?
+    let c = compute_active_chain(storage, last, MAX_SCAN_ITERATIONS)?
+    Authority {
+        head_aum: c.head
+        oldest_aum: c.oldest
+        state_val: c.state
+    }
+}
+
+/// Creates a brand-new authority, commits its signed genesis checkpoint to `storage`,
+/// and returns `(authority, genesis_aum)`.
+pub fn Authority.create<C: Chonk, S: Signer>(
+    mut storage: C,
+    state: State,
+    signer: S,
+    now_ms: u64,
+) -> (Authority, AUM) fails { Error } {
+    let genesis = AUM.empty(.Checkpoint)
+    genesis.state = .Some(state.clone_exact())
+    genesis.static_validate()?
+    let sigs = signer.sign_aum(genesis.sig_hash())?
+    for i in 0..sigs.len() {
+        genesis.signatures.push(sigs[i].clone())
+    }
+    let auth = Authority.bootstrap(mut storage, genesis.clone_exact(), now_ms)?
+    (auth, genesis)
+}
+
+/// Initializes an authority from a genesis or later checkpoint AUM into an empty `storage`.
+pub fn Authority.bootstrap<C: Chonk>(
+    mut storage: C,
+    bootstrap_aum: AUM,
+    now_ms: u64,
+) -> Authority fails { Error } {
+    let existing = storage.heads()?
+    if existing.len() > 0u64 { fail Error.NotEmpty }
+    if !(bootstrap_aum.message_kind is .Checkpoint) { fail Error.InvalidAum }
+    let .Some(bs_state) = bootstrap_aum.state else { fail Error.InvalidState }
+    aum_verify(bootstrap_aum, bs_state, true)?
+    storage.commit_verified_aums([bootstrap_aum.clone_exact()], now_ms)?
+    storage.set_last_active_ancestor(bootstrap_aum.hash())?
+    Authority.open(storage)?
+}
+
+/// Applies ordered verified `updates` idempotently, returning a new `Authority`.
+/// If any update fails validation or signature checks, nothing is written to `storage`.
+pub fn Authority.inform_idempotent<C: Chonk>(
+    a: Authority,
+    mut storage: C,
+    updates: Vec<AUM>,
+    now_ms: u64,
+) -> Authority fails { Error } {
+    if updates.len() == 0u64 { fail Error.InvalidAum }
+    let state_at: Map<AUMHash, State> = Map.new<AUMHash, State>()
+    let to_commit: Vec<AUM> = Vec.with_capacity<AUM>(updates.len())
+    let prev_hash = a.head()
+    state_at.insert(prev_hash, a.state_val.clone_exact())
+    let is_head_chain = true
+    for i in 0..updates.len() {
+        let update = updates[i].clone_exact()
+        let h = update.hash()
+        let have_it: bool = try {
+            let _ = storage.aum(h)?
+            true
+        } catch {
+            Error.NotFound => false,
+            Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+                | Error.TagForbidden | Error.MaxNestingExceeded
+                | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+                | Error.TrailingBytes | Error.BadHash | Error.BadKey
+                | Error.BadSignature | Error.NoSuchKey | Error.KeyAlreadyExists
+                | Error.InvalidAum | Error.InvalidState | Error.ParentMismatch
+                | Error.UnsignedAum | Error.CannotRemoveLastKey | Error.NotEmpty
+                | Error.NoIntersection | Error.IterationLimit
+                | Error.MultipleDistinctChains | Error.NoChainCandidates
+                | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+                | Error.RotationChainError | Error.CorruptChonk
+                | Error.RandomFailed | Error.Argon2Failed => fail Error.CorruptChonk,
+        }
+        if have_it {
+            is_head_chain = false
+            continue
+        }
+        let .Some(parent) = update.parent() else { fail Error.ParentMismatch }
+        let st = match state_at.lookup(parent) {
+            .Some(s) => s
+            .None => {
+                let computed = compute_state_at(storage, MAX_SCAN_ITERATIONS, parent)?
+                state_at.insert(parent, computed.clone_exact())
+                computed
+            }
+        }
+        aum_verify(update, st, false)?
+        let next_st = st.apply_verified_aum(update.clone_exact())?
+        state_at.insert(h, next_st)
+        if is_head_chain && !(parent == prev_hash) {
+            is_head_chain = false
+        }
+        prev_hash = h
+        to_commit.push(update)
+    }
+    if to_commit.len() > 0u64 {
+        storage.commit_verified_aums(to_commit, now_ms)?
+    }
+    if is_head_chain && updates.len() > 0u64 {
+        let final_st = match state_at.lookup(prev_hash) {
+            .Some(s) => s
+            .None => fail Error.InvalidState
+        }
+        return Authority {
+            head_aum: updates[updates.len() - 1u64].clone_exact()
+            oldest_aum: a.oldest_aum.clone_exact()
+            state_val: final_st
+        }
+    }
+    let c = compute_active_chain(storage, .Some(a.oldest_aum.hash()), MAX_SCAN_ITERATIONS)?
+    Authority {
+        head_aum: c.head
+        oldest_aum: c.oldest
+        state_val: c.state
+    }
+}
+
+/// Applies ordered verified `updates` in place.
+pub fn Authority.inform<C: Chonk>(
+    mut a: Authority,
+    mut storage: C,
+    updates: Vec<AUM>,
+    now_ms: u64,
+) fails { Error } {
+    let next = a.inform_idempotent(mut storage, updates, now_ms)?
+    a.head_aum = next.head_aum
+    a.oldest_aum = next.oldest_aum
+    a.state_val = next.state_val
+}
+
+/// Checks whether `node_key_signature` authorizes `node_key` under this authority.
+pub fn Authority.node_key_authorized(
+    a: Authority,
+    node_key: tskey.NodePublic,
+    node_key_signature: [u8],
+) fails { Error } {
+    let _ = a.node_key_authorized_with_details(node_key, node_key_signature)?
+}
+
+/// Verifies `node_key_signature` for `node_key`, returning `RotationDetails` for `SigRotation`.
+pub fn Authority.node_key_authorized_with_details(
+    a: Authority,
+    node_key: tskey.NodePublic,
+    node_key_signature: [u8],
+) -> Option<RotationDetails> fails { Error } {
+    let decoded = NodeKeySignature.unserialize(node_key_signature)?
+    if decoded.sig_kind is .Credential {
+        fail Error.CredentialCannotAuthorizeAlone
+    }
+    let kid = decoded.unverified_authorizing_key_id()?
+    let key = a.state_val.get_key(kid.view_of())?
+    decoded.verify_signature(node_key, key)?
+    decoded.rotation_details()?
+}
+
+/// Compacts historical AUMs in `storage` and updates `oldest_aum`.
+pub fn Authority.compact<C: Chonk>(
+    mut a: Authority,
+    mut storage: C,
+    now_ms: u64,
+    options: CompactionOptions,
+) fails { Error } {
+    let new_ancestor_hash = compact(mut storage, a.head(), now_ms, options)?
+    a.oldest_aum = storage.aum(new_ancestor_hash)?
+}

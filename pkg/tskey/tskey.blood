@@ -767,3 +767,180 @@ pub fn ChallengePublic.to_text(k: ChallengePublic) -> str {
 pub fn ChallengePublic.from_text(text: str) -> ChallengePublic fails { Error } {
     ChallengePublic { k: parse_key_text("chalpub:", text)? }
 }
+
+// --- Tailnet Lock (Ed25519) keys ---
+
+/// Decodes `text` = `<prefix><128 hex>` into a 64-byte array, failing with a typed error.
+priv fn parse_key_text_64(prefix: str, text: str) -> [u8; 64] fails { Error } {
+    if !text.starts_with(prefix) { fail Error.BadPrefix }
+    let rest: view str = text[prefix.len()..]
+    if rest.len() != 128 { fail Error.BadLength }
+    let out: [u8; 64] = [0; 64]
+    for i in 0..64 {
+        let .Some(hi) = from_hex_char(rest.byte(2 * i)) else { fail Error.BadHex }
+        let .Some(lo) = from_hex_char(rest.byte(2 * i + 1)) else { fail Error.BadHex }
+        out[i] = (hi << 4) | lo
+    }
+    out
+}
+
+/// Tailnet Lock Ed25519 private key (Go `key.TLPrivate`): 32-byte seed followed by 32-byte
+/// public key. Has no `Show` impl and compares in constant time.
+@derive(Copy)
+pub struct TLPrivate {
+    priv k: [u8; 64]
+}
+
+/// Generates a fresh Tailnet Lock key from OS randomness.
+pub fn TLPrivate.new() -> TLPrivate needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = random_raw(32)?
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    for i in 0..32 { seed[i] = raw[i] }
+    TLPrivate.from_seed(seed)
+}
+
+/// Builds a Tailnet Lock private key from a 32-byte Ed25519 seed.
+pub fn TLPrivate.from_seed(seed: [u8; 32]) -> TLPrivate {
+    let pub_bytes: [u8; 32] = std.crypto.ed25519_public(seed)
+    let out: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        out[i] = seed[i]
+        out[32 + i] = pub_bytes[i]
+    }
+    TLPrivate { k: out }
+}
+
+/// Builds a Tailnet Lock private key from 64 raw bytes (`seed || public`).
+pub fn TLPrivate.from_raw64(raw: [u8; 64]) -> TLPrivate {
+    TLPrivate { k: raw }
+}
+
+/// The raw 64 bytes (`seed || public`).
+pub fn TLPrivate.raw64(k: TLPrivate) -> [u8; 64] {
+    k.k
+}
+
+/// The 32-byte Ed25519 seed portion.
+pub fn TLPrivate.seed(k: TLPrivate) -> [u8; 32] {
+    let s: [u8; 32] = [0; 32]
+    for i in 0..32 { s[i] = k.k[i] }
+    s
+}
+
+/// Whether `k` is the zero value.
+pub fn TLPrivate.is_zero(k: TLPrivate) -> bool {
+    let zero: [u8; 64] = [0; 64]
+    std.crypto.ct_eq_fixed(k.k, zero)
+}
+
+/// Constant-time key comparison.
+pub fn TLPrivate.equal(k: TLPrivate, other: TLPrivate) -> bool {
+    std.crypto.ct_eq_fixed(k.k, other.k)
+}
+
+/// Overwrites the key bytes in memory.
+pub fn TLPrivate.wipe(mut k: TLPrivate) {
+    std.mem.volatile_zero(mut k.k)
+}
+
+/// Public portion of `k`. Fails `ZeroKey` for the zero key.
+pub fn TLPrivate.public(k: TLPrivate) -> TLPublic fails { Error } {
+    if k.is_zero() { fail Error.ZeroKey }
+    let p: [u8; 32] = [0; 32]
+    for i in 0..32 { p[i] = k.k[32 + i] }
+    TLPublic { k: p }
+}
+
+/// Text form: `nlpriv:` followed by 128 lowercase hex digits.
+pub fn TLPrivate.to_text(k: TLPrivate) -> str {
+    let s: str = "nlpriv:"
+    std.enc.push_hex(mut s, k.k, 64)
+    s
+}
+
+/// Parses `nlpriv:<128 hex>`.
+pub fn TLPrivate.from_text(text: str) -> TLPrivate fails { Error } {
+    TLPrivate { k: parse_key_text_64("nlpriv:", text)? }
+}
+
+/// The 32-byte TKA KeyID (equal to the Ed25519 public key).
+pub fn TLPrivate.key_id(k: TLPrivate) -> Vec<u8> fails { Error } {
+    k.public()?.key_id()
+}
+
+/// Signs `msg` using Ed25519. Fails `ZeroKey` for the zero key.
+pub fn TLPrivate.sign_raw(k: TLPrivate, msg: [u8]) -> [u8; 64] fails { Error } {
+    if k.is_zero() { fail Error.ZeroKey }
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    for i in 0..32 { seed[i] = k.k[i] }
+    std.crypto.ed25519_sign_bytes(seed, msg)
+}
+
+/// Public portion of a [[TLPrivate]] (Go `key.TLPublic`).
+@derive(Copy, Eq, Hash)
+pub struct TLPublic {
+    priv k: [u8; 32]
+}
+
+/// The zero Tailnet Lock public key.
+pub fn TLPublic.zero() -> TLPublic {
+    TLPublic { k: [0; 32] }
+}
+
+/// Builds a Tailnet Lock public key from 32 raw bytes.
+pub fn TLPublic.from_raw32(raw: [u8; 32]) -> TLPublic {
+    TLPublic { k: raw }
+}
+
+/// The raw 32 bytes.
+pub fn TLPublic.raw32(k: TLPublic) -> [u8; 32] {
+    k.k
+}
+
+/// Whether `k` is the zero key.
+pub fn TLPublic.is_zero(k: TLPublic) -> bool {
+    let zero: [u8; 32] = [0; 32]
+    std.crypto.ct_eq_fixed(k.k, zero)
+}
+
+/// Constant-time comparison.
+pub fn TLPublic.equal(k: TLPublic, other: TLPublic) -> bool {
+    std.crypto.ct_eq_fixed(k.k, other.k)
+}
+
+/// The 32-byte TKA KeyID (equal to the raw public key).
+pub fn TLPublic.key_id(k: TLPublic) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(32)
+    for i in 0..32 { out.push(k.k[i]) }
+    out
+}
+
+/// Wire text form: `nlpub:` followed by 64 lowercase hex digits.
+pub fn TLPublic.to_text(k: TLPublic) -> str {
+    format_key_text("nlpub:", k.k)
+}
+
+/// CLI text form: `tlpub:` followed by 64 lowercase hex digits.
+pub fn TLPublic.cli_string(k: TLPublic) -> str {
+    format_key_text("tlpub:", k.k)
+}
+
+/// Parses `nlpub:<64 hex>` or `tlpub:<64 hex>`.
+pub fn TLPublic.from_text(text: str) -> TLPublic fails { Error } {
+    if text.starts_with("nlpub:") {
+        return TLPublic { k: parse_key_text("nlpub:", text)? }
+    }
+    if text.starts_with("tlpub:") {
+        return TLPublic { k: parse_key_text("tlpub:", text)? }
+    }
+    fail Error.BadPrefix
+}
+
+/// Verifies an Ed25519 signature over `msg` using strict RFC 8032 canonical checks.
+pub fn TLPublic.verify(k: TLPublic, msg: [u8], sig: [u8]) -> bool {
+    if sig.len != 64 { return false }
+    std.crypto.ed25519_verify_bytes(k.k, msg, sig) is .Valid
+}

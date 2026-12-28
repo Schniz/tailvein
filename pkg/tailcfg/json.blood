@@ -2512,3 +2512,323 @@ impl std.Json for SetDNSResponse {
     }
     fn absent() -> SetDNSResponse fails { std.json.Bad } { SetDNSResponse {} }
 }
+
+priv fn read_bytes_vec(mut p: std.json.Pull) -> Vec<Vec<u8>> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return []
+    }
+    p.enter_array()?
+    let out: Vec<Vec<u8>> = []
+    loop {
+        let next: Option<std.json.Kind> = p.next_elem_kind()?
+        if next is .Some(kind) {
+            if kind is .Null {
+                p.read_null()?
+                out.push([])
+            } else {
+                out.push(read_bytes_b64(mut p)?)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn write_bytes_vec(mut w: std.json.Writer, xs: Vec<Vec<u8>>) {
+    w.begin_array()
+    for i in 0..xs.len() {
+        write_b64(mut w, xs[i])
+    }
+    w.end_array()
+}
+
+impl std.Json for TKASignInfo {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("NodeID", x.node_id)
+        w.field_str("NodePublic", x.node_public.to_text())
+        if x.rotation_pubkey.len() > 0 { w.key("RotationPubkey"); write_b64(mut w, x.rotation_pubkey) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TKASignInfo fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TKASignInfo fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: TKASignInfo = TKASignInfo.zero()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "NodeID") { out.node_id = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "NodePublic") { out.node_public = read_node_key(mut p)? }
+                else if std.json.key_eq(raw, "RotationPubkey") { out.rotation_pubkey = read_bytes_b64(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> TKASignInfo fails { std.json.Bad } { TKASignInfo.zero() }
+}
+
+impl std.Json for TKABootstrapRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("Version", x.version)
+        w.field_str("NodeKey", x.node_key.to_text())
+        w.field_str("Head", x.head)
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TKABootstrapRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TKABootstrapRequest fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: TKABootstrapRequest = TKABootstrapRequest.zero()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Version") { out.version = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "NodeKey") { out.node_key = read_node_key(mut p)? }
+                else if std.json.key_eq(raw, "Head") { out.head = read_str0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> TKABootstrapRequest fails { std.json.Bad } { TKABootstrapRequest.zero() }
+}
+
+impl std.Json for TKABootstrapResponse {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        if x.genesis_aum.len() > 0 { w.key("GenesisAUM"); write_b64(mut w, x.genesis_aum) }
+        if x.disablement_secret.len() > 0 { w.key("DisablementSecret"); write_b64(mut w, x.disablement_secret) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TKABootstrapResponse fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TKABootstrapResponse fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: TKABootstrapResponse = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "GenesisAUM") { out.genesis_aum = read_bytes_b64(mut p)? }
+                else if std.json.key_eq(raw, "DisablementSecret") { out.disablement_secret = read_bytes_b64(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> TKABootstrapResponse fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for TKASyncOfferRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("Version", x.version)
+        w.field_str("NodeKey", x.node_key.to_text())
+        w.field_str("Head", x.head)
+        w.key("Ancestors")
+        write_str_vec(mut w, x.ancestors)
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TKASyncOfferRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TKASyncOfferRequest fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: TKASyncOfferRequest = TKASyncOfferRequest.zero()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Version") { out.version = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "NodeKey") { out.node_key = read_node_key(mut p)? }
+                else if std.json.key_eq(raw, "Head") { out.head = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Ancestors") { out.ancestors = read_str_vec(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> TKASyncOfferRequest fails { std.json.Bad } { TKASyncOfferRequest.zero() }
+}
+
+impl std.Json for TKASyncOfferResponse {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("Head", x.head)
+        w.key("Ancestors")
+        write_str_vec(mut w, x.ancestors)
+        w.key("MissingAUMs")
+        write_bytes_vec(mut w, x.missing_aums)
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TKASyncOfferResponse fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TKASyncOfferResponse fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: TKASyncOfferResponse = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Head") { out.head = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Ancestors") { out.ancestors = read_str_vec(mut p)? }
+                else if std.json.key_eq(raw, "MissingAUMs") { out.missing_aums = read_bytes_vec(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> TKASyncOfferResponse fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for TKASyncSendRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("Version", x.version)
+        w.field_str("NodeKey", x.node_key.to_text())
+        w.field_str("Head", x.head)
+        w.key("MissingAUMs")
+        write_bytes_vec(mut w, x.missing_aums)
+        w.field_bool("Interactive", x.interactive)
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TKASyncSendRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TKASyncSendRequest fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: TKASyncSendRequest = TKASyncSendRequest.zero()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Version") { out.version = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "NodeKey") { out.node_key = read_node_key(mut p)? }
+                else if std.json.key_eq(raw, "Head") { out.head = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "MissingAUMs") { out.missing_aums = read_bytes_vec(mut p)? }
+                else if std.json.key_eq(raw, "Interactive") { out.interactive = read_bool_0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> TKASyncSendRequest fails { std.json.Bad } { TKASyncSendRequest.zero() }
+}
+
+impl std.Json for TKASyncSendResponse {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("Head", x.head)
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TKASyncSendResponse fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TKASyncSendResponse fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: TKASyncSendResponse = std.Default.default()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Head") { out.head = read_str0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> TKASyncSendResponse fails { std.json.Bad } { std.Default.default() }
+}
+
+impl std.Json for TKASubmitSignatureRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("Version", x.version)
+        w.field_str("NodeKey", x.node_key.to_text())
+        w.key("Signature")
+        write_b64(mut w, x.signature)
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TKASubmitSignatureRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TKASubmitSignatureRequest fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: TKASubmitSignatureRequest = TKASubmitSignatureRequest.zero()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Version") { out.version = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "NodeKey") { out.node_key = read_node_key(mut p)? }
+                else if std.json.key_eq(raw, "Signature") { out.signature = read_bytes_b64(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> TKASubmitSignatureRequest fails { std.json.Bad } { TKASubmitSignatureRequest.zero() }
+}
+
+impl std.Json for TKASubmitSignatureResponse {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let _ = x
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TKASubmitSignatureResponse fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> TKASubmitSignatureResponse fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: TKASubmitSignatureResponse = TKASubmitSignatureResponse.zero()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                let _ = raw
+                p.skip_value()?
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> TKASubmitSignatureResponse fails { std.json.Bad } { TKASubmitSignatureResponse.zero() }
+}

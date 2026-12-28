@@ -1,0 +1,182 @@
+// Ported from tailscale.com/tka/sync.go (BSD-3-Clause)
+/// SyncOffer exchange and Merkle DAG intersection computation.
+namespace tka
+
+/// Abbreviated chain description exchanged during TKA synchronization (Go `tka.SyncOffer`).
+@derive(Eq)
+pub struct SyncOffer {
+    pub head: AUMHash
+    pub ancestors: Vec<AUMHash>
+}
+
+/// Decodes a `SyncOffer` from base32 strings (as carried in `TKASyncOfferRequest/Response`).
+pub fn to_sync_offer(head: str, ancestors: Vec<str>) -> SyncOffer fails { Error } {
+    let h = AUMHash.from_text(head)?
+    let out_anc: Vec<AUMHash> = Vec.with_capacity<AUMHash>(ancestors.len())
+    for i in 0..ancestors.len() {
+        out_anc.push(AUMHash.from_text(ancestors[i])?)
+    }
+    SyncOffer { head: h, ancestors: out_anc }
+}
+
+/// Encodes a `SyncOffer` into base32 strings.
+pub fn from_sync_offer(offer: SyncOffer) -> (str, Vec<str>) {
+    let anc: Vec<str> = Vec.with_capacity<str>(offer.ancestors.len())
+    for i in 0..offer.ancestors.len() {
+        anc.push(offer.ancestors[i].to_text())
+    }
+    (offer.head.to_text(), anc)
+}
+
+/// Builds a `SyncOffer` containing head, all intermediate checkpoints, and oldest ancestor.
+pub fn Authority.sync_offer<C: Chonk>(a: Authority, storage: C) -> SyncOffer fails { Error } {
+    let oldest = a.oldest_aum.hash()
+    let out_anc: Vec<AUMHash> = []
+    let curs = a.head()
+    for _i in 0..MAX_SYNC_HEAD_INTERSECTION_ITER {
+        let p_res: Result<AUM, Error> = try { storage.aum(curs)? }
+        let parent = match move p_res {
+            .Ok(v) => v
+            .Err(Error.NotFound) => break
+            .Err(e) => fail e
+        }
+        let ph = parent.hash()
+        if ph == oldest { break }
+        if parent.message_kind is .Checkpoint {
+            out_anc.push(curs)
+        }
+        match parent.parent() {
+            .Some(next_h) => curs = next_h
+            .None => break
+        }
+    }
+    out_anc.push(oldest)
+    SyncOffer { head: a.head(), ancestors: out_anc }
+}
+
+/// Describes the common point between two authorities during sync.
+pub struct Intersection {
+    pub up_to_date: bool
+    pub head_intersection: Option<AUMHash>
+    pub tail_intersection: Option<AUMHash>
+}
+
+/// Computes the sync intersection between `local_offer` and `remote_offer`.
+pub fn compute_sync_intersection<C: Chonk>(
+    storage: C,
+    local_offer: SyncOffer,
+    remote_offer: SyncOffer,
+) -> Intersection fails { Error } {
+    if remote_offer.head == local_offer.head {
+        return Intersection {
+            up_to_date: true
+            head_intersection: .Some(local_offer.head)
+            tail_intersection: .None
+        }
+    }
+    let has_remote_head: bool = try {
+        let _ = storage.aum(remote_offer.head)?
+        true
+    } catch {
+        Error.NotFound => false,
+        Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+            | Error.TagForbidden | Error.MaxNestingExceeded
+            | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+            | Error.TrailingBytes | Error.BadHash | Error.BadKey
+            | Error.BadSignature | Error.NoSuchKey | Error.KeyAlreadyExists
+            | Error.InvalidAum | Error.InvalidState | Error.ParentMismatch
+            | Error.UnsignedAum | Error.CannotRemoveLastKey | Error.NotEmpty
+            | Error.NoIntersection | Error.IterationLimit
+            | Error.MultipleDistinctChains | Error.NoChainCandidates
+            | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+            | Error.RotationChainError | Error.CorruptChonk
+            | Error.RandomFailed | Error.Argon2Failed => fail Error.CorruptChonk,
+    }
+    if has_remote_head {
+        let curs = local_offer.head
+        for _i in 0..MAX_SYNC_HEAD_INTERSECTION_ITER {
+            let p_res: Result<AUM, Error> = try { storage.aum(curs)? }
+            let parent = match move p_res {
+                .Ok(v) => v
+                .Err(Error.NotFound) => break
+                .Err(e) => fail e
+            }
+            let ph = parent.hash()
+            if ph == remote_offer.head {
+                return Intersection {
+                    up_to_date: false
+                    head_intersection: .Some(ph)
+                    tail_intersection: .None
+                }
+            }
+            match parent.parent() {
+                .Some(next_h) => curs = next_h
+                .None => break
+            }
+        }
+    }
+    for i in 0..remote_offer.ancestors.len() {
+        let anc = remote_offer.ancestors[i]
+        let st_res: Result<State, Error> = try { compute_state_at(storage, MAX_SYNC_ITER, anc)? }
+        let start_state = match move st_res {
+            .Ok(s) => s
+            .Err(Error.NotFound) => continue
+            .Err(e) => fail e
+        }
+        let (end_aum, _end_st) = fast_forward(storage, MAX_SYNC_ITER, start_state, .Some(local_offer.head))?
+        if end_aum.hash() == local_offer.head {
+            return Intersection {
+                up_to_date: false
+                head_intersection: .None
+                tail_intersection: .Some(anc)
+            }
+        }
+    }
+    fail Error.NoIntersection
+}
+
+priv fn collect_aums_after<C: Chonk>(storage: C, start_hash: AUMHash) -> Vec<AUM> fails { Error } {
+    let start_state = compute_state_at(storage, MAX_SYNC_ITER, start_hash)?
+    let out: Vec<AUM> = []
+    let .Some(cur_h) = start_state.last_aum_hash else { fail Error.InvalidState }
+    let curs = storage.aum(cur_h)?
+    let state = start_state.clone_exact()
+    for _i in 0..MAX_SYNC_ITER {
+        let ch = curs.hash()
+        if !(ch == start_hash) {
+            out.push(curs.clone_exact())
+        }
+        let children = storage.child_aums(ch)?
+        let next_opt = advance_by_primary(state, children)?
+        match move next_opt {
+            .None => return out
+            .Some((next_aum, next_state)) => {
+                curs = next_aum
+                state = next_state
+            }
+        }
+    }
+    fail Error.IterationLimit
+}
+
+/// Returns AUMs that the remote authority holding `remote_offer` may be missing.
+pub fn Authority.missing_aums<C: Chonk>(
+    a: Authority,
+    storage: C,
+    remote_offer: SyncOffer,
+) -> Vec<AUM> fails { Error } {
+    let local_offer = a.sync_offer(storage)?
+    let inter = compute_sync_intersection(storage, local_offer, remote_offer)?
+    if inter.up_to_date {
+        return []
+    }
+    match inter.head_intersection {
+        .Some(h) => return collect_aums_after(storage, h)?
+        .None => {}
+    }
+    match inter.tail_intersection {
+        .Some(h) => return collect_aums_after(storage, h)?
+        .None => {}
+    }
+    fail Error.NoIntersection
+}

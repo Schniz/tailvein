@@ -482,6 +482,75 @@ pub struct MapResponse {
     pub default_auto_update: Option<bool>,
 }
 
+/// Node needing an initial Tailnet Lock signature, Go `tailcfg.TKASignInfo`.
+@derive(Eq)
+pub struct TKASignInfo {
+    pub node_id: i64,
+    pub node_public: tskey.NodePublic,
+    pub rotation_pubkey: Vec<u8>,
+}
+
+/// Bootstrap request, Go `tailcfg.TKABootstrapRequest`.
+@derive(Eq)
+pub struct TKABootstrapRequest {
+    pub version: i64,
+    pub node_key: tskey.NodePublic,
+    pub head: str,
+}
+
+/// Bootstrap response, Go `tailcfg.TKABootstrapResponse`.
+@derive(Eq, std.Default)
+pub struct TKABootstrapResponse {
+    pub genesis_aum: Vec<u8>,
+    pub disablement_secret: Vec<u8>,
+}
+
+/// Sync offer request, Go `tailcfg.TKASyncOfferRequest`.
+@derive(Eq)
+pub struct TKASyncOfferRequest {
+    pub version: i64,
+    pub node_key: tskey.NodePublic,
+    pub head: str,
+    pub ancestors: Vec<str>,
+}
+
+/// Sync offer response, Go `tailcfg.TKASyncOfferResponse`.
+@derive(Eq, std.Default)
+pub struct TKASyncOfferResponse {
+    pub head: str,
+    pub ancestors: Vec<str>,
+    pub missing_aums: Vec<Vec<u8>>,
+}
+
+/// Sync send request, Go `tailcfg.TKASyncSendRequest`.
+@derive(Eq)
+pub struct TKASyncSendRequest {
+    pub version: i64,
+    pub node_key: tskey.NodePublic,
+    pub head: str,
+    pub missing_aums: Vec<Vec<u8>>,
+    pub interactive: bool,
+}
+
+/// Sync send response, Go `tailcfg.TKASyncSendResponse`.
+@derive(Eq, std.Default)
+pub struct TKASyncSendResponse {
+    pub head: str,
+}
+
+/// Signature submission request, Go `tailcfg.TKASubmitSignatureRequest`.
+@derive(Eq)
+pub struct TKASubmitSignatureRequest {
+    pub version: i64,
+    pub node_key: tskey.NodePublic,
+    pub signature: Vec<u8>,
+}
+
+/// Signature submission response, Go `tailcfg.TKASubmitSignatureResponse`.
+@derive(Copy)
+pub struct TKASubmitSignatureResponse {
+}
+
 /// Early Noise payload, Go `tailcfg.EarlyNoise`.
 @derive(Copy, Eq)
 pub struct EarlyNoise {
@@ -615,4 +684,46 @@ pub fn SetDNSRequest.zero() -> SetDNSRequest {
         record_type: "",
         value: "",
     }
+}
+pub fn TKASignInfo.zero() -> TKASignInfo {
+    TKASignInfo {
+        node_id: 0i64,
+        node_public: tskey.NodePublic.from_raw32([0u8; 32]),
+        rotation_pubkey: [],
+    }
+}
+
+pub fn TKABootstrapRequest.zero() -> TKABootstrapRequest {
+    TKABootstrapRequest { version: 0i64, node_key: tskey.NodePublic.from_raw32([0u8; 32]), head: "" }
+}
+
+pub fn TKASyncOfferRequest.zero() -> TKASyncOfferRequest {
+    TKASyncOfferRequest {
+        version: 0i64,
+        node_key: tskey.NodePublic.from_raw32([0u8; 32]),
+        head: "",
+        ancestors: [],
+    }
+}
+
+pub fn TKASyncSendRequest.zero() -> TKASyncSendRequest {
+    TKASyncSendRequest {
+        version: 0i64,
+        node_key: tskey.NodePublic.from_raw32([0u8; 32]),
+        head: "",
+        missing_aums: [],
+        interactive: false,
+    }
+}
+
+pub fn TKASubmitSignatureRequest.zero() -> TKASubmitSignatureRequest {
+    TKASubmitSignatureRequest {
+        version: 0i64,
+        node_key: tskey.NodePublic.from_raw32([0u8; 32]),
+        signature: [],
+    }
+}
+
+pub fn TKASubmitSignatureResponse.zero() -> TKASubmitSignatureResponse {
+    TKASubmitSignatureResponse {}
 }

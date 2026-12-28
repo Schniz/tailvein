@@ -1,0 +1,556 @@
+// Ported from tailscale.com/tka/tailchonk.go (BSD-3-Clause)
+/// Durable and in-memory AUM storage (Chonk), key-value persistence adapter, and compaction.
+namespace tka
+
+/// Default compaction parameters matching Go `tka.CompactionDefaults`.
+pub const DEFAULT_MIN_CHAIN: u64 = 24u64
+pub const DEFAULT_MIN_AGE_MS: u64 = 14u64 * 24u64 * 3600u64 * 1000u64
+
+@derive(Copy)
+pub struct CompactionOptions {
+    pub min_chain: u64 = DEFAULT_MIN_CHAIN
+    pub min_age_ms: u64 = DEFAULT_MIN_AGE_MS
+}
+
+pub fn CompactionOptions.default() -> CompactionOptions {
+    CompactionOptions { min_chain: DEFAULT_MIN_CHAIN, min_age_ms: DEFAULT_MIN_AGE_MS }
+}
+
+/// Storage interface for verified AUMs and the last active ancestor hint.
+pub trait Chonk {
+    fn aum(c: Self, hash: AUMHash) -> AUM fails { Error };
+    fn child_aums(c: Self, prev_hash: AUMHash) -> Vec<AUM> fails { Error };
+    fn commit_verified_aums(mut c: Self, updates: Vec<AUM>, now_ms: u64) fails { Error };
+    fn heads(c: Self) -> Vec<AUM> fails { Error };
+    fn set_last_active_ancestor(mut c: Self, hash: AUMHash) fails { Error };
+    fn last_active_ancestor(c: Self) -> Option<AUMHash> fails { Error };
+    fn all_aums(c: Self) -> Vec<AUMHash> fails { Error };
+    fn commit_time_ms(c: Self, hash: AUMHash) -> u64 fails { Error };
+    fn purge_aums(mut c: Self, hashes: Vec<AUMHash>) fails { Error };
+    fn remove_all(mut c: Self) fails { Error };
+}
+
+/// SANS-I/O in-memory chonk using keyed `std.SecureMap` for attacker-derived hashes.
+pub struct MemChonk {
+    priv aums: std.SecureMap<AUMHash, AUM>
+    priv commit_times: std.SecureMap<AUMHash, u64>
+    priv parent_index: std.SecureMap<AUMHash, Vec<AUMHash>>
+    priv last_ancestor: Option<AUMHash>
+}
+
+pub fn MemChonk.new() -> MemChonk needs { std.sys.Random } fails { Error } {
+    let sip = std.crypto.SipKey.random() catch {
+        std.os.Errno { code: _ } => fail Error.RandomFailed,
+    }
+    MemChonk.with_sip_key(sip)
+}
+
+pub fn MemChonk.with_sip_key(sip: std.crypto.SipKey) -> MemChonk {
+    MemChonk {
+        aums: std.SecureMap.with_key<AUMHash, AUM>(sip)
+        commit_times: std.SecureMap.with_key<AUMHash, u64>(sip)
+        parent_index: std.SecureMap.with_key<AUMHash, Vec<AUMHash>>(sip)
+        last_ancestor: .None
+    }
+}
+
+priv fn remove_hash_from_vec(list: Vec<AUMHash>, target: AUMHash) -> Vec<AUMHash> {
+    let out: Vec<AUMHash> = Vec.with_capacity<AUMHash>(list.len())
+    for i in 0..list.len() {
+        if !(list[i] == target) {
+            out.push(list[i])
+        }
+    }
+    out
+}
+
+impl Chonk for MemChonk {
+    fn aum(c: MemChonk, hash: AUMHash) -> AUM fails { Error } {
+        match c.aums.get_cloned(hash) {
+            .Some(a) => a.clone_exact()
+            .None => fail Error.NotFound
+        }
+    }
+    fn child_aums(c: MemChonk, prev_hash: AUMHash) -> Vec<AUM> fails { Error } {
+        let out: Vec<AUM> = []
+        match c.parent_index.get_cloned(prev_hash) {
+            .Some(children) => {
+                for i in 0..children.len() {
+                    if c.aums.get_cloned(children[i]) is .Some(a) {
+                        out.push(a.clone_exact())
+                    }
+                }
+            }
+            .None => {}
+        }
+        out
+    }
+    fn commit_verified_aums(mut c: MemChonk, updates: Vec<AUM>, now_ms: u64) fails { Error } {
+        for i in 0..updates.len() {
+            let a = updates[i].clone_exact()
+            let h = a.hash()
+            c.aums.insert(h, a.clone_exact())
+            c.commit_times.insert(h, now_ms)
+            match a.parent() {
+                .Some(parent) => {
+                    let list: Vec<AUMHash> = match c.parent_index.get_cloned(parent) {
+                        .Some(existing) => existing
+                        .None => []
+                    }
+                    let present = for j in 0..list.len() {
+                        if list[j] == h { break true }
+                    } else { false }
+                    if !present {
+                        list.push(h)
+                        c.parent_index.insert(parent, list)
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    fn heads(c: MemChonk) -> Vec<AUM> fails { Error } {
+        let out: Vec<AUM> = []
+        let keys = c.aums.keys()
+        for i in 0..keys.len() {
+            let h = keys[i]
+            let child_count: u64 = match c.parent_index.get_view(h) {
+                .Some(ch) => ch.len()
+                .None => 0u64
+            }
+            if child_count == 0u64 {
+                if c.aums.get_cloned(h) is .Some(a) {
+                    out.push(a.clone_exact())
+                }
+            }
+        }
+        out
+    }
+    fn set_last_active_ancestor(mut c: MemChonk, hash: AUMHash) fails { Error } {
+        c.last_ancestor = .Some(hash)
+    }
+    fn last_active_ancestor(c: MemChonk) -> Option<AUMHash> fails { Error } {
+        c.last_ancestor
+    }
+    fn all_aums(c: MemChonk) -> Vec<AUMHash> fails { Error } {
+        c.aums.keys()
+    }
+    fn commit_time_ms(c: MemChonk, hash: AUMHash) -> u64 fails { Error } {
+        match c.commit_times.get_cloned(hash) {
+            .Some(t) => t
+            .None => fail Error.NotFound
+        }
+    }
+    fn purge_aums(mut c: MemChonk, hashes: Vec<AUMHash>) fails { Error } {
+        for i in 0..hashes.len() {
+            let h = hashes[i]
+            match c.aums.get_view(h) {
+                .Some(a) => {
+                    match a.parent() {
+                        .Some(parent) => {
+                            match c.parent_index.get_cloned(parent) {
+                                .Some(list) => {
+                                    let next = remove_hash_from_vec(list, h)
+                                    if next.len() == 0u64 {
+                                        let _ = c.parent_index.remove(parent)
+                                    } else {
+                                        c.parent_index.insert(parent, next)
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            let _ = c.aums.remove(h)
+            let _ = c.commit_times.remove(h)
+        }
+    }
+    fn remove_all(mut c: MemChonk) fails { Error } {
+        c.aums.clear()
+        c.commit_times.clear()
+        c.parent_index.clear()
+        c.last_ancestor = .None
+    }
+}
+
+pub const KV_KEY_LAST_ANCESTOR: str = "last_active_ancestor"
+pub const KV_PREFIX_AUM: str = "aum/"
+
+priv fn kv_aum_key(h: AUMHash) -> str {
+    let s: str = KV_PREFIX_AUM.clone()
+    s.push(h.to_text())
+    s
+}
+
+/// Encodes a stored AUM entry matching Go's `fsHashInfo` CBOR shape (`2: AUM, 3: CreatedUnix`).
+priv fn encode_kv_entry(a: AUM, created_ms: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    let created_s: u64 = created_ms / 1000u64
+    let fields: u64 = if created_s > 0u64 { 2u64 } else { 1u64 }
+    cbor_put_head(mut out, 5u8, fields)
+    cbor_put_uint(mut out, 2u64)
+    a.encode_cbor(mut out)
+    if created_s > 0u64 {
+        cbor_put_uint(mut out, 3u64)
+        cbor_put_uint(mut out, created_s)
+    }
+    out.into_vec()
+}
+
+priv fn decode_kv_entry(data: [u8]) -> (AUM, u64) fails { Error } {
+    let r = CborReader.new(data)
+    let count = cbor_enter_map(data, mut r)?
+    let seen = cbor_new_seen(r)
+    let aum_opt: Option<AUM> = .None
+    let created_ms: u64 = 0u64
+    for _i in 0..count {
+        let key_opt = cbor_read_int_key(data, mut r, mut seen)?
+        match key_opt {
+            .Some(2u64) => aum_opt = .Some(AUM.decode_cbor(data, mut r)?)
+            .Some(3u64) => created_ms = cbor_read_uint(data, mut r)? * 1000u64
+            _ => cbor_skip_value(data, mut r)?
+        }
+    }
+    cbor_leave_container(mut r)
+    if r.at != data.len { fail Error.CorruptChonk }
+    let .Some(a) = aum_opt else { fail Error.CorruptChonk }
+    (a, created_ms)
+}
+
+/// SANS-I/O key-value chonk suitable for backing by `tsnet.EngineStore` (`StateStore`).
+/// Mutations accumulate in `dirty` until the owner calls [[KvChonk.drain_writes]].
+pub struct KvChonk {
+    priv inner: MemChonk
+    priv dirty: Vec<(str, Option<Vec<u8>>)>
+}
+
+pub fn KvChonk.new() -> KvChonk needs { std.sys.Random } fails { Error } {
+    KvChonk {
+        inner: MemChonk.new()?
+        dirty: []
+    }
+}
+
+pub fn KvChonk.with_sip_key(sip: std.crypto.SipKey) -> KvChonk {
+    KvChonk {
+        inner: MemChonk.with_sip_key(sip)
+        dirty: []
+    }
+}
+
+/// Rebuilds a [[KvChonk]] from persisted key-value pairs (relative keys: `last_active_ancestor`
+/// and `aum/<base32>`). Verifies every AUM's digest matches its key; fails `CorruptChonk` on
+/// any mismatch or malformed record.
+pub fn KvChonk.from_entries(entries: Map<str, Vec<u8>>) -> KvChonk needs { std.sys.Random } fails { Error } {
+    let chonk = KvChonk.new()?
+    let keys = entries.keys()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let val = match entries.lookup(k) {
+            .Some(v) => v
+            .None => continue
+        }
+        if k == KV_KEY_LAST_ANCESTOR {
+            if val.len() != 32u64 { fail Error.CorruptChonk }
+            let h: [u8; 32] = [0u8; 32]
+            for j in 0..32u64 { h[j] = val[j] }
+            chonk.inner.last_ancestor = .Some(AUMHash { bytes: h })
+        } else if k.starts_with(KV_PREFIX_AUM) {
+            let hash_text: view str = k[KV_PREFIX_AUM.len()..]
+            let want_hash = AUMHash.from_text(hash_text.clone()) catch {
+                Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+                    | Error.TagForbidden | Error.MaxNestingExceeded
+                    | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+                    | Error.TrailingBytes | Error.BadHash | Error.BadKey
+                    | Error.BadSignature | Error.NoSuchKey | Error.KeyAlreadyExists
+                    | Error.InvalidAum | Error.InvalidState | Error.ParentMismatch
+                    | Error.UnsignedAum | Error.CannotRemoveLastKey | Error.NotFound
+                    | Error.NotEmpty | Error.NoIntersection | Error.IterationLimit
+                    | Error.MultipleDistinctChains | Error.NoChainCandidates
+                    | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+                    | Error.RotationChainError | Error.CorruptChonk
+                    | Error.RandomFailed | Error.Argon2Failed => fail Error.CorruptChonk,
+            }
+            let (aum, created_ms) = decode_kv_entry(val.view_of()) catch {
+                Error.BadCbor | Error.DuplicateMapKey | Error.IndefiniteLength
+                    | Error.TagForbidden | Error.MaxNestingExceeded
+                    | Error.MaxArrayElementsExceeded | Error.MaxMapPairsExceeded
+                    | Error.TrailingBytes | Error.BadHash | Error.BadKey
+                    | Error.BadSignature | Error.NoSuchKey | Error.KeyAlreadyExists
+                    | Error.InvalidAum | Error.InvalidState | Error.ParentMismatch
+                    | Error.UnsignedAum | Error.CannotRemoveLastKey | Error.NotFound
+                    | Error.NotEmpty | Error.NoIntersection | Error.IterationLimit
+                    | Error.MultipleDistinctChains | Error.NoChainCandidates
+                    | Error.StateIdMismatch | Error.CredentialCannotAuthorizeAlone
+                    | Error.RotationChainError | Error.CorruptChonk
+                    | Error.RandomFailed | Error.Argon2Failed => fail Error.CorruptChonk,
+            }
+            if !(aum.hash() == want_hash) { fail Error.CorruptChonk }
+            chonk.inner.commit_verified_aums([aum], created_ms)?
+        }
+    }
+    chonk
+}
+
+/// Drains pending `(relative_key, value)` writes (`None` means delete) for durable flush.
+pub fn KvChonk.drain_writes(mut c: KvChonk) -> Vec<(str, Option<Vec<u8>>)> {
+    std.mem.replace(mut c.dirty, [])
+}
+
+pub fn KvChonk.has_dirty(c: KvChonk) -> bool {
+    c.dirty.len() > 0u64
+}
+
+impl Chonk for KvChonk {
+    fn aum(c: KvChonk, hash: AUMHash) -> AUM fails { Error } {
+        c.inner.aum(hash)?
+    }
+    fn child_aums(c: KvChonk, prev_hash: AUMHash) -> Vec<AUM> fails { Error } {
+        c.inner.child_aums(prev_hash)?
+    }
+    fn commit_verified_aums(mut c: KvChonk, updates: Vec<AUM>, now_ms: u64) fails { Error } {
+        for i in 0..updates.len() {
+            let a = updates[i].clone_exact()
+            let h = a.hash()
+            let key = kv_aum_key(h)
+            let encoded = encode_kv_entry(a.clone_exact(), now_ms)
+            c.dirty.push((key, .Some(encoded)))
+        }
+        c.inner.commit_verified_aums(updates, now_ms)?
+    }
+    fn heads(c: KvChonk) -> Vec<AUM> fails { Error } {
+        c.inner.heads()?
+    }
+    fn set_last_active_ancestor(mut c: KvChonk, hash: AUMHash) fails { Error } {
+        c.inner.set_last_active_ancestor(hash)?
+        let v: Vec<u8> = Vec.with_capacity<u8>(32u64)
+        v.push_bytes(hash.bytes[..])
+        c.dirty.push((KV_KEY_LAST_ANCESTOR.clone(), .Some(v)))
+    }
+    fn last_active_ancestor(c: KvChonk) -> Option<AUMHash> fails { Error } {
+        c.inner.last_active_ancestor()?
+    }
+    fn all_aums(c: KvChonk) -> Vec<AUMHash> fails { Error } {
+        c.inner.all_aums()?
+    }
+    fn commit_time_ms(c: KvChonk, hash: AUMHash) -> u64 fails { Error } {
+        c.inner.commit_time_ms(hash)?
+    }
+    fn purge_aums(mut c: KvChonk, hashes: Vec<AUMHash>) fails { Error } {
+        for i in 0..hashes.len() {
+            c.dirty.push((kv_aum_key(hashes[i]), .None))
+        }
+        c.inner.purge_aums(hashes)?
+    }
+    fn remove_all(mut c: KvChonk) fails { Error } {
+        let all = c.inner.all_aums()?
+        for i in 0..all.len() {
+            c.dirty.push((kv_aum_key(all[i]), .None))
+        }
+        c.dirty.push((KV_KEY_LAST_ANCESTOR.clone(), .None))
+        c.inner.remove_all()?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compaction (ported from tailchonk.go)
+// ---------------------------------------------------------------------------
+
+priv const RETAIN_ACTIVE: u8 = 1u8
+priv const RETAIN_YOUNG: u8 = 2u8
+priv const RETAIN_LEAF: u8 = 4u8
+priv const RETAIN_ANCESTOR: u8 = 8u8
+priv const RETAIN_CANDIDATE: u8 = 16u8
+priv const RETAIN_MASK: u8 = 15u8
+
+priv fn get_verdict(verdict: Map<AUMHash, u8>, h: AUMHash) -> u8 {
+    match verdict.lookup(h) {
+        .Some(v) => v
+        .None => 0u8
+    }
+}
+
+priv fn or_verdict(mut verdict: Map<AUMHash, u8>, h: AUMHash, flag: u8) {
+    let cur = get_verdict(verdict, h)
+    verdict.insert(h, cur | flag)
+}
+
+priv fn mark_young_aums<C: Chonk>(storage: C, mut verdict: Map<AUMHash, u8>, now_ms: u64, min_age_ms: u64) fails { Error } {
+    let min_time: u64 = if now_ms > min_age_ms { now_ms - min_age_ms } else { 0u64 }
+    let keys = verdict.keys()
+    for i in 0..keys.len() {
+        let h = keys[i]
+        let t = storage.commit_time_ms(h)?
+        if t > min_time {
+            or_verdict(mut verdict, h, RETAIN_YOUNG)
+        }
+    }
+}
+
+priv fn mark_active_chain<C: Chonk>(storage: C, mut verdict: Map<AUMHash, u8>, min_chain: u64, head: AUMHash) -> AUMHash fails { Error } {
+    let cur = storage.aum(head)?
+    let last_active_ancestor = head
+    let i: u64 = 0u64
+    while i < min_chain {
+        let h = cur.hash()
+        or_verdict(mut verdict, h, RETAIN_ACTIVE)
+        match cur.parent() {
+            .None => return h
+            .Some(parent) => {
+                let p_res: Result<AUM, Error> = try { storage.aum(parent)? }
+                let p_opt: Option<AUM> = match move p_res {
+                    .Ok(p) => .Some(p.clone_exact())
+                    .Err(Error.NotFound) => .None
+                    .Err(e) => fail e
+                }
+                match move p_opt {
+                    .Some(p) => cur = p
+                    .None => return h
+                }
+            }
+        }
+        i += 1u64
+    }
+    loop {
+        let h = cur.hash()
+        or_verdict(mut verdict, h, RETAIN_ACTIVE)
+        let is_young = (get_verdict(verdict, h) & RETAIN_YOUNG) != 0u8
+        let parent_opt = cur.parent()
+        if cur.message_kind is .Checkpoint {
+            last_active_ancestor = h
+            if !is_young || parent_opt is .None {
+                break
+            }
+        }
+        let .Some(parent) = parent_opt else { break }
+        cur = storage.aum(parent)?
+    }
+    loop {
+        let .Some(parent) = cur.parent() else { break }
+        or_verdict(mut verdict, parent, RETAIN_CANDIDATE)
+        let p_res: Result<AUM, Error> = try { storage.aum(parent)? }
+        let p_opt: Option<AUM> = match move p_res {
+            .Ok(p) => .Some(p.clone_exact())
+            .Err(Error.NotFound) => .None
+            .Err(e) => fail e
+        }
+        match move p_opt {
+            .Some(p) => cur = p
+            .None => break
+        }
+    }
+    last_active_ancestor
+}
+
+priv fn mark_descendant_aums<C: Chonk>(storage: C, mut verdict: Map<AUMHash, u8>) fails { Error } {
+    let to_scan: Vec<AUMHash> = []
+    let keys = verdict.keys()
+    for i in 0..keys.len() {
+        let h = keys[i]
+        if (get_verdict(verdict, h) & RETAIN_MASK) != 0u8 {
+            to_scan.push(h)
+        }
+    }
+    while to_scan.len() > 0u64 {
+        let next_scan: Vec<AUMHash> = []
+        for i in 0..to_scan.len() {
+            let h = to_scan[i]
+            if (get_verdict(verdict, h) & RETAIN_LEAF) != 0u8 { continue }
+            or_verdict(mut verdict, h, RETAIN_LEAF)
+            let children = storage.child_aums(h)?
+            for j in 0..children.len() {
+                next_scan.push(children[j].hash())
+            }
+        }
+        to_scan = next_scan
+    }
+}
+
+priv fn mark_ancestor_intersection<C: Chonk>(storage: C, mut verdict: Map<AUMHash, u8>, initial_candidate: AUMHash) -> AUMHash fails { Error } {
+    let candidate = initial_candidate
+    let to_scan: Vec<AUMHash> = []
+    let keys = verdict.keys()
+    for i in 0..keys.len() {
+        let h = keys[i]
+        if (get_verdict(verdict, h) & RETAIN_MASK) == 0u8 { continue }
+        if h == candidate { continue }
+        to_scan.push(h)
+    }
+    let adjusted = false
+    while to_scan.len() > 0u64 {
+        let next_scan: Vec<AUMHash> = []
+        for i in 0..to_scan.len() {
+            let h = to_scan[i]
+            if (get_verdict(verdict, h) & RETAIN_ANCESTOR) != 0u8 { continue }
+            or_verdict(mut verdict, h, RETAIN_ANCESTOR)
+            let a = storage.aum(h)?
+            let .Some(parent) = a.parent() else { fail Error.InvalidState }
+            if (get_verdict(verdict, parent) & RETAIN_MASK) != 0u8 { continue }
+            if (get_verdict(verdict, parent) & RETAIN_CANDIDATE) != 0u8 {
+                candidate = parent
+                adjusted = true
+                or_verdict(mut verdict, parent, RETAIN_ANCESTOR)
+                let cur = parent
+                loop {
+                    let children = storage.child_aums(cur)?
+                    let advanced = for j in 0..children.len() {
+                        let ch = children[j].hash()
+                        let v = get_verdict(verdict, ch)
+                        if (v & RETAIN_CANDIDATE) != 0u8 && (v & RETAIN_ACTIVE) == 0u8 {
+                            or_verdict(mut verdict, ch, RETAIN_ANCESTOR)
+                            cur = ch
+                            break true
+                        }
+                    } else { false }
+                    if !advanced { break }
+                }
+            }
+            next_scan.push(parent)
+        }
+        to_scan = next_scan
+    }
+    if adjusted {
+        let next = storage.aum(candidate)?
+        loop {
+            let h = next.hash()
+            or_verdict(mut verdict, h, RETAIN_ACTIVE)
+            if next.message_kind is .Checkpoint {
+                candidate = h
+                break
+            }
+            let .Some(parent) = next.parent() else { fail Error.InvalidState }
+            next = storage.aum(parent)?
+        }
+    }
+    candidate
+}
+
+/// Deletes historical AUMs older than `options.min_age_ms` and past `options.min_chain` hops
+/// from `head`, returning the new `last_active_ancestor`.
+pub fn compact<C: Chonk>(mut storage: C, head: AUMHash, now_ms: u64, options: CompactionOptions) -> AUMHash fails { Error } {
+    if options.min_chain == 0u64 || options.min_age_ms == 0u64 { fail Error.InvalidState }
+    let all = storage.all_aums()?
+    let verdict: Map<AUMHash, u8> = Map.new<AUMHash, u8>()
+    for i in 0..all.len() { verdict.insert(all[i], 0u8) }
+    mark_young_aums(storage, mut verdict, now_ms, options.min_age_ms)?
+    let last_ancestor = mark_active_chain(storage, mut verdict, options.min_chain, head)?
+    mark_descendant_aums(storage, mut verdict)?
+    last_ancestor = mark_ancestor_intersection(storage, mut verdict, last_ancestor)?
+    let to_delete: Vec<AUMHash> = []
+    let keys = verdict.keys()
+    for i in 0..keys.len() {
+        let h = keys[i]
+        if (get_verdict(verdict, h) & RETAIN_MASK) == 0u8 {
+            to_delete.push(h)
+        }
+    }
+    storage.set_last_active_ancestor(last_ancestor)?
+    if to_delete.len() > 0u64 {
+        storage.purge_aums(to_delete)?
+    }
+    last_ancestor
+}
