@@ -131,6 +131,11 @@ pub fn NetmapState.self_has_cap(s: NetmapState, cap: str) -> bool {
     if s.self_node is .Some(n) { n.cap_map.contains(cap) } else { false }
 }
 
+/// Certificate domains from the latest DNSConfig (Go `DNSConfig.CertDomains`).
+pub fn NetmapState.cert_domains(s: NetmapState) -> Vec<str> {
+    s.dns_config.cert_domains.clone()
+}
+
 /// Sorted region IDs of the current DERP map (Go `DERPMap.RegionIDs`).
 pub fn NetmapState.derp_region_ids(s: NetmapState) -> Vec<i64> {
     let out: Vec<i64> = []

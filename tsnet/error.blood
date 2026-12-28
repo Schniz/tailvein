@@ -50,4 +50,12 @@ pub enum Error {
     /// Login is permanently refused (control rejected registration, for example an invalid or
     /// expired auth key). The server's message is in `Status.last_error`.
     LoginFailed
+    /// ListenTLS needs MagicDNS enabled in the tailnet DNS configuration.
+    MagicDNSDisabled
+    /// ListenTLS needs at least one certificate domain from control (`DNSConfig.CertDomains`).
+    NoCertDomains
+    /// No valid certificate was available for the TLS listener within the wait budget.
+    CertUnavailable
+    /// A TLS handshake or record operation failed.
+    Tls
 }

@@ -379,6 +379,15 @@ priv struct NodeRuntime {
     udp_retry_at_ms: u64
     udp_retry_backoff_ms: u64
     gro_buf: Vec<u8>
+    cert_domains: Vec<str>
+    magic_dns_enabled: bool
+    cert_sent_domains: Vec<str>
+    cert_pending: Vec<Option<PendingCertDns>>
+    cert_pending_ids: Vec<u64>
+    cert_jobs: Option<std.sync.Sink<CertJob>>
+    cert_events: Option<std.sync.Channel<CertEvent>>
+    cert_thread: Option<std.sys.Thread<()>>
+    cert_wanted: bool
 }
 
 priv fn empty_runtime(
@@ -442,6 +451,15 @@ priv fn empty_runtime(
         udp_retry_at_ms: 0u64
         udp_retry_backoff_ms: 0u64
         gro_buf: Vec.new<u8>()
+        cert_domains: []
+        magic_dns_enabled: false
+        cert_sent_domains: []
+        cert_pending: []
+        cert_pending_ids: []
+        cert_jobs: Option.None
+        cert_events: Option.None
+        cert_thread: Option.None
+        cert_wanted: false
     }
 }
 
@@ -460,6 +478,7 @@ priv struct NodeState {
     static_identity: Option<StaticIdentity>
     events_sink: Option<std.sync.Sink<StaticEvent>>
     initial_netmap: Option<tailcfg.NetmapState>
+    cert_cache: Shared<Mutex<CertCache>>
 }
 
 priv struct DnsWorkerArgs {
@@ -486,8 +505,16 @@ pub fn Node.new(move resolved: Resolved, move store: EngineStore) -> Node {
         static_identity: Option.None
         events_sink: Option.None
         initial_netmap: Option.None
+        cert_cache: Shared.new_mutex<CertCache>(CertCache.new())
     }
     Node { inner: Shared.new_mutex<NodeState>(st) }
+}
+
+/// Shares the certificate cache handle with the engine's public `Server` handle.
+pub fn Node.cert_cache_share(n: Node) -> Shared<Mutex<CertCache>> {
+    Shared.with_mutex<NodeState, Shared<Mutex<CertCache>>>(n.inner, |mut st: NodeState| -> Shared<Mutex<CertCache>> {
+        Shared.share<Mutex<CertCache>>(st.cert_cache)
+    })
 }
 
 pub fn Node.share(n: Node) -> Node {
@@ -712,7 +739,11 @@ pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
     let initial_nm: Option<tailcfg.NetmapState> = Shared.with_mutex<NodeState, Option<tailcfg.NetmapState>>(n.inner, |mut st: NodeState| -> Option<tailcfg.NetmapState> {
         std.mem.replace(mut st.initial_netmap, Option.None)
     })
-    let built = build_runtime(mut poller, resolved, machine_key, node_key, static_identity)
+    let cert_cache: Shared<Mutex<CertCache>> = Shared.with_mutex<NodeState, Shared<Mutex<CertCache>>>(n.inner, |mut st: NodeState| -> Shared<Mutex<CertCache>> {
+        Shared.share<Mutex<CertCache>>(st.cert_cache)
+    })
+    let built = build_runtime(mut poller, resolved, machine_key, node_key, static_identity, cert_cache)
+    Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => CertCache.wipe(move c) }
     match move built {
         .Ok(rt) => {
             let old_sink = move rt.events_sink
@@ -761,6 +792,7 @@ priv fn build_runtime(
     machine_key: tskey.MachinePrivate,
     persisted_node_key: tskey.NodePrivate,
     static_identity: Option<StaticIdentity>,
+    cert_cache: Shared<Mutex<CertCache>>,
 ) -> Result<NodeRuntime, Error>
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, UdpOffload } {
     let is_static: bool = static_identity is .Some(_)
@@ -1005,6 +1037,23 @@ priv fn build_runtime(
         ctl.start(now_ns / 1_000_000u64, wall_ts_now())
         Option.Some(one(ctl))
     }
+    let cert_wk = waker.share()
+    let cw_res = cert_worker_spawn(move cert_wk, Shared.share<Mutex<CertCache>>(cert_cache))
+    let cert_worker = match move cw_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            match move control_opt {
+                .Some(v) => std.Vec.drain_with(move v, |move c: control.Client| { c.close() })
+                .None => {}
+            }
+            let dout = magicsock.DerpOutput.new()
+            dermgr.close(now_ms_now(), mut poller, mut dout)
+            dout.clear()
+            cleanup_dns(move req_sink, move res_ch, move dns_thread)
+            cleanup_fds_waker(move waker, Option.Some(fd4), move fd6, mut poller)
+            return Result.Err(e)
+        }
+    }
     let stack = ipstack.Stack.with_config(seed, ipstack.Config.default())
     let crypto_workers_target: u64 = match resolved.crypto_workers {
         .Some(n) => n,
@@ -1035,6 +1084,22 @@ priv fn build_runtime(
     if is_static {
         rt.control_state = .Running
         rt.backend_state = "Running"
+    }
+    let CertWorker { jobs, events, thread } = cert_worker
+    let old_jobs = std.mem.replace<Option<std.sync.Sink<CertJob>>>(mut rt.cert_jobs, Option.Some(jobs))
+    match move old_jobs {
+        .Some(s) => std.sync.Sink.release<CertJob>(move s)
+        .None => {}
+    }
+    let old_events = std.mem.replace<Option<std.sync.Channel<CertEvent>>>(mut rt.cert_events, Option.Some(events))
+    match move old_events {
+        .Some(ch) => std.sync.Channel.close_drain<CertEvent>(move ch, |move e: CertEvent| drop_cert_event(move e))
+        .None => {}
+    }
+    let old_thread = std.mem.replace<Option<std.sys.Thread<()>>>(mut rt.cert_thread, Option.Some(thread))
+    match move old_thread {
+        .Some(t) => { let _ = std.sys.Thread.join(move t) }
+        .None => {}
     }
     put_node_live(mut rt, move live, mut poller)
     Result.Ok(rt)
@@ -1343,6 +1408,9 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
             }
             .PingRequest { kind: _, url: _, ip: _, payload: _, log: _ } => {}
             .PingHeadDone { ok: _, status: _ } => {}
+            .SetDnsDone { id, ok, status: _, message } => {
+                handle_cert_set_dns_done(mut rt, id, ok, message)
+            }
             .EarlyNoise { node_key_challenge: _ } => {}
             .NodeKeyChanged { public: _ } => {
                 let new_key = ctl[0].node_private()
@@ -1367,6 +1435,121 @@ priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sy
     let _ = wall
     put_control(mut live, Option.Some(ctl))
     did
+}
+
+priv fn maybe_send_cert_job(mut rt: NodeRuntime) {
+    if !rt.cert_wanted { return }
+    let want = rt.cert_domains.clone()
+    let same = smell_domains_equal(want, rt.cert_sent_domains)
+    if same { return }
+    rt.cert_sent_domains = want.clone()
+    if want.len() == 0u64 { return }
+    let jobs_opt = std.mem.replace<Option<std.sync.Sink<CertJob>>>(mut rt.cert_jobs, Option.None)
+    match move jobs_opt {
+        .Some(sink) => {
+            let job = CertJob {
+                domains: want,
+                directory_url: rt.resolved.acme_directory_url.clone(),
+                dns_settle_ms: rt.resolved.acme_dns_settle_ms,
+                renew_before_ms: rt.resolved.acme_renew_before_ms,
+                extra_roots_pem: rt.resolved.extra_trust_roots_pem.clone(),
+                root_path: rt.resolved.root_path.clone(),
+            }
+            let _ = std.sync.Sink.try_send<CertJob>(sink, move job)
+            let old = std.mem.replace<Option<std.sync.Sink<CertJob>>>(mut rt.cert_jobs, Option.Some(sink))
+            match move old {
+                .Some(s) => std.sync.Sink.release<CertJob>(move s)
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn smell_domains_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let found = for j in 0..b.len() {
+            if a[i] == b[j] { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn handle_cert_set_dns_done(mut rt: NodeRuntime, id: u64, ok: bool, message: str) {
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < rt.cert_pending.len() && !found {
+        let matched: bool = id != 0u64 && i < rt.cert_pending_ids.len() && rt.cert_pending_ids[i] == id
+        if matched {
+            rt.cert_pending_ids[i] = 0u64
+            let slot = std.mem.replace<Option<PendingCertDns>>(mut rt.cert_pending[i], Option.None)
+            match move slot {
+                .Some(p) => reply_cert_dns(move p, ok, message)
+                .None => {}
+            }
+            found = true
+        }
+        i += 1u64
+    }
+}
+
+priv fn pump_certs(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let ch_opt = std.mem.replace<Option<std.sync.Channel<CertEvent>>>(mut rt.cert_events, Option.None)
+    let ch = match move ch_opt {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let did: bool = false
+    let round: u64 = 0u64
+    let running: bool = true
+    while running && round < 8u64 {
+        round += 1u64
+        let got: Result<CertEvent, std.sync.TryRecvError> = std.sync.Channel.try_recv<CertEvent>(ch)
+        match got {
+            .Ok(ev) => {
+                did = true
+                handle_cert_event(mut rt, mut live, move ev, now_ms, wall_ms)
+            }
+            .Err(_) => running = false,
+        }
+    }
+    let old = std.mem.replace<Option<std.sync.Channel<CertEvent>>>(mut rt.cert_events, Option.Some(ch))
+    match move old {
+        .Some(o) => std.sync.Channel.close_drain<CertEvent>(move o, |move e: CertEvent| drop_cert_event(move e))
+        .None => {}
+    }
+    did
+}
+
+priv fn handle_cert_event(mut rt: NodeRuntime, mut live: NodeLive, move ev: CertEvent, now_ms: u64, wall_ms: u64)
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    match move ev {
+        .SetDns { id, name, record_type, value, reply } => {
+            let ctl_opt = take_control(mut live)
+            match move ctl_opt {
+                .Some(ctl) => {
+                    let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
+                    ctl[0].set_dns(id, name, record_type, value, now_ms, wall)
+                    rt.cert_pending.push(Option.Some(PendingCertDns { id, reply }))
+                    rt.cert_pending_ids.push(id)
+                    put_control(mut live, Option.Some(ctl))
+                }
+                .None => {
+                    reply_cert_dns(PendingCertDns { id, reply }, false, "no control connection")
+                }
+            }
+        }
+        .Failed { domain, message } => {
+            let text: str = "acme: "
+            text.push(domain)
+            text.push(": ")
+            text.push(control.bounded_text(message))
+            note_error(mut rt, text)
+        }
+    }
 }
 
 priv fn pump_dns(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64) -> bool
@@ -1647,6 +1830,7 @@ priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Cl
     let derp_changed = false
     let users_changed = false
     let domain_changed = false
+    let dns_changed = false
     let peer_ids: Vec<i64> = []
     for i in 0..changes.len() {
         match changes[i] {
@@ -1655,6 +1839,7 @@ priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Cl
             .DERPMap => derp_changed = true
             .UserProfiles => users_changed = true
             .Domain => domain_changed = true
+            .DNSConfig => dns_changed = true
             .PeerAdded(id) => {
                 if !peer_ids.contains(id) { peer_ids.push(id) }
             }
@@ -1676,6 +1861,11 @@ priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Cl
     }
     if domain_changed {
         rt.tailnet = nm.domain.clone()
+    }
+    if dns_changed {
+        rt.cert_domains = nm.cert_domains()
+        rt.magic_dns_enabled = nm.dns_config.proxied
+        maybe_send_cert_job(mut rt)
     }
     if derp_changed {
         match nm.derp_map {
@@ -2954,6 +3144,7 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
         round += 1u64
         let did = false
         if pump_control(mut rt, mut live, mut poller, now_ms, wall_ms) { did = true }
+        if pump_certs(mut rt, mut live, now_ms, wall_ms) { did = true }
         if rt.pending_key is .Some(_) || rt.pending_rebuild {
             live = rebuild_transport(move live, mut rt, mut poller, now_ms)
             rt.pending_rebuild = false
@@ -3008,13 +3199,31 @@ priv fn put_node_live_quiet(mut rt: NodeRuntime, move live: Vec<NodeLive>)
 
 priv fn consume_rt(move rt: NodeRuntime, mut poller: std.sys.Poller, ephemeral: bool)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
-    let NodeRuntime { live, store, events_sink, .. } = move rt
+    let NodeRuntime { live, store, events_sink, cert_pending, cert_jobs, cert_events, cert_thread, .. } = move rt
     match move events_sink {
         .Some(s) => std.sync.Sink.release<StaticEvent>(move s)
         .None => {}
     }
     match move store {
         .Some(s) => EngineStore.release(move s)
+        .None => {}
+    }
+    std.Vec.drain_with<Option<PendingCertDns>>(move cert_pending) { move o =>
+        match move o {
+            .Some(p) => drop_pending_cert_dns(move p)
+            .None => {}
+        }
+    }
+    match move cert_jobs {
+        .Some(s) => std.sync.Sink.release<CertJob>(move s)
+        .None => {}
+    }
+    match move cert_thread {
+        .Some(t) => { let _ = std.sys.Thread.join(move t) }
+        .None => {}
+    }
+    match move cert_events {
+        .Some(ch) => std.sync.Channel.close_drain<CertEvent>(move ch, |move e: CertEvent| drop_cert_event(move e))
         .None => {}
     }
     match move live {
@@ -3070,8 +3279,9 @@ priv fn put_fd(mut live: NodeLive, v4: bool, move f: Option<std.os.Fd>)
 pub fn Node.release(move n: Node, mut poller: std.sys.Poller)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
     Shared.release_mutex_with<NodeState>(move n.inner) { move st =>
-        let NodeState { resolved, store, machine_key: _, node_key: _, rt, static_identity: _, events_sink, initial_netmap: _ } = move st
+        let NodeState { resolved, store, machine_key: _, node_key: _, rt, static_identity: _, events_sink, initial_netmap: _, cert_cache } = move st
         EngineStore.release(move store)
+        Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => CertCache.wipe(move c) }
         match move events_sink {
             .Some(s) => std.sync.Sink.release<StaticEvent>(move s)
             .None => {}
@@ -3191,6 +3401,21 @@ priv fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
             .Some(y) => if y < x { Option.Some(y) } else { Option.Some(x) }
         }
     }
+}
+
+/// Enables ACME certificate acquisition/renewal for the current netmap certificate domains.
+pub fn Node.start_certs(n: Node) needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
+        let rt_opt = std.mem.replace(mut st.rt, Option.None)
+        match move rt_opt {
+            .Some(rt_box) => {
+                rt_box[0].cert_wanted = true
+                maybe_send_cert_job(mut rt_box[0])
+                restore_rt_box(mut st, move rt_box)
+            }
+            .None => {}
+        }
+    })
 }
 
 pub fn Node.listen(n: Node, kind: NetKind, ip: Option<std.sys.IpAddr>, port: u16) -> u64
@@ -3785,6 +4010,8 @@ pub fn Node.status(n: Node) -> Status {
                     tailnet: rt[0].tailnet.clone()
                     auth_url: auth_prompt_url(rt[0].auth_prompt)
                     last_error: rt[0].last_error.clone()
+                    cert_domains: rt[0].cert_domains.clone()
+                    magic_dns_enabled: rt[0].magic_dns_enabled
                 }
             }
             .None => Status { running: false, backend_state: "Stopped", tailscale_ips: [], tailnet: "" }

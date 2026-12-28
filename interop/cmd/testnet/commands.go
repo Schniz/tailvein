@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -16,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -102,6 +105,79 @@ func (h *cmdHandler) cmdDial(ipStr, portStr string, payload []byte) any {
 		Reply:    string(reply),
 		ReplyHex: hex.EncodeToString(reply),
 		ReplyLen: len(reply),
+	}
+}
+
+type tlsDialResp struct {
+	baseResp
+	Reply      string `json:"reply"`
+	ReplyHex   string `json:"reply_hex"`
+	ReplyLen   int    `json:"reply_len"`
+	Version    string `json:"version"`
+	Serial     string `json:"serial"`
+	NotAfter   int64  `json:"not_after"`
+	ServerName string `json:"server_name"`
+	ALPN       string `json:"alpn"`
+}
+
+func (h *cmdHandler) cmdTLSDial(ipStr, portStr, sni, rootPath string, payload []byte) any {
+	ip, port, err := parseAddrPort(ipStr, portStr)
+	if err != nil {
+		return tlsDialResp{baseResp: failResp(err)}
+	}
+	rootPEM, err := os.ReadFile(rootPath)
+	if err != nil {
+		return tlsDialResp{baseResp: failResp(fmt.Errorf("read root: %w", err))}
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(rootPEM) {
+		return tlsDialResp{baseResp: failResp(errors.New("no certificates in root PEM"))}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	raw, err := h.p.s.Dial(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(int(port))))
+	if err != nil {
+		return tlsDialResp{baseResp: failResp(fmt.Errorf("dial: %w", err))}
+	}
+	conn := tls.Client(raw, &tls.Config{
+		RootCAs:    roots,
+		ServerName: sni,
+		MinVersion: tls.VersionTLS13,
+		MaxVersion: tls.VersionTLS13,
+	})
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(20 * time.Second))
+	if err := conn.HandshakeContext(ctx); err != nil {
+		return tlsDialResp{baseResp: failResp(fmt.Errorf("handshake: %w", err))}
+	}
+	state := conn.ConnectionState()
+	leaf := state.PeerCertificates[0]
+	if _, err := conn.Write(payload); err != nil {
+		return tlsDialResp{baseResp: failResp(fmt.Errorf("write: %w", err))}
+	}
+	if cw, ok := conn.NetConn().(interface{ CloseWrite() error }); ok {
+		if err := cw.CloseWrite(); err != nil {
+			return tlsDialResp{baseResp: failResp(fmt.Errorf("close write: %w", err))}
+		}
+	}
+	reply, err := io.ReadAll(io.LimitReader(conn, 1<<20))
+	if err != nil {
+		return tlsDialResp{baseResp: failResp(fmt.Errorf("read: %w", err))}
+	}
+	alpn := ""
+	if len(state.NegotiatedProtocol) > 0 {
+		alpn = state.NegotiatedProtocol
+	}
+	return tlsDialResp{
+		baseResp:   baseResp{OK: true},
+		Reply:      string(reply),
+		ReplyHex:   hex.EncodeToString(reply),
+		ReplyLen:   len(reply),
+		Version:    tls.VersionName(state.Version),
+		Serial:     leaf.SerialNumber.Text(16),
+		NotAfter:   leaf.NotAfter.Unix(),
+		ServerName: state.ServerName,
+		ALPN:       alpn,
 	}
 }
 
@@ -779,6 +855,21 @@ func (h *cmdHandler) runLine(line string) (answer any, quit bool) {
 			return dialManyResp{baseResp: failResp(err)}, false
 		}
 		return h.cmdDialMany(mp[1], mp[2], mp[3], payload), false
+	}
+	if strings.HasPrefix(line, "tls-dial ") {
+		mp := strings.SplitN(line, " ", 6)
+		if len(mp) < 5 {
+			return tlsDialResp{baseResp: failResp(errors.New("usage: tls-dial <ip> <port> <sni> <root_pem_path> <payload>"))}, false
+		}
+		payloadStr := ""
+		if len(mp) == 6 {
+			payloadStr = mp[5]
+		}
+		payload, err := parsePayload(payloadStr)
+		if err != nil {
+			return tlsDialResp{baseResp: failResp(err)}, false
+		}
+		return h.cmdTLSDial(mp[1], mp[2], mp[3], mp[4], payload), false
 	}
 	parts := strings.SplitN(line, " ", 4)
 	cmd := parts[0]

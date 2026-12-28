@@ -2456,3 +2456,59 @@ impl std.Json for OverTLSPublicKeyResponse {
     }
     fn absent() -> OverTLSPublicKeyResponse fails { std.json.Bad } { OverTLSPublicKeyResponse.zero() }
 }
+
+impl std.Json for SetDNSRequest {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("Version", x.version)
+        w.field_str("NodeKey", x.node_key.to_text())
+        if x.name.len() > 0 { w.field_str("Name", x.name) }
+        if x.record_type.len() > 0 { w.field_str("Type", x.record_type) }
+        if x.value.len() > 0 { w.field_str("Value", x.value) }
+        w.end_object()
+        std.json.put(mut out, mut at, w.finish())
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SetDNSRequest fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SetDNSRequest fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        let out: SetDNSRequest = SetDNSRequest.zero()
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return out }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(raw) {
+                if std.json.key_eq(raw, "Version") { out.version = read_i64_0(mut p)? }
+                else if std.json.key_eq(raw, "NodeKey") { out.node_key = read_node_key(mut p)? }
+                else if std.json.key_eq(raw, "Name") { out.name = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Type") { out.record_type = read_str0(mut p)? }
+                else if std.json.key_eq(raw, "Value") { out.value = read_str0(mut p)? }
+                else { p.skip_value()? }
+            } else { break }
+        }
+        at = start + p.offset()
+        out
+    }
+    fn absent() -> SetDNSRequest fails { std.json.Bad } { SetDNSRequest.zero() }
+}
+
+impl std.Json for SetDNSResponse {
+    fn to_json(_x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SetDNSResponse fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SetDNSResponse fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let p: std.json.Pull = std.json.Pull.new(bytes[start..])
+        if p.peek_kind()? is .Null { p.read_null()?; at = start + p.offset(); return SetDNSResponse {} }
+        p.enter_object()?
+        loop {
+            let k: Option<[u8]> = p.next_field_key()?
+            if k is .Some(_raw) { p.skip_value()? } else { break }
+        }
+        at = start + p.offset()
+        SetDNSResponse {}
+    }
+    fn absent() -> SetDNSResponse fails { std.json.Bad } { SetDNSResponse {} }
+}

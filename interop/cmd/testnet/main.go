@@ -41,6 +41,8 @@ type readyInfo struct {
 	GoPeerMachineKey         string `json:"go_peer_machine_key,omitempty"`
 	DERPServerKey            string `json:"derp_server_key"`
 	NoLogsNoSupport          bool   `json:"no_logs_no_support"`
+	AcmeDirectoryURL         string `json:"acme_directory_url,omitempty"`
+	AcmeRootPEMPath          string `json:"acme_root_pem_path,omitempty"`
 }
 
 func main() {
@@ -106,6 +108,8 @@ func main() {
 		GoPeerMachineKey:         p.machineKey,
 		DERPServerKey:            ln.derpKey.String(),
 		NoLogsNoSupport:          envknob.NoLogsNoSupport(),
+		AcmeDirectoryURL:         ln.acmeDirURL,
+		AcmeRootPEMPath:          ln.acmeRootPath,
 	}
 	if n := ln.control.Node(p.nodeKeyPub); n != nil {
 		ready.GoPeerMachineKey = n.Machine.String()

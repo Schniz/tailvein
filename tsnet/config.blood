@@ -86,6 +86,12 @@ pub struct EnvValues {
     pub udp_gro: bool = true
     /// WireGuard transport AEAD worker count (`TS_EXPERIMENTAL_CRYPTO_WORKERS=auto|0..8`, default `auto`).
     pub crypto_workers: Option<u64> = Option.None
+    /// ACME directory URL (`TS_DEBUG_ACME_DIRECTORY_URL`). Empty uses Let's Encrypt.
+    pub acme_directory_url: str = ""
+    /// DNS-01 propagation settle in milliseconds (`TS_DEBUG_ACME_DNS_SETTLE`, Go duration).
+    pub acme_dns_settle_ms: Option<u64> = Option.None
+    /// Override renewal margin in milliseconds (`TS_DEBUG_ACME_RENEW_BEFORE_MS`, test knob).
+    pub acme_renew_before_ms: Option<u64> = Option.None
 }
 
 /// Resolved configuration handed to the engine.
@@ -111,6 +117,44 @@ pub struct Resolved {
     pub udp_gso: bool
     pub udp_gro: bool
     pub crypto_workers: Option<u64>
+    pub acme_directory_url: str
+    pub acme_dns_settle_ms: u64
+    pub acme_renew_before_ms: Option<u64>
+}
+
+/// Parses a Go-style duration (`0`, `500ms`, `30s`, `1h2m`) into milliseconds.
+pub fn parse_go_duration_ms(s: str) -> Option<u64> {
+    if s.len == 0u64 { return Option.None }
+    if s == "0" { return Option.Some(0u64) }
+    let total_ns: u64 = 0u64
+    let i: u64 = 0u64
+    let any: bool = false
+    while i < s.len {
+        let start = i
+        let v: u64 = 0u64
+        while i < s.len && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            let d = (s.byte(i) - '0').to_u64()
+            if v > (std.u64.MAX - d) / 10u64 { return Option.None }
+            v = v * 10u64 + d
+            i += 1u64
+        }
+        if i == start { return Option.None }
+        let unit_start = i
+        while i < s.len && !(s.byte(i) >= '0' && s.byte(i) <= '9') { i += 1u64 }
+        let unit: view str = s[unit_start..i]
+        let factor: u64 = if unit == "ns" { 1u64 }
+            else if unit == "us" || unit == "µs" { 1_000u64 }
+            else if unit == "ms" { 1_000_000u64 }
+            else if unit == "s" { 1_000_000_000u64 }
+            else if unit == "m" { 60u64 * 1_000_000_000u64 }
+            else if unit == "h" { 3600u64 * 1_000_000_000u64 }
+            else { return Option.None }
+        if v > (std.u64.MAX - total_ns) / factor { return Option.None }
+        total_ns += v * factor
+        any = true
+    }
+    if !any { return Option.None }
+    Option.Some(total_ns / 1_000_000u64)
 }
 
 priv fn get_opt(opt: Option<str>) -> str {
@@ -142,6 +186,18 @@ pub fn EnvValues.from_env() -> EnvValues needs { std.sys.Env } {
     let off_flags = parse_udp_offload_mode(off_mode)
     let cw_raw = get_opt(std.sys.Env.var("TS_EXPERIMENTAL_CRYPTO_WORKERS"))
     let crypto_workers = parse_crypto_workers(cw_raw)
+    let acme_dir = get_opt(std.sys.Env.var("TS_DEBUG_ACME_DIRECTORY_URL"))
+    let acme_settle = parse_go_duration_ms(get_opt(std.sys.Env.var("TS_DEBUG_ACME_DNS_SETTLE")))
+    let acme_renew_raw = get_opt(std.sys.Env.var("TS_DEBUG_ACME_RENEW_BEFORE_MS"))
+    let acme_renew: Option<u64> = if acme_renew_raw.len > 0u64 {
+        let parsed: u64 = std.num.parse_u64(acme_renew_raw) catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        Option.Some(parsed)
+    } else {
+        Option.None
+    }
     EnvValues {
         auth_key: get_opt(std.sys.Env.var("TS_AUTHKEY")),
         auth_key_alt: get_opt(std.sys.Env.var("TS_AUTH_KEY")),
@@ -157,6 +213,9 @@ pub fn EnvValues.from_env() -> EnvValues needs { std.sys.Env } {
         udp_gso: off_flags.0,
         udp_gro: off_flags.1,
         crypto_workers,
+        acme_directory_url: acme_dir,
+        acme_dns_settle_ms: acme_settle,
+        acme_renew_before_ms: acme_renew,
     }
 }
 
@@ -361,6 +420,9 @@ pub fn Config.resolve(config: Config, env: EnvValues) -> Resolved fails { Error 
             .Some(n) => Option.Some(if n > 8u64 { 8u64 } else { n }),
             .None => Option.None,
         },
+        acme_directory_url: env.acme_directory_url.clone(),
+        acme_dns_settle_ms: env.acme_dns_settle_ms ?? 30_000u64,
+        acme_renew_before_ms: env.acme_renew_before_ms,
     }
 }
 

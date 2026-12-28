@@ -1,0 +1,410 @@
+// Ported from tailscale.com/feature/acme/acme.go (BSD-3-Clause)
+/// SANS-I/O ACME v2 primitives: constants, typed errors, P-256 keys, and domain validation.
+namespace acme
+
+/// Default Let's Encrypt ACME v2 directory URL.
+pub const LETS_ENCRYPT_DIRECTORY_URL: str = "https://acme-v02.api.letsencrypt.org/directory"
+
+/// Maximum size accepted for any ACME HTTP response body.
+pub const MAX_BODY_BYTES: u64 = 256u64 * 1024u64
+
+/// Maximum consecutive retries on RFC 8555 `badNonce` responses.
+pub const MAX_NONCE_RETRIES: u64 = 3u64
+
+/// Default DNS-01 propagation wait before triggering challenge validation.
+pub const DEFAULT_DNS_SETTLE_MS: u64 = 30_000u64
+
+/// Default delay between authorization/order polling requests.
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 2_000u64
+
+/// Default maximum authorization/order poll attempts.
+pub const DEFAULT_MAX_POLL_ATTEMPTS: u64 = 30u64
+
+/// Typed ACME, CSR, JWS, and certificate validation failures.
+@derive(Eq, std.Show)
+pub enum Error {
+    InvalidDomain
+    BadUrl
+    BadKey
+    BadPem
+    BadDer
+    BadCsr
+    BadJws
+    BadSignature
+    BadJson
+    RandomFailed
+    MissingDirectoryField
+    MissingNonce
+    MissingLocation
+    MissingChallenge
+    BodyTooLarge
+    HttpStatus { status: u16, detail: str }
+    Problem { status: u16, problem_type: str, detail: str }
+    ChallengeInvalid { detail: str }
+    AuthzInvalid { status: str }
+    OrderInvalid { status: str }
+    TooManyNonceRetries
+    TooManyPolls
+    BadCertChain
+    CertKeyMismatch
+    InvalidState
+}
+
+/// P-256 private key used for ACME account signing or TLS leaf certificates.
+/// Intentionally does not implement `std.Show`.
+pub linear struct P256Key {
+    priv scalar: [u8; 32],
+}
+
+/// Generates a fresh random ECDSA P-256 key.
+pub fn P256Key.generate() -> P256Key needs { std.sys.Random } fails { Error } {
+    let attempts: u64 = 0u64
+    while attempts < 64u64 {
+        attempts += 1u64
+        let raw_v: Vec<u8> = std.sys.Random.bytes(32u64) catch {
+            std.os.Errno { .. } => fail Error.RandomFailed,
+        }
+        if raw_v.len() != 32u64 {
+            std.crypto.Wipe.wipe_in_place(mut raw_v)
+            fail Error.RandomFailed
+        }
+        let d: [u8; 32] = [0u8; 32]
+        for i in 0..32u64 { d[i] = raw_v[i] }
+        std.crypto.Wipe.wipe_in_place(mut raw_v)
+        let ok: bool = tls.p256_scalar_valid(d)
+        if ok {
+            let key = P256Key { scalar: d }
+            std.mem.volatile_zero(mut d)
+            return key
+        }
+        std.mem.volatile_zero(mut d)
+    }
+    fail Error.RandomFailed
+}
+
+/// Constructs a P-256 key from a raw 32-byte big-endian scalar.
+pub fn P256Key.from_scalar(raw: [u8; 32]) -> P256Key fails { Error } {
+    if !tls.p256_scalar_valid(raw) {
+        fail Error.BadKey
+    }
+    P256Key { scalar: raw }
+}
+
+/// Parses a PEM-encoded PKCS#8 or SEC1 P-256 private key.
+pub fn P256Key.from_pem(pem: [u8]) -> P256Key fails { Error } {
+    let sk: tls.ServerKey = tls.ServerKey.from_pem(pem) catch {
+        tls.ServerConfigError.EmptyChain
+        | tls.ServerConfigError.ChainTooLarge
+        | tls.ServerConfigError.BadPem
+        | tls.ServerConfigError.EncryptedKey
+        | tls.ServerConfigError.UnsupportedKey
+        | tls.ServerConfigError.KeyMismatch
+        | tls.ServerConfigError.BadChain { fault: _, depth: _ }
+        | tls.ServerConfigError.BadFallback
+        | tls.ServerConfigError.BadName => fail Error.BadPem,
+    }
+    let sec: tls.Secret32 = tls.ServerKey.into_p256_secret(move sk) catch {
+        tls.ServerConfigError.EmptyChain
+        | tls.ServerConfigError.ChainTooLarge
+        | tls.ServerConfigError.BadPem
+        | tls.ServerConfigError.EncryptedKey
+        | tls.ServerConfigError.UnsupportedKey
+        | tls.ServerConfigError.KeyMismatch
+        | tls.ServerConfigError.BadChain { fault: _, depth: _ }
+        | tls.ServerConfigError.BadFallback
+        | tls.ServerConfigError.BadName => fail Error.BadKey,
+    }
+    let scalar: [u8; 32] = sec.expose()
+    sec.wipe()
+    if !tls.p256_scalar_valid(scalar) {
+        std.mem.volatile_zero(mut scalar)
+        fail Error.BadKey
+    }
+    let key = P256Key { scalar }
+    std.mem.volatile_zero(mut scalar)
+    key
+}
+
+/// Encodes this key as a PKCS#8 PEM `PRIVATE KEY` block.
+pub fn P256Key.to_pkcs8_pem(k: P256Key) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = tls.p256_pkcs8_pem(k.scalar) catch {
+        tls.CertWriteError.EmptyName
+        | tls.CertWriteError.InvalidValidity
+        | tls.CertWriteError.LongName
+        | tls.CertWriteError.InvalidNameEncoding
+        | tls.CertWriteError.NameNul
+        | tls.CertWriteError.InvalidSerial
+        | tls.CertWriteError.BadKey
+        | tls.CertWriteError.BadHost
+        | tls.CertWriteError.BadCa { fault: _ }
+        | tls.CertWriteError.CaKeyMismatch => fail Error.BadKey,
+    }
+    out
+}
+
+/// Returns the uncompressed SEC1 public point (`0x04 || X || Y`, 65 bytes).
+pub fn P256Key.public_uncompressed(k: P256Key) -> [u8; 65] {
+    let out: [u8; 65] = [0u8; 65]
+    tls.p256_public_into(k.scalar, mut out)
+    out
+}
+
+/// Returns the 32-byte affine `(X, Y)` coordinates of the public key.
+pub fn P256Key.public_xy(k: P256Key) -> ([u8; 32], [u8; 32]) {
+    let pub65: [u8; 65] = k.public_uncompressed()
+    let x: [u8; 32] = [0u8; 32]
+    let y: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        x[i] = pub65[1u64 + i]
+        y[i] = pub65[33u64 + i]
+    }
+    (x, y)
+}
+
+/// Constant-time comparison of two P-256 private keys.
+pub fn P256Key.ct_eq(a: P256Key, b: P256Key) -> bool {
+    std.crypto.ct_eq_fixed(a.scalar, b.scalar)
+}
+
+/// Zeroes the scalar bytes and consumes the key.
+pub fn P256Key.wipe(move k: P256Key) {
+    let P256Key { scalar } = move k
+    std.mem.volatile_zero(mut scalar)
+}
+
+/// Computes SHA-256(msg) and returns a deterministic RFC 6979 DER ECDSA signature.
+pub fn P256Key.sign_der_sha256(k: P256Key, msg: [u8]) -> Vec<u8> {
+    let digest: [u8; 32] = std.crypto.sha256(msg)
+    tls.ecdsa_p256_sign(k.scalar, digest)
+}
+
+/// Computes SHA-256(msg) and returns the RFC 7515 fixed 64-byte `R || S` ES256 signature.
+pub fn P256Key.sign_raw_es256(k: P256Key, msg: [u8]) -> [u8; 64] fails { Error } {
+    let der: Vec<u8> = k.sign_der_sha256(msg)
+    let src: [u8] = der.view_of()
+    let r = tls.DerReader.new(src)
+    let seq = r.expect(src, 0x30u8) catch {
+        tls.BadDer { at: _ } => fail Error.BadSignature,
+    }
+    r.finish() catch {
+        tls.BadDer { at: _ } => fail Error.BadSignature,
+    }
+    let inner = r.enter(seq) catch {
+        tls.BadDer { at: _ } => fail Error.BadSignature,
+    }
+    let ri = inner.expect(src, 0x02u8) catch {
+        tls.BadDer { at: _ } => fail Error.BadSignature,
+    }
+    let si = inner.expect(src, 0x02u8) catch {
+        tls.BadDer { at: _ } => fail Error.BadSignature,
+    }
+    inner.finish() catch {
+        tls.BadDer { at: _ } => fail Error.BadSignature,
+    }
+    let r_span = tls.der_uint(src, ri) catch {
+        tls.BadDer { at: _ } => fail Error.BadSignature,
+    }
+    let s_span = tls.der_uint(src, si) catch {
+        tls.BadDer { at: _ } => fail Error.BadSignature,
+    }
+    let r32: [u8; 32] = normalize_der_uint_32(span_slice(src, r_span))?
+    let s32: [u8; 32] = normalize_der_uint_32(span_slice(src, s_span))?
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..32u64 {
+        out[i] = r32[i]
+        out[32u64 + i] = s32[i]
+    }
+    out
+}
+
+/// Normalizes a DER unsigned integer slice (at most 33 bytes with a leading zero pad) to 32 bytes.
+pub fn normalize_der_uint_32(src: [u8]) -> [u8; 32] fails { Error } {
+    let start: u64 = 0u64
+    if src.len == 33u64 {
+        if src[0] != 0u8 { fail Error.BadSignature }
+        start = 1u64
+    } else if src.len > 32u64 || src.len == 0u64 {
+        fail Error.BadSignature
+    }
+    let n: u64 = src.len - start
+    let out: [u8; 32] = [0u8; 32]
+    let pad: u64 = 32u64 - n
+    for i in 0..n {
+        out[pad + i] = src[start + i]
+    }
+    out
+}
+
+/// Encodes a 32-byte big-endian unsigned integer as canonical minimal DER INTEGER bytes.
+pub fn encode_der_uint_content(mut buf: std.bytes.Bytes, raw: [u8; 32]) {
+    let start: u64 = 0u64
+    while start < 31u64 && raw[start] == 0u8 {
+        start += 1u64
+    }
+    let need_zero: bool = (raw[start] & 0x80u8) != 0u8
+    let content_len: u64 = (32u64 - start) + (if need_zero { 1u64 } else { 0u64 })
+    buf.push_byte(0x02u8)
+    buf.push_byte(content_len.to_u8())
+    if need_zero { buf.push_byte(0x00u8) }
+    for i in start..32u64 {
+        buf.push_byte(raw[i])
+    }
+}
+
+/// Converts a raw 64-byte `R || S` JWS signature into strict DER `SEQUENCE { r, s }`.
+pub fn raw_es256_to_der(sig: [u8]) -> Vec<u8> fails { Error } {
+    if sig.len != 64u64 { fail Error.BadSignature }
+    let r: [u8; 32] = [0u8; 32]
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        r[i] = sig[i]
+        s[i] = sig[32u64 + i]
+    }
+    let body = std.bytes.Bytes.with_capacity(72u64)
+    encode_der_uint_content(mut body, r)
+    encode_der_uint_content(mut body, s)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 2u64)
+    out.push_byte(0x30u8)
+    out.push_byte(body.len().to_u8())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// Lowercases ASCII letters in `s`.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len)
+    for i in 0..s.len {
+        let c: u8 = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Validates an ACME DNS identifier (`host.example` or `*.host.example`).
+pub fn valid_domain(domain: str) -> bool {
+    if domain.len == 0u64 || domain.len > 253u64 { return false }
+    let rest: view str = domain
+    if domain.starts_with("*.") {
+        rest = domain[2..]
+        if rest.len == 0u64 { return false }
+    }
+    let label_len: u64 = 0u64
+    let labels: u64 = 0u64
+    let prev_hyphen: bool = false
+    for i in 0..rest.len {
+        let c: u8 = rest.byte(i)
+        if c == '.' {
+            if label_len == 0u64 || label_len > 63u64 || prev_hyphen { return false }
+            labels += 1u64
+            label_len = 0u64
+            prev_hyphen = false
+            continue
+        }
+        let is_alnum: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !is_alnum && c != '-' { return false }
+        if label_len == 0u64 && c == '-' { return false }
+        label_len += 1u64
+        if label_len > 63u64 { return false }
+        prev_hyphen = c == '-'
+    }
+    if label_len == 0u64 || label_len > 63u64 || prev_hyphen { return false }
+    labels += 1u64
+    labels >= 2u64
+}
+
+/// Slices `src` by a `std.bytes.Span` (`off`, `len`).
+pub fn span_slice(src: [u8], sp: std.bytes.Span) -> [u8] from { src } {
+    let start: u64 = sp.off.to_u64()
+    let end: u64 = start + sp.len.to_u64()
+    src[start..end]
+}
+
+priv fn str_slice_owned(s: str, start: u64, end: u64) -> str {
+    let lo = std.num.min<u64>(start, s.len)
+    let hi = std.num.min<u64>(end, s.len)
+    if hi <= lo { return "" }
+    let part: view str = s[lo..hi]
+    part.clone()
+}
+
+/// Strips a leading `*.` wildcard prefix if present.
+pub fn strip_wildcard(domain: str) -> str {
+    if domain.starts_with("*.") {
+        return str_slice_owned(domain, 2u64, domain.len)
+    }
+    domain.clone()
+}
+
+/// Returns the lowercased `scheme://authority` origin of an HTTP(S) URL.
+pub fn url_origin(url: str) -> Option<str> {
+    let scheme_end: u64 = 0u64
+    let found_sep: bool = false
+    let i: u64 = 0u64
+    while i + 2u64 < url.len {
+        if url.byte(i) == ':' && url.byte(i + 1u64) == '/' && url.byte(i + 2u64) == '/' {
+            scheme_end = i
+            found_sep = true
+            break
+        }
+        i += 1u64
+    }
+    if !found_sep || scheme_end == 0u64 { return .None }
+    let scheme: str = ascii_lower(str_slice_owned(url, 0u64, scheme_end))
+    if scheme != "http" && scheme != "https" { return .None }
+    let auth_start: u64 = scheme_end + 3u64
+    let auth_end: u64 = auth_start
+    while auth_end < url.len {
+        let c: u8 = url.byte(auth_end)
+        if c == '/' || c == '?' || c == '#' { break }
+        auth_end += 1u64
+    }
+    if auth_end == auth_start { return .None }
+    let out: str = scheme
+    out.push("://")
+    out.push(ascii_lower(str_slice_owned(url, auth_start, auth_end)))
+    .Some(out)
+}
+
+/// Bounds and strips control characters from untrusted server error strings.
+pub fn sanitize_detail(s: str) -> str {
+    let out: str = ""
+    let n: u64 = std.num.min<u64>(s.len, 200u64)
+    for i in 0..n {
+        let c: u8 = s.byte(i)
+        if c >= 0x20u8 && c < 0x7fu8 {
+            out.push_byte(c)
+        } else if c == '\n' || c == '\r' || c == '\t' {
+            out.push_byte(' ')
+        }
+    }
+    out
+}
+
+/// Constant-time check for 32-byte arrays (leaf SPKI check helper).
+pub fn spki_matches_p256_key(spki_der: [u8], key: P256Key) -> bool {
+    let expected: [u8; 91] = p256_spki_der(key)
+    if spki_der.len != 91u64 { return false }
+    std.crypto.ct_eq_fixed(spki_der, expected)
+}
+
+/// Exact ASN.1 DER SubjectPublicKeyInfo header for id-ecPublicKey + secp256r1 (26 bytes).
+pub const P256_SPKI_PREFIX: [u8; 26] = [
+    0x30u8, 0x59u8,
+    0x30u8, 0x13u8,
+    0x06u8, 0x07u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8,
+    0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8,
+    0x03u8, 0x42u8, 0x00u8,
+]
+
+/// Encodes the full 91-byte SubjectPublicKeyInfo DER for a P-256 key.
+pub fn p256_spki_der(key: P256Key) -> [u8; 91] {
+    let pub65: [u8; 65] = key.public_uncompressed()
+    let out: [u8; 91] = [0u8; 91]
+    for i in 0..26u64 { out[i] = P256_SPKI_PREFIX[i] }
+    for i in 0..65u64 { out[26u64 + i] = pub65[i] }
+    out
+}

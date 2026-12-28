@@ -1,0 +1,158 @@
+// Ported from tailscale.com/tempfork/acme/jws.go (BSD-3-Clause)
+/// RFC 7515 / RFC 7638 / RFC 8555 JWS (ES256) signing, JWK thumbprints, and DNS-01 helpers.
+namespace acme
+
+/// Encodes bytes as unpadded URL-safe base64 (RFC 4648 §5).
+pub fn b64url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+/// Decodes unpadded URL-safe base64.
+pub fn b64url_decode(s: str) -> Vec<u8> fails { Error } {
+    let bv: Vec<u8> = std.bytes.of_str(s)
+    std.enc.base64_decode_vec(bv.view_of(), .UrlNoPad) catch {
+        std.Malformed { .. } => fail Error.BadJws,
+    }
+}
+
+/// Returns the canonical RFC 7638 JWK JSON for a P-256 key (`crv`, `kty`, `x`, `y` order).
+pub fn jwk_canonical_json(key: P256Key) -> str {
+    let (x, y) = key.public_xy()
+    let xb: str = b64url(x)
+    let yb: str = b64url(y)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("crv", "P-256")
+    w.field_str("kty", "EC")
+    w.field_str("x", xb)
+    w.field_str("y", yb)
+    w.end_object()
+    w.finish()
+}
+
+/// Returns the SHA-256 JWK thumbprint (RFC 7638), base64url-encoded without padding.
+pub fn jwk_thumbprint(key: P256Key) -> str {
+    let jwk: str = jwk_canonical_json(key)
+    let jwk_b: Vec<u8> = std.bytes.of_str(jwk)
+    let digest: [u8; 32] = std.crypto.sha256(jwk_b.view_of())
+    b64url(digest)
+}
+
+/// Returns the RFC 8555 §8.1 key authorization (`<token>.<jwk_thumbprint>`).
+pub fn dns01_key_authorization(key: P256Key, token: str) -> str {
+    let out: str = token.clone()
+    out.push(".")
+    out.push(jwk_thumbprint(key))
+    out
+}
+
+/// Returns the RFC 8555 §8.4 DNS-01 TXT value (base64url(SHA-256(keyAuthorization))).
+pub fn dns01_txt_value(key: P256Key, token: str) -> str {
+    let ka: str = dns01_key_authorization(key, token)
+    let kab: Vec<u8> = std.bytes.of_str(ka)
+    let digest: [u8; 32] = std.crypto.sha256(kab.view_of())
+    b64url(digest)
+}
+
+/// Returns the DNS-01 challenge TXT record name (`_acme-challenge.<base-domain>`).
+pub fn dns01_record_name(domain: str) -> str {
+    let out: str = "_acme-challenge."
+    out.push(strip_wildcard(ascii_lower(domain)))
+    out
+}
+
+priv fn finalize_jws(key: P256Key, protected_json: str, payload: [u8]) -> str fails { Error } {
+    let prot_bytes: Vec<u8> = std.bytes.of_str(protected_json)
+    let prot_b64: str = b64url(prot_bytes.view_of())
+    let payload_b64: str = if payload.len == 0u64 { "" } else { b64url(payload) }
+    let signing_input: str = prot_b64.clone()
+    signing_input.push(".")
+    signing_input.push(payload_b64)
+    let si_bytes: Vec<u8> = std.bytes.of_str(signing_input)
+    let sig_raw: [u8; 64] = key.sign_raw_es256(si_bytes.view_of())?
+    let sig_b64: str = b64url(sig_raw)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("protected", prot_b64)
+    w.field_str("payload", payload_b64)
+    w.field_str("signature", sig_b64)
+    w.end_object()
+    w.finish()
+}
+
+/// Signs an ACME request with an embedded `jwk` header (used for `newAccount`).
+pub fn sign_jws_jwk(key: P256Key, nonce: str, url: str, payload: [u8]) -> str fails { Error } {
+    let jwk_json: str = jwk_canonical_json(key)
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("alg", "ES256")
+    w.field_raw("jwk", jwk_json) catch { std.json.Bad { .. } => fail Error.BadJws }
+    w.field_str("nonce", nonce)
+    w.field_str("url", url)
+    w.end_object()
+    finalize_jws(key, w.finish(), payload)?
+}
+
+/// Signs an ACME request with a `kid` header (all post-account requests; empty payload is POST-as-GET).
+pub fn sign_jws_kid(key: P256Key, kid: str, nonce: str, url: str, payload: [u8]) -> str fails { Error } {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("alg", "ES256")
+    w.field_str("kid", kid)
+    w.field_str("nonce", nonce)
+    w.field_str("url", url)
+    w.end_object()
+    finalize_jws(key, w.finish(), payload)?
+}
+
+/// Verifies a flattened ES256 JWS against `key` and returns the decoded payload bytes.
+pub fn verify_jws_es256(key: P256Key, jws_json: [u8]) -> Vec<u8> fails { Error } {
+    let p: std.json.Pull = std.json.Pull.new(jws_json)
+    let prot_b64: str = ""
+    let payload_b64: str = ""
+    let sig_b64: str = ""
+    p.enter_object() catch { std.json.Bad { .. } => fail Error.BadJws }
+    loop {
+        let k: Option<[u8]> = p.next_field_key() catch { std.json.Bad { .. } => fail Error.BadJws }
+        if k is .Some(raw) {
+            if std.json.key_eq(raw, "protected") {
+                prot_b64 = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJws }
+            } else if std.json.key_eq(raw, "payload") {
+                payload_b64 = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJws }
+            } else if std.json.key_eq(raw, "signature") {
+                sig_b64 = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJws }
+            } else {
+                p.skip_value() catch { std.json.Bad { .. } => fail Error.BadJws }
+            }
+        } else { break }
+    }
+    if prot_b64.len == 0u64 || sig_b64.len == 0u64 { fail Error.BadJws }
+    let prot_bytes: Vec<u8> = b64url_decode(prot_b64)?
+    let pp: std.json.Pull = std.json.Pull.new(prot_bytes.view_of())
+    let alg: str = ""
+    pp.enter_object() catch { std.json.Bad { .. } => fail Error.BadJws }
+    loop {
+        let k: Option<[u8]> = pp.next_field_key() catch { std.json.Bad { .. } => fail Error.BadJws }
+        if k is .Some(raw) {
+            if std.json.key_eq(raw, "alg") {
+                alg = pp.read_str() catch { std.json.Bad { .. } => fail Error.BadJws }
+            } else {
+                pp.skip_value() catch { std.json.Bad { .. } => fail Error.BadJws }
+            }
+        } else { break }
+    }
+    if alg != "ES256" { fail Error.BadJws }
+    let sig_raw: Vec<u8> = b64url_decode(sig_b64)?
+    let sig_der: Vec<u8> = raw_es256_to_der(sig_raw.view_of())?
+    let signing_input: str = prot_b64.clone()
+    signing_input.push(".")
+    signing_input.push(payload_b64)
+    let si_bytes: Vec<u8> = std.bytes.of_str(signing_input)
+    let digest: [u8; 32] = std.crypto.sha256(si_bytes.view_of())
+    let pub65: [u8; 65] = key.public_uncompressed()
+    tls.ecdsa_verify(.P256, pub65, digest, sig_der.view_of()) catch {
+        tls.BadSignature {} => fail Error.BadSignature,
+    }
+    if payload_b64.len == 0u64 { return [] }
+    b64url_decode(payload_b64)?
+}

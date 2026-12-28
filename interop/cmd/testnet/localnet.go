@@ -26,32 +26,40 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tstest/acmetest"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailvein/interop/internal/testcontrol"
 )
 
 type localNet struct {
-	control    *testcontrol.Server
-	controlSrv *httptest.Server
-	controlURL string
-	derp       *derpserver.Server
-	derpSrv    *http.Server
-	derpLn     net.Listener
-	derpURL    string
-	derpScheme string
-	derpPort   int
-	derpKey    key.NodePublic
-	stunPC     *net.UDPConn
-	stunPort   int
-	caPEMPath  string
-	stateDir   string
-	logf       logger.Logf
+	control      *testcontrol.Server
+	controlSrv   *httptest.Server
+	controlURL   string
+	derp         *derpserver.Server
+	derpSrv      *http.Server
+	derpLn       net.Listener
+	derpURL      string
+	derpScheme   string
+	derpPort     int
+	derpKey      key.NodePublic
+	stunPC       *net.UDPConn
+	stunPort     int
+	caPEMPath    string
+	stateDir     string
+	logf         logger.Logf
+	acmeSrv      *http.Server
+	acmeLn       net.Listener
+	acmeDirURL   string
+	acmeRootPath string
+	acmeMu       sync.Mutex
+	acmeTXT      map[string][]string
 }
 
 type localNetConfig struct {
@@ -76,6 +84,20 @@ func startLocalNet(cfg localNetConfig) (*localNet, error) {
 	ln.stunPC = stunPC
 	ln.stunPort = stunPC.LocalAddr().(*net.UDPAddr).Port
 	go ln.serveSTUN()
+
+	// Test CA and server certificate for DERP TLS and the local ACME HTTPS server.
+	dir, err := os.MkdirTemp("", "tsnet-testnet-*")
+	if err != nil {
+		ln.close()
+		return nil, fmt.Errorf("state dir: %w", err)
+	}
+	ln.stateDir = dir
+	caPath, cert, err := makeTestCert(dir)
+	if err != nil {
+		ln.close()
+		return nil, fmt.Errorf("test cert: %w", err)
+	}
+	ln.caPEMPath = caPath
 
 	// DERP server.
 	d := derpserver.New(key.NewNode(), logf)
@@ -107,18 +129,6 @@ func startLocalNet(cfg localNetConfig) (*localNet, error) {
 			}
 		}()
 	} else {
-		dir, err := os.MkdirTemp("", "tsnet-testnet-*")
-		if err != nil {
-			ln.close()
-			return nil, fmt.Errorf("state dir: %w", err)
-		}
-		ln.stateDir = dir
-		caPath, cert, err := makeTestCert(dir)
-		if err != nil {
-			ln.close()
-			return nil, fmt.Errorf("test cert: %w", err)
-		}
-		ln.caPEMPath = caPath
 		ln.derpScheme = "https"
 		ln.derpURL = fmt.Sprintf("https://127.0.0.1:%d/derp", ln.derpPort)
 		tlsConf := &tls.Config{
@@ -156,6 +166,7 @@ func startLocalNet(cfg localNetConfig) (*localNet, error) {
 			},
 		},
 	}
+	ln.acmeTXT = map[string][]string{}
 	control := &testcontrol.Server{
 		DERPMap: derpMap,
 		DNSConfig: &tailcfg.DNSConfig{
@@ -166,6 +177,12 @@ func startLocalNet(cfg localNetConfig) (*localNet, error) {
 		RequireAuthKey: cfg.RequireAuthKey,
 		RequireAuth:    cfg.RequireAuth,
 		Verbose:        cfg.Verbose,
+		OnSetDNS: func(req *tailcfg.SetDNSRequest) error {
+			ln.acmeMu.Lock()
+			ln.acmeTXT[req.Name] = append(ln.acmeTXT[req.Name], req.Value)
+			ln.acmeMu.Unlock()
+			return nil
+		},
 	}
 	controlSrv := httptest.NewUnstartedServer(control)
 	// Keep the control listener on loopback only.
@@ -181,6 +198,51 @@ func startLocalNet(cfg localNetConfig) (*localNet, error) {
 	ln.control = control
 	ln.controlSrv = controlSrv
 	ln.controlURL = controlSrv.URL
+
+	// Local ACME v2 test CA served over HTTPS on 127.0.0.1. It validates dns-01 challenges
+	// against the TXT records recorded from testcontrol's /machine/set-dns hook.
+	acmeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		ln.close()
+		return nil, fmt.Errorf("acme listen: %w", err)
+	}
+	acmePort := acmeLn.Addr().(*net.TCPAddr).Port
+	acmeBase := fmt.Sprintf("https://127.0.0.1:%d", acmePort)
+	acmeSrvImpl := acmetest.New(acmeBase)
+	acmeSrvImpl.LookupTXT = func(name string) []string {
+		ln.acmeMu.Lock()
+		defer ln.acmeMu.Unlock()
+		return append([]string(nil), ln.acmeTXT[name]...)
+	}
+	acmeRootPath := filepath.Join(dir, "acme-root.pem")
+	if err := os.WriteFile(acmeRootPath, acmeSrvImpl.RootPEM(), 0o644); err != nil {
+		acmeLn.Close()
+		ln.close()
+		return nil, fmt.Errorf("acme root pem: %w", err)
+	}
+	ln.acmeRootPath = acmeRootPath
+	ln.acmeDirURL = acmeSrvImpl.DirectoryURL()
+	acmeHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		logf("acme: %s %s", r.Method, r.URL.Path)
+		acmeSrvImpl.ServeHTTP(w, r)
+	})
+	acmeHTTP := &http.Server{
+		Handler:           acmeHandler,
+		ErrorLog:          logger.StdLogger(logf),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	acmeTLS := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   []string{"http/1.1"},
+	}
+	ln.acmeLn = acmeLn
+	ln.acmeSrv = acmeHTTP
+	go func() {
+		if err := acmeHTTP.Serve(tls.NewListener(acmeLn, acmeTLS)); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logf("acme https serve: %v", err)
+		}
+	}()
 	return ln, nil
 }
 
@@ -271,6 +333,14 @@ func (ln *localNet) close() {
 	if ln.controlSrv != nil {
 		ln.controlSrv.CloseClientConnections()
 		ln.controlSrv.Close()
+	}
+	if ln.acmeSrv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ln.acmeSrv.Shutdown(ctx)
+		cancel()
+	}
+	if ln.acmeLn != nil {
+		ln.acmeLn.Close()
 	}
 	if ln.derpSrv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -1,0 +1,341 @@
+// Tests for SANS-I/O ACME v2 primitives, CSR, JWS, and issuance state machine.
+// Golden vectors generated from Go crypto/elliptic + crypto/sha256 + encoding/base64.
+namespace acme
+
+priv const VEC_SCALAR: [u8; 32] = [
+    0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+    0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8, 0x10u8,
+    0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8, 0x18u8,
+    0x19u8, 0x1au8, 0x1bu8, 0x1cu8, 0x1du8, 0x1eu8, 0x1fu8, 0x20u8,
+]
+
+priv const VEC_JWK: str = "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"UVw9brnjlrkE0_7Kf1T9zQzB6Ze_N13KUVrQpsO0A18\",\"y\":\"RTa-OlDzGPv5pUdZAqIhUCvvDVfgjFOyzApW8X2fk1Q\"}"
+priv const VEC_THUMBPRINT: str = "6UoWwDCkLjV0J-pQG8c0THxbVhBcpR0AZDift1Yl5DM"
+priv const VEC_TOKEN: str = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"
+priv const VEC_KEY_AUTH: str = "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA.6UoWwDCkLjV0J-pQG8c0THxbVhBcpR0AZDift1Yl5DM"
+priv const VEC_DNS_TXT: str = "XPd_gtjDYruGxlEssh0aOqlpSNkpOwCpNgt5nA8Xyko"
+
+priv const TEST_CA_KEY: [u8; 32] = [
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+]
+priv const TEST_CERT_KEY: [u8; 32] = [
+    2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8,
+]
+priv const TEST_OTHER_KEY: [u8; 32] = [
+    3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8,
+]
+priv const TEST_CA_SERIAL: [u8; 16] = [0x80u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+priv const TEST_LEAF_SERIAL: [u8; 16] = [0x81u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+
+priv fn mint_chain_pem(domain: str, leaf_scalar: [u8; 32]) -> Vec<u8> fails { tls.CertWriteError } {
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: 1_800_000_000i64 * 1_000_000_000i64 },
+        not_after: std.time.Timestamp { ns: 1_800_086_400i64 * 1_000_000_000i64 },
+    }
+    let ca_der: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "acme test root",
+        key: TEST_CA_KEY,
+        serial: TEST_CA_SERIAL,
+        validity,
+    })?
+    let leaf_der: Vec<u8> = tls.cert_leaf_p256(domain, validity, ca_der.view_of(), TEST_CA_KEY, leaf_scalar, TEST_LEAF_SERIAL)?
+    let leaf_pem: Vec<u8> = tls.cert_pem(leaf_der.view_of())
+    let ca_pem: Vec<u8> = tls.cert_pem(ca_der.view_of())
+    let out = std.bytes.Bytes.with_capacity(leaf_pem.len() + ca_pem.len())
+    out.push_bytes(leaf_pem.view_of())
+    out.push_bytes(ca_pem.view_of())
+    out.into_vec()
+}
+
+priv fn hdr(name: str, value: str) -> Header {
+    Header { name: name.clone(), value: value.clone() }
+}
+
+test "JWK, thumbprint, and DNS-01 TXT value match Go golden vectors" {
+    let key = P256Key.from_scalar(VEC_SCALAR)?
+    defer P256Key.wipe(move key)
+    assert jwk_canonical_json(key) == VEC_JWK
+    assert jwk_thumbprint(key) == VEC_THUMBPRINT
+    assert dns01_key_authorization(key, VEC_TOKEN) == VEC_KEY_AUTH
+    assert dns01_txt_value(key, VEC_TOKEN) == VEC_DNS_TXT
+    assert dns01_txt_value(key, VEC_TOKEN).len == 43u64
+    assert dns01_record_name("node.tail-scale.ts.net") == "_acme-challenge.node.tail-scale.ts.net"
+    assert dns01_record_name("*.TAIL-SCALE.TS.NET") == "_acme-challenge.tail-scale.ts.net"
+}
+
+test "P256Key generate, PEM round-trip, ct_eq, and wipe" {
+    provide { std.sys.Random.Live } {
+        let k1 = P256Key.generate()?
+        defer P256Key.wipe(move k1)
+        let pem = k1.to_pkcs8_pem()?
+        let k2 = P256Key.from_pem(pem.view_of())?
+        defer P256Key.wipe(move k2)
+        assert P256Key.ct_eq(k1, k2)
+        let k3 = P256Key.from_scalar(VEC_SCALAR)?
+        defer P256Key.wipe(move k3)
+        assert !P256Key.ct_eq(k1, k3)
+    }
+    let zero_rejected: bool = try {
+        let z = P256Key.from_scalar([0u8; 32])?
+        P256Key.wipe(move z)
+        false
+    } catch {
+        Error.BadKey => true,
+        Error.InvalidDomain | Error.BadUrl | Error.BadPem | Error.BadDer | Error.BadCsr
+        | Error.BadJws | Error.BadSignature | Error.BadJson | Error.RandomFailed
+        | Error.MissingDirectoryField | Error.MissingNonce | Error.MissingLocation
+        | Error.MissingChallenge | Error.BodyTooLarge | Error.HttpStatus { .. }
+        | Error.Problem { .. } | Error.ChallengeInvalid { .. } | Error.AuthzInvalid { .. }
+        | Error.OrderInvalid { .. } | Error.TooManyNonceRetries | Error.TooManyPolls
+        | Error.BadCertChain | Error.CertKeyMismatch | Error.InvalidState => false,
+    }
+    assert zero_rejected
+}
+
+test "CSR builder produces self-signed P-256 PKCS#10 DER and rejects tampering" {
+    let key = P256Key.from_scalar(TEST_CERT_KEY)?
+    defer P256Key.wipe(move key)
+    let csr = build_domain_csr_der(key, "node.tail-scale.ts.net")?
+    verify_csr_self_signature(csr.view_of())?
+
+    let wild_csr = build_domain_csr_der(key, "*.tail-scale.ts.net")?
+    verify_csr_self_signature(wild_csr.view_of())?
+
+    // Flip one byte in the signature and confirm verification rejects it.
+    let bad = csr.clone()
+    let last = bad.len() - 1u64
+    bad[last] = bad[last] ^ 0x01u8
+    let rejected: bool = try {
+        verify_csr_self_signature(bad.view_of())?
+        false
+    } catch {
+        Error.BadSignature | Error.BadCsr => true,
+        Error.InvalidDomain | Error.BadUrl | Error.BadKey | Error.BadPem | Error.BadDer
+        | Error.BadJws | Error.BadJson | Error.RandomFailed | Error.MissingDirectoryField
+        | Error.MissingNonce | Error.MissingLocation | Error.MissingChallenge
+        | Error.BodyTooLarge | Error.HttpStatus { .. } | Error.Problem { .. }
+        | Error.ChallengeInvalid { .. } | Error.AuthzInvalid { .. } | Error.OrderInvalid { .. }
+        | Error.TooManyNonceRetries | Error.TooManyPolls | Error.BadCertChain
+        | Error.CertKeyMismatch | Error.InvalidState => false,
+    }
+    assert rejected
+}
+
+test "JWS ES256 sign and verify for jwk, kid, and empty POST-as-GET" {
+    let key = P256Key.from_scalar(VEC_SCALAR)?
+    defer P256Key.wipe(move key)
+    let jws_jwk = sign_jws_jwk(key, "nonce-1", "https://acme.test/new-account", b"{\"termsOfServiceAgreed\":true}")?
+    let jws_jwk_v = std.bytes.of_str(jws_jwk)
+    let payload1 = verify_jws_es256(key, jws_jwk_v.view_of())?
+    assert (std.text.from_utf8_slice(payload1.view_of()) ?? "") == "{\"termsOfServiceAgreed\":true}"
+
+    let jws_kid = sign_jws_kid(key, "https://acme.test/account/1", "nonce-2", "https://acme.test/authz/1", b"")?
+    let jws_kid_v = std.bytes.of_str(jws_kid)
+    let payload2 = verify_jws_es256(key, jws_kid_v.view_of())?
+    assert payload2.len() == 0u64
+
+    // Wrong key must reject signature.
+    let other = P256Key.from_scalar(TEST_OTHER_KEY)?
+    defer P256Key.wipe(move other)
+    let bad_key: bool = try {
+        let _ = verify_jws_es256(other, jws_kid_v.view_of())?
+        false
+    } catch {
+        Error.BadSignature => true,
+        Error.InvalidDomain | Error.BadUrl | Error.BadKey | Error.BadPem | Error.BadDer
+        | Error.BadCsr | Error.BadJws | Error.BadJson | Error.RandomFailed
+        | Error.MissingDirectoryField | Error.MissingNonce | Error.MissingLocation
+        | Error.MissingChallenge | Error.BodyTooLarge | Error.HttpStatus { .. }
+        | Error.Problem { .. } | Error.ChallengeInvalid { .. } | Error.AuthzInvalid { .. }
+        | Error.OrderInvalid { .. } | Error.TooManyNonceRetries | Error.TooManyPolls
+        | Error.BadCertChain | Error.CertKeyMismatch | Error.InvalidState => false,
+    }
+    assert bad_key
+}
+
+test "Issuance completes full RFC 8555 DNS-01 flow with settle wait and polling" {
+    let chain_pem = mint_chain_pem("node.tail-scale.ts.net", TEST_CERT_KEY)?
+    let acct_check = P256Key.from_scalar(VEC_SCALAR)?
+    defer P256Key.wipe(move acct_check)
+    let acct_key = P256Key.from_scalar(VEC_SCALAR)?
+    let cert_key_res: Result<P256Key, Error> = try { P256Key.from_scalar(TEST_CERT_KEY)? }
+    let cert_key = match move cert_key_res {
+        .Ok(k) => k,
+        .Err(e) => {
+            P256Key.wipe(move acct_key)
+            fail e
+        },
+    }
+    let cfg = IssuanceConfig {
+        directory_url: "http://127.0.0.1:9000/directory",
+        domain: "node.tail-scale.ts.net",
+        dns_settle_ms: 5_000u64,
+        poll_interval_ms: 1_000u64,
+        max_poll_attempts: 5u64,
+    }
+    let iss = Issuance.new(cfg, move acct_key, move cert_key, 100u64)?
+    defer Issuance.wipe(move iss)
+    let now: u64 = 100u64
+
+    // 1. FetchDirectory
+    let a1 = iss.next_action(now)
+    assert a1 is .Http { method: "GET", url: "http://127.0.0.1:9000/directory", content_type: "", body: _ }
+    let dir_json = b"{\"newNonce\":\"http://127.0.0.1:9000/new-nonce\",\"newAccount\":\"http://127.0.0.1:9000/new-account\",\"newOrder\":\"http://127.0.0.1:9000/new-order\"}"
+    iss.on_http_response(200u16, [], dir_json, now)?
+
+    // 2. FetchNonce
+    let a2 = iss.next_action(now)
+    assert a2 is .Http { method: "HEAD", url: "http://127.0.0.1:9000/new-nonce", content_type: "", body: _ }
+    iss.on_http_response(200u16, [hdr("Replay-Nonce", "n1")], b"", now)?
+
+    // 3. EnsureAccount
+    let a3 = iss.next_action(now)
+    match move a3 {
+        .Http { method, url, content_type, body } => {
+            assert method == "POST"
+            assert url == "http://127.0.0.1:9000/new-account"
+            assert content_type == "application/jose+json"
+            let p = verify_jws_es256(acct_check, body.view_of())?
+            assert (std.text.from_utf8_slice(p.view_of()) ?? "") == "{\"termsOfServiceAgreed\":true}"
+        },
+        _ => assert false,
+    }
+    iss.on_http_response(201u16, [hdr("Replay-Nonce", "n2"), hdr("Location", "http://127.0.0.1:9000/account/1")], b"{\"status\":\"valid\"}", now)?
+    assert iss.account_url() == "http://127.0.0.1:9000/account/1"
+
+    // 4. CreateOrder
+    let a4 = iss.next_action(now)
+    assert a4 is .Http { method: "POST", url: "http://127.0.0.1:9000/new-order", content_type: "application/jose+json", body: _ }
+    let ord1 = b"{\"status\":\"pending\",\"authorizations\":[\"http://127.0.0.1:9000/authz/1\"],\"finalize\":\"http://127.0.0.1:9000/order/1/finalize\"}"
+    iss.on_http_response(201u16, [hdr("Replay-Nonce", "n3"), hdr("Location", "http://127.0.0.1:9000/order/1")], ord1, now)?
+
+    // 5. FetchAuthz
+    let a5 = iss.next_action(now)
+    assert a5 is .Http { method: "POST", url: "http://127.0.0.1:9000/authz/1", content_type: "application/jose+json", body: _ }
+    let az_body = "{\"status\":\"pending\",\"identifier\":{\"type\":\"dns\",\"value\":\"node.tail-scale.ts.net\"},\"challenges\":[{\"type\":\"http-01\",\"url\":\"http://127.0.0.1:9000/ch/h\",\"token\":\"tok\",\"status\":\"pending\"},{\"type\":\"dns-01\",\"url\":\"http://127.0.0.1:9000/ch/1\",\"token\":\"evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA\",\"status\":\"pending\"}]}"
+    iss.on_http_response(200u16, [hdr("Replay-Nonce", "n4")], std.bytes.of_str(az_body).view_of(), now)?
+
+    // 6. SetDns
+    let a6 = iss.next_action(now)
+    match move a6 {
+        .SetDns { name, record_type, value } => {
+            assert name == "_acme-challenge.node.tail-scale.ts.net"
+            assert record_type == "TXT"
+            assert value == VEC_DNS_TXT
+        },
+        _ => assert false,
+    }
+    iss.on_set_dns_done(true, "", now)?
+
+    // 7. WaitDnsSettle
+    let a7 = iss.next_action(now)
+    assert a7 is .Wait { until_ms: 5_100u64 }
+    now = 5_100u64
+
+    // 8. AcceptChallenge
+    let a8 = iss.next_action(now)
+    assert a8 is .Http { method: "POST", url: "http://127.0.0.1:9000/ch/1", content_type: "application/jose+json", body: _ }
+    iss.on_http_response(200u16, [hdr("Replay-Nonce", "n5")], b"{\"type\":\"dns-01\",\"status\":\"processing\"}", now)?
+
+    // 9. PollAuthz (wait then valid)
+    let a9w = iss.next_action(now)
+    assert a9w is .Wait { until_ms: 6_100u64 }
+    now = 6_100u64
+    let a9 = iss.next_action(now)
+    assert a9 is .Http { method: "POST", url: "http://127.0.0.1:9000/authz/1", content_type: "application/jose+json", body: _ }
+    iss.on_http_response(200u16, [hdr("Replay-Nonce", "n6")], b"{\"status\":\"valid\"}", now)?
+
+    // 10. PollOrder -> ready
+    let a10 = iss.next_action(now)
+    assert a10 is .Http { method: "POST", url: "http://127.0.0.1:9000/order/1", content_type: "application/jose+json", body: _ }
+    iss.on_http_response(200u16, [hdr("Replay-Nonce", "n7")], b"{\"status\":\"ready\",\"finalize\":\"http://127.0.0.1:9000/order/1/finalize\"}", now)?
+
+    // 11. FinalizeOrder -> valid
+    let a11 = iss.next_action(now)
+    assert a11 is .Http { method: "POST", url: "http://127.0.0.1:9000/order/1/finalize", content_type: "application/jose+json", body: _ }
+    iss.on_http_response(200u16, [hdr("Replay-Nonce", "n8")], b"{\"status\":\"valid\",\"certificate\":\"http://127.0.0.1:9000/cert/1\"}", now)?
+
+    // 12. DownloadCert
+    let a12 = iss.next_action(now)
+    assert a12 is .Http { method: "POST", url: "http://127.0.0.1:9000/cert/1", content_type: "application/jose+json", body: _ }
+    iss.on_http_response(200u16, [hdr("Replay-Nonce", "n9")], chain_pem.view_of(), now)?
+
+    assert iss.is_done()
+    let a13 = iss.next_action(now)
+    match move a13 {
+        .Done { cert } => {
+            assert cert.domain == "node.tail-scale.ts.net"
+            assert cert.account_url == "http://127.0.0.1:9000/account/1"
+            assert cert.not_after > cert.not_before
+            assert cert.chain_pem == chain_pem
+        },
+        _ => assert false,
+    }
+}
+
+test "Issuance retries badNonce up to limit and rejects wrong leaf key" {
+    let acct_key = P256Key.from_scalar(VEC_SCALAR)?
+    let cert_key_res: Result<P256Key, Error> = try { P256Key.from_scalar(TEST_CERT_KEY)? }
+    let cert_key = match move cert_key_res {
+        .Ok(k) => k,
+        .Err(e) => {
+            P256Key.wipe(move acct_key)
+            fail e
+        },
+    }
+    let cfg = IssuanceConfig {
+        directory_url: "http://127.0.0.1:9000/directory",
+        domain: "node.tail-scale.ts.net",
+        account_url: "http://127.0.0.1:9000/account/1",
+        dns_settle_ms: 0u64,
+        poll_interval_ms: 0u64,
+    }
+    let iss = Issuance.new(cfg, move acct_key, move cert_key, 0u64)?
+    defer Issuance.wipe(move iss)
+    let _ = iss.next_action(0u64)
+    iss.on_http_response(200u16, [hdr("Replay-Nonce", "n1")], b"{\"newNonce\":\"http://127.0.0.1:9000/nn\",\"newAccount\":\"http://127.0.0.1:9000/na\",\"newOrder\":\"http://127.0.0.1:9000/no\"}", 0u64)?
+    // Skips EnsureAccount because account_url was supplied.
+    let a_ord = iss.next_action(0u64)
+    assert a_ord is .Http { method: "POST", url: "http://127.0.0.1:9000/no", content_type: "application/jose+json", body: _ }
+    // One badNonce with a new Replay-Nonce retries CreateOrder directly.
+    iss.on_http_response(400u16, [hdr("Replay-Nonce", "n2")], b"{\"type\":\"urn:ietf:params:acme:error:badNonce\",\"detail\":\"stale\"}", 0u64)?
+    let a_retry = iss.next_action(0u64)
+    assert a_retry is .Http { method: "POST", url: "http://127.0.0.1:9000/no", content_type: "application/jose+json", body: _ }
+    // Succeed with a valid order pointing directly to certificate.
+    iss.on_http_response(200u16, [hdr("Replay-Nonce", "n3")], b"{\"status\":\"valid\",\"certificate\":\"http://127.0.0.1:9000/cert/1\"}", 0u64)?
+    let _ = iss.next_action(0u64)
+    // Wrong leaf key must fail with CertKeyMismatch.
+    let wrong_pem = mint_chain_pem("node.tail-scale.ts.net", TEST_OTHER_KEY)?
+    let mismatch: bool = try {
+        iss.on_http_response(200u16, [], wrong_pem.view_of(), 0u64)?
+        false
+    } catch {
+        Error.CertKeyMismatch => true,
+        Error.InvalidDomain | Error.BadUrl | Error.BadKey | Error.BadPem | Error.BadDer
+        | Error.BadCsr | Error.BadJws | Error.BadSignature | Error.BadJson | Error.RandomFailed
+        | Error.MissingDirectoryField | Error.MissingNonce | Error.MissingLocation
+        | Error.MissingChallenge | Error.BodyTooLarge | Error.HttpStatus { .. }
+        | Error.Problem { .. } | Error.ChallengeInvalid { .. } | Error.AuthzInvalid { .. }
+        | Error.OrderInvalid { .. } | Error.TooManyNonceRetries | Error.TooManyPolls
+        | Error.BadCertChain | Error.InvalidState => false,
+    }
+    assert mismatch
+}
+
+test "domain validation and url_origin reject malformed inputs" {
+    assert valid_domain("node.tail-scale.ts.net")
+    assert valid_domain("*.tail-scale.ts.net")
+    assert !valid_domain("localhost")
+    assert !valid_domain("*.net")
+    assert !valid_domain("-bad.example.com")
+    assert !valid_domain("bad-.example.com")
+    assert !valid_domain("a..example.com")
+    assert !valid_domain("a.example.com.")
+    assert url_origin("HTTPS://ACME.Example:443/dir?x=1") == .Some("https://acme.example:443")
+    assert url_origin("http://127.0.0.1:8080/directory") == .Some("http://127.0.0.1:8080")
+    assert url_origin("ftp://example.com/dir") is .None
+    assert url_origin("not-a-url") is .None
+}

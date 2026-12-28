@@ -40,6 +40,8 @@ Flags:
 - a STUN server on `127.0.0.1` (UDP)
 - a DERP server on `127.0.0.1` (TLS 1.3 or plain HTTP)
 - a `testcontrol.Server` control server on `127.0.0.1` (plain HTTP)
+- a local ACME v2 test CA on `127.0.0.1` (HTTPS, `tailscale.com/tstest/acmetest`) that validates
+  dns-01 challenges against the TXT records from testcontrol's `/machine/set-dns` hook
 - one real Go `tsnet.Server` peer named `go-peer` in a temp state directory
 
 `go-peer` listens on:
@@ -59,8 +61,10 @@ When ready, `testnet` prints one JSON line to stdout:
 {"event":"ready","control_url":"http://127.0.0.1:60182","derp_region_id":1,"derp_node_name":"t1","derp_url":"https://127.0.0.1:60180/derp","derp_scheme":"https","derp_port":60180,"stun_port":63131,"stun_test_ip":"127.0.0.1","derp_node_insecure_for_tests":true,"ca_pem_path":"/tmp/tsnet-testnet-.../ca.pem","go_peer_hostname":"go-peer","go_peer_ipv4":"100.64.0.1","go_peer_ipv6":"fd7a:115c:a1e0:ab12:4843:cd96:6240:1","go_peer_node_key":"nodekey:...","go_peer_machine_key":"mkey:...","derp_server_key":"nodekey:...","no_logs_no_support":true}
 ```
 
-`ca_pem_path` is omitted when `--derp-http` is used. The CA certificate is
-valid for `127.0.0.1` (IP SAN and DNS SAN) and `localhost`.
+`ca_pem_path` is the CA for DERP TLS and the local ACME HTTPS server; the certificate is
+valid for `127.0.0.1` (IP SAN and DNS SAN) and `localhost`. `acme_directory_url` and
+`acme_root_pem_path` point at the local ACME test CA and the PEM root that signs its issued
+certificates (set `TS_DEBUG_ACME_DIRECTORY_URL` in the Blood node to use it).
 
 ### Commands
 
@@ -75,6 +79,7 @@ binary bytes, write `hex:<hex bytes>` as the payload.
 | `dial <ip> <port> <payload>` | `go-peer` dials TCP, writes payload, half-closes, reads until EOF | `reply`, `reply_hex`, `reply_len` |
 | `udp <ip> <port> <payload>` | `go-peer` sends one UDP datagram and reads one reply | `reply`, `reply_hex`, `reply_len` |
 | `http <ip> <port>` | `go-peer` does `GET http://<ip>:<port>/` | `status_code`, `body`, `body_hex`, `body_len` |
+| `tls-dial <ip> <port> <sni> <root_pem> <payload>` | `go-peer` dials TCP, does a TLS 1.3 handshake with the given root and SNI, writes payload, half-closes, reads until EOF | `reply`, `reply_hex`, `reply_len`, `version`, `serial`, `not_after`, `server_name`, `alpn` |
 | `ping <ip>` | disco ping and TSMP ping from `go-peer` | `ip`, `disco`, `tsmp` |
 | `nodes` | all nodes known to control | `nodes`: array of `id`, `stable_id`, `name`, `hostname`, `addresses`, `allowed_ips`, `node_key`, `machine_key`, `disco_key`, `user`, `online`, `machine_authorized` |
 | `status` | `go-peer` status | `backend_state`, `health`, `self`, `peers`; each peer has `public_key`, `hostname`, `dns_name`, `tailscale_ips`, `cur_addr`, `relay`, `addrs`, `online`, `active`, `last_handshake`, `rx_bytes`, `tx_bytes`, `in_network_map`, `in_magic_sock`, `in_engine` |

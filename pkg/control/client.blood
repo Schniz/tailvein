@@ -18,6 +18,11 @@ priv enum AuxRole {
     HeadPing
 }
 
+priv struct PendingSetDns {
+    pub id: u64,
+    pub req: tailcfg.SetDNSRequest,
+}
+
 /// One control-plane client. Linear because it owns sockets and TLS streams; consume it with
 /// [[Client.close]].
 pub struct Client {
@@ -62,6 +67,10 @@ pub struct Client {
     priv update_deadline: Option<u64> = .None,
     priv head_stream: u32 = 0,
     priv head_deadline: Option<u64> = .None,
+    priv set_dns_queue: Vec<PendingSetDns>,
+    priv set_dns_stream: u32 = 0,
+    priv set_dns_id: u64 = 0,
+    priv set_dns_deadline: Option<u64> = .None,
     priv update_needed: bool = false,
     priv update_dirty: bool = false,
     priv events: Vec<Event>,
@@ -185,6 +194,10 @@ pub fn Client.new(config: Config) -> Client needs { std.sys.TlsRoots } fails { E
         update_deadline: .None,
         head_stream: 0,
         head_deadline: .None,
+        set_dns_queue: [],
+        set_dns_stream: 0,
+        set_dns_id: 0,
+        set_dns_deadline: .None,
         update_needed: false,
         update_dirty: false,
         events: Vec.new<Event>(),
@@ -334,6 +347,11 @@ pub fn Client.self_node(c: Client) -> Option<tailcfg.Node> {
     n_opt
 }
 
+/// Certificate domains from the latest DNSConfig (Go `DNSConfig.CertDomains`).
+pub fn Client.cert_domains(c: Client) -> Vec<str> {
+    c.netmap.cert_domains()
+}
+
 /// Appends pending events to `out` in order and clears the client queue.
 pub fn Client.drain_events(mut c: Client, mut out: Vec<Event>) {
     if c.events.len() == 0u64 { return }
@@ -362,6 +380,7 @@ pub fn Client.next_deadline(c: Client) -> Option<u64> {
     }
     d = min_deadline(d, c.register_deadline)
     d = min_deadline(d, c.update_deadline)
+    d = min_deadline(d, c.set_dns_deadline)
     d = min_deadline(d, c.head_deadline)
     d = min_deadline(d, c.watchdog_at)
     d
@@ -531,6 +550,43 @@ pub fn Client.set_disco_key(
     true
 }
 
+/// Queues a `POST /machine/set-dns` request over the Noise H2 control connection.
+/// Completion is reported via [[Event.SetDnsDone]] with the matching `id`.
+pub fn Client.set_dns(
+    mut c: Client,
+    id: u64,
+    name: str,
+    record_type: str,
+    value: str,
+    now_ms: u64,
+    wall: std.time.Timestamp,
+) needs { std.sys.Net, std.sys.Random } {
+    if c.state is .Failed { error: _ } {
+        c.events.push(Event.SetDnsDone { id, ok: false, status: 0u16, message: "control client failed" })
+        return
+    }
+    let np_opt: Option<tskey.NodePublic> = try {
+        Option.Some(c.node_key.public()?)
+    } catch {
+        tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+            | tskey.Error.LowOrderPoint => Option.None,
+    }
+    let .Some(node_key) = np_opt else {
+        c.events.push(Event.SetDnsDone { id, ok: false, status: 0u16, message: "missing node key" })
+        return
+    }
+    let req = tailcfg.SetDNSRequest {
+        version: CAPABILITY_VERSION,
+        node_key,
+        name: name.clone(),
+        record_type: record_type.clone(),
+        value: value.clone(),
+    }
+    c.set_dns_queue.push(PendingSetDns { id, req })
+    if c.started { pump(mut c, now_ms, wall) }
+}
+
 /// Logs out: sends a register request with an expiry in the far past and, on success, closes
 /// the control connection and enters [[State.LoggedOut]].
 pub fn Client.logout(mut c: Client, now_ms: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
@@ -572,6 +628,11 @@ priv fn fail_permanent(mut c: Client, err: Error) needs { std.sys.Net } {
     c.registering = false
     c.logged_in = false
     release_main(mut c, true)
+    let queued: Vec<PendingSetDns> = []
+    std.mem.swap(mut c.set_dns_queue, mut queued)
+    for item in move queued {
+        c.events.push(Event.SetDnsDone { id: item.id, ok: false, status: 0u16, message: "control client failed" })
+    }
 }
 
 priv fn next_random_u64() -> u64 needs { std.sys.Random } {
@@ -1011,6 +1072,69 @@ priv fn open_map_stream(mut c: Client, now: u64, wall: std.time.Timestamp) needs
     }
 }
 
+priv fn send_set_dns_request(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+    let _ = wall
+    if c.set_dns_queue.len() == 0u64 { return }
+    let items: Vec<PendingSetDns> = []
+    std.mem.swap(mut c.set_dns_queue, mut items)
+    let first_opt: Option<PendingSetDns> = .None
+    let rest: Vec<PendingSetDns> = []
+    let idx: u64 = 0u64
+    for item in move items {
+        if idx == 0u64 {
+            first_opt = .Some(item)
+        } else {
+            rest.push(item)
+        }
+        idx += 1u64
+    }
+    c.set_dns_queue = rest
+    let .Some(first) = move first_opt else { return }
+    let req_id: u64 = first.id
+    let req = first.req
+    let np_opt: Option<tskey.NodePublic> = try {
+        Option.Some(c.node_key.public()?)
+    } catch {
+        tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
+            | tskey.Error.BadHex | tskey.Error.BadTag | tskey.Error.ZeroKey
+            | tskey.Error.LowOrderPoint => Option.None,
+    }
+    let .Some(node_pub) = np_opt else {
+        c.events.push(Event.SetDnsDone { id: req_id, ok: false, status: 0u16, message: "missing node key" })
+        return
+    }
+    req.version = CAPABILITY_VERSION
+    req.node_key = node_pub
+    let body: str = std.json.encode<tailcfg.SetDNSRequest>(req)
+    let lb_keys: Vec<str> = map_lb_keys(c)
+    let body_v: Vec<u8> = std.bytes.of_str(body)
+    let path: str = join_path(c.base_path, SET_DNS_PATH)
+    let proto_o = std.mem.take(mut c.proto)
+    let .Some(proto) = proto_o else {
+        c.events.push(Event.SetDnsDone { id: req_id, ok: false, status: 0u16, message: "control connection closed" })
+        return
+    }
+    let res: std.Result<u32, Error> = try {
+        std.Result.Ok(proto.open_request(.SetDns, "POST", path, body_v.view_of(), true, lb_keys)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match res {
+        .Ok(stream_id) => {
+            proto.drain_out(mut c.main_tx)
+            c.proto = .Some(proto)
+            c.set_dns_stream = stream_id
+            c.set_dns_id = req_id
+            c.set_dns_deadline = .Some(add_ms(now, SET_DNS_TIMEOUT_MS))
+        },
+        .Err(e) => {
+            c.proto = .Some(proto)
+            c.events.push(Event.SetDnsDone { id: req_id, ok: false, status: 0u16, message: std.text.show(e) })
+            fail_main(mut c, now, e)
+        },
+    }
+}
+
 priv fn send_update_request(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Random } {
     let _ = wall
     let body: str = build_map_body(mut c, false, true) catch {
@@ -1265,6 +1389,15 @@ priv fn handle_timers(mut c: Client, now: u64, wall: std.time.Timestamp) needs {
         cancel_proto_stream(mut c, sid)
         schedule_update_retry(mut c, now, Error.Timeout { stage: .Update }, .None)
     }
+    if c.set_dns_stream != 0u32 && c.set_dns_deadline is .Some(t) && now >= t {
+        let sid: u32 = c.set_dns_stream
+        let req_id: u64 = c.set_dns_id
+        c.set_dns_stream = 0
+        c.set_dns_id = 0
+        c.set_dns_deadline = .None
+        cancel_proto_stream(mut c, sid)
+        c.events.push(Event.SetDnsDone { id: req_id, ok: false, status: 0u16, message: "timeout" })
+    }
     if c.head_stream != 0u32 && c.head_deadline is .Some(t) && now >= t {
         let sid: u32 = c.head_stream
         c.head_stream = 0
@@ -1351,6 +1484,9 @@ priv fn pump(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.
                 send_update_request(mut c, now, wall)
             }
         }
+        if c.logged_in && !c.pending_logout && c.set_dns_stream == 0u32 && c.set_dns_queue.len() > 0u64 {
+            send_set_dns_request(mut c, now, wall)
+        }
     }
     // 5. Flush the auxiliary connection and final main bytes.
     if c.aux_stage is .Open {
@@ -1406,6 +1542,31 @@ priv fn handle_proto_event(
                     c.update_deadline = .None
                     handle_update_response(mut c, status, retry_after, now)
                 },
+                .SetDns => {
+                    if stream != c.set_dns_stream && c.set_dns_stream != 0u32 {
+                        return
+                    }
+                    let req_id: u64 = c.set_dns_id
+                    c.set_dns_stream = 0
+                    c.set_dns_id = 0
+                    c.set_dns_deadline = .None
+                    if status == 200u16 {
+                        let parsed: Option<tailcfg.SetDNSResponse> = try {
+                            Option.Some(std.json.decode_bytes<tailcfg.SetDNSResponse>(body.view_of())?)
+                        } catch {
+                            std.json.Bad { at: _, field: _, expected: _, found: _ } => Option.None,
+                        }
+                        if parsed is .Some(_) {
+                            c.events.push(Event.SetDnsDone { id: req_id, ok: true, status, message: "" })
+                        } else {
+                            c.events.push(Event.SetDnsDone { id: req_id, ok: false, status, message: "bad set-dns response" })
+                        }
+                    } else {
+                        let raw_msg: str = std.text.from_utf8_slice(body.view_of()) ?? ""
+                        let msg: str = redact_server_text(raw_msg)
+                        c.events.push(Event.SetDnsDone { id: req_id, ok: false, status, message: msg })
+                    }
+                },
                 .Head => {
                     if stream == c.head_stream || c.head_stream == 0u32 {
                         c.head_stream = 0
@@ -1453,6 +1614,16 @@ priv fn handle_proto_event(
                     c.update_stream = 0
                     c.update_deadline = .None
                     schedule_update_retry(mut c, now, Error.Protocol, .None)
+                },
+                .SetDns => {
+                    if stream != c.set_dns_stream && c.set_dns_stream != 0u32 {
+                        return
+                    }
+                    let req_id: u64 = c.set_dns_id
+                    c.set_dns_stream = 0
+                    c.set_dns_id = 0
+                    c.set_dns_deadline = .None
+                    c.events.push(Event.SetDnsDone { id: req_id, ok: false, status: 0u16, message: "stream reset" })
                 },
                 .Head => {
                     if stream == c.head_stream || c.head_stream == 0u32 {

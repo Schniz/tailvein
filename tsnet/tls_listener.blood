@@ -1,0 +1,470 @@
+// Ported from tailscale.com/tsnet/tsnet.go (ListenTLS) and tsnet/maybe_acme.go (BSD-3-Clause)
+/// `Server.listen_tls`: a tailnet TCP listener that serves TLS 1.3 using certificates from the
+/// shared ACME cache. The listener handle owns the TLS record state; the inner `Conn` handle is
+/// still driven by the engine through commands.
+namespace tsnet
+
+/// TLS listener handle. Linear: consume with [[TlsListener.close]].
+pub struct TlsListener {
+    priv inner: Listener,
+    priv cache: Shared<Mutex<CertCache>>,
+}
+
+/// TLS 1.3 connection handle. Linear: consume with [[TlsConn.close]].
+pub struct TlsConn {
+    priv inner: Conn,
+    priv session: tls.Session,
+    priv rx: std.bytes.Bytes,
+    priv plain: std.bytes.Bytes,
+    priv plain_pos: u64,
+    priv tx: std.bytes.Bytes,
+    priv peer_closed: bool,
+    priv write_closed: bool,
+}
+
+pub fn TlsListener.share(listener: TlsListener) -> TlsListener {
+    TlsListener {
+        inner: Listener.share(listener.inner),
+        cache: Shared.share<Mutex<CertCache>>(listener.cache),
+    }
+}
+
+pub fn TlsListener.addr(listener: TlsListener) -> ListenAddr {
+    Listener.addr(listener.inner)
+}
+
+pub fn TlsListener.network(listener: TlsListener) -> str {
+    Listener.network(listener.inner)
+}
+
+pub fn TlsListener.close(move listener: TlsListener) {
+    let TlsListener { inner, cache } = move listener
+    Listener.close(move inner)
+    Shared.release_mutex_with<CertCache>(move cache) { move c: CertCache => CertCache.wipe(move c) }
+}
+
+pub fn TlsConn.local_addr(conn: TlsConn) -> std.sys.SocketAddr {
+    Conn.local_addr(conn.inner)
+}
+
+pub fn TlsConn.remote_addr(conn: TlsConn) -> std.sys.SocketAddr {
+    Conn.remote_addr(conn.inner)
+}
+
+pub fn TlsConn.peer_closed(conn: TlsConn) -> bool {
+    conn.peer_closed
+}
+
+/// ListenTLS announces only on the Tailscale network. `network` must be `"tcp"`; MagicDNS and a
+/// certificate domain must be enabled in the tailnet.
+pub fn Server.listen_tls(server: Server, network: str, address: str) -> TlsListener fails { Error } {
+    if network != "tcp" {
+        fail Error.BadNetwork
+    }
+    let st = Server.up(server, 30_000_000_000u64)?
+    if !st.magic_dns_enabled {
+        fail Error.MagicDNSDisabled
+    }
+    if st.cert_domains.len() == 0u64 {
+        fail Error.NoCertDomains
+    }
+    let inner = Server.listen(server, network, address)?
+    match try { Server.enable_certs(server)? } {
+        .Ok(()) => {}
+        .Err(e) => {
+            Listener.close(move inner)
+            fail e
+        }
+    }
+    TlsListener {
+        inner,
+        cache: Shared.share<Mutex<CertCache>>(server.cert_cache),
+    }
+}
+
+priv fn cert_snapshot(cache: Shared<Mutex<CertCache>>) -> Vec<CertEntry> {
+    Shared.with_mutex<CertCache, Vec<CertEntry>>(cache, |mut c: CertCache| -> Vec<CertEntry> {
+        c.snapshot()
+    })
+}
+
+priv fn wait_for_certs(cache: Shared<Mutex<CertCache>>, budget_ms: u64) -> Vec<CertEntry> needs { std.sys.Clock } {
+    let waited_ms: u64 = 0u64
+    let entries = cert_snapshot(cache)
+    while entries.len() == 0u64 && waited_ms < budget_ms {
+        let step = std.num.min<u64>(50u64, budget_ms - waited_ms)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        waited_ms += step
+        entries = cert_snapshot(cache)
+    }
+    entries
+}
+
+priv fn build_tls_server(entries: Vec<CertEntry>) -> Option<tls.TlsServer> {
+    let identities: Vec<tls.ServerIdentity> = []
+    for entry in entries {
+        let id_opt: Option<tls.ServerIdentity> = try {
+            Option.Some(tls.ServerIdentity.from_pem(entry.chain_pem.view_of(), entry.key_pem.view_of(), [entry.domain.clone()])?)
+        } catch {
+            tls.ServerConfigError.EmptyChain
+            | tls.ServerConfigError.ChainTooLarge
+            | tls.ServerConfigError.BadPem
+            | tls.ServerConfigError.EncryptedKey
+            | tls.ServerConfigError.UnsupportedKey
+            | tls.ServerConfigError.KeyMismatch
+            | tls.ServerConfigError.BadChain { fault: _, depth: _ }
+            | tls.ServerConfigError.BadFallback
+            | tls.ServerConfigError.BadName => Option.None,
+        }
+        match id_opt {
+            .Some(id) => identities.push(id),
+            .None => {
+                for id in move identities {
+                    id.wipe()
+                }
+                return Option.None
+            }
+        }
+    }
+    if identities.len() == 0u64 {
+        for id in move identities {
+            id.wipe()
+        }
+        return Option.None
+    }
+    let server_opt: Option<tls.TlsServer> = try {
+        Option.Some(tls.TlsServer.from_config(tls.ServerConfig {
+            identities,
+            alpn: [],
+        })?)
+    } catch {
+        tls.ServerConfigError.EmptyChain
+        | tls.ServerConfigError.ChainTooLarge
+        | tls.ServerConfigError.BadPem
+        | tls.ServerConfigError.EncryptedKey
+        | tls.ServerConfigError.UnsupportedKey
+        | tls.ServerConfigError.KeyMismatch
+        | tls.ServerConfigError.BadChain { fault: _, depth: _ }
+        | tls.ServerConfigError.BadFallback
+        | tls.ServerConfigError.BadName => Option.None,
+    }
+    server_opt
+}
+
+priv fn random_seed32() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let got: Option<Vec<u8>> = try { Option.Some(std.sys.Random.bytes(32u64)?) } catch { std.os.Errno { .. } => Option.None }
+    let v = match got {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if v.len() != 32u64 { return Option.None }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = v[i] }
+    Option.Some(seed)
+}
+
+priv fn conn_accept_quiet_timeout(listener: Listener, timeout_ns: u64) -> Result<Conn, Error> {  try { Listener.accept_timeout(listener, timeout_ns)? }
+}
+
+priv fn conn_write_quiet(conn: Conn, data: [u8]) -> bool { 
+    let r: Result<(), Error> = try { Conn.write(conn, data)? }
+    match move r {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn conn_read_quiet(conn: Conn, mut rx: std.bytes.Bytes, max: u64) -> Result<u64, Error> {  try { Conn.read(conn, mut rx, max)? }
+}
+
+priv fn conn_close_write_quiet(conn: Conn) -> bool { 
+    let r: Result<(), Error> = try { Conn.close_write(conn)? }
+    match move r {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Accepts one tailnet TCP connection and completes a TLS 1.3 handshake, waiting for a
+/// certificate from the ACME worker when needed.
+pub fn TlsListener.accept(listener: TlsListener) -> TlsConn needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    tls_listener_accept(listener, 0u64)?
+}
+
+pub fn TlsListener.accept_timeout(listener: TlsListener, timeout_ns: u64) -> TlsConn needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    tls_listener_accept(listener, timeout_ns)?
+}
+
+priv fn tls_listener_accept(listener: TlsListener, timeout_ns: u64) -> Result<TlsConn, Error> needs { std.sys.Clock, std.sys.Random } {
+    let budget_ms = if timeout_ns == 0u64 { 30_000u64 } else { std.num.min<u64>(30_000u64, timeout_ns / 1_000_000u64) }
+    let entries = wait_for_certs(listener.cache, budget_ms)
+    if entries.len() == 0u64 {
+        if timeout_ns > 0u64 { return Result.Err(Error.Timeout) }
+        return Result.Err(Error.CertUnavailable)
+    }
+    let server_opt = build_tls_server(entries)
+    let server = match server_opt {
+        .Some(s) => s,
+        .None => return Result.Err(Error.Tls),
+    }
+    let seed_opt = random_seed32()
+    let seed = match seed_opt {
+        .Some(s) => s,
+        .None => {
+            server.close()
+            return Result.Err(Error.Io)
+        }
+    }
+    let conn_res = conn_accept_quiet_timeout(listener.inner, timeout_ns)
+    let inner = match move conn_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            server.close()
+            return Result.Err(e)
+        }
+    }
+    let hs_res: Result<TlsConn, Error> = try { Result.Ok(tls_server_handshake(move inner, move server, seed)?) } catch {
+        Error.Closed
+        | Error.Timeout
+        | Error.BadNetwork
+        | Error.BadAddress
+        | Error.BadPort
+        | Error.ListenerExists
+        | Error.NoFreePort
+        | Error.ConnectionRefused
+        | Error.NotRunning
+        | Error.Busy
+        | Error.BadConfig
+        | Error.MemoryStoreNeedsEphemeral
+        | Error.OAuthUnsupported
+        | Error.IdentityFederationUnsupported
+        | Error.StoreCorrupt
+        | Error.StoreIo
+        | Error.TailnetMismatch
+        | Error.Unsupported
+        | Error.WouldBlock
+        | Error.Io
+        | Error.ThreadSpawn
+        | Error.LoginFailed
+        | Error.MagicDNSDisabled
+        | Error.NoCertDomains
+        | Error.CertUnavailable
+        | Error.Tls => Result.Err(Error.Tls),
+    }
+    hs_res
+}
+
+priv fn tls_server_handshake(move inner: Conn, move server: tls.TlsServer, seed: [u8; 32]) -> TlsConn fails { Error } {
+    let hs0 = server.handshake(seed)
+    server.close()
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.with_capacity(4096u64)
+    loop (hs: tls.ServerHandshake = hs0) {
+        tx.clear()
+        let step_res: Result<tls.ServerProgress, tls.Error> = try {
+            Result.Ok(hs.step(mut rx, mut tx)?)
+        } catch {
+            tls.Error.Cert { .. } => Result.Err(tls.Error.Cert { fault: tls.CertError.BadEncoding, depth: 0u8 }),
+            tls.Error.Alert { .. } => Result.Err(tls.Error.Alert { code: 0u8, at: tls.Phase.ClientHello }),
+            tls.Error.Protocol { .. } => Result.Err(tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.ClientHello }),
+            tls.Error.Truncated { .. } => Result.Err(tls.Error.Truncated { at: tls.Phase.ClientHello }),
+            tls.Error.Io { .. } => Result.Err(tls.Error.Io { fault: std.sys.IoError { kind: .Invalid, path: "tls" } }),
+        }
+        let progress = match move step_res {
+            .Ok(p) => p,
+            .Err(_) => {
+                Conn.close(move inner)
+                fail Error.Tls
+            }
+        }
+        if tx.len() > 0u64 {
+            if !conn_write_quiet(inner, tx.view_of()) {
+                match move progress {
+                    .NeedMore { hs: next } => {
+                        let _ = next.abort()
+                    }
+                    .Established { session, peer: _ } => session.abort(),
+                }
+                Conn.close(move inner)
+                fail Error.Closed
+            }
+        }
+        match move progress {
+            .Established { session, peer: _ } => {
+                return TlsConn {
+                    inner,
+                    session,
+                    rx,
+                    plain,
+                    plain_pos: 0u64,
+                    tx,
+                    peer_closed: false,
+                    write_closed: false,
+                }
+            }
+            .NeedMore { hs: next } => {
+                let n_res = conn_read_quiet(inner, mut rx, 65536u64)
+                let n = match move n_res {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        let _ = next.abort()
+                        Conn.close(move inner)
+                        fail Error.Closed
+                    }
+                }
+                if n == 0u64 {
+                    let _ = next.abort()
+                    Conn.close(move inner)
+                    fail Error.Closed
+                }
+                continue(next)
+            }
+        }
+    }
+}
+
+priv fn flush_tx(mut conn: TlsConn) -> bool {
+    if conn.tx.len() == 0u64 { return true }
+    let ok = conn_write_quiet(conn.inner, conn.tx.view_of())
+    conn.tx.clear()
+    ok
+}
+
+/// Reads up to `max` plaintext bytes. Returns 0 at the peer's close_notify or TLS EOF.
+pub fn TlsConn.read(mut conn: TlsConn, mut buf: std.bytes.Bytes, max: u64) -> u64 fails { Error } {
+    let want = if max == 0u64 { 1u64 } else { max }
+    let out_n: u64 = 0u64
+    while true {
+        if conn.plain_pos < conn.plain.len() {
+            let have = conn.plain.len() - conn.plain_pos
+            let take = std.num.min<u64>(have, want - out_n)
+            let view = conn.plain.view_of()
+            buf.push_bytes(view[conn.plain_pos..conn.plain_pos + take])
+            conn.plain_pos += take
+            out_n += take
+            if conn.plain_pos >= conn.plain.len() {
+                conn.plain.clear()
+                conn.plain_pos = 0u64
+            }
+            if out_n > 0u64 {
+                return out_n
+            }
+        }
+        if conn.peer_closed {
+            return out_n
+        }
+        if !flush_tx(mut conn) {
+            conn.session.mark_failed()
+            fail Error.Closed
+        }
+        let opened_res: Result<tls.Opened, tls.Error> = try {
+            Result.Ok(conn.session.open(mut conn.rx, mut conn.plain, mut conn.tx)?)
+        } catch {
+            tls.Error.Cert { .. } => Result.Err(tls.Error.Cert { fault: tls.CertError.BadEncoding, depth: 0u8 }),
+            tls.Error.Alert { .. } => Result.Err(tls.Error.Alert { code: 0u8, at: tls.Phase.Connected }),
+            tls.Error.Protocol { .. } => Result.Err(tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Connected }),
+            tls.Error.Truncated { .. } => Result.Err(tls.Error.Truncated { at: tls.Phase.Connected }),
+            tls.Error.Io { .. } => Result.Err(tls.Error.Io { fault: std.sys.IoError { kind: .Invalid, path: "tls" } }),
+        }
+        let opened = match move opened_res {
+            .Ok(v) => v,
+            .Err(_) => {
+                conn.session.mark_failed()
+                fail Error.Tls
+            }
+        }
+        if conn.tx.len() > 0u64 {
+            if !flush_tx(mut conn) {
+                conn.session.mark_failed()
+                fail Error.Closed
+            }
+        }
+        match opened {
+            .Data => {}
+            .Handled => {}
+            .PeerClosed => {
+                conn.peer_closed = true
+                conn.session.close_notify_in_place(mut conn.tx)
+                let _ = flush_tx(mut conn)
+                return out_n
+            }
+            .NeedMore => {
+                let n_res = conn_read_quiet(conn.inner, mut conn.rx, 65536u64)
+                let n = match move n_res {
+                    .Ok(v) => v,
+                    .Err(_) => {
+                        conn.session.mark_failed()
+                        fail Error.Closed
+                    }
+                }
+                if n == 0u64 {
+                    conn.peer_closed = true
+                    conn.session.mark_failed()
+                    return out_n
+                }
+            }
+        }
+        if out_n > 0u64 && conn.plain_pos >= conn.plain.len() {
+            return out_n
+        }
+    }
+    out_n
+}
+
+/// Encrypts and queues `data` as one or more TLS 1.3 application-data records.
+pub fn TlsConn.write(mut conn: TlsConn, data: [u8]) -> () fails { Error } {
+    if conn.write_closed {
+        fail Error.Closed
+    }
+    let off: u64 = 0u64
+    while off < data.len() {
+        let n = std.num.min<u64>(16000u64, data.len() - off)
+        let chunk: [u8] = data[off..off + n]
+        let cap = tls.sealed_len(chunk.len)
+        conn.tx = std.bytes.Bytes.with_capacity(cap)
+        let sealed: Result<(), tls.Error> = conn.session.seal(chunk, mut conn.tx)
+        match sealed {
+            .Ok(()) => {}
+            .Err(_) => {
+                conn.session.mark_failed()
+                fail Error.Tls
+            }
+        }
+        if !flush_tx(mut conn) {
+            conn.session.mark_failed()
+            fail Error.Closed
+        }
+        off += n
+    }
+}
+
+/// Sends a TLS close_notify and half-closes the inner TCP stream.
+pub fn TlsConn.close_write(mut conn: TlsConn) -> () fails { Error } {
+    if conn.write_closed { return () }
+    conn.tx = std.bytes.Bytes.with_capacity(64u64)
+    conn.session.close_notify_in_place(mut conn.tx)
+    conn.write_closed = true
+    let _ = flush_tx(mut conn)
+    if !conn_close_write_quiet(conn.inner) {
+        fail Error.Closed
+    }
+}
+
+/// Sends a close_notify when the session is alive, then closes the inner connection.
+pub fn TlsConn.close(move conn: TlsConn) {
+    let TlsConn { inner, session, rx, plain, plain_pos: _, tx, peer_closed: _, write_closed } = move conn
+    let _ = rx
+    let _ = plain
+    let _ = tx
+    let tx_last = std.bytes.Bytes.with_capacity(64u64)
+    if !write_closed {
+        session.close_notify(mut tx_last)
+    } else {
+        session.abort()
+    }
+    if tx_last.len() > 0u64 {
+        let _ = conn_write_quiet(inner, tx_last.view_of())
+    }
+    Conn.close(move inner)
+}
