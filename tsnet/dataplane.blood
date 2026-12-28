@@ -21,7 +21,14 @@ pub enum DataEvent {
 priv struct ActivePeer {
     key: tskey.NodePublic
     allowed: Vec<wg.Prefix>
+    hybrid: bool
     node: tailcfg.Node
+}
+
+/// Whether `node` uses hybrid ML-KEM-768 WireGuard handshakes.
+/// Matches Go `ipn/ipnlocal/node_backend.go` `peerUsesHybridHandshakes`.
+pub fn peer_uses_hybrid_handshakes(node: tailcfg.Node) -> bool {
+    node.cap >= 152i64 && !node.has_cap(tailcfg.CAP_DISABLE_HYBRID_HANDSHAKES)
 }
 
 pub struct DataPlane {
@@ -466,6 +473,46 @@ pub fn DataPlane.self_addresses(dp: DataPlane) -> (Option<std.sys.IpAddr>, Optio
 
 pub fn DataPlane.active_peer_count(dp: DataPlane) -> u64 {
     dp.dev.peer_count()
+}
+
+/// Whether the peer's active WireGuard session was established with a hybrid ML-KEM-768 handshake.
+pub fn DataPlane.peer_session_is_hybrid(dp: DataPlane, key: tskey.NodePublic) -> Option<bool> {
+    dp.dev.peer_session_is_hybrid(key)
+}
+
+/// Returns the self and peer Tailscale IPs for a TSMP disco-key advertisement to `peer_key`.
+/// Mirrors Go `Conn.PriorityMessageForPeer` and `selfIPMatchingFamily`; only peers whose
+/// advertised capability is at least 144 (TSMP advertisement support) are eligible.
+pub fn DataPlane.disco_advert_addrs(dp: DataPlane, peer_key: tskey.NodePublic) -> Option<(std.sys.IpAddr, std.sys.IpAddr)> {
+    let self_opt: Option<tailcfg.Node> = dp.self_node.clone()
+    let .Some(self_node) = self_opt else { return Option.None }
+    let ids: Vec<i64> = dp.peers.keys()
+    let peer_opt: Option<tailcfg.Node> = Option.None
+    for id in ids {
+        match dp.peers.get_view(id) {
+            .Some(p) => {
+                if p.key == peer_key && p.node.cap >= 144i64 {
+                    peer_opt = Option.Some(p.node.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    let .Some(peer_node) = peer_opt else { return Option.None }
+    if peer_node.addresses.len() == 0u64 { return Option.None }
+    let dst = peer_node.addresses[0].addr
+    let dst_is4: bool = dst is .V4(_)
+    let src_opt: Option<std.sys.IpAddr> = Option.None
+    for p in self_node.addresses {
+        if src_opt is .None {
+            let is4: bool = p.addr is .V4(_)
+            if is4 == dst_is4 && p.bits == (if dst_is4 { 32u8 } else { 128u8 }) {
+                src_opt = Option.Some(p.addr)
+            }
+        }
+    }
+    let .Some(src) = src_opt else { return Option.None }
+    Option.Some((src, dst))
 }
 
 pub fn DataPlane.flow_state_len(dp: DataPlane) -> u64 {
@@ -1056,9 +1103,14 @@ pub fn DataPlane.apply_peer_delta(mut dp: DataPlane, id: i64, move node_opt: Opt
         }
         .Some(node) => {
             let allowed = peer_allowed(node)
+            let hybrid = peer_uses_hybrid_handshakes(node)
             let prev_key_opt = dp.peer_key(id)
             let same_allowed = match dp.peers.get_view(id) {
                 .Some(p) => allowed_equal(p.allowed, allowed)
+                .None => false
+            }
+            let same_hybrid = match dp.peers.get_view(id) {
+                .Some(p) => p.hybrid == hybrid
                 .None => false
             }
             let key_changed = match prev_key_opt {
@@ -1085,6 +1137,7 @@ pub fn DataPlane.apply_peer_delta(mut dp: DataPlane, id: i64, move node_opt: Opt
                         allowed_ips: allowed.clone()
                         preshared_key: Option.None
                         persistent_keepalive: 0u16
+                        hybrid
                     }
                     dp.dev.upsert_peer(conf) catch {
                         wg.Error.NoPrivateKey => fail Error.BadConfig,
@@ -1095,17 +1148,20 @@ pub fn DataPlane.apply_peer_delta(mut dp: DataPlane, id: i64, move node_opt: Opt
                     for pref in allowed {
                         dp.routes.insert(pref, id.to_u64())
                     }
-                    dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                    dp.peers.insert(id, ActivePeer { key: node.key, allowed, hybrid, node })
                     events.push(DataEvent.PeerAdded(id))
                 }
                 .Some(_) => {
-                    if !same_allowed {
-                        dp.routes.remove_by_peer(id.to_u64())
+                    if !same_allowed || !same_hybrid {
+                        if !same_allowed {
+                            dp.routes.remove_by_peer(id.to_u64())
+                        }
                         let conf = wg.PeerConfig {
                             public_key: node.key
                             allowed_ips: allowed.clone()
                             preshared_key: Option.None
                             persistent_keepalive: 0u16
+                            hybrid
                         }
                         dp.dev.upsert_peer(conf) catch {
                             wg.Error.NoPrivateKey => fail Error.BadConfig,
@@ -1113,13 +1169,15 @@ pub fn DataPlane.apply_peer_delta(mut dp: DataPlane, id: i64, move node_opt: Opt
                             wg.Error.TooManyPeers => fail Error.BadConfig,
                             wg.Error.UnknownPeer => fail Error.BadConfig
                         }
-                        for pref in allowed {
-                            dp.routes.insert(pref, id.to_u64())
+                        if !same_allowed {
+                            for pref in allowed {
+                                dp.routes.insert(pref, id.to_u64())
+                            }
                         }
-                        dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                        dp.peers.insert(id, ActivePeer { key: node.key, allowed, hybrid, node })
                         events.push(DataEvent.PeerChanged(id))
                     } else {
-                        dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                        dp.peers.insert(id, ActivePeer { key: node.key, allowed, hybrid, node })
                     }
                 }
             }
@@ -1277,6 +1335,7 @@ priv fn sync_desired_peer(mut dp: DataPlane, id: i64, now_wall_ms: i64) -> Vec<D
     if node_expired(node, now_wall_ms) { return events }
     if !tka_peer_allowed(dp, id) { return events }
     let allowed = peer_allowed(node)
+    let hybrid = peer_uses_hybrid_handshakes(node)
     match dp.peers.lookup(id) {
         .None => {
             let conf = wg.PeerConfig {
@@ -1284,6 +1343,7 @@ priv fn sync_desired_peer(mut dp: DataPlane, id: i64, now_wall_ms: i64) -> Vec<D
                 allowed_ips: allowed.clone(),
                 preshared_key: dp.peer_preshared_key,
                 persistent_keepalive: 0u16,
+                hybrid,
             }
             dp.dev.upsert_peer(conf) catch {
                 wg.Error.NoPrivateKey => fail Error.BadConfig,
@@ -1294,18 +1354,22 @@ priv fn sync_desired_peer(mut dp: DataPlane, id: i64, now_wall_ms: i64) -> Vec<D
             for pref in allowed {
                 dp.routes.insert(pref, id.to_u64())
             }
-            dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+            dp.peers.insert(id, ActivePeer { key: node.key, allowed, hybrid, node })
             events.push(DataEvent.PeerAdded(id))
         }
         .Some(prev) => {
             let same_allowed = prefixes_eq(prev.allowed, allowed)
-            if !same_allowed {
-                dp.routes.remove_by_peer(id.to_u64())
+            let same_hybrid = prev.hybrid == hybrid
+            if !same_allowed || !same_hybrid {
+                if !same_allowed {
+                    dp.routes.remove_by_peer(id.to_u64())
+                }
                 let conf = wg.PeerConfig {
                     public_key: node.key,
                     allowed_ips: allowed.clone(),
                     preshared_key: dp.peer_preshared_key,
                     persistent_keepalive: 0u16,
+                    hybrid,
                 }
                 dp.dev.upsert_peer(conf) catch {
                     wg.Error.NoPrivateKey => fail Error.BadConfig,
@@ -1313,13 +1377,15 @@ priv fn sync_desired_peer(mut dp: DataPlane, id: i64, now_wall_ms: i64) -> Vec<D
                     wg.Error.TooManyPeers => fail Error.BadConfig,
                     wg.Error.UnknownPeer => fail Error.BadConfig
                 }
-                for pref in allowed {
-                    dp.routes.insert(pref, id.to_u64())
+                if !same_allowed {
+                    for pref in allowed {
+                        dp.routes.insert(pref, id.to_u64())
+                    }
                 }
-                dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                dp.peers.insert(id, ActivePeer { key: node.key, allowed, hybrid, node })
                 events.push(DataEvent.PeerChanged(id))
             } else if !(prev.node == node) {
-                dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                dp.peers.insert(id, ActivePeer { key: node.key, allowed, hybrid, node })
             }
         }
     }
@@ -1506,9 +1572,9 @@ priv fn filter_inbound_packets(mut dp: DataPlane, mut packets: wg.PacketArena) -
 /// Split inbound path (phase 2), in place: finishes replay/keypair/timer checks, source-IP route
 /// check and inbound packet filter. Accepted packets stay in `packets`, whose `items` is
 /// compacted to the accepted ones. Returns the accepted count.
-pub fn DataPlane.finish_inbound_in_place(mut dp: DataPlane, peer: tskey.NodePublic, kid: u64, local_index: u32, counter: u64, plain: [u8], now_ms: u64, wall_ms: u64, mut packets: wg.PacketArena, mut out: wg.DatagramArena) -> u64 needs { std.sys.Random } fails { Error } {
+pub fn DataPlane.finish_inbound_in_place(mut dp: DataPlane, peer: tskey.NodePublic, kid: u64, local_index: u32, counter: u64, plain: [u8], now_ms: u64, wall_ms: u64, mut packets: wg.PacketArena, mut out: wg.DatagramArena, mut events: Vec<wg.Event>) -> u64 needs { std.sys.Random } fails { Error } {
     if !dp.ready || dp.self_expired { return 0u64 }
-    let ok = dp.dev.finish_decrypt_transport(peer, kid, local_index, counter, plain, now_ms, wall_ms, mut packets, mut out) catch {
+    let ok = dp.dev.finish_decrypt_transport(peer, kid, local_index, counter, plain, now_ms, wall_ms, mut packets, mut out, mut events) catch {
         std.os.Errno { code: _ } => fail Error.Io
     }
     if !ok { return 0u64 }
@@ -1518,9 +1584,9 @@ pub fn DataPlane.finish_inbound_in_place(mut dp: DataPlane, peer: tskey.NodePubl
 /// Split inbound path (phase 2): finishes replay/keypair/timer checks, source-IP route check and
 /// inbound packet filter for one off-thread decrypted transport packet, appending accepted
 /// packets to `accepted`.
-pub fn DataPlane.finish_inbound(mut dp: DataPlane, peer: tskey.NodePublic, kid: u64, local_index: u32, counter: u64, plain: [u8], now_ms: u64, wall_ms: u64, mut packets: wg.PacketArena, mut out: wg.DatagramArena, mut accepted: wg.PacketArena) -> u64 needs { std.sys.Random } fails { Error } {
+pub fn DataPlane.finish_inbound(mut dp: DataPlane, peer: tskey.NodePublic, kid: u64, local_index: u32, counter: u64, plain: [u8], now_ms: u64, wall_ms: u64, mut packets: wg.PacketArena, mut out: wg.DatagramArena, mut accepted: wg.PacketArena, mut events: Vec<wg.Event>) -> u64 needs { std.sys.Random } fails { Error } {
     if !dp.ready || dp.self_expired { return 0u64 }
-    let ok = dp.dev.finish_decrypt_transport(peer, kid, local_index, counter, plain, now_ms, wall_ms, mut packets, mut out) catch {
+    let ok = dp.dev.finish_decrypt_transport(peer, kid, local_index, counter, plain, now_ms, wall_ms, mut packets, mut out, mut events) catch {
         std.os.Errno { code: _ } => fail Error.Io
     }
     if !ok { return 0u64 }

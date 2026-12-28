@@ -29,8 +29,8 @@ func TestVectorsReproducible(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 8 {
-		t.Fatalf("got %d vector files, want 8", len(entries))
+	if len(entries) != 9 {
+		t.Fatalf("got %d vector files, want 9", len(entries))
 	}
 	for _, ent := range entries {
 		name := ent.Name()

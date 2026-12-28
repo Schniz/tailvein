@@ -1273,6 +1273,61 @@ priv fn tsmp_build_ping(src: std.sys.IpAddr, dst: std.sys.IpAddr, data: [u8; 8],
     false
 }
 
+/// Builds a TSMP disco-key advertisement: IP header with proto 99 and a 33-byte payload
+/// (`'a'` plus the 32 raw disco-key bytes). Mirrors Go `packet.TSMPDiscoKeyAdvertisement.Marshal`.
+priv fn tsmp_build_disco_advert(
+    src: std.sys.IpAddr,
+    dst: std.sys.IpAddr,
+    disco_key: [u8; 32],
+    mut out: Vec<u8>,
+) -> bool {
+    out.clear()
+    match (src, dst) {
+        (.V4(s), .V4(d)) => {
+            out.push_byte(0x45u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(53u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(64u8)
+            out.push_byte(TSMP_PROTO)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            let so = s.octets()
+            let do_ = d.octets()
+            for i in 0..4u64 { out.push_byte(so[i]) }
+            for i in 0..4u64 { out.push_byte(do_[i]) }
+            let sum = ipstack.checksum(out.view_of())
+            std.bytes.store_u16_be_slice(mut out, 10u64, sum)
+            out.push_byte(97u8)
+            for i in 0..32u64 { out.push_byte(disco_key[i]) }
+            return true
+        }
+        (.V6(s), .V6(d)) => {
+            out.push_byte(0x60u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(33u8)
+            out.push_byte(TSMP_PROTO)
+            out.push_byte(64u8)
+            let so = s.octets()
+            let do_ = d.octets()
+            for i in 0..16u64 { out.push_byte(so[i]) }
+            for i in 0..16u64 { out.push_byte(do_[i]) }
+            out.push_byte(97u8)
+            for i in 0..32u64 { out.push_byte(disco_key[i]) }
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
 priv fn handle_tsmp_inbound(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64)
     needs { std.sys.Random } {
     let payload_opt = tsmp_payload(rt.scratch.view_of())
@@ -2772,6 +2827,40 @@ priv fn deliver_wg_accepted(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64
     rt.wg_pkts.clear()
 }
 
+/// Sends TSMP disco-key advertisements for newly established WireGuard sessions, matching
+/// capability 144 and Go `Conn.PriorityMessageForPeer`. Runs at session establishment
+/// (initiator after consuming the response, responder after its next keypair becomes current).
+priv fn handle_wg_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64)
+    needs { std.sys.Random } {
+    let n = rt.wg_events.len()
+    if n == 0u64 { return }
+    let disco_pub = live.mc.disco_public()
+    if !disco_pub.is_zero() {
+        let disco_raw = disco_pub.raw32()
+        for i in 0..n {
+            let ev = rt.wg_events[i]
+            match ev {
+                .UnknownPeerInitiation(_) => {}
+                .SessionEstablished(peer) => {
+                    match live.dp.disco_advert_addrs(peer) {
+                        .Some(pair) => {
+                            let (src, dst) = pair
+                            if tsmp_build_disco_advert(src, dst, disco_raw, mut rt.scratch2) {
+                                let res: Result<pktfilter.Response, Error> = try {
+                                    live.dp.outbound(rt.scratch2.view_of(), now_ms, wall_ms, mut rt.wg_out)?
+                                }
+                                let _ = match move res { .Ok(_) => {}, .Err(_) => {} }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+    rt.wg_events.clear()
+}
+
 priv fn pump_crypto_done(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) -> bool
     needs { std.sys.Random } {
     let pool_opt = take_crypto_pool(mut live)
@@ -2806,10 +2895,12 @@ priv fn pump_crypto_done(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, w
             let plain = batch.plain.view_range(it.off, it.off + it.len)
             rt.wg_pkts.clear()
             rt.wg_out.clear()
+            rt.wg_events.clear()
             let r: Result<u64, Error> = try {
-                live.dp.finish_inbound_in_place(it.peer, it.kid, it.local_index, it.counter, plain, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out)?
+                live.dp.finish_inbound_in_place(it.peer, it.kid, it.local_index, it.counter, plain, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out, mut rt.wg_events)?
             }
             let _ = match move r { .Ok(n) => n, .Err(_) => 0u64 }
+            handle_wg_events(mut rt, mut live, now_ms, wall_ms)
             route_wg_out_item(mut rt, mut live, now_ms, it.via_derp, it.derp_region, Option.Some(it.peer), it.src)
             deliver_wg_accepted(mut rt, mut live, now_ms, wall_ms)
         }
@@ -2884,6 +2975,7 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
                     }
                 }
                 .None => {
+                    handle_wg_events(mut rt, mut live, now_ms, wall_ms)
                     route_wg_out_item(mut rt, mut live, now_ms, rv.via_derp, rv.derp_region, rv.from, rv.src)
                 }
             }
@@ -2908,6 +3000,7 @@ priv fn pump_mc_recv(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_
         rt.wg_events.clear()
         let r: Result<u64, Error> = try { live.dp.inbound_in_place(b, src, now_ms, wall_ms, mut rt.wg_pkts, mut rt.wg_out, mut rt.wg_events)? }
         let _ = match move r { .Ok(n) => n, .Err(_) => 0u64 }
+        handle_wg_events(mut rt, mut live, now_ms, wall_ms)
         route_wg_out_item(mut rt, mut live, now_ms, rv.via_derp, rv.derp_region, rv.from, rv.src)
         deliver_wg_accepted(mut rt, mut live, now_ms, wall_ms)
     }
@@ -3455,6 +3548,7 @@ pub fn Node.on_timer(n: Node, mut poller: std.sys.Poller, now_ms: u64, wall_ms: 
                         rt_box[0].wg_events.clear()
                         let r: Result<(), Error> = try { live_box[0].dp.on_timer(now_ms, wall_ms, mut rt_box[0].wg_out, mut rt_box[0].wg_events)? }
                         let _ = match move r { .Ok(()) => {}, .Err(_) => {} }
+                        handle_wg_events(mut rt_box[0], mut live_box[0], now_ms, wall_ms)
                         let nw = rt_box[0].wg_out.items.len()
                         for wi in 0..nw {
                             let it = rt_box[0].wg_out.items[wi]

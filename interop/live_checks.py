@@ -1167,6 +1167,81 @@ def check_item10(t, live_bin, ready, tmp):
     return results
 
 
+
+def wait_peer_protocol(t, ip, want_proto, timeout=15.0):
+    deadline = time.time() + timeout
+    last = {}
+    while time.time() < deadline:
+        last = peer_status(t, ip)
+        if last.get("protocol") == want_proto or last.get("last_protocol") == want_proto:
+            return True, last
+        time.sleep(0.2)
+    return False, last
+
+
+def check_item11_hybrid(t, live_bin, ready, tmp):
+    """Blood <-> Go establish a hybrid ML-KEM-768 WireGuard session (wg-v1-ts-pqh-v1)."""
+    results = []
+    want = "wg-v1-ts-pqh-v1"
+    state = os.path.join(tmp, "state-item11-serve")
+    os.makedirs(state, exist_ok=True)
+    b = Blood(live_bin, ready, state, mode="serve")
+    try:
+        assert b.line(timeout=10) == "SERVE ok"
+        ip = b.ip4
+        assert wait_go_peer_known(t, ip), "go-peer did not learn blood-node in time"
+        n = nodes_by_ip(t, ip)
+        results.append(("item11 node advertises cap 152", n.get("cap") == 152, "cap=%r" % (n.get("cap"),)))
+
+        # Go initiator -> Blood responder (direct).
+        r = t.cmd("dial %s 7 hybrid-go-to-blood" % ip)
+        ok_echo = bool(r.get("ok")) and r.get("reply") == "hybrid-go-to-blood"
+        ok_proto, p = wait_peer_protocol(t, ip, want)
+        results.append(("item11 Go->Blood direct echo uses hybrid PQ",
+                        ok_echo and ok_proto,
+                        "echo=%s protocol=%r last_protocol=%r" % (
+                            ok_echo, p.get("protocol"), p.get("last_protocol"))))
+    finally:
+        b.stop()
+
+    # Blood initiator -> Go responder (direct).
+    code, lines, err, ob = one_shot(
+        live_bin, ready, os.path.join(tmp, "state-item11-dial"),
+        "dial", ["100.64.0.1:7", "hybrid-blood-to-go"], timeout=30)
+    line = find_line(lines, "DIAL ok")
+    fields = kv(line)
+    ok_b_echo = code == 0 and fields.get("reply_hex") == hexs("hybrid-blood-to-go")
+    ok_b_proto, pb = wait_peer_protocol(t, ob.ip4, want)
+    results.append(("item11 Blood->Go direct echo uses hybrid PQ",
+                    ok_b_echo and ok_b_proto,
+                    "echo=%s code=%d protocol=%r last_protocol=%r err=%s" % (
+                        ok_b_echo, code, pb.get("protocol"), pb.get("last_protocol"), err[-200:])))
+
+    # Hybrid handshake over DERP.
+    t.cmd("block-udp on")
+    try:
+        state_derp = os.path.join(tmp, "state-item11-derp")
+        os.makedirs(state_derp, exist_ok=True)
+        bd = Blood(live_bin, ready, state_derp, mode="serve")
+        try:
+            assert bd.line(timeout=10) == "SERVE ok"
+            ipd = bd.ip4
+            assert wait_go_peer_known(t, ipd), "go-peer did not learn DERP blood-node in time"
+            rd = t.cmd("dial %s 7 hybrid-over-derp" % ipd)
+            ok_d_echo = bool(rd.get("ok")) and rd.get("reply") == "hybrid-over-derp"
+            ok_d_proto, pd = wait_peer_protocol(t, ipd, want)
+            results.append(("item11 Go->Blood DERP echo uses hybrid PQ",
+                            ok_d_echo and ok_d_proto and (pd.get("cur_addr") or "") == "",
+                            "echo=%s protocol=%r last_protocol=%r cur_addr=%r relay=%r" % (
+                                ok_d_echo, pd.get("protocol"), pd.get("last_protocol"),
+                                pd.get("cur_addr"), pd.get("relay"))))
+        finally:
+            bd.stop()
+    finally:
+        t.cmd("block-udp off")
+    return results
+
+
 CHECKS = [
     ("item1", check_item1),
     ("item2", check_item2),
@@ -1177,6 +1252,8 @@ CHECKS = [
     ("item7", check_item7),
     ("item8", check_item8),
     ("item9", check_item9),
+    # Hybrid runs before TKA: item10 locks the shared testnet, after which the Go peer drops unsigned nodes.
+    ("item11", check_item11_hybrid),
     ("item10", check_item10),
 ]
 

@@ -411,6 +411,7 @@ type nodeInfo struct {
 	MachineKey  string   `json:"machine_key,omitempty"`
 	DiscoKey    string   `json:"disco_key,omitempty"`
 	User        int64    `json:"user"`
+	Cap         int      `json:"cap,omitempty"`
 	Online      bool     `json:"online"`
 	MachineAuth bool     `json:"machine_authorized"`
 }
@@ -433,6 +434,7 @@ func (h *cmdHandler) cmdNodes() any {
 			MachineKey:  n.Machine.String(),
 			DiscoKey:    n.DiscoKey.String(),
 			User:        int64(n.User),
+			Cap:         int(n.Cap),
 			Online:      n.Online != nil && *n.Online,
 			MachineAuth: n.MachineAuthorized,
 		}
@@ -457,6 +459,8 @@ type statusPeer struct {
 	Addrs         []string `json:"addrs"`
 	Online        bool     `json:"online"`
 	Active        bool     `json:"active"`
+	Protocol      string   `json:"protocol,omitempty"`
+	LastProtocol  string   `json:"last_protocol,omitempty"`
 	LastHandshake string   `json:"last_handshake,omitempty"`
 	RxBytes       int64    `json:"rx_bytes"`
 	TxBytes       int64    `json:"tx_bytes"`
@@ -483,6 +487,8 @@ func peerStatusToJSON(ps *ipnstate.PeerStatus) statusPeer {
 		Addrs:        ps.Addrs,
 		Online:       ps.Online,
 		Active:       ps.Active,
+		Protocol:     ps.Protocol,
+		LastProtocol: ps.LastProtocol,
 		RxBytes:      ps.RxBytes,
 		TxBytes:      ps.TxBytes,
 		InNetworkMap: ps.InNetworkMap,

@@ -91,7 +91,6 @@ priv fn send_handshake_initiation(
     wall_ms: u64,
     mut out: DatagramArena,
 ) -> () needs { std.sys.Random } fails { std.os.Errno } {
-    let _ = is_retry
     if dev.peers[pid].handshake.has_sent_handshake {
         let since = elapsed_since(now_ms, dev.peers[pid].handshake.last_sent_handshake_ms)
         if since < REKEY_TIMEOUT_MS { return }
@@ -102,11 +101,15 @@ priv fn send_handshake_initiation(
     let msg_opt = create_message_initiation(mut dev, pid, wall_ms)?
     let .Some(msg_val) = msg_opt else { return }
     let msg = msg_val
-    dev.peers[pid].cookie_generator.add_macs(mut msg, now_ms)
+    if dev.peers[pid].handshake.hybrid && is_retry {
+        std.bytes.store_u32_le_slice(mut msg, 0, 1u32 | HANDSHAKE_RETRY_MASK)
+    }
+    let msg_len = msg.len()
+    dev.peers[pid].cookie_generator.add_macs(mut msg.slice_mut(0, msg_len), now_ms)
 
     let off = out.bytes.len()
-    out.bytes.push_bytes(msg)
-    out.items.push(OutDatagram { peer: dev.peers[pid].public_key, off, len: 148 })
+    out.bytes.push_bytes(msg.view_of())
+    out.items.push(OutDatagram { peer: dev.peers[pid].public_key, off, len: msg_len })
 
     timers_any_authenticated_packet_traversal(mut dev, pid, now_ms)
     timers_any_authenticated_packet_sent(mut dev, pid)
@@ -122,14 +125,17 @@ priv fn send_handshake_response(
     wall_ms: u64,
     mut out: DatagramArena,
 ) -> () needs { std.sys.Random } fails { std.os.Errno } {
-    let _ = is_retry
     dev.peers[pid].handshake.last_sent_handshake_ms = now_ms
     dev.peers[pid].handshake.has_sent_handshake = true
 
     let msg_opt = create_message_response(mut dev, pid, wall_ms)?
     let .Some(msg_val) = msg_opt else { return }
     let msg = msg_val
-    dev.peers[pid].cookie_generator.add_macs(mut msg, now_ms)
+    if dev.peers[pid].handshake.hybrid && is_retry {
+        std.bytes.store_u32_le_slice(mut msg, 0, 2u32 | HANDSHAKE_RETRY_MASK)
+    }
+    let msg_len = msg.len()
+    dev.peers[pid].cookie_generator.add_macs(mut msg.slice_mut(0, msg_len), now_ms)
 
     if !begin_symmetric_session(mut dev, pid, now_ms, wall_ms) { return }
     timers_session_derived(mut dev, pid, now_ms)
@@ -137,8 +143,8 @@ priv fn send_handshake_response(
     timers_any_authenticated_packet_sent(mut dev, pid)
 
     let off = out.bytes.len()
-    out.bytes.push_bytes(msg)
-    out.items.push(OutDatagram { peer: dev.peers[pid].public_key, off, len: 92 })
+    out.bytes.push_bytes(msg.view_of())
+    out.items.push(OutDatagram { peer: dev.peers[pid].public_key, off, len: msg_len })
 }
 
 /// Queues a keepalive when nothing is staged, then flushes staged packets (`Peer.SendKeepalive`).

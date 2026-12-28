@@ -276,23 +276,23 @@ test "split transport encrypt/decrypt matches inline and rejects replay and stal
         for i in 0..32 { if prx.key[i] != 0u8 { rkey_zero = false } }
         assert rkey_zero
 
-        assert p.b.finish_decrypt_transport(saved_peer, saved_kid, saved_local_index, saved_counter, plain_buf.view_of(), now + 11, wall + 11, mut pkts_b, mut out_b)?
+        assert p.b.finish_decrypt_transport(saved_peer, saved_kid, saved_local_index, saved_counter, plain_buf.view_of(), now + 11, wall + 11, mut pkts_b, mut out_b, mut ev_b)?
         assert pkts_b.items.len() == 1
         let got_pkt = pkts_b.bytes.view_range(pkts_b.items[0].off, pkts_b.items[0].off + pkts_b.items[0].len)
         assert std.bytes.eq(got_pkt, msg.view_of())
 
         // Replay of the same counter must be rejected.
         pkts_b.clear()
-        assert !(p.b.finish_decrypt_transport(saved_peer, saved_kid, saved_local_index, saved_counter, plain_buf.view_of(), now + 12, wall + 12, mut pkts_b, mut out_b)?)
+        assert !(p.b.finish_decrypt_transport(saved_peer, saved_kid, saved_local_index, saved_counter, plain_buf.view_of(), now + 12, wall + 12, mut pkts_b, mut out_b, mut ev_b)?)
         assert pkts_b.items.len() == 0
 
         // Stale local_index must be rejected even with a fresh counter.
-        assert !(p.b.finish_decrypt_transport(saved_peer, saved_kid, saved_local_index + 1u32, saved_counter + 1u64, plain_buf.view_of(), now + 13, wall + 13, mut pkts_b, mut out_b)?)
+        assert !(p.b.finish_decrypt_transport(saved_peer, saved_kid, saved_local_index + 1u32, saved_counter + 1u64, plain_buf.view_of(), now + 13, wall + 13, mut pkts_b, mut out_b, mut ev_b)?)
         assert pkts_b.items.len() == 0
 
         // Re-key/remove peer and confirm old kid/local_index is rejected.
         p.b.remove_peer(saved_peer)
-        assert !(p.b.finish_decrypt_transport(saved_peer, saved_kid, saved_local_index, saved_counter + 2u64, plain_buf.view_of(), now + 14, wall + 14, mut pkts_b, mut out_b)?)
+        assert !(p.b.finish_decrypt_transport(saved_peer, saved_kid, saved_local_index, saved_counter + 2u64, plain_buf.view_of(), now + 14, wall + 14, mut pkts_b, mut out_b, mut ev_b)?)
     }
 }
 

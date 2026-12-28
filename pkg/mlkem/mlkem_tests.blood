@@ -1,0 +1,346 @@
+// Tests for FIPS 203 ML-KEM-768: NIST/Go CAST, 100-round accumulated KAT, Go vectors, and edge cases.
+namespace mlkem
+
+priv fn hex_vec(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+priv fn hex_arr32(s: str) -> [u8; 32] {
+    let v = hex_vec(s)
+    let out: [u8; 32] = [0; 32]
+    let n = if v.len() < 32 { v.len() } else { 32 }
+    for i in 0..n { out[i] = v[i] }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn is_zero_bytes(a: [u8]) -> bool {
+    for b in a { if b != 0u8 { return false } }
+    true
+}
+
+priv fn is_zero_poly(p: [u16; 256]) -> bool {
+    for x in p { if x != 0u16 { return false } }
+    true
+}
+
+priv const VEC_KAT_0_SEED_HEX: str = "d24bb92275ccb698a6ab06cad2b143c5ea509454661a030f8ec867bd086c98b7088224c7311140517e4eca9f904499ed575e48c3660b9102149fbed142542ef1"
+priv const VEC_KAT_0_EK_SHA256_HEX: str = "19d6129186f6c6f0bf3029925496384ab1cafa16a8f2f8b40d1ebb06c0f712ed"
+priv const VEC_KAT_0_EK_HEX: str = "409850a966b7c69b0bac1903b96857d9e5afe9e048836868344358346c58e73aa5416cc59610ae47ea1266892f50a81fa88b3c42555afea1583d679464db7923612431b700af64bb9e35cd5d8aaa2ddb0ee9bc1b572b7ce5d545ff9563830ac0cd2555c2199eaf8854e797cf3c275fdf25714821b92e9296ed3a2032960b944451274bbc6c900459f7c518e5b2d76346b41b472e939ba10733d9c2b35e5459bd3304d718c895a1c23ec644cf5696382b6e96e8c9be8259dd28a4529511bec650d238074f19604fb831ab341ecd42b733a628b9665e5156767f215ec3e2b3d1f50c198006a8a46647418533013101d62598a20707c401a00b3ea139848ca21b07d22ac4e76205210478c8c2faeac6baa05b4c622bd7e3636229163e643acf5b4f616c9d4cca450bc3aa1bb2a09644c381f18e86cc6eb12b2b6e99b9c76c563609bfb2d08f4c63475b75cc09fc722415a65de69d5a8197c16069f9e977d019c39c8a94d9ec4e6e9a65859616ab002740337b1d02bf7c3069cc2c900299b671445630072e70181c19489589d6b4680ba98b726bad4b017c8b6c56839e0fd84783963c37f9587df0807aa1b73332946e30ce50c96e459b6d3ff601a4c576451b86757155cc957e316cbcc6a79465050ef4f77aaec7689aab2e8e066a3331ce69babe48d58cecf58c8b714e5e77a7fa8c5df9a670145b6291151b1e77c97f130568309f33b332602aabbe1566a6bc07fec3242cd84a26813a805928d8961152a7be889b110b872140fc1f76fb3515a182fcba4f5c5061d3db1d76184cdd2c0284e8ce1d809f7870cf4f043c17d48e99c00a4f03190b6a9c0bdc6c4be557f5dc35b48caecd9b7c67d086811492d87b4d98b3b3dd46ab23b40e81c11775f7ac2dd47b377679d8f640ff458e0afc5af85b9d925c910fe52cd299156c33a9b8a35f159a70e4005e66c443ed0923af49cf1a8a70b863ad6ccb03ea472b1ee68950f4553785cadfa59b54b107eed63eba6828da017040b1ac4ee2ced2e9559d7516e3409802452cf84b385ec41fa9bac6d3532febec214e748c1688b74a631df7ca7ecfaabb3853ceb3836ce8996361a314edfc0ea71124c537460658b21b2820eba86a88c4957d25996e6b9c2173a5354c1f18ec4fd8b083f356c8b1d12a5b2629564a4c68cbc625b8a09da085c5b41802f396b4f494b3534c757ac52b4355cb858ec9acbec97818402b9293541609ccb2b9ca926db7ca90513609e9a2cd86c471a131cfb53c23467c318bbf9e4c3465189650c0252063749e5a5c9f527ad2ac884f44878aa1a5b73b0620e4cf0d2194b33483401352af0bb5cb2954cae940c87b4928f404aa069d96a884d1b85c3a339381e112fca50342851ff17a9a0604960a534943dc4c56d9270668b70b11a0924536733413ab34a044535bd31a942d8580eee1bbe894553cf3b318c7b03bb1cb25d21b3c695f2c33b22d212174928ac12430ba14bb1781735e4300aa026a596249ca86919a09851d205bd1d26ebe642324d435ee200a677a2dbaa7471766b8fa4278c5b3394396992ac8b5f82050633aade6dc681da2448b32bebef90c89e2c8ded8a83990316ce3562ba56befbcc391c9a9eb1a2d9e8ea808e9622e7a3bcd71d3265fe254778b20023302b156dd41357dc9376416"
+priv const VEC_KAT_0_M_HEX: str = "4fcb1d695530c8c198a489a6ea78d36e97c7f1b436d3c6019cd185b04e7ec1a7"
+priv const VEC_KAT_0_CT_HEX: str = "8848fc6f2ae0b89ce67f8de52af72bbbb7e0121b4abbdd55d7e9471991a2e9d8f9ef2b173c0787d87c788ce2c84319185e9e26578fc1fe980862f5677cf1ec7739f4be298240d7d69a8d6fde6ecab388bd8e73ca6eb2f6606acda4ff8c859d9d8df174d4772714b3086e5b88494619b759e7cafa6c186e8a5a9c9ce90fc84ae7cf5c882715835f5627e2d9912949a279bd47c11d6977d57004f9d6b98d15965df005ed3a747e39de1a74d36453a7e474393ea2163d039cf7c48c2ae4452e77b1eff8e5edcb8b691dd31f6d0a8bbab1b8a9e935dd8cbce51d88cdfbdfc1f1ad18045bd6ab99e8b5ead7581fb4291fb89f0040abbeeb79422e488eefb9fe49c073e8936a5ab6189c03b42fe304acc098595ac1fc25890dd836ece28e89cea9ef7f87355b30ad9bb0aa6452c113ee500c9e23d094786ed5a6abafb212938dfafb826686c8b2d8b6bb232225dbcdb1c6233c8d28b5f6b835ee6e76774aa33ce53ae0224e4783597651368299923d72cb89bcddad444e8a20ca98209a506fde78b5712835c4223d93df7329e1014ca7866ab6122c14bede0108ace633fa300fd4b39a4670eb4b7c359524e9bbbe780d2299e0583bf93432f30ed116a7a40a07eba60a6d44f89de6ac07ef125ac71204ef89d127aa9e9677c82e79275e41c802e7d154578b9636b5f605c8a0a66e167e162ccccdf2772d76fda7a73970b9a72a931a004b058aa2be2410fe2fbd31eec48c7e75d83ddc9aee367ef995217f3437fbb67b7bc858e57b6b18537bced8dd6178ac5632e3f08aba70e76cdc909145148bad2f6d3cd914c2a4c7e5df0ff1e0141bd3758709593d5eb1131835f1a9176ed0ed95a0c627526845b3b1c6da139956dbfa2b600dd1fff37f8c2248ee19b9ea3377c354052a422830a5d48229b0626e149cfee3d59f2631acc0e53873c9a5f169d3e3a1bec352842eabb384827971295a28915ce3b32bf033fb80ad40c9b4affca86ebe923fec52544be8da184b436859239e437b695f3aa193513081cf19725a8471ac5a67b039e25b1985e538e8b80ab408c2c4f9419f2ad7c022cf8aba74b786a3c87a49857cf1aa72947241d381eb1cee5aa55901a94373b01c33257e3a118ef23c97c7186fcf753537d5cbfe9a32d7e20702e374af1474ac36932598e329b3c66b44c056f6e32d90135734add4685e5c50c7ced0749f3dfc61dc1c8c52685faa371f48fbf2672578b4a653d7432f0f9a1fce025a55833572a949b28b86c29c78dbc8047c1f3440c0fdcb34f4fa0fa46bde54db5d2553a2046da2964169aff5ee933729ffdedc9a2685311165aae2081493f700c6da6f61d51182b3e704aeb9335cc38a46c057b6a3f8282122d760f0f2c6257605aa9b873d4ab1e84ef8248dc671b839e3a5ca2d680b84635b34b70a1228ac7238f6ef76795336e9edda50e13655b5d45eb50a51fc63a2c02efe661bec29a1ab4349e7d769a1eb75ca5f267f87fbc6a7a81bff5ba84c464ae2d914ea975a41319016393451a9185e7cc5868f22"
+priv const VEC_KAT_0_SS_HEX: str = "bf4ad3209ebff1d3221511a337ab69f99404597ad3079f382f662edd25344d2d"
+priv const VEC_KAT_0_BAD_CT_HEX: str = "8948fc6f2ae0b89ce67f8de52af72bbbb7e0121b4abbdd55d7e9471991a2e9d8f9ef2b173c0787d87c788ce2c84319185e9e26578fc1fe980862f5677cf1ec7739f4be298240d7d69a8d6fde6ecab388bd8e73ca6eb2f6606acda4ff8c859d9d8df174d4772714b3086e5b88494619b759e7cafa6c186e8a5a9c9ce90fc84ae7cf5c882715835f5627e2d9912949a279bd47c11d6977d57004f9d6b98d15965df005ed3a747e39de1a74d36453a7e474393ea2163d039cf7c48c2ae4452e77b1eff8e5edcb8b691dd31f6d0a8bbab1b8a9e935dd8cbce51d88cdfbdfc1f1ad18045bd6ab99e8b5ead7581fb4291fb89f0040abbeeb79422e488eefb9fe49c073e8936a5ab6189c03b42fe304acc098595ac1fc25890dd836ece28e89cea9ef7f87355b30ad9bb0aa6452c113ee500c9e23d094786ed5a6abafb212938dfafb826686c8b2d8b6bb232225dbcdb1c6233c8d28b5f6b835ee6e76774aa33ce53ae0224e4783597651368299923d72cb89bcddad444e8a20ca98209a506fde78b5712835c4223d93df7329e1014ca7866ab6122c14bede0108ace633fa300fd4b39a4670eb4b7c359524e9bbbe780d2299e0583bf93432f30ed116a7a40a07eba60a6d44f89de6ac07ef125ac71204ef89d127aa9e9677c82e79275e41c802e7d154578b9636b5f605c8a0a66e167e162ccccdf2772d76fda7a73970b9a72a931a004b058aa2be2410fe2fbd31eec48c7e75d83ddc9aee367ef995217f3437fbb67b7bc858e57b6b18537bced8dd6178ac5632e3f08aba70e76cdc909145148bad2f6d3cd914c2a4c7e5df0ff1e0141bd3758709593d5eb1131835f1a9176ed0ed95a0c627526845b3b1c6da139956dbfa2b600dd1fff37f8c2248ee19b9ea3377c354052a422830a5d48229b0626e149cfee3d59f2631acc0e53873c9a5f169d3e3a1bec352842eabb384827971295a28915ce3b32bf033fb80ad40c9b4affca86ebe923fec52544be8da184b436859239e437b695f3aa193513081cf19725a8471ac5a67b039e25b1985e538e8b80ab408c2c4f9419f2ad7c022cf8aba74b786a3c87a49857cf1aa72947241d381eb1cee5aa55901a94373b01c33257e3a118ef23c97c7186fcf753537d5cbfe9a32d7e20702e374af1474ac36932598e329b3c66b44c056f6e32d90135734add4685e5c50c7ced0749f3dfc61dc1c8c52685faa371f48fbf2672578b4a653d7432f0f9a1fce025a55833572a949b28b86c29c78dbc8047c1f3440c0fdcb34f4fa0fa46bde54db5d2553a2046da2964169aff5ee933729ffdedc9a2685311165aae2081493f700c6da6f61d51182b3e704aeb9335cc38a46c057b6a3f8282122d760f0f2c6257605aa9b873d4ab1e84ef8248dc671b839e3a5ca2d680b84635b34b70a1228ac7238f6ef76795336e9edda50e13655b5d45eb50a51fc63a2c02efe661bec29a1ab4349e7d769a1eb75ca5f267f87fbc6a7a81bff5ba84c464ae2d914ea975a41319016393451a9185e7cc5868f22"
+priv const VEC_KAT_0_REJ_HEX: str = "a0b49342870c4071e531ce33ead1aba23450a81134cf9d8bfdbb44f3fac6bd40"
+
+priv const VEC_KAT_1_SEED_HEX: str = "df2ed86827c288b2e24a318aa0dc8c19a945cae6cf50805862743760b3ba5b66fe6bbbc7f02db22c93efcc6adc2cf489844bda21541e0d7e3bf73ac269f8adef"
+priv const VEC_KAT_1_EK_SHA256_HEX: str = "a7c8e5e7afb0bf4b7a55ab8c04a346db0166470397f98d9bf48f2731e9ae2a56"
+priv const VEC_KAT_1_EK_HEX: str = "d9880f6475c9748243c5b085fde66108893c3b7756f4261a509978aa6c504388a478fc22b1d14d0faa45a9679549c98887aabbde63857d91b0d99a2917d20b09d463303a419847ad7c1aac9c4b4f3253b2b7f591df799478e53074d785ad7c8b8f122e61677af2240be9d29db33b86cdabc41efc198a6496292ab10ab3cde5505da66043c93285ce77430166c9328b462eaa29e164458d6c94857310a549c18ac24313298c733c957d87a0c0462c4cf2b560e45e29810c4c6abdfb6c24959a5026d2b5b08b6116b121ddd3609c09bee8155799088c6ef35da892ae78cb5d9ef23280e1c2add37fa998b7ecbcb4802351c7d60bd3db4588e3493a108002a5a575f03bdf1c8dba104b553400b3b935a1f4a3d3917b84eb03fd58bfc29454e5ac6345d69026abbac8291dee200934fbca6d525aab707d3bbc520de3a7c440bab9c30a0ac94329f5482f9784cda7a4f68b11e1f8914775c7cb512fcc88b699f70e7edc4908e95b3a760b0ff137a4646625f5513193bb26d962bde611aaba3428d1831fec062c9ba6ab5868c89aa604c615c5385dedac6dbbe55a6c8988503633fc12b6bc7a8bd2887b47394307f7a8fd1c5b1e0573466a7128e29007eb36ac85b84e1b2fd4b2c2aab5a4a892799df562f36744ade57e197c5bd5cac1305a1932c5c689ca737cf9ad460346aec6327a43a421cb7ef377251c9c1e74959e8732bed0ca560d6c41b8b3a37f344c7f87ce4a202f2042cd7348a11ec4cb269a9c65540805614c5693855147289b4c90afd414317c469d3a58cf911ef5975fab6166f231b016aa63b0f264daf652b836901634850a3197d6e92c5c28b48c7a4d397518fea572c8f4aa7bb21a81f28f9e256e4f892f60a434c6515999f198fd946a6a9a2456f2bc4ee63f87aa851ddc8e21d49247c35353523440f12bb5b85fe349af446a8c7b41bbe7650704ba804fe07b2eabb2d7a068d1e074306b64d52a0f1a21338053b6bf436000ed98de56a1189c58d5d93e7aa391e4dc25bac107c95c09b8773cd11766088c31affb31804bafd9e81530073406c5047bd74bd8d7c6bc9c47d9796e68b07c3bf89d7f64247322a055fc937798b3c407994c898035e55ca01c1e99c50eed4ba377ab542f24c5a53c3293c2042c6667477168c3e18dc2ecc89d4c1ed60472d0c7a330585cc0e82e28180934244e59401f19484fef6bb96e8187019821d8164af95a532dcc62cf664666bb7d4da60129fb405c10283878903174cb4fbb1c28b8c97a9848d91c7d6a600199261698672b169951154b465e57507ccc98a3591b81b8a35091b8ec0c9a839609bdc37824f58ecc7b0f9c3352daa73e4c0147b86a3e4e79cc42f222bf246663482f59e12529a4a2e83b5412bb4a0db28cde6152439a99ac8942e1b39c6ed414653a5b977165dab1cc6be17ae0a26060935a3d18408f364e7e3482b64a51ff9b4f6c7800f1fa35cbd35f410671d65050846aa66f50a64d0b088925cd2a3341d9514cb5867a80ec22bd4606cdf0bee9e779f8b074ebe8c5935ab878e96986a9bcb6f58b5bb01563c21fb8e4672c930fb0e2297bba09d2b903486c779fa466f135614d3ca09f6b051b5127e262c20898261a740a47dd05f1aa7ca2cf3a5035df5f7d1b026ecda0b71b71ae1b6d22905ed45dccdb"
+priv const VEC_KAT_1_M_HEX: str = "99c2360965a1702dfaa6c2edf05abd7a7aa0531d275fbb3137c14c0362df9346"
+priv const VEC_KAT_1_CT_HEX: str = "7daeea70ca216b83df4d592fb413ada5e2c038e69ecf7508abc63f3eac388d9c61230e98313da1099c414fc4624134e805117d563e6d138132a446ce1fcbe24721b5ffdb57256f9a57a30455d43d23153f46f91acd1928ae2c98ddd1f092004bb147763532a7d8f489c27639980037d71bc35f6a9c0d7a3cebf0de8243d45ee484cea5b261fb4f4e8c993e770775eb162a754a6a29b4b6d2a03c78ab01668546106531ac1e79ad3bde7f8429b30ea2dd308253249c5edea193042459fda1cbc2a678d9e972019ae97e37ab748f3893cbb8271a67e96103c69c26e4d1a3f24562686068cb6cab17bd3c9753256e2b2e9734d1fa06ff73927fefc149d13c807987331ea5aec8feb2aabc784359bb827f2010af354d65b6c066668675c92afa649951f4dea8245a58655555a425d12d127545e1dd00ae4ada29f9242cbdb86afcd3f162e286e958f307ad6f8a626a3061487fdeced86357dfdba83d10558c88f4a526cf0495c92ecb40df40bed244b1c89eb0150df5428850223ac10489501f9d2dc34b0c0e0ce9c0e86f21d7c5f07a83b0512f8293e6b7f2782ac2b39753911d3bc25a563876b7d215237458cf981f2df7150b17952492ac11b2e2ed3c1c1a0eec311954484e73fe1cf0e0714a1a02304f483ea787a6520c0ebcb1f286e04debe5da1476d28a2c9fe79416107127d6b5ef6e21cde5d4b4ac0cf9f6f2ab116340cd6a8f08452871d225986fd124cac7b539e07504abd09991131e30e05fc1175753ecede56bb8c93394fcab456d2591eacfc85924e29ae4be4227b0ccc79b478be542aa48780c8a0553bd2a95dad0b54e18fbcf789f15ce66055bcdbcb15020dd39cdc9cc7ba380f86aaf65fa3b6ccc342c049ed451c806a6f8ecd659dfef4365fbd678f3da1031d5e87fa0b1c97eb31db6031952e662e6048b4723a2b583b076bbf8f7e43e594e22a6d45582f7f17267af88bc57bf4aa5d3575c6b69438ac5b36ba6837e743c741928c7b49528b89437f840562828db958fda55a1de4e956f21b4f66c3cad67c573b6f348a6e3fb4fd8531d793343829194dd7798b0df932dd87e5840b6fcb8b1d4602fab369999fdd3caf3ffa5bdbeeb71eb176f596b0e4c44f3476d7da8cec6a179aa675a188a818eb887aa92d9cc06fab91cd8704e1c9cab6eaea0f47458087d28bf9e6df9991fed2a35282fc04e6e65e3b1b3cbd50142d280778bbe5a512ff7081c21f01f53c753412f7e273f3cbf73a88b41f7e45628488ce93a6cb1679266aa5cb0c2f1e58c854cfe7e7a7d09ff7824882e7a71430e4e6fec36c206d2da4a1d68e8287e46f135d35c1254989be882bda88a94b0f7c511f248630756feb428b5ca01fe2126e70faea00540dd0d9207a2e97b6997d42c50625b3bc1ea9882cd769635e55dd5219a5279299786e108f681ef01c9f956e96882f66321795ea2eac5d22d7cb8fe7e48a75c33bfd43ed35688cfae9cef2dff2b851a7f6beae2bd19fdca01380c0e83f390b53b293001414d77a618f3c262744fb7"
+priv const VEC_KAT_1_SS_HEX: str = "417e918b963f25e55aff1b3b6273d559becb2e80c8d4d4d524f1a8126226c73f"
+priv const VEC_KAT_1_BAD_CT_HEX: str = "7caeea70ca216b83df4d592fb413ada5e2c038e69ecf7508abc63f3eac388d9c61230e98313da1099c414fc4624134e805117d563e6d138132a446ce1fcbe24721b5ffdb57256f9a57a30455d43d23153f46f91acd1928ae2c98ddd1f092004bb147763532a7d8f489c27639980037d71bc35f6a9c0d7a3cebf0de8243d45ee484cea5b261fb4f4e8c993e770775eb162a754a6a29b4b6d2a03c78ab01668546106531ac1e79ad3bde7f8429b30ea2dd308253249c5edea193042459fda1cbc2a678d9e972019ae97e37ab748f3893cbb8271a67e96103c69c26e4d1a3f24562686068cb6cab17bd3c9753256e2b2e9734d1fa06ff73927fefc149d13c807987331ea5aec8feb2aabc784359bb827f2010af354d65b6c066668675c92afa649951f4dea8245a58655555a425d12d127545e1dd00ae4ada29f9242cbdb86afcd3f162e286e958f307ad6f8a626a3061487fdeced86357dfdba83d10558c88f4a526cf0495c92ecb40df40bed244b1c89eb0150df5428850223ac10489501f9d2dc34b0c0e0ce9c0e86f21d7c5f07a83b0512f8293e6b7f2782ac2b39753911d3bc25a563876b7d215237458cf981f2df7150b17952492ac11b2e2ed3c1c1a0eec311954484e73fe1cf0e0714a1a02304f483ea787a6520c0ebcb1f286e04debe5da1476d28a2c9fe79416107127d6b5ef6e21cde5d4b4ac0cf9f6f2ab116340cd6a8f08452871d225986fd124cac7b539e07504abd09991131e30e05fc1175753ecede56bb8c93394fcab456d2591eacfc85924e29ae4be4227b0ccc79b478be542aa48780c8a0553bd2a95dad0b54e18fbcf789f15ce66055bcdbcb15020dd39cdc9cc7ba380f86aaf65fa3b6ccc342c049ed451c806a6f8ecd659dfef4365fbd678f3da1031d5e87fa0b1c97eb31db6031952e662e6048b4723a2b583b076bbf8f7e43e594e22a6d45582f7f17267af88bc57bf4aa5d3575c6b69438ac5b36ba6837e743c741928c7b49528b89437f840562828db958fda55a1de4e956f21b4f66c3cad67c573b6f348a6e3fb4fd8531d793343829194dd7798b0df932dd87e5840b6fcb8b1d4602fab369999fdd3caf3ffa5bdbeeb71eb176f596b0e4c44f3476d7da8cec6a179aa675a188a818eb887aa92d9cc06fab91cd8704e1c9cab6eaea0f47458087d28bf9e6df9991fed2a35282fc04e6e65e3b1b3cbd50142d280778bbe5a512ff7081c21f01f53c753412f7e273f3cbf73a88b41f7e45628488ce93a6cb1679266aa5cb0c2f1e58c854cfe7e7a7d09ff7824882e7a71430e4e6fec36c206d2da4a1d68e8287e46f135d35c1254989be882bda88a94b0f7c511f248630756feb428b5ca01fe2126e70faea00540dd0d9207a2e97b6997d42c50625b3bc1ea9882cd769635e55dd5219a5279299786e108f681ef01c9f956e96882f66321795ea2eac5d22d7cb8fe7e48a75c33bfd43ed35688cfae9cef2dff2b851a7f6beae2bd19fdca01380c0e83f390b53b293001414d77a618f3c262744fb7"
+priv const VEC_KAT_1_REJ_HEX: str = "dc77221afbdba6d3bc9db90642b39a45aa80465ca36ec55e4f9a849eeca37287"
+
+priv fn check_go_vector(
+    seed_hex: str,
+    ek_sha256_hex: str,
+    ek_hex: str,
+    m_hex: str,
+    ct_hex: str,
+    ss_hex: str,
+    bad_ct_hex: str,
+    rej_hex: str,
+) fails { Error } {
+    let seed = hex_vec(seed_hex)
+    let dk = DecapsulationKey768.from_seed(seed.view_of())?
+    let ek_bytes = dk.encapsulation_key_bytes()
+    assert bytes_eq(ek_bytes, hex_vec(ek_hex).view_of())
+    let ek_sha = std.crypto.sha256(ek_bytes)
+    assert bytes_eq(ek_sha, hex_arr32(ek_sha256_hex))
+
+    let ek = EncapsulationKey768.from_bytes(ek_bytes)?
+    let (ss, ct) = ek.encapsulate_internal(hex_arr32(m_hex))
+    assert bytes_eq(ss, hex_arr32(ss_hex))
+    assert bytes_eq(ct, hex_vec(ct_hex).view_of())
+
+    let got_ss = dk.decapsulate(ct)?
+    assert bytes_eq(got_ss, ss)
+
+    let bad_ct = hex_vec(bad_ct_hex)
+    let rej_ss = dk.decapsulate(bad_ct.view_of())?
+    assert bytes_eq(rej_ss, hex_arr32(rej_hex))
+    assert !bytes_eq(rej_ss, ss)
+
+    let expanded = dk.to_expanded_bytes()
+    let dk2 = DecapsulationKey768.from_expanded_bytes(expanded)?
+    let got_ss2 = dk2.decapsulate(ct)?
+    assert bytes_eq(got_ss2, ss)
+    let rej_ss2 = dk2.decapsulate(bad_ct.view_of())?
+    assert bytes_eq(rej_ss2, rej_ss)
+}
+
+test "mlkem768 roundtrip random and seed/expanded serialization" {
+    provide { std.sys.Random.Live } {
+        let dk = DecapsulationKey768.generate()?
+        let ek = dk.encapsulation_key()
+        let (k1, ct1) = ek.encapsulate()?
+        let kd1 = dk.decapsulate(ct1)?
+        assert bytes_eq(k1, kd1)
+
+        let ek_bytes = ek.to_bytes()
+        assert ek_bytes.len == ENCAPSULATION_KEY_SIZE
+        let ek2 = EncapsulationKey768.from_bytes(ek_bytes)?
+        assert bytes_eq(ek2.to_bytes(), ek_bytes)
+
+        let seed = dk.to_seed_bytes()
+        assert seed.len == SEED_SIZE
+        let dk2 = DecapsulationKey768.from_seed(seed)?
+        assert bytes_eq(dk2.to_seed_bytes(), seed)
+        assert bytes_eq(dk2.encapsulation_key_bytes(), ek_bytes)
+        let (k2, ct2) = ek2.encapsulate()?
+        let kd2 = dk2.decapsulate(ct2)?
+        assert bytes_eq(k2, kd2)
+
+        let expanded = dk.to_expanded_bytes()
+        assert expanded.len == DECAPSULATION_KEY_SIZE
+        let dk3 = DecapsulationKey768.from_expanded_bytes(expanded)?
+        assert bytes_eq(dk3.decapsulate(ct1)?, k1)
+        assert bytes_eq(dk3.decapsulate(ct2)?, k2)
+        // Keys loaded from expanded format zero out `d` while keeping `z`.
+        let dk3_seed = dk3.to_seed_bytes()
+        assert is_zero_bytes(dk3_seed[0..32])
+        assert bytes_eq(dk3_seed[32..64], seed[32..64])
+    }
+}
+
+test "mlkem768 FIPS 140-3 CAST KAT from Go stdlib" {
+    let d: [u8; 32] = [0; 32]
+    let z: [u8; 32] = [0; 32]
+    let m: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        d[i] = (i + 1).to_u8()
+        z[i] = (i + 0x21).to_u8()
+        m[i] = (i + 0x41).to_u8()
+    }
+    let dk = DecapsulationKey768.generate_internal(d, z)
+    let dk_hash = std.crypto.sha256(dk.to_expanded_bytes())
+    let want_dk_hash = hex_arr32("a1324a71f57e2685377e4f7de2d1f058538e087ee39b482b3dbf96f9f769c785")
+    assert bytes_eq(dk_hash, want_dk_hash)
+
+    let zero_ct: [u8; 1088] = [0; 1088]
+    let kr = dk.decapsulate(zero_ct)?
+    let want_kr = hex_arr32("01a1033a2e6833807fd39180be3b4f0a1f6f505167569d0e5e5e1fdb52a910ec")
+    assert bytes_eq(kr, want_kr)
+
+    let ek = dk.encapsulation_key()
+    let (ke, ct) = ek.encapsulate_internal(m)
+    let kd = dk.decapsulate(ct)?
+    let want_k = hex_arr32("5501fc523b745f41762a188de44a59b920f430146204ee4e793732396df7aa48")
+    assert bytes_eq(ke, want_k)
+    assert bytes_eq(kd, want_k)
+}
+
+test "mlkem768 100-round accumulated SHAKE128 KAT matches Go crypto/mlkem" {
+    let s = std.crypto.Shake128.new()
+    let o = std.crypto.Shake128.new()
+    let seed: [u8; 64] = [0; 64]
+    let msg: [u8; 32] = [0; 32]
+    let ct1: [u8; 1088] = [0; 1088]
+
+    for _ in 0..100 {
+        s.squeeze(mut seed)
+        let dk = DecapsulationKey768.from_seed(seed)?
+        let ek = dk.encapsulation_key()
+        let ek_bytes = ek.to_bytes()
+        o.update(ek_bytes)
+
+        s.squeeze(mut msg)
+        let (k, ct) = ek.encapsulate_internal(msg)
+        o.update(ct)
+        o.update(k)
+
+        let kk = dk.decapsulate(ct)?
+        assert bytes_eq(kk, k)
+
+        s.squeeze(mut ct1)
+        let k1 = dk.decapsulate(ct1)?
+        o.update(k1)
+    }
+    let digest: [u8; 32] = [0; 32]
+    o.finish_into_wipe(mut digest)
+    s.wipe()
+    let want = hex_arr32("1114b1b6699ed191734fa339376afa7e285c9e6acf6ff0177d346696ce564415")
+    assert bytes_eq(digest, want)
+}
+
+test "mlkem768 Go crypto/mlkem golden vectors" {
+    check_go_vector(
+        VEC_KAT_0_SEED_HEX,
+        VEC_KAT_0_EK_SHA256_HEX,
+        VEC_KAT_0_EK_HEX,
+        VEC_KAT_0_M_HEX,
+        VEC_KAT_0_CT_HEX,
+        VEC_KAT_0_SS_HEX,
+        VEC_KAT_0_BAD_CT_HEX,
+        VEC_KAT_0_REJ_HEX,
+    )?
+    check_go_vector(
+        VEC_KAT_1_SEED_HEX,
+        VEC_KAT_1_EK_SHA256_HEX,
+        VEC_KAT_1_EK_HEX,
+        VEC_KAT_1_M_HEX,
+        VEC_KAT_1_CT_HEX,
+        VEC_KAT_1_SS_HEX,
+        VEC_KAT_1_BAD_CT_HEX,
+        VEC_KAT_1_REJ_HEX,
+    )?
+}
+
+test "mlkem768 rejects bad lengths, unreduced coefficients, bad hash, and wipes secrets" {
+    let dk = DecapsulationKey768.from_seed(hex_vec(VEC_KAT_0_SEED_HEX).view_of())?
+    let ek_bytes = dk.encapsulation_key_bytes()
+    let ct_good = hex_vec(VEC_KAT_0_CT_HEX)
+    let expanded = dk.to_expanded_bytes()
+
+    // Bad seed lengths.
+    let bad_seed_short = try { let _ = DecapsulationKey768.from_seed([0u8; 63])?; false } catch {
+        Error.BadSeedLength => true,
+        Error.BadEncapsulationKeyLength => false,
+        Error.BadEncapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyLength => false,
+        Error.BadDecapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyHash => false,
+        Error.BadCiphertextLength => false,
+    }
+    assert bad_seed_short
+    let bad_seed_long = try { let _ = DecapsulationKey768.from_seed([0u8; 65])?; false } catch {
+        Error.BadSeedLength => true,
+        Error.BadEncapsulationKeyLength => false,
+        Error.BadEncapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyLength => false,
+        Error.BadDecapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyHash => false,
+        Error.BadCiphertextLength => false,
+    }
+    assert bad_seed_long
+
+    // Bad encapsulation key lengths.
+    let bad_ek_short = try { let _ = EncapsulationKey768.from_bytes(ek_bytes[0..1183])?; false } catch {
+        Error.BadSeedLength => false,
+        Error.BadEncapsulationKeyLength => true,
+        Error.BadEncapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyLength => false,
+        Error.BadDecapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyHash => false,
+        Error.BadCiphertextLength => false,
+    }
+    assert bad_ek_short
+    let bad_ek_long_buf: [u8; 1185] = [0; 1185]
+    let bad_ek_long = try { let _ = EncapsulationKey768.from_bytes(bad_ek_long_buf)?; false } catch {
+        Error.BadSeedLength => false,
+        Error.BadEncapsulationKeyLength => true,
+        Error.BadEncapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyLength => false,
+        Error.BadDecapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyHash => false,
+        Error.BadCiphertextLength => false,
+    }
+    assert bad_ek_long
+
+    // Unreduced coefficient (3329 = 0x0d01) in encapsulation key is rejected.
+    let bad_ek = ek_bytes
+    bad_ek[0] = 0x01u8
+    bad_ek[1] = 0x0du8
+    let bad_ek_enc = try { let _ = EncapsulationKey768.from_bytes(bad_ek)?; false } catch {
+        Error.BadSeedLength => false,
+        Error.BadEncapsulationKeyLength => false,
+        Error.BadEncapsulationKeyEncoding => true,
+        Error.BadDecapsulationKeyLength => false,
+        Error.BadDecapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyHash => false,
+        Error.BadCiphertextLength => false,
+    }
+    assert bad_ek_enc
+
+    // Bad expanded decapsulation key length, unreduced s coeff, and bad H(ek).
+    let bad_dk_len = try { let _ = DecapsulationKey768.from_expanded_bytes(expanded[0..2399])?; false } catch {
+        Error.BadSeedLength => false,
+        Error.BadEncapsulationKeyLength => false,
+        Error.BadEncapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyLength => true,
+        Error.BadDecapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyHash => false,
+        Error.BadCiphertextLength => false,
+    }
+    assert bad_dk_len
+
+    let bad_dk_s = expanded
+    bad_dk_s[0] = 0xffu8
+    bad_dk_s[1] = 0x0fu8
+    let bad_dk_enc = try { let _ = DecapsulationKey768.from_expanded_bytes(bad_dk_s)?; false } catch {
+        Error.BadSeedLength => false,
+        Error.BadEncapsulationKeyLength => false,
+        Error.BadEncapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyLength => false,
+        Error.BadDecapsulationKeyEncoding => true,
+        Error.BadDecapsulationKeyHash => false,
+        Error.BadCiphertextLength => false,
+    }
+    assert bad_dk_enc
+
+    let bad_dk_h = expanded
+    bad_dk_h[2336] = bad_dk_h[2336] ^ 0x01u8
+    let bad_dk_hash = try { let _ = DecapsulationKey768.from_expanded_bytes(bad_dk_h)?; false } catch {
+        Error.BadSeedLength => false,
+        Error.BadEncapsulationKeyLength => false,
+        Error.BadEncapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyLength => false,
+        Error.BadDecapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyHash => true,
+        Error.BadCiphertextLength => false,
+    }
+    assert bad_dk_hash
+
+    // Bad ciphertext lengths.
+    let bad_ct_short = try { let _ = dk.decapsulate(ct_good.view_of()[0..1087])?; false } catch {
+        Error.BadSeedLength => false,
+        Error.BadEncapsulationKeyLength => false,
+        Error.BadEncapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyLength => false,
+        Error.BadDecapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyHash => false,
+        Error.BadCiphertextLength => true,
+    }
+    assert bad_ct_short
+    let bad_ct_long_buf: [u8; 1089] = [0; 1089]
+    let bad_ct_long = try { let _ = dk.decapsulate(bad_ct_long_buf)?; false } catch {
+        Error.BadSeedLength => false,
+        Error.BadEncapsulationKeyLength => false,
+        Error.BadEncapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyLength => false,
+        Error.BadDecapsulationKeyEncoding => false,
+        Error.BadDecapsulationKeyHash => false,
+        Error.BadCiphertextLength => true,
+    }
+    assert bad_ct_long
+
+    // Wipe zeroes every field of DecapsulationKey768.
+    dk.wipe()
+    assert is_zero_bytes(dk.d)
+    assert is_zero_bytes(dk.z)
+    assert is_zero_bytes(dk.rho)
+    assert is_zero_bytes(dk.h)
+    for i in 0..K {
+        assert is_zero_poly(dk.t[i])
+        assert is_zero_poly(dk.s[i])
+    }
+    for i in 0..(K * K) {
+        assert is_zero_poly(dk.a[i])
+    }
+}

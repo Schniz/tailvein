@@ -1,0 +1,484 @@
+// Golden vectors generated from Go wireguard-go (hybrid=true) by interop/vectors/wireguard_hybrid.json,
+// plus unit tests for hybrid ML-KEM-768 handshakes, classical fallback, mismatch rejection,
+// cookies under load, retry bits, tamper/truncation, unknown peers, and switching peer mode.
+namespace wg
+
+priv struct HybridVectorCase {
+    priv name: str
+    priv psk_hex: str
+    priv initiator_priv_hex: str
+    priv initiator_pub_hex: str
+    priv responder_priv_hex: str
+    priv responder_pub_hex: str
+    priv initiator_eph_hex: str
+    priv initiator_eph_pub_hex: str
+    priv responder_eph_hex: str
+    priv responder_eph_pub_hex: str
+    priv initiator_kem_seed_hex: str
+    priv responder_kem_m_hex: str
+    priv initiator_index: u32
+    priv responder_index: u32
+    priv timestamp_sec: u64
+    priv timestamp_nano: u32
+    priv timestamp_hex: str
+    priv initiation_hex: str
+    priv response_hex: str
+    priv handshake_hash_hex: str
+    priv init_send_hex: str
+    priv init_recv_hex: str
+    priv resp_send_hex: str
+    priv resp_recv_hex: str
+    priv cookie_src_hex: str
+    priv cookie_secret_hex: str
+    priv cookie_hex: str
+    priv xnonce_hex: str
+    priv mac1_hex: str
+    priv mac2_hex: str
+    priv reply_hex: str
+    priv init_with_cookie_hex: str
+    priv transports: Vec<VectorTransport>
+}
+
+priv fn check_hybrid_vector_case(c: HybridVectorCase) -> () needs { std.sys.Random } fails { std.os.Errno, tskey.Error, mlkem.Error, Error } {
+    let init_priv = tskey.NodePrivate.from_raw32(hex_arr32(c.initiator_priv_hex))
+    let resp_priv = tskey.NodePrivate.from_raw32(hex_arr32(c.responder_priv_hex))
+    let init_pub = tskey.NodePublic.from_raw32(hex_arr32(c.initiator_pub_hex))
+    let resp_pub = tskey.NodePublic.from_raw32(hex_arr32(c.responder_pub_hex))
+    assert init_priv.public()? == init_pub
+    assert resp_priv.public()? == resp_pub
+
+    let init_eph = hex_arr32(c.initiator_eph_hex)
+    let resp_eph = hex_arr32(c.responder_eph_hex)
+    assert public_key_of(init_eph) == hex_arr32(c.initiator_eph_pub_hex)
+    assert public_key_of(resp_eph) == hex_arr32(c.responder_eph_pub_hex)
+
+    let kem_dk = mlkem.DecapsulationKey768.from_seed(hex_vec(c.initiator_kem_seed_hex).view_of())?
+    let kem_m = hex_arr32(c.responder_kem_m_hex)
+
+    let wall_ms = c.timestamp_sec * 1000 + c.timestamp_nano.to_u64() / 1_000_000 + 1
+    assert bytes_eq(tai64n_stamp(wall_ms), hex_vec(c.timestamp_hex).view_of())
+
+    let dev1 = Device.new()?
+    let dev2 = Device.new()?
+    dev1.set_private_key(init_priv)?
+    dev2.set_private_key(resp_priv)?
+
+    let psk = hex_arr32(c.psk_hex)
+    let psk_opt: Option<[u8; 32]> = if is_zero_bytes(psk) { .None } else { .Some(psk) }
+    let ips1: Vec<Prefix> = [Prefix.v4(10, 0, 0, 2, 32)]
+    let ips2: Vec<Prefix> = [Prefix.v4(10, 0, 0, 1, 32)]
+    dev1.upsert_peer(PeerConfig { public_key: resp_pub, allowed_ips: ips1, preshared_key: psk_opt, persistent_keepalive: 0, hybrid: true })?
+    dev2.upsert_peer(PeerConfig { public_key: init_pub, allowed_ips: ips2, preshared_key: psk_opt, persistent_keepalive: 0, hybrid: true })?
+
+    // Hybrid initiation (1348 B): raw fields, MAC1, cookie reply, MAC2.
+    let init_opt = create_message_initiation_with_kem(mut dev1, 0, wall_ms, init_eph, .Some(move kem_dk), .Some(c.initiator_index))?
+    let .Some(init_raw) = init_opt else { fail Error.BadKey }
+    assert init_raw.len() == MESSAGE_HYBRID_INITIATION_SIZE
+    let init_vec = hex_vec(c.initiation_hex)
+    assert bytes_eq(init_raw.view_of()[0..1316], init_vec.view_of()[0..1316])
+
+    let init_msg = init_raw.clone()
+    let init_len = init_msg.len()
+    dev1.peers[0].cookie_generator.add_macs(mut init_msg.slice_mut(0, init_len), 1000)
+    assert bytes_eq(init_msg.view_of(), init_vec.view_of())
+    assert bytes_eq(dev1.peers[0].cookie_generator.last_mac1, hex_arr16(c.mac1_hex))
+
+    // Cookie derivation, MAC2 and XChaCha20-Poly1305 cookie reply on the 1348 B initiation.
+    let src_vec = hex_vec(c.cookie_src_hex)
+    let cookie_secret = hex_arr32(c.cookie_secret_hex)
+    let cookie_calc = mac128(cookie_secret, src_vec.view_of(), "")
+    assert bytes_eq(cookie_calc, hex_vec(c.cookie_hex).view_of())
+    let cookie_arr = hex_arr16(c.cookie_hex)
+    let mac2_calc = mac128(cookie_arr, init_msg.view_of()[0..1332], "")
+    assert bytes_eq(mac2_calc, hex_vec(c.mac2_hex).view_of())
+
+    let xnonce = hex_arr24(c.xnonce_hex)
+    let mac1_arr = hex_arr16(c.mac1_hex)
+    let mac2_enc_key = hash256(WG_LABEL_COOKIE, hex_arr32(c.responder_pub_hex))
+    let sealed_cookie = std.bytes.Bytes.new()
+    xchacha_seal(mac2_enc_key, xnonce, mac1_arr, cookie_arr, mut sealed_cookie) catch {
+        std.crypto.AeadSealError.InputTooLong => fail Error.BadKey,
+    }
+    let reply_vec = hex_vec(c.reply_hex)
+    assert std.bytes.load_u32_le(reply_vec.view_of(), 0) == 3u32
+    assert std.bytes.load_u32_le(reply_vec.view_of(), 4) == c.initiator_index
+    assert bytes_eq(reply_vec.view_of()[8..32], xnonce)
+    assert bytes_eq(sealed_cookie.view_of(), reply_vec.view_of()[32..64])
+
+    assert dev1.peers[0].cookie_generator.consume_reply(reply_vec.view_of(), 1000)
+    let init_cookie_msg = init_msg.clone()
+    dev1.peers[0].cookie_generator.add_macs(mut init_cookie_msg.slice_mut(0, init_len), 1000)
+    assert bytes_eq(init_cookie_msg.view_of(), hex_vec(c.init_with_cookie_hex).view_of())
+
+    // Responder consumes hybrid initiation and builds hybrid response (1196 B).
+    let events: Vec<Event> = []
+    let pid2_opt = consume_message_initiation(mut dev2, init_msg.view_of(), 1000, mut events)
+    let .Some(pid2) = pid2_opt else { fail Error.BadKey }
+    assert pid2 == 0 && events.len() == 0
+    let resp_opt = create_message_response_with_kem(mut dev2, 0, resp_eph, .Some(kem_m), .Some(c.responder_index))?
+    let .Some(resp_raw) = resp_opt else { fail Error.BadKey }
+    assert resp_raw.len() == MESSAGE_HYBRID_RESPONSE_SIZE
+    let resp_msg = resp_raw.clone()
+    let resp_len = resp_msg.len()
+    dev2.peers[0].cookie_generator.add_macs(mut resp_msg.slice_mut(0, resp_len), 1000)
+    assert bytes_eq(resp_msg.view_of(), hex_vec(c.response_hex).view_of())
+
+    // Initiator consumes hybrid response and both derive identical session keys.
+    let pid1_opt = consume_message_response(mut dev1, resp_msg.view_of(), 1000, wall_ms)
+    let .Some(pid1) = pid1_opt else { fail Error.BadKey }
+    assert pid1 == 0
+    assert bytes_eq(dev1.peers[0].handshake.hash, hex_vec(c.handshake_hash_hex).view_of())
+
+    assert begin_symmetric_session(mut dev1, 0, 2000, wall_ms)
+    assert begin_symmetric_session(mut dev2, 0, 2000, wall_ms)
+    assert dev1.peer_session_is_hybrid(resp_pub) == .Some(true)
+    assert dev1.peers[0].handshake.local_kem.len() == 0
+    assert dev2.peers[0].handshake.remote_kem.len() == 0
+    let .Some(k1) = dev1.peers[0].current_kp else { fail Error.BadKey }
+    assert bytes_eq(dev1.keypairs[k1].send_key, hex_vec(c.init_send_hex).view_of())
+    assert bytes_eq(dev1.keypairs[k1].recv_key, hex_vec(c.init_recv_hex).view_of())
+    let .Some(k2) = dev2.peers[0].next_kp else { fail Error.BadKey }
+    assert dev2.keypairs[k2].is_hybrid
+    assert bytes_eq(dev2.keypairs[k2].send_key, hex_vec(c.resp_send_hex).view_of())
+    assert bytes_eq(dev2.keypairs[k2].recv_key, hex_vec(c.resp_recv_hex).view_of())
+
+    // Transport datagrams are byte-identical to Go wireguard-go vectors.
+    let out1 = DatagramArena.new()
+    let out2 = DatagramArena.new()
+    let pkts1 = PacketArena.new()
+    let pkts2 = PacketArena.new()
+    let ev1: Vec<Event> = []
+    let ev2: Vec<Event> = []
+    let src_addr = std.sys.SocketAddr.localhost(41641)
+
+    let ip0 = hex_vec(c.transports[0].ip_hex)
+    dev1.encrypt(ip0.view_of(), 2000, wall_ms, mut out1)?
+    assert out1.items.len() == 1
+    assert bytes_eq(DatagramArena.view(out1, out1.items[0]), hex_vec(c.transports[0].message_hex).view_of())
+    dev2.decrypt(DatagramArena.view(out1, out1.items[0]), src_addr, 2001, wall_ms + 1, mut pkts2, mut out2, mut ev2)?
+    assert pkts2.items.len() == 1 && pkts2.items[0].peer == init_pub
+    assert bytes_eq(PacketArena.view(pkts2, pkts2.items[0]), ip0.view_of())
+    assert dev2.peer_session_is_hybrid(init_pub) == .Some(true)
+
+    let ip1 = hex_vec(c.transports[1].ip_hex)
+    dev1.encrypt(ip1.view_of(), 2002, wall_ms + 2, mut out1)?
+    assert bytes_eq(DatagramArena.view(out1, out1.items[1]), hex_vec(c.transports[1].message_hex).view_of())
+    dev2.decrypt(DatagramArena.view(out1, out1.items[1]), src_addr, 2003, wall_ms + 3, mut pkts2, mut out2, mut ev2)?
+    assert pkts2.items.len() == 2
+
+    let ip2 = hex_vec(c.transports[2].ip_hex)
+    dev2.encrypt(ip2.view_of(), 2005, wall_ms + 5, mut out2)?
+    assert bytes_eq(DatagramArena.view(out2, out2.items[0]), hex_vec(c.transports[2].message_hex).view_of())
+    dev1.decrypt(DatagramArena.view(out2, out2.items[0]), src_addr, 2006, wall_ms + 6, mut pkts1, mut out1, mut ev1)?
+    assert pkts1.items.len() == 1 && pkts1.items[0].peer == resp_pub
+    assert bytes_eq(PacketArena.view(pkts1, pkts1.items[0]), ip2.view_of())
+}
+
+priv fn hybrid_vector_case_no_psk() -> HybridVectorCase {
+    HybridVectorCase {
+        name: "no_psk",
+        psk_hex: "0000000000000000000000000000000000000000000000000000000000000000",
+        initiator_priv_hex: "2876dd44ac4cf9287d4e7d1b867b21450026fff7e58d5cfe5a185cd8a3318246",
+        initiator_pub_hex: "04ed22bcbbb93a05a7929658710550d93e8f65b166ac182c24dbf2f21b22bc30",
+        responder_priv_hex: "90a8d172201bae1a432ce31fb903aa0c7b405256c9b340ac87327d655450ad6c",
+        responder_pub_hex: "1e4262d73b8d2a20f83a45dbb23a59304cc320270ed3d19ecbab43e0a934e200",
+        initiator_eph_hex: "00762816b8dc9d977c3178af998649f3cc4c4fc7ff5508428282322973e4e158",
+        initiator_eph_pub_hex: "0851b96473826d409f7c60db03be2929033c39fdbc7c76d79dfa8fcadcd85a54",
+        responder_eph_hex: "00f1793072ee737cdc563ccdfa68525c1688ba2af9bfdaf330d716d231370a6b",
+        responder_eph_pub_hex: "84bd8a7db773a39c44e5729116763e72f92d2317d123cbda00b1e7af9cb98932",
+        initiator_kem_seed_hex: "1f00bf6de8fcda2f09bd45444410b668dd0d3113baa8647bdcb3109186a8e5ca02224b0e7f15d24e8991cd1e60cfe803901dda1151104e40b131a2acd30cf8c4",
+        responder_kem_m_hex: "e1c7f7045c02ced8d2c82dfc8177976d84680406c7772ade6edb8896b650a296",
+        initiator_index: 287454020,
+        responder_index: 1432778632,
+        timestamp_sec: 1735689600,
+        timestamp_nano: 301989888,
+        timestamp_hex: "400000006774858a12000000",
+        initiation_hex: "01000000443322110851b96473826d409f7c60db03be2929033c39fdbc7c76d79dfa8fcadcd85a549bf8c6e20d09c61f096d8a3f80d335d9877f2215f1da923d32cb8b17f8bd505b5c874c87ea5d727838ac3fb27035f39aa5b4498f6c2617a2c2ade96693de3e869ef1f5ca462ddb27f9da482581bf594045a6060ec477660c60b842d5a02b79e439ad9a65a34ab7ee0a473dcfe3f7f9165316610376d4b104cba8d3b719e37414f662bd33bfd068f1d7d124b89631f7e1672206108067e623435da7a916e7c4d8df6765cb4a026dfaf0ce0a7293725101226a21f474bc7386c2d22cbfbca8a4d52250aaa392070a7786e9223d42412e1550894764b6e17f9ae53844a588bed529ddbed55fcb71f038541519d050606dd05f0496c4300a5e7dd19d2d5ffd548792a3da48cdb14a40792baea2eda5cf5f5237b1d20e13bcd6b4a61099bca3d6cfe3ff8893be64360a6d1f778683b62841e3378538a32cbb51d985b35829fd9d448effdc3c76d67d372477e8d5eabb722c4917e18fe8b5c75c43ecbec7ac3ae141f2acd1deecd0b6a2b4b2de47c65548fb8888680c715be5df955f98de5814e898e75f42c34d15b0fe665a373961e63dbc552b3c340b5c282ee64dc42516d694440ff407334afd7d658d4691f982ed8857f6d8efe04bbebf09870ae44fe6dfdaa883ea1782fc89b2865c3a9866a956f4ca102b8e4727194fbaa033dc859087d15a3065d9d4500f1e4416f614077b13b5757624777d7dd29757417d38b772016450587e0e34483e95aabb1dca82a629b4db191bf1f39ea55a8b1ed211e896bf139561adecc964f5a735f2f1c845dad4944fe5484cc752fd6828da26674301c9b36e43b97a11775d34a4ba1659d3cc4a6cff75110c40a0c936e9aac23b0095df50c0263eabb4b6a06a9f79c6c7792ef3b24c9f78c208e7eca425682c800c52b2935709d60b502be8ad973861cde73389e900bb9474c48ed04db2ee93e5df98434518a1c7f968c1ff33342c6640ca08eeeb5e13ad6ade5be63b19cf3962828c51d7e4da3fa55358adbb876306a5421f59e9d6bf8e49ebab4f829e7aaf35d351234ac38443882ae5449d949c3c07ec23c7f2c6e39782f9f2f194cad09eedee7c98bc2fe41112d4fd8dfa944e0aa744f0a5ba786f039c5a576ff139b4f4c08af1ad3b9a5ee99ba33d4482512d40ad1ac6197670bcc9b24b11ed2091470797a90309788f3357b50cf27c18264361d8d2419c03fddc96dc795f0342fb0771b70a3fe83175a4e0c4763a427b63f65330f9c639c6fd21f3e5450012a8b6c71b9a7191ff24cf4e059257d89416c75d9a4124ac76c0f86b18c62f2f180bf959a6b7d36d982dffe950e1a3d98fd38d69089177ec0e10a0ae2d4e0f6a662302f0ef48895aff206b7f987374ac539f685082c9499e751bfd5b42c08661474957545f462e696be1b35cc248a31ccd68b815c753f4fbdabd4d2f612f8418dbd16024daa035ca9999fed36222d8227c474950e22e5c981673a16a4bffddc975ea957adc15685844d8429bcd755ad4beb56ecb20ee9db2baff1f3b17f11f832f81fd34670bc604a86735a79ce99309366bb36f263c0f494000546b85e41289ed98b97d7694e9c75843ecd7cc244eefab6b0e6c41c432d4611cfbd09530cd7d25ba29ffc0a72936e94baadc56460aebe5bcea386071f592ab57a367130e197c10b1686d655ab3d6b7c42debc67e625cfa6fc16bc1b746246e5bc3378fe5d85f0da5a1cabf3ffc9212d37476f125c93f1e4bea7eadee780f19c0dad1ccba48f4aaf80f71f41da6a666af61dc803577fda3c56268825f1f0dbb117fef197924201f6af4fa8c45aa1223bf3e132cb9759c310761337d7f5e9000000000000000000000000000000000",
+        response_hex: "02000000887766554433221184bd8a7db773a39c44e5729116763e72f92d2317d123cbda00b1e7af9cb98932a775f0207498a7d7315f8dbc20418ae25c50f203a4ff1de497ad0bb34e4e13a796b4121176f3c3ed275a5ddac5c2c9c7bb47e07022e20260f0ede9747eba9c746f36eb06fb549605160363a2b22165c8a0ec644ed85b8a511eae2d48428fd8af2dd0c22e95675407b7b1dc68cd34a8cf2c7a92bd1f41a9e0f265cc8e9cd74f0dbda4775fcf309c71049941dc3048c5bf26c94a272f6e913717694f31a6971cbb57b6f73aa31df3d8d878d1c2bbc4f77d899eeb108ddd340460c7b32c878cad5742a40a4544c1d092fb8016fef852d9fecf5185549cbe283d54fcff692cae2f90b42646f1a29d23e217beb675925466965ea6b9a9962421b59fe3215f988e5f7ffd97e2c3eed68af1e98f9eb8f208cfae6ee89cda7c3c09231c10790b718a128284bf7890571d925257bff2acd025b26ecd409ed4124445af8f896eb57d13eea4c552b7bd14151ca05ea81b4edd660c54c54ad1f94cc05618b26aab8971242914aaa3ade3dba5856ee9968e51b7c518f999e6cac640993adb313fc7e1d2edd1a56d23f217aec0e8a3718665f697e15fc1100e45075beeadbc187062cbfbd6c595b0c05273a1b4b963f9679288cd10d5d8490dc297a1894d53edd3a1fdf7bdd12f98e20705afc8b648822a8c65631b70ecdd6ddf5b7c1aa0e7a2d48709966285bb6a12c4d8124cd492da075146fea729ef7e3333c0ac508723db0443bbcc8585d498269590c7a27de7d97724653a9421de9f4fb326bdb3227675ab609b2c8fd0124698238f57287d72179f35df541e785eaeb62c21aa11ef0f5571417fee3527888c928b442ae76e23de0ba38c22e70de5ce4a0db70fce2dad3761d204729efb94d047f730627977ec376349fd4374524753ed6124ce5fa8a72a215b6ae36d6c7a3c452609fec1b218ac53a63861d21f41a3d1a222fae08e050c778d04cdef5a02f7cb79c64a82602532e2aea05fc5a4d0fdec9fad40a91743a9042491f55831cfa7721667a70db5a613facd0408439dc1a251ff8c8a77510bf7c4bd6d426b20b58466790cf2684494dd804369937bd0a7e317fb80474d16da6d0c148c57f42829c38250364bcfc74c18c284c840f0d4a6ea768d9bf9aace97e0811a29b97a6b23d75fb5825d2e56e54ace426ca773713288ce6cc6481efe4b21c1796da46c5bd9f9cb474a44a4ea742d5bf5213adb29e01c3eb6b3b23bc64703ac29b24d3bb38a9af3ba0ce8ace4b0a970c908545e97dda9c2f3dff979eb517fe261f22d2da115b4bc0add00d61cfa62a8018a025e9c50e524abedb771e6cdece86179ec09a6492fde34bedc4d9c5463bbb7a9528138a6f9c5946aa5a7b4b4a168db3d506445a1a02cb954b44f7045d1dcaa4c671ac7c4c14f1e77a9514822ec4419414102b2dc846712542bdc39f1d25b064a17cc05bf6d7eacf837841cd557b4d6a610533ee14e3cb7371fc6d662c45ab62abb414ae04091f6872878dc380429a0f0fc97d90ada3b4000481fedc08b66405c7e7925d58f2d17486859e4b83aaa037441fd47c5258bf74e385e8434c2466868670c485d44ade170cc7597a572d2d5d0ae07ff2f6bd05b564875b3308f7b5e5d5155f5ce00000000000000000000000000000000",
+        handshake_hash_hex: "4d6193bb3dc2d4562d5cd03e3fd88276ef5efa42a2a7369c6f1c9c2430e7c3d4",
+        init_send_hex: "81719443b287501596f486afc005300b91c263216b38f0f0c0c7fbd436e2dc4f",
+        init_recv_hex: "819fd0900d45d5e6a13baf185a2b65016bb3b2fc6857729233d468cbb56dcd60",
+        resp_send_hex: "819fd0900d45d5e6a13baf185a2b65016bb3b2fc6857729233d468cbb56dcd60",
+        resp_recv_hex: "81719443b287501596f486afc005300b91c263216b38f0f0c0c7fbd436e2dc4f",
+        cookie_src_hex: "3132372e302e302e313a3431363431",
+        cookie_secret_hex: "a26b665f0caecc0dfb7de7aba318f59388b578cd2e70ee5d10acf3cc3ce603ab",
+        cookie_hex: "0b2efde9d7a4ca5099fb305c39ddab8a",
+        xnonce_hex: "f1663eb5fb0ca239ace472620ce89cff75dd4b71f4926897",
+        mac1_hex: "23bf3e132cb9759c310761337d7f5e90",
+        mac2_hex: "8ee652285097e596f01cecd51cdb0eef",
+        reply_hex: "0300000044332211f1663eb5fb0ca239ace472620ce89cff75dd4b71f49268979f0ef540fc964c69d5bcf3b20d035ebf3e33e704cc2e77a73a614e812a4164f1",
+        init_with_cookie_hex: "01000000443322110851b96473826d409f7c60db03be2929033c39fdbc7c76d79dfa8fcadcd85a549bf8c6e20d09c61f096d8a3f80d335d9877f2215f1da923d32cb8b17f8bd505b5c874c87ea5d727838ac3fb27035f39aa5b4498f6c2617a2c2ade96693de3e869ef1f5ca462ddb27f9da482581bf594045a6060ec477660c60b842d5a02b79e439ad9a65a34ab7ee0a473dcfe3f7f9165316610376d4b104cba8d3b719e37414f662bd33bfd068f1d7d124b89631f7e1672206108067e623435da7a916e7c4d8df6765cb4a026dfaf0ce0a7293725101226a21f474bc7386c2d22cbfbca8a4d52250aaa392070a7786e9223d42412e1550894764b6e17f9ae53844a588bed529ddbed55fcb71f038541519d050606dd05f0496c4300a5e7dd19d2d5ffd548792a3da48cdb14a40792baea2eda5cf5f5237b1d20e13bcd6b4a61099bca3d6cfe3ff8893be64360a6d1f778683b62841e3378538a32cbb51d985b35829fd9d448effdc3c76d67d372477e8d5eabb722c4917e18fe8b5c75c43ecbec7ac3ae141f2acd1deecd0b6a2b4b2de47c65548fb8888680c715be5df955f98de5814e898e75f42c34d15b0fe665a373961e63dbc552b3c340b5c282ee64dc42516d694440ff407334afd7d658d4691f982ed8857f6d8efe04bbebf09870ae44fe6dfdaa883ea1782fc89b2865c3a9866a956f4ca102b8e4727194fbaa033dc859087d15a3065d9d4500f1e4416f614077b13b5757624777d7dd29757417d38b772016450587e0e34483e95aabb1dca82a629b4db191bf1f39ea55a8b1ed211e896bf139561adecc964f5a735f2f1c845dad4944fe5484cc752fd6828da26674301c9b36e43b97a11775d34a4ba1659d3cc4a6cff75110c40a0c936e9aac23b0095df50c0263eabb4b6a06a9f79c6c7792ef3b24c9f78c208e7eca425682c800c52b2935709d60b502be8ad973861cde73389e900bb9474c48ed04db2ee93e5df98434518a1c7f968c1ff33342c6640ca08eeeb5e13ad6ade5be63b19cf3962828c51d7e4da3fa55358adbb876306a5421f59e9d6bf8e49ebab4f829e7aaf35d351234ac38443882ae5449d949c3c07ec23c7f2c6e39782f9f2f194cad09eedee7c98bc2fe41112d4fd8dfa944e0aa744f0a5ba786f039c5a576ff139b4f4c08af1ad3b9a5ee99ba33d4482512d40ad1ac6197670bcc9b24b11ed2091470797a90309788f3357b50cf27c18264361d8d2419c03fddc96dc795f0342fb0771b70a3fe83175a4e0c4763a427b63f65330f9c639c6fd21f3e5450012a8b6c71b9a7191ff24cf4e059257d89416c75d9a4124ac76c0f86b18c62f2f180bf959a6b7d36d982dffe950e1a3d98fd38d69089177ec0e10a0ae2d4e0f6a662302f0ef48895aff206b7f987374ac539f685082c9499e751bfd5b42c08661474957545f462e696be1b35cc248a31ccd68b815c753f4fbdabd4d2f612f8418dbd16024daa035ca9999fed36222d8227c474950e22e5c981673a16a4bffddc975ea957adc15685844d8429bcd755ad4beb56ecb20ee9db2baff1f3b17f11f832f81fd34670bc604a86735a79ce99309366bb36f263c0f494000546b85e41289ed98b97d7694e9c75843ecd7cc244eefab6b0e6c41c432d4611cfbd09530cd7d25ba29ffc0a72936e94baadc56460aebe5bcea386071f592ab57a367130e197c10b1686d655ab3d6b7c42debc67e625cfa6fc16bc1b746246e5bc3378fe5d85f0da5a1cabf3ffc9212d37476f125c93f1e4bea7eadee780f19c0dad1ccba48f4aaf80f71f41da6a666af61dc803577fda3c56268825f1f0dbb117fef197924201f6af4fa8c45aa1223bf3e132cb9759c310761337d7f5e908ee652285097e596f01cecd51cdb0eef",
+        transports: [
+            VectorTransport {
+                ip_hex: "4500002300000000401100000a0000010a00000277672d6879627269642d74722d3021",
+                message_hex: "040000008877665500000000000000001539f45c2a2d07cfc5b2e9dd9c5b9e13651fa84d153d90d202da6f054468bc6d44be24b3a8e1965309961e6b9910c167ac7c1239b5929772b647cdd902b52442",
+            },
+            VectorTransport {
+                ip_hex: "4500002300000000401100000a0000010a00000277672d6879627269642d74722d3121",
+                message_hex: "04000000887766550100000000000000e32aa63bcc55c7f8ca7205860ff767fa271d1466ae44d42eb45f77a7088fc194662ec08bbcd6a01a95205a5fc58f1a13edbbe1de09331cbdc4cb583312f9b570",
+            },
+            VectorTransport {
+                ip_hex: "4500002300000000401100000a0000020a00000177672d6879627269642d74722d3221",
+                message_hex: "04000000443322110000000000000000c6c6b54841e312541b2415b81690a64b7a4d038a11d3303ac18379bc18f69b38000672f983178eb6b0e56dcbce661878de3350a3d2697cb0a18487056b989f26",
+            },
+        ],
+    }
+}
+
+priv fn hybrid_vector_case_with_psk() -> HybridVectorCase {
+    HybridVectorCase {
+        name: "with_psk",
+        psk_hex: "78fa5ae11aa154cdc5b1bc1c62848ab188545df3f784dbb671a2a4531e87530d",
+        initiator_priv_hex: "98ac635685b2128b658c26a51793034c1cec7918486ce7a3b6cd332ee2b5ed79",
+        initiator_pub_hex: "e275dd731aed0901ddcdd8e30c3a6510209cd79d3c559dd9729fdd1ee0b3ea15",
+        responder_priv_hex: "d0de5a572582574d73568a72ee8c0331e8979a3ae8caf933dd645048d98ff15c",
+        responder_pub_hex: "5a748624175fb06e4be0def7fff87e31805389577d38b83066990a780f612543",
+        initiator_eph_hex: "d05b44ee2b3b742b47188a2a192e5bfd085057c3cc406e2b72dc139140e0dc69",
+        initiator_eph_pub_hex: "ae1e6d3d8b1986a233a79d9d9047f6ff86648f6d77c2d27e37dfd0fd383c934f",
+        responder_eph_hex: "38c40d41deabfae2dee738a23d1a261442c102aa7b301c616972c092e6c53751",
+        responder_eph_pub_hex: "ebd01c99d0a0d0da84c44824615546eef26bcdda882f0458c9c991fd6198bf58",
+        initiator_kem_seed_hex: "ab6c7d736f021ea3f06e5ff71648fa40c633cdc453aa9dfdc8f730a3d5edb54ba64e47203016e5798273f1834be8fb795470a4b2487e884f87a877a92f0b7335",
+        responder_kem_m_hex: "3184a82fe45635f7a5e5b286e1be6209d461e9f89968ccf8cb19653ca6a6d9b9",
+        initiator_index: 287454020,
+        responder_index: 1432778632,
+        timestamp_sec: 1735689600,
+        timestamp_nano: 301989888,
+        timestamp_hex: "400000006774858a12000000",
+        initiation_hex: "0100000044332211ae1e6d3d8b1986a233a79d9d9047f6ff86648f6d77c2d27e37dfd0fd383c934fc621248fd9e103488971468c390e9af52208fedc5f2989d700bd643850083e50660bf26d4443a366293bad82755f3b24fd637e03aaca8c8aaccc1197d5e1ca12ae0046ff45aa5de6cee72de16d5f5a8df4be39452d52b6858e4ef4d7b90e68c16df0091bc96e150ecacc608b0221f4c1f53658c7f4f809b95431e9e2fb44ebeed0f3e3d4c414c4d348a9cab3db3e92e59b4c0da79f0a9d7453719850c40d03ccda7ea9c0edfb46ea4d3fd9741da5d6c8f8d9f5f6b0406892b86a369009294626a38860d0ed08e7d5d97b97f84d9c72a88bd39e1623730cb8d12a4e5ff97e48df04f02e124702c905a37fe803b4d09c55777723e854a040625d816d298f8fdf36802ad44f479cf7832aa528a57700c114d7fe6f58c6cf7c9162c1a4b66834f41d7d10c4905b4c4ec04ee66cc477116951bec72418c2374f721d9f604637aa253457bd55030e997c317c611d357c9c53f511545ad49bed93d8a1ff3ea181cfe0bc492d14d124c82f3e8fd363121b5333217c5aab6b59b2e380cb8eae8c0ee0c6519a31117068688d5f9a9e036722171944b21478bdb7634a79205c05d839c56859781963e3610d1ec8d9b47db584c130fe457dd1a07791fde9acfec86f1b1a5312f3a9b4fe0c1c0b0e97983c819e661765544f67cd37dc3bf01dba42b7e0c46e14c640d21f15e7f9ae88230623b1a6c05e6c15fb213346a49b6cf4af13b1297ab3cd93ce1788af1c63e37a77d65f6545e236a576f55fbb37f2aff3d4743ed8717673090d8ff9dc455a4c89490816150f8d21bbf753e32be54db5100e6849bcb6ea751737e21e8807e8de080c9bc0de9d8d68e4e0a47de88f2787e005e4c3794654574e6f048effecf274b8b737fa92a8ed91604d24ce2349900bdc9a422aa02f48876c32ac9cf5dd1d313390f434b14d550d4847249f70d7eb4e534658aed0dc8c90642c3e2df7e8d7b847662f104c30fa71604aae74cecda873ccf929bb8d852865450e3b23d0b5de1a16b4714526b3e80cacbb26f5f6eefcc0f7bb9baa20dc936347f2f8a1334687eeef4dec607e0eda65c7144d24a4ba45dbe3fceb52cfec4a2f794bf27566d358e74b144496290045ccec9d260c18e67a3de90936391b7d1c068c85afaa19382b27c049f7566b22e2b3768e6b94b0fee98c0e5fda2fe1b723002338fe46cb1b012996c835fb8a26b583a61f18fe7399f595f2022c5ea98e5acbee14cf2089776bd3a71e8a1bd196f548e52aaa55f39ac2f0d675264185fbb780e5c2021ba51e2759e3b43b73fec114d51e2d3820bc5bee19d5d1123efd85eae45505033bc7bc17b2db38d589957d5b69fb349fdc120efbbda4e52862dc8e77a154426f10316d3168d837185073eb0aa74485f652a7e8432d575dcb0498dce54fee48947dcbc7f45259008695c2f43244234c972869b8993f1cda5e14f448be830311c1d7199fc4c4c2427d10252d08af2afaca1b65dbcf1254f5a523a63d7fc2053b35997b2ab59c20ea5307c6fedbb2df05dbeac4af9d5bc0f8072637e224795f18195649e0ed0a220beff65867d1f788ab449dee8f1bb15435bedc3a65f67baad49d8ac09d7748247efd093f094d217964f01269c53b520f79f364cc8ab8a6cdb3e8370324d94847909bfb03ef32c61cd59da8213bd81ade593806c8eb6393ea2e14bca6011df490f895729b9fbac6ce809157022b8d68c9819b96c9a7aa210f942ff4ed9c5d05a73ca769a10f20ae7602c3c44b5426e0a74239146f1538c1680d66ce6dc0275e053fa2a2dd3ee87916227b8d008b0c113d1a01494476e26234232afa8dded06f3fd3be00000000000000000000000000000000",
+        response_hex: "020000008877665544332211ebd01c99d0a0d0da84c44824615546eef26bcdda882f0458c9c991fd6198bf58e2503fa56de4391d05ee4bb05cb55a89d2177416e4f0ebec370b5c585a80b99c1ba0c622cc34311fc148633cffc2c2600122f84c6fd14289b43171d5235109647a4cd5f7dad7e0c17d9ad1960c548b6340d2c5883e177dc3b7fe2c4704ebb2d16bc7b75a26ba4b8305569d17fd363ca58055321b90a15c362c57705656ff146352d0100516f981e49166b8a439ac6f904c0020f4091c17a5667f78596542219ba7412f5e21a05cc0fa899a92f5b1279a3916398ae7e80febf5045a2161e58fb6e0fabedfa84ab269393337cdc530150f395e8407d1ab8f2fd00e4e1a03105459f80238b2c5853e1a70d10aea3874ac222015bfe18b12b50591ed296a56580ab9dd70ef53666895b954cc1b4cce96cc59d370df78ac9ec00ffaa5dd32041040de940f2dc0a3d4b96bdff4b715d3bf73a206ddaa81ed87b18b47a1931c427cabd9d65bb80f23be11a88c4b97dea94ef5ff1d1a94fd80584c1b774c17ae0697b6551e98ac092490dcffbd927f6742ac1bc007cad9ead68778912447f208126cbe6d88aa31db6fd76ab087effb8a18cd6b412ec16c7b1df6649c858bc8b6b54e692198e804b7280c95d497f8ac0aa7d27587fa828804aa9905ce94b60a717ba22d358df609dde159b949c6ee8bd284349915583c0cbd6e38d5fc21e1065cd9481fffbbd0a14f8991820802cd19bf5892f0280fc654b98014e6c61e5ecd4b69cd95ad3c1d65d00d27bd26e765de222aec8335cc251632c86f4537e1b298aaa2726b1dc1f76ff7caaa8960a2a79fea9ffa148570963c29dfdee2d02c20a3e82ac8c7705c38514023fd6d30909b061915852cfe00dd3cfe9a4a7ff397b176f93d9b79f3bb2ba90b6c51c78988d095890a9827d59ce6fd9f0062a4b6f07eccb7312c98e69e2c6d0e8d95234ebe227c39d3fad6791b030383f56075dca81f0fa67a205fb71e1836ddcd74b1ed143a00822c027a47b09763e86e76d553f6339df970834588944d71c326f454ef2b47607bd963dc8eeeab3b132c1d79eccaf42390a6effb4bb94d7298949380065273515220c627d563d88d852fa3c0a7725cafc7f6e63e26e1b224ef654409776665a8e2f5007ce07517618cd34c4f0e7cb1c141f1fdc667d68841031e4ba8a207a4cf94d2bffdd633cc6cbef6b1ccb4d93b296b992faba363f47cf6aaa2c43f1b324205364a89843c5976b62331079cd87c4dbcb8c15a9d1a7a878487786119eb1ead8cefa7bd98093e7462fbafdfa50e010a3aff101dc49eb5ef53a7cff798fe8b658f9e149fce26071bae694ace4c9f7ea6aa051c3f816614682c1a0bbc177efa5af83b73594345c61018b32fe58f76ddd21ee6f2056c05a848256b2432cd77d9836a7f53999097066923d0edeac5466b2c26cb2231c761dda7569d09ec1816a6ef175bfe372a0be10d9882c3f803bf10156c0bf5412a8fc2923da5547eda0abfbea135be122a371ac44eeb1d55005eb9939a3a898a0459b088fb60aa61345ae47c54dadf3f8428093cbef1f46d45b3725777be77ef3e116448001dd5027129e0105eeeea8e87863537536bbd2af728899a8bfc325aad37e0881f6c18fe85fd10b348b3ab6f5b00000000000000000000000000000000",
+        handshake_hash_hex: "c04298b7dcdb0b36a4ccb04c74e98d5f05d6209cc227dbb882080cb09b333b38",
+        init_send_hex: "8deae8244df9d4fbc4656776bb1b40e54ab2e8b752c58c5f9ceb921baf75e827",
+        init_recv_hex: "1f27f9b52c2748ae1e1117596572945457340d813ed4e8e590868bc96b5f9da9",
+        resp_send_hex: "1f27f9b52c2748ae1e1117596572945457340d813ed4e8e590868bc96b5f9da9",
+        resp_recv_hex: "8deae8244df9d4fbc4656776bb1b40e54ab2e8b752c58c5f9ceb921baf75e827",
+        cookie_src_hex: "3132372e302e302e313a3431363431",
+        cookie_secret_hex: "b7012aa4d0c49abc9bf3c0a6557a9b9f25841ccb8fe9b046fdb7e4554b42c723",
+        cookie_hex: "5c36a2ad2f41c719f9cc94b5e3c306c0",
+        xnonce_hex: "5a0f0a60c0d90d13687aff5bce130003a8fde932642ffd32",
+        mac1_hex: "494476e26234232afa8dded06f3fd3be",
+        mac2_hex: "b3f4605a8f63191e394b3ffc02f9f47d",
+        reply_hex: "03000000443322115a0f0a60c0d90d13687aff5bce130003a8fde932642ffd3250fd8a3927b5ecc537a2dd3efc6f60e557fcf05f06a190183d1a70ba1c86401d",
+        init_with_cookie_hex: "0100000044332211ae1e6d3d8b1986a233a79d9d9047f6ff86648f6d77c2d27e37dfd0fd383c934fc621248fd9e103488971468c390e9af52208fedc5f2989d700bd643850083e50660bf26d4443a366293bad82755f3b24fd637e03aaca8c8aaccc1197d5e1ca12ae0046ff45aa5de6cee72de16d5f5a8df4be39452d52b6858e4ef4d7b90e68c16df0091bc96e150ecacc608b0221f4c1f53658c7f4f809b95431e9e2fb44ebeed0f3e3d4c414c4d348a9cab3db3e92e59b4c0da79f0a9d7453719850c40d03ccda7ea9c0edfb46ea4d3fd9741da5d6c8f8d9f5f6b0406892b86a369009294626a38860d0ed08e7d5d97b97f84d9c72a88bd39e1623730cb8d12a4e5ff97e48df04f02e124702c905a37fe803b4d09c55777723e854a040625d816d298f8fdf36802ad44f479cf7832aa528a57700c114d7fe6f58c6cf7c9162c1a4b66834f41d7d10c4905b4c4ec04ee66cc477116951bec72418c2374f721d9f604637aa253457bd55030e997c317c611d357c9c53f511545ad49bed93d8a1ff3ea181cfe0bc492d14d124c82f3e8fd363121b5333217c5aab6b59b2e380cb8eae8c0ee0c6519a31117068688d5f9a9e036722171944b21478bdb7634a79205c05d839c56859781963e3610d1ec8d9b47db584c130fe457dd1a07791fde9acfec86f1b1a5312f3a9b4fe0c1c0b0e97983c819e661765544f67cd37dc3bf01dba42b7e0c46e14c640d21f15e7f9ae88230623b1a6c05e6c15fb213346a49b6cf4af13b1297ab3cd93ce1788af1c63e37a77d65f6545e236a576f55fbb37f2aff3d4743ed8717673090d8ff9dc455a4c89490816150f8d21bbf753e32be54db5100e6849bcb6ea751737e21e8807e8de080c9bc0de9d8d68e4e0a47de88f2787e005e4c3794654574e6f048effecf274b8b737fa92a8ed91604d24ce2349900bdc9a422aa02f48876c32ac9cf5dd1d313390f434b14d550d4847249f70d7eb4e534658aed0dc8c90642c3e2df7e8d7b847662f104c30fa71604aae74cecda873ccf929bb8d852865450e3b23d0b5de1a16b4714526b3e80cacbb26f5f6eefcc0f7bb9baa20dc936347f2f8a1334687eeef4dec607e0eda65c7144d24a4ba45dbe3fceb52cfec4a2f794bf27566d358e74b144496290045ccec9d260c18e67a3de90936391b7d1c068c85afaa19382b27c049f7566b22e2b3768e6b94b0fee98c0e5fda2fe1b723002338fe46cb1b012996c835fb8a26b583a61f18fe7399f595f2022c5ea98e5acbee14cf2089776bd3a71e8a1bd196f548e52aaa55f39ac2f0d675264185fbb780e5c2021ba51e2759e3b43b73fec114d51e2d3820bc5bee19d5d1123efd85eae45505033bc7bc17b2db38d589957d5b69fb349fdc120efbbda4e52862dc8e77a154426f10316d3168d837185073eb0aa74485f652a7e8432d575dcb0498dce54fee48947dcbc7f45259008695c2f43244234c972869b8993f1cda5e14f448be830311c1d7199fc4c4c2427d10252d08af2afaca1b65dbcf1254f5a523a63d7fc2053b35997b2ab59c20ea5307c6fedbb2df05dbeac4af9d5bc0f8072637e224795f18195649e0ed0a220beff65867d1f788ab449dee8f1bb15435bedc3a65f67baad49d8ac09d7748247efd093f094d217964f01269c53b520f79f364cc8ab8a6cdb3e8370324d94847909bfb03ef32c61cd59da8213bd81ade593806c8eb6393ea2e14bca6011df490f895729b9fbac6ce809157022b8d68c9819b96c9a7aa210f942ff4ed9c5d05a73ca769a10f20ae7602c3c44b5426e0a74239146f1538c1680d66ce6dc0275e053fa2a2dd3ee87916227b8d008b0c113d1a01494476e26234232afa8dded06f3fd3beb3f4605a8f63191e394b3ffc02f9f47d",
+        transports: [
+            VectorTransport {
+                ip_hex: "4500002300000000401100000a0000010a00000277672d6879627269642d74722d3021",
+                message_hex: "0400000088776655000000000000000014db32c2c6c3af2ce55acfe1a492ea439aded93d1fa21e1bca3e9c08a6875ccf926f5be70bf1e4b771614427e09a45d2fcf82b640d028fea089dcd08ba98537e",
+            },
+            VectorTransport {
+                ip_hex: "4500002300000000401100000a0000010a00000277672d6879627269642d74722d3121",
+                message_hex: "04000000887766550100000000000000f7779868ac4330b7dbabc5b9d6a58c46c131380ee27c111016e01da8d39d558fbfb2be57f280a479e62ea78f4aa1af85697934a32fc0d305b0bfc74a12cb062f",
+            },
+            VectorTransport {
+                ip_hex: "4500002300000000401100000a0000020a00000177672d6879627269642d74722d3221",
+                message_hex: "0400000044332211000000000000000009e0ea1ef1a7e8e52bcc5c5655ae937a3bb3b232efdb65f9efd64bb54722bfbb5d8db23132160a5ca9f9a8d2ebcb50fa447abff0b245842c845ded2d7927160c",
+            },
+        ],
+    }
+}
+
+priv fn make_hybrid_pair(psk: Option<[u8; 32]>, hybrid_a: bool, hybrid_b: bool) -> WgPair needs { std.sys.Random } fails { std.os.Errno, tskey.Error, Error } {
+    let a = Device.new()?
+    let b = Device.new()?
+    let ska = tskey.NodePrivate.new()?
+    let skb = tskey.NodePrivate.new()?
+    let pka = ska.public()?
+    let pkb = skb.public()?
+    a.set_private_key(ska)?
+    b.set_private_key(skb)?
+    let ips_a: Vec<Prefix> = [Prefix.v4(10, 0, 0, 2, 32)]
+    let ips_b: Vec<Prefix> = [Prefix.v4(10, 0, 0, 1, 32)]
+    a.upsert_peer(PeerConfig {
+        public_key: pkb,
+        allowed_ips: ips_a,
+        preshared_key: psk,
+        persistent_keepalive: 0,
+        hybrid: hybrid_a,
+    })?
+    b.upsert_peer(PeerConfig {
+        public_key: pka,
+        allowed_ips: ips_b,
+        preshared_key: psk,
+        persistent_keepalive: 0,
+        hybrid: hybrid_b,
+    })?
+    WgPair { a, b, pk_a: pka, pk_b: pkb }
+}
+
+test "wireguard hybrid golden vectors no_psk" {
+    provide { WgRandom(5) } {
+        check_hybrid_vector_case(hybrid_vector_case_no_psk())?
+    }
+}
+
+test "wireguard hybrid golden vectors with_psk" {
+    provide { WgRandom(6) } {
+        check_hybrid_vector_case(hybrid_vector_case_with_psk())?
+    }
+}
+
+test "hybrid handshake establishes session and transfers data both ways" {
+    provide { WgRandom(101) } {
+        let p = make_hybrid_pair(.None, true, true)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 48)
+        p.a.encrypt(msg.view_of(), 1000, 1700000000000, mut out_a)?
+        assert out_a.items.len() == 1 && out_a.items[0].len == MESSAGE_HYBRID_INITIATION_SIZE
+        deliver_all(mut p.b, out_a, 1001, 1700000000001, mut pkts_b, mut out_b, mut ev_b)?
+        assert out_b.items.len() == 1 && out_b.items[0].len == MESSAGE_HYBRID_RESPONSE_SIZE
+        out_a.clear()
+        deliver_all(mut p.a, out_b, 1002, 1700000000002, mut pkts_a, mut out_a, mut ev_a)?
+        assert p.a.peer_session_is_hybrid(p.pk_b) == .Some(true)
+        assert out_a.items.len() == 1
+        let saw_a = false
+        for ev in ev_a {
+            if ev is .SessionEstablished(k) && k == p.pk_b { saw_a = true }
+        }
+        assert saw_a
+        out_b.clear()
+        deliver_all(mut p.b, out_a, 1003, 1700000000003, mut pkts_b, mut out_b, mut ev_b)?
+        assert pkts_b.items.len() == 1
+        assert p.b.peer_session_is_hybrid(p.pk_a) == .Some(true)
+        let saw_b = false
+        for ev in ev_b {
+            if ev is .SessionEstablished(k) && k == p.pk_a { saw_b = true }
+        }
+        assert saw_b
+
+        let reply = ipv4_packet([10, 0, 0, 2], [10, 0, 0, 1], 32)
+        out_b.clear()
+        p.b.encrypt(reply.view_of(), 1004, 1700000000004, mut out_b)?
+        deliver_all(mut p.a, out_b, 1005, 1700000000005, mut pkts_a, mut out_a, mut ev_a)?
+        assert pkts_a.items.len() == 1 && pkts_a.items[0].peer == p.pk_b
+    }
+}
+
+test "hybrid and classical handshake mismatch is rejected" {
+    provide { WgRandom(102) } {
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_b: Vec<Event> = []
+        let msg = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], 16)
+
+        // Hybrid initiator -> classical responder is rejected.
+        let p1 = make_hybrid_pair(.None, true, false)?
+        p1.a.encrypt(msg.view_of(), 100, 1700000000000, mut out_a)?
+        assert out_a.items.len() == 1 && out_a.items[0].len == MESSAGE_HYBRID_INITIATION_SIZE
+        deliver_all(mut p1.b, out_a, 101, 1700000000001, mut pkts_b, mut out_b, mut ev_b)?
+        assert out_b.items.len() == 0 && pkts_b.items.len() == 0
+
+        // Classical initiator -> hybrid responder is rejected.
+        out_a.clear()
+        let p2 = make_hybrid_pair(.None, false, true)?
+        p2.a.encrypt(msg.view_of(), 100, 1700000000000, mut out_a)?
+        assert out_a.items.len() == 1 && out_a.items[0].len == MESSAGE_INITIATION_SIZE
+        deliver_all(mut p2.b, out_a, 101, 1700000000001, mut pkts_b, mut out_b, mut ev_b)?
+        assert out_b.items.len() == 0 && pkts_b.items.len() == 0
+
+        // Switching responder via upsert_peer allows classical fallback session.
+        let ips_b: Vec<Prefix> = [Prefix.v4(10, 0, 0, 1, 32)]
+        p2.b.upsert_peer(PeerConfig {
+            public_key: p2.pk_a,
+            allowed_ips: ips_b,
+            preshared_key: .None,
+            persistent_keepalive: 0,
+            hybrid: false,
+        })?
+        deliver_all(mut p2.b, out_a, 102, 1700000000002, mut pkts_b, mut out_b, mut ev_b)?
+        assert out_b.items.len() == 1 && out_b.items[0].len == MESSAGE_RESPONSE_SIZE
+        let pkts_a = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        out_a.clear()
+        deliver_all(mut p2.a, out_b, 103, 1700000000003, mut pkts_a, mut out_a, mut ev_a)?
+        assert p2.a.peer_session_is_hybrid(p2.pk_b) == .Some(false)
+    }
+}
+
+test "hybrid cookie under load, retry hint bit, tamper and unknown peer" {
+    provide { WgRandom(103) } {
+        let p = make_hybrid_pair(.None, true, true)?
+        let out_a = DatagramArena.new()
+        let out_b = DatagramArena.new()
+        let pkts_a = PacketArena.new()
+        let pkts_b = PacketArena.new()
+        let ev_a: Vec<Event> = []
+        let ev_b: Vec<Event> = []
+        let src = test_src()
+
+        // Under load, hybrid initiation without MAC2 triggers a 64-byte cookie reply.
+        p.b.set_under_load(1000)
+        send_handshake_initiation(mut p.a, 0, true, 1000, 1700000000000, mut out_a)?
+        assert out_a.items.len() == 1 && out_a.items[0].len == MESSAGE_HYBRID_INITIATION_SIZE
+        let init1 = DatagramArena.view(out_a, out_a.items[0])
+        assert std.bytes.load_u32_le(init1, 0) == (1u32 | HANDSHAKE_RETRY_MASK)
+        deliver_all(mut p.b, out_a, 1001, 1700000000001, mut pkts_b, mut out_b, mut ev_b)?
+        assert out_b.items.len() == 1 && out_b.items[0].len == MESSAGE_COOKIE_REPLY_SIZE
+        assert OutDatagram.is_reply_to_source(out_b.items[0])
+
+        // Initiator consumes cookie reply and retries with MAC2 and retry bit set.
+        deliver_all(mut p.a, out_b, 1002, 1700000000002, mut pkts_a, mut out_a, mut ev_a)?
+        out_a.clear()
+        out_b.clear()
+        send_handshake_initiation(mut p.a, 0, true, 7000, 1700000006000, mut out_a)?
+        assert out_a.items.len() == 1 && out_a.items[0].len == MESSAGE_HYBRID_INITIATION_SIZE
+        let init2 = copy_vec(DatagramArena.view(out_a, out_a.items[0]))
+        assert std.bytes.load_u32_le(init2.view_of(), 0) == (1u32 | HANDSHAKE_RETRY_MASK)
+        assert !is_zero_bytes(init2.view_of()[1332..1348])
+        deliver_all(mut p.b, out_a, 7001, 1700000006001, mut pkts_b, mut out_b, mut ev_b)?
+        assert out_b.items.len() == 1 && out_b.items[0].len == MESSAGE_HYBRID_RESPONSE_SIZE
+        let resp_view = DatagramArena.view(out_b, out_b.items[0])
+        assert std.bytes.load_u32_le(resp_view, 0) == (2u32 | HANDSHAKE_RETRY_MASK)
+
+        // Truncated hybrid initiation/response never trap.
+        let t_out = DatagramArena.new()
+        let t_pkts = PacketArena.new()
+        let t_ev: Vec<Event> = []
+        for l in [149u64, 500u64, 1239u64, 1347u64, 1349u64] {
+            let buf: Vec<u8> = Vec.filled<u8>(l, 0u8)
+            std.bytes.store_u32_le_slice(mut buf, 0, 1u32)
+            p.b.decrypt(buf.view_of(), src, 7100, 1700000006100, mut t_pkts, mut t_out, mut t_ev)?
+            assert t_out.items.len() == 0 && t_pkts.items.len() == 0 && t_ev.len() == 0
+        }
+        // Corrupted hybrid response ciphertext is rejected without establishing a session.
+        let bad_resp = copy_vec(resp_view)
+        bad_resp[100] = bad_resp[100] ^ 0x01u8
+        p.a.decrypt(bad_resp.view_of(), src, 7101, 1700000006101, mut t_pkts, mut t_out, mut t_ev)?
+        assert p.a.peer_session_is_hybrid(p.pk_b) is .None
+
+        // Valid response completes the session.
+        out_a.clear()
+        deliver_all(mut p.a, out_b, 7102, 1700000006102, mut pkts_a, mut out_a, mut ev_a)?
+        assert p.a.peer_session_is_hybrid(p.pk_b) == .Some(true)
+
+        // Unknown peer hybrid initiation emits event without state growth.
+        let stranger = Device.new()?
+        let sk_s = tskey.NodePrivate.new()?
+        stranger.set_private_key(sk_s)?
+        let pk_s = sk_s.public()?
+        let ips_s: Vec<Prefix> = [Prefix.v4(10, 0, 0, 99, 32)]
+        p.a.upsert_peer(PeerConfig {
+            public_key: pk_s,
+            allowed_ips: ips_s,
+            preshared_key: .None,
+            persistent_keepalive: 0,
+            hybrid: true,
+        })?
+        let out_u = DatagramArena.new()
+        let msg_u = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 99], 16)
+        p.a.encrypt(msg_u.view_of(), 7200, 1700000006200, mut out_u)?
+        assert out_u.items.len() == 1 && out_u.items[0].len == MESSAGE_HYBRID_INITIATION_SIZE
+        let init_u = DatagramArena.view(out_u, out_u.items[0])
+        t_out.clear()
+        t_pkts.clear()
+        t_ev.clear()
+        stranger.decrypt(init_u, src, 7201, 1700000006201, mut t_pkts, mut t_out, mut t_ev)?
+        assert t_ev.len() == 1
+        assert t_ev[0] is Event.UnknownPeerInitiation(k) && k == p.pk_a
+        assert stranger.peer_count() == 0 && stranger.peers.len() == 0
+    }
+}

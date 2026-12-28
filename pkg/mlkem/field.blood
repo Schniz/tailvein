@@ -1,0 +1,422 @@
+// Ported from Go crypto/internal/fips140/mlkem/field.go (BSD-3-Clause)
+/// Finite-field arithmetic over Z_q (q = 3329), polynomial encodings, compression,
+/// NTT / inverse NTT, and FIPS 203 sampling routines for ML-KEM-768.
+namespace mlkem
+
+/// Polynomial degree n for ML-KEM.
+priv const N: u64 = 256
+/// Prime modulus q = 3329 for ML-KEM.
+priv const Q: u16 = 3329
+/// Module rank k = 3 for ML-KEM-768.
+priv const K: u64 = 3
+
+/// Byte size of ByteEncode_12(poly).
+priv const ENCODING_SIZE_12: u64 = 384
+/// Byte size of ByteEncode_10(poly).
+priv const ENCODING_SIZE_10: u64 = 320
+/// Byte size of ByteEncode_4(poly).
+priv const ENCODING_SIZE_4: u64 = 128
+/// Byte size of ByteEncode_1(poly).
+priv const ENCODING_SIZE_1: u64 = 32
+
+/// Barrett reduction constants: 5039 = floor(2^24 / 3329).
+priv const BARRETT_MULTIPLIER: u64 = 5039
+priv const BARRETT_SHIFT: u64 = 24
+/// 128^-1 mod 3329.
+priv const INV_NTT_FACTOR: u16 = 3303
+
+/// Exact FIPS 203 Appendix A table: zeta^(2*BitRev7(i)+1) mod q.
+priv const GAMMAS: [u16; 128] = [
+    17, 3312, 2761, 568, 583, 2746, 2649, 680,
+    1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
+    1409, 1920, 2662, 667, 3281, 48, 233, 3096,
+    756, 2573, 2156, 1173, 3015, 314, 3050, 279,
+    1703, 1626, 1651, 1678, 2789, 540, 1789, 1540,
+    1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
+    939, 2390, 2308, 1021, 2437, 892, 2388, 941,
+    733, 2596, 2337, 992, 268, 3061, 641, 2688,
+    1584, 1745, 2298, 1031, 2037, 1292, 3220, 109,
+    375, 2954, 2549, 780, 2090, 1239, 1645, 1684,
+    1063, 2266, 319, 3010, 2773, 556, 757, 2572,
+    2099, 1230, 561, 2768, 2466, 863, 2594, 735,
+    2804, 525, 1092, 2237, 403, 2926, 1026, 2303,
+    1143, 2186, 2150, 1179, 2775, 554, 886, 2443,
+    1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300,
+    2110, 1219, 2935, 394, 885, 2444, 2154, 1175,
+]
+
+/// Exact FIPS 203 Appendix A table: zeta^BitRev7(k) mod q.
+priv const ZETAS: [u16; 128] = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848,
+    1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333,
+    1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055,
+    650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402,
+    2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100,
+    1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687,
+    939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645,
+    1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886,
+    1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+]
+
+/// Checks that a decoded coefficient is already reduced (< q). Used only for public key validation.
+priv fn field_check_reduced(a: u16) -> Option<u16> {
+    if a >= Q { return .None }
+    .Some(a)
+}
+
+/// Reduces a < 2q to [0, q) without branches.
+@inline
+@overflow(wrap)
+priv fn field_reduce_once(a: u16) -> u16 {
+    let x: u16 = a - Q
+    x + (x >> 15u16) * Q
+}
+
+/// Constant-time addition mod q.
+@inline
+@overflow(wrap)
+priv fn field_add(a: u16, b: u16) -> u16 {
+    field_reduce_once(a + b)
+}
+
+/// Constant-time subtraction mod q.
+@inline
+@overflow(wrap)
+priv fn field_sub(a: u16, b: u16) -> u16 {
+    field_reduce_once(a + Q - b)
+}
+
+/// Constant-time Barrett reduction for a < 2q^2.
+@inline
+@overflow(wrap)
+priv fn field_reduce(a: u32) -> u16 {
+    let quotient: u32 = ((a.to_u64() * BARRETT_MULTIPLIER) >> BARRETT_SHIFT).to_u32()
+    field_reduce_once((a - quotient * Q.to_u32()).to_u16())
+}
+
+/// Constant-time multiplication mod q.
+@inline
+@overflow(wrap)
+priv fn field_mul(a: u16, b: u16) -> u16 {
+    field_reduce(a.to_u32() * b.to_u32())
+}
+
+/// Fused a * (b - c) mod q.
+@inline
+@overflow(wrap)
+priv fn field_mul_sub(a: u16, b: u16, c: u16) -> u16 {
+    let diff: u32 = (b + Q - c).to_u32()
+    field_reduce(a.to_u32() * diff)
+}
+
+/// Fused (a * b + c * d) mod q.
+@inline
+@overflow(wrap)
+priv fn field_add_mul(a: u16, b: u16, c: u16, d: u16) -> u16 {
+    field_reduce(a.to_u32() * b.to_u32() + c.to_u32() * d.to_u32())
+}
+
+/// FIPS 203 Definition 4.7 Compress_d, constant-time using Barrett reduction.
+@overflow(wrap)
+priv fn compress(x: u16, d: u8) -> u16 {
+    let du: u32 = d.to_u32()
+    let dividend: u32 = x.to_u32() << du
+    let quotient: u32 = ((dividend.to_u64() * BARRETT_MULTIPLIER) >> BARRETT_SHIFT).to_u32()
+    let remainder: u32 = dividend - quotient * Q.to_u32()
+    let half_q: u32 = (Q / 2u16).to_u32()
+    let one_and_half_q: u32 = Q.to_u32() + half_q
+    quotient += ((half_q - remainder) >> 31u32) & 1u32
+    quotient += ((one_and_half_q - remainder) >> 31u32) & 1u32
+    let mask: u32 = (1u32 << du) - 1u32
+    (quotient & mask).to_u16()
+}
+
+/// FIPS 203 Definition 4.8 Decompress_d, constant-time.
+@overflow(wrap)
+priv fn decompress(y: u16, d: u8) -> u16 {
+    let du: u32 = d.to_u32()
+    let dividend: u32 = y.to_u32() * Q.to_u32()
+    let quotient: u32 = dividend >> du
+    quotient += (dividend >> (du - 1u32)) & 1u32
+    quotient.to_u16()
+}
+
+/// Adds two polynomials coefficient-wise mod q.
+priv fn poly_add(a: [u16; 256], b: [u16; 256]) -> [u16; 256] {
+    let s: [u16; 256] = [0; 256]
+    for i in 0..N {
+        s[i] = field_add(a[i], b[i])
+    }
+    s
+}
+
+/// Subtracts two polynomials coefficient-wise mod q.
+priv fn poly_sub(a: [u16; 256], b: [u16; 256]) -> [u16; 256] {
+    let s: [u16; 256] = [0; 256]
+    for i in 0..N {
+        s[i] = field_sub(a[i], b[i])
+    }
+    s
+}
+
+/// Wipes a polynomial buffer in place.
+priv fn wipe_poly(mut p: [u16; 256]) {
+    std.mem.volatile_zero_slice(mut p)
+}
+
+/// FIPS 203 Algorithm 5: ByteEncode_12. Writes 384 bytes into `out`.
+priv fn poly_byte_encode12(f: [u16; 256], mut out: [u8]) {
+    let i: u64 = 0
+    let o: u64 = 0
+    while i < N {
+        let x: u32 = f[i].to_u32() | (f[i + 1].to_u32() << 12u32)
+        out[o] = (x & 0xffu32).to_u8()
+        out[o + 1] = ((x >> 8u32) & 0xffu32).to_u8()
+        out[o + 2] = ((x >> 16u32) & 0xffu32).to_u8()
+        i += 2
+        o += 3
+    }
+}
+
+/// FIPS 203 Algorithm 6: ByteDecode_12 with modulus check (< q).
+priv fn poly_byte_decode12(b: [u8]) -> Option<[u16; 256]> {
+    if b.len != ENCODING_SIZE_12 { return .None }
+    let f: [u16; 256] = [0; 256]
+    let i: u64 = 0
+    let o: u64 = 0
+    while i < N {
+        let d: u32 = b[o].to_u32() | (b[o + 1].to_u32() << 8u32) | (b[o + 2].to_u32() << 16u32)
+        let .Some(c0) = field_check_reduced((d & 0xfffu32).to_u16()) else { return .None }
+        let .Some(c1) = field_check_reduced((d >> 12u32).to_u16()) else { return .None }
+        f[i] = c0
+        f[i + 1] = c1
+        i += 2
+        o += 3
+    }
+    .Some(f)
+}
+
+/// Compress_1 followed by ByteEncode_1 (32 bytes).
+priv fn ring_compress_encode1(f: [u16; 256]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..N {
+        let byte_idx: u64 = i / 8
+        let bit_idx: u8 = (i % 8).to_u8()
+        out[byte_idx] = out[byte_idx] | (compress(f[i], 1u8).to_u8() << bit_idx)
+    }
+    out
+}
+
+/// ByteDecode_1 followed by Decompress_1.
+priv fn ring_decode_decompress1(b: [u8; 32]) -> [u16; 256] {
+    let f: [u16; 256] = [0; 256]
+    let half_q: u16 = (Q + 1u16) / 2u16
+    for i in 0..N {
+        let bit: u16 = ((b[i / 8] >> (i % 8).to_u8()) & 1u8).to_u16()
+        f[i] = bit * half_q
+    }
+    f
+}
+
+/// Compress_4 followed by ByteEncode_4 (writes 128 bytes into `out`).
+priv fn ring_compress_encode4(f: [u16; 256], mut out: [u8]) {
+    let i: u64 = 0
+    while i < N {
+        let c0: u8 = compress(f[i], 4u8).to_u8()
+        let c1: u8 = compress(f[i + 1], 4u8).to_u8()
+        out[i / 2] = c0 | (c1 << 4u8)
+        i += 2
+    }
+}
+
+/// ByteDecode_4 followed by Decompress_4 (reads 128 bytes).
+priv fn ring_decode_decompress4(b: [u8]) -> [u16; 256] {
+    let f: [u16; 256] = [0; 256]
+    let i: u64 = 0
+    while i < N {
+        let byte = b[i / 2]
+        f[i] = decompress((byte & 0x0fu8).to_u16(), 4u8)
+        f[i + 1] = decompress((byte >> 4u8).to_u16(), 4u8)
+        i += 2
+    }
+    f
+}
+
+/// Compress_10 followed by ByteEncode_10 (writes 320 bytes into `out`).
+priv fn ring_compress_encode10(f: [u16; 256], mut out: [u8]) {
+    let i: u64 = 0
+    let o: u64 = 0
+    while i < N {
+        let x: u64 = compress(f[i], 10u8).to_u64()
+            | (compress(f[i + 1], 10u8).to_u64() << 10u64)
+            | (compress(f[i + 2], 10u8).to_u64() << 20u64)
+            | (compress(f[i + 3], 10u8).to_u64() << 30u64)
+        out[o] = (x & 0xffu64).to_u8()
+        out[o + 1] = ((x >> 8u64) & 0xffu64).to_u8()
+        out[o + 2] = ((x >> 16u64) & 0xffu64).to_u8()
+        out[o + 3] = ((x >> 24u64) & 0xffu64).to_u8()
+        out[o + 4] = ((x >> 32u64) & 0xffu64).to_u8()
+        i += 4
+        o += 5
+    }
+}
+
+/// ByteDecode_10 followed by Decompress_10 (reads 320 bytes).
+priv fn ring_decode_decompress10(b: [u8]) -> [u16; 256] {
+    let f: [u16; 256] = [0; 256]
+    let i: u64 = 0
+    let o: u64 = 0
+    while i < N {
+        let x: u64 = b[o].to_u64()
+            | (b[o + 1].to_u64() << 8u64)
+            | (b[o + 2].to_u64() << 16u64)
+            | (b[o + 3].to_u64() << 24u64)
+            | (b[o + 4].to_u64() << 32u64)
+        f[i] = decompress((x & 0x3ffu64).to_u16(), 10u8)
+        f[i + 1] = decompress(((x >> 10u64) & 0x3ffu64).to_u16(), 10u8)
+        f[i + 2] = decompress(((x >> 20u64) & 0x3ffu64).to_u16(), 10u8)
+        f[i + 3] = decompress(((x >> 30u64) & 0x3ffu64).to_u16(), 10u8)
+        i += 4
+        o += 5
+    }
+    f
+}
+
+/// FIPS 203 Algorithm 11: MultiplyNTTs.
+priv fn ntt_mul(f: [u16; 256], g: [u16; 256]) -> [u16; 256] {
+    let h: [u16; 256] = [0; 256]
+    let i: u64 = 0
+    while i < N {
+        let a0 = f[i]
+        let a1 = f[i + 1]
+        let b0 = g[i]
+        let b1 = g[i + 1]
+        h[i] = field_add_mul(a0, b0, field_mul(a1, b1), GAMMAS[i / 2])
+        h[i + 1] = field_add_mul(a0, b1, a1, b0)
+        i += 2
+    }
+    h
+}
+
+/// FIPS 203 Algorithm 9: forward NTT.
+priv fn ntt(move input: [u16; 256]) -> [u16; 256] {
+    let f = input
+    let k_idx: u64 = 1
+    let step: u64 = 128
+    while step >= 2 {
+        let start: u64 = 0
+        while start < N {
+            let zeta = ZETAS[k_idx]
+            k_idx += 1
+            for j in 0..step {
+                let lo = start + j
+                let hi = lo + step
+                let t = field_mul(zeta, f[hi])
+                f[hi] = field_sub(f[lo], t)
+                f[lo] = field_add(f[lo], t)
+            }
+            start += 2 * step
+        }
+        step = step / 2
+    }
+    f
+}
+
+/// FIPS 203 Algorithm 10: inverse NTT.
+priv fn inverse_ntt(move input: [u16; 256]) -> [u16; 256] {
+    let f = input
+    let k_idx: u64 = 127
+    let step: u64 = 2
+    while step <= 128 {
+        let start: u64 = 0
+        while start < N {
+            let zeta = ZETAS[k_idx]
+            k_idx -= 1
+            for j in 0..step {
+                let lo = start + j
+                let hi = lo + step
+                let t = f[lo]
+                f[lo] = field_add(t, f[hi])
+                f[hi] = field_mul_sub(zeta, f[hi], t)
+            }
+            start += 2 * step
+        }
+        step = step * 2
+    }
+    for i in 0..N {
+        f[i] = field_mul(f[i], INV_NTT_FACTOR)
+    }
+    f
+}
+
+/// FIPS 203 Algorithm 7: SampleNTT from SHAKE128(rho || ii || jj).
+priv fn sample_ntt(rho: [u8; 32], ii: u8, jj: u8) -> [u16; 256] {
+    let xof = std.crypto.Shake128.new()
+    xof.update(rho)
+    let ij: [u8; 2] = [ii, jj]
+    xof.update(ij)
+
+    let a: [u16; 256] = [0; 256]
+    let j: u64 = 0
+    let buf: [u8; 24] = [0; 24]
+    let off: u64 = 24
+    while j < N {
+        if off >= 24 {
+            xof.squeeze(mut buf)
+            off = 0
+        }
+        let b0 = buf[off].to_u16()
+        let b1 = buf[off + 1].to_u16()
+        let b2 = buf[off + 2].to_u16()
+        off += 3
+        let d1: u16 = (b0 | (b1 << 8u16)) & 0xfffu16
+        let d2: u16 = (b1 >> 4u16) | (b2 << 4u16)
+        if d1 < Q {
+            a[j] = d1
+            j += 1
+        }
+        if j >= N { break }
+        if d2 < Q {
+            a[j] = d2
+            j += 1
+        }
+    }
+    xof.wipe()
+    a
+}
+
+/// FIPS 203 Algorithm 8: SamplePolyCBD with eta = 2 using SHAKE256(sigma || nonce).
+priv fn sample_poly_cbd(sigma: [u8], nonce: u8) -> [u16; 256] {
+    let prf = std.crypto.Shake256.new()
+    prf.update(sigma)
+    let nb: [u8; 1] = [nonce]
+    prf.update(nb)
+    let buf: [u8; 128] = [0; 128]
+    prf.finish_into_wipe(mut buf)
+
+    let f: [u16; 256] = [0; 256]
+    let i: u64 = 0
+    while i < N {
+        let byte = buf[i / 2]
+        let b0: u16 = (byte & 1u8).to_u16()
+        let b1: u16 = ((byte >> 1u8) & 1u8).to_u16()
+        let b2: u16 = ((byte >> 2u8) & 1u8).to_u16()
+        let b3: u16 = ((byte >> 3u8) & 1u8).to_u16()
+        let b4: u16 = ((byte >> 4u8) & 1u8).to_u16()
+        let b5: u16 = ((byte >> 5u8) & 1u8).to_u16()
+        let b6: u16 = ((byte >> 6u8) & 1u8).to_u16()
+        let b7: u16 = ((byte >> 7u8) & 1u8).to_u16()
+        f[i] = field_sub(b0 + b1, b2 + b3)
+        f[i + 1] = field_sub(b4 + b5, b6 + b7)
+        i += 2
+    }
+    std.mem.volatile_zero(mut buf)
+    f
+}

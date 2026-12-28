@@ -36,6 +36,7 @@ func main() {
 		{"stun.json", genSTUN},
 		{"derp.json", genDERP},
 		{"wireguard.json", genWireguard},
+		{"wireguard_hybrid.json", genWireguardHybrid},
 		{"tailcfg.json", genTailcfg},
 		{"tka.json", genTKA},
 	}

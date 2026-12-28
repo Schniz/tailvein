@@ -819,7 +819,7 @@ test "data plane: split inbound path keeps source-route, key and filter checks" 
         p.w.accepted.clear()
         let rx_opt = split_prepare(mut p.b, sealed.view_of(), src_a, 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         let .Some(rx) = rx_opt else { assert false; return }
-        let n = p.b.finish_inbound(rx.peer, rx.kid, rx.local_index, rx.counter, rx.plain.view_of(), 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted)?
+        let n = p.b.finish_inbound(rx.peer, rx.kid, rx.local_index, rx.counter, rx.plain.view_of(), 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted, mut p.w.ev_b)?
         assert n == 1u64 && p.w.accepted.items.len() == 1u64
 
         // Denied UDP 9999 is still dropped by the filter.
@@ -831,7 +831,7 @@ test "data plane: split inbound path keeps source-route, key and filter checks" 
         p.w.accepted.clear()
         let rx_bad_opt = split_prepare(mut p.b, sealed_bad.view_of(), src_a, 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         let .Some(rx_bad) = rx_bad_opt else { assert false; return }
-        let n_bad = p.b.finish_inbound(rx_bad.peer, rx_bad.kid, rx_bad.local_index, rx_bad.counter, rx_bad.plain.view_of(), 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted)?
+        let n_bad = p.b.finish_inbound(rx_bad.peer, rx_bad.kid, rx_bad.local_index, rx_bad.counter, rx_bad.plain.view_of(), 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted, mut p.w.ev_b)?
         assert n_bad == 0u64 && p.w.accepted.items.len() == 0u64
 
         // Spoofed source address is still dropped before the filter.
@@ -843,7 +843,7 @@ test "data plane: split inbound path keeps source-route, key and filter checks" 
         p.w.accepted.clear()
         let rx_spoof_opt = split_prepare(mut p.b, sealed_spoof.view_of(), src_a, 1031u64, now.to_u64() + 31u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         let .Some(rx_spoof) = rx_spoof_opt else { assert false; return }
-        let n_spoof = p.b.finish_inbound(rx_spoof.peer, rx_spoof.kid, rx_spoof.local_index, rx_spoof.counter, rx_spoof.plain.view_of(), 1031u64, now.to_u64() + 31u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted)?
+        let n_spoof = p.b.finish_inbound(rx_spoof.peer, rx_spoof.kid, rx_spoof.local_index, rx_spoof.counter, rx_spoof.plain.view_of(), 1031u64, now.to_u64() + 31u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.accepted, mut p.w.ev_b)?
         assert n_spoof == 0u64 && p.w.accepted.items.len() == 0u64
 
         p.a.wipe()
@@ -867,7 +867,7 @@ test "data plane: in-place inbound filtering keeps accepted packets in the packe
         p.w.out_b.clear()
         let rx_opt = split_prepare(mut p.b, sealed.view_of(), src_a, 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         let .Some(rx) = rx_opt else { assert false; return }
-        let n = p.b.finish_inbound_in_place(rx.peer, rx.kid, rx.local_index, rx.counter, rx.plain.view_of(), 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b)?
+        let n = p.b.finish_inbound_in_place(rx.peer, rx.kid, rx.local_index, rx.counter, rx.plain.view_of(), 1011u64, now.to_u64() + 11u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         assert n == 1u64 && p.w.pkts_b.items.len() == 1u64
         assert std.bytes.eq(wg.PacketArena.view(p.w.pkts_b, p.w.pkts_b.items[0]), udp_ok.view_of())
 
@@ -879,7 +879,7 @@ test "data plane: in-place inbound filtering keeps accepted packets in the packe
         p.w.out_b.clear()
         let rx_bad_opt = split_prepare(mut p.b, sealed_bad.view_of(), src_a, 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         let .Some(rx_bad) = rx_bad_opt else { assert false; return }
-        let n_bad = p.b.finish_inbound_in_place(rx_bad.peer, rx_bad.kid, rx_bad.local_index, rx_bad.counter, rx_bad.plain.view_of(), 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b)?
+        let n_bad = p.b.finish_inbound_in_place(rx_bad.peer, rx_bad.kid, rx_bad.local_index, rx_bad.counter, rx_bad.plain.view_of(), 1021u64, now.to_u64() + 21u64, mut p.w.pkts_b, mut p.w.out_b, mut p.w.ev_b)?
         assert n_bad == 0u64 && p.w.pkts_b.items.len() == 0u64
 
         // Inline path filters the same way.
@@ -1745,6 +1745,114 @@ test "data plane: authority change clears cached verification and drops revoked 
         let _ = dp.set_tka_authority(Option.Some(auth1b), now)?
         assert dp.peer_key(2i64) is .Some(_)
         let _ = n1
+        dp.wipe()
+    }
+}
+
+test "data plane: peer_uses_hybrid_handshakes follows cap >= 152 and disable cap" {
+    provide { std.sys.Random.Live } {
+        let sk_a = tskey.NodePrivate.new()?
+        let sk_b = tskey.NodePrivate.new()?
+        let pk_a = sk_a.public()?
+        let pk_b = sk_b.public()?
+        let now: i64 = 1_700_000_000_000i64
+
+        let n = mk_node(2i64, [100, 64, 0, 2], pk_b, "peer")
+        n.cap = 151i64
+        assert !peer_uses_hybrid_handshakes(n)
+
+        n.cap = 152i64
+        assert peer_uses_hybrid_handshakes(n)
+
+        n.cap = 154i64
+        assert peer_uses_hybrid_handshakes(n)
+
+        n.cap_map.insert(tailcfg.CAP_DISABLE_HYBRID_HANDSHAKES.clone(), [])
+        assert !peer_uses_hybrid_handshakes(n)
+
+        // End-to-end hybrid handshake across two DataPlane instances with cap 152.
+        let dp_a = DataPlane.new(sk_a)?
+        let dp_b = DataPlane.new(sk_b)?
+        let na = mk_node(1i64, [100, 64, 0, 1], pk_a, "a")
+        let nb = mk_node(2i64, [100, 64, 0, 2], pk_b, "b")
+        na.cap = 152i64
+        nb.cap = 152i64
+        let rules: Vec<tailcfg.FilterRule> = [rule("*", "*", 1i64, 0u16, 65535u16)]
+        let _ = dp_a.apply_netmap(mk_state(na, [nb.clone()], rules), now)?
+        let _ = dp_b.apply_netmap(mk_state(nb, [na.clone()], rules), now)?
+
+        let w = Wire.new()
+        let ping = icmp_echo([100, 64, 0, 1], [100, 64, 0, 2], false)
+        let src_a = std.sys.SocketAddr.localhost(41641u16)
+        let src_b = std.sys.SocketAddr.localhost(41642u16)
+
+        let v = dp_a.outbound(ping.view_of(), 1000u64, now.to_u64(), mut w.out_a)?
+        assert !v.is_drop()
+        assert w.out_a.items.len() == 1u64 && w.out_a.items[0].len == wg.MESSAGE_HYBRID_INITIATION_SIZE
+
+        let _ = deliver(mut dp_b, w.out_a, src_a, 1001u64, now.to_u64() + 1u64, mut w.pkts_b, mut w.out_b, mut w.ev_b, mut w.accepted)?
+        assert w.out_b.items.len() == 1u64 && w.out_b.items[0].len == wg.MESSAGE_HYBRID_RESPONSE_SIZE
+
+        w.out_a.clear()
+        let _ = deliver(mut dp_a, w.out_b, src_b, 1002u64, now.to_u64() + 2u64, mut w.pkts_a, mut w.out_a, mut w.ev_a, mut w.accepted)?
+        assert dp_a.peer_session_is_hybrid(pk_b) == .Some(true)
+
+        w.accepted.clear()
+        let got = deliver(mut dp_b, w.out_a, src_a, 1003u64, now.to_u64() + 3u64, mut w.pkts_b, mut w.out_b, mut w.ev_b, mut w.accepted)?
+        assert got == 1u64 && dp_b.peer_session_is_hybrid(pk_a) == .Some(true)
+
+        // Full netmap transition: disabling hybrid emits PeerChanged even with unchanged AllowedIPs.
+        let nb_disabled = nb.clone()
+        nb_disabled.cap_map.insert(tailcfg.CAP_DISABLE_HYBRID_HANDSHAKES.clone(), [])
+        let evs_full = dp_a.apply_netmap(mk_state(na, [nb_disabled.clone()], rules), now + 10i64)?
+        assert evs_full.len() == 1u64 && evs_full[0] == DataEvent.PeerChanged(2i64)
+
+        // Delta transition: re-enabling hybrid emits PeerChanged even with unchanged AllowedIPs.
+        let evs_delta = dp_a.apply_peer_delta(2i64, Option.Some(nb.clone()), now + 20i64)?
+        assert evs_delta.len() == 1u64 && evs_delta[0] == DataEvent.PeerChanged(2i64)
+
+        // Delta transition: lowering cap below 152 emits PeerChanged.
+        let nb_old = nb.clone()
+        nb_old.cap = 151i64
+        let evs_old = dp_a.apply_peer_delta(2i64, Option.Some(nb_old), now + 30i64)?
+        assert evs_old.len() == 1u64 && evs_old[0] == DataEvent.PeerChanged(2i64)
+
+        dp_a.wipe()
+        dp_b.wipe()
+    }
+}
+
+test "data plane: TSMP disco advertisement peer gate and wire format" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let sk_a = tskey.NodePrivate.new()?
+        let sk_b = tskey.NodePrivate.new()?
+        let pk_a = sk_a.public()?
+        let pk_b = sk_b.public()?
+        let dp = DataPlane.new(sk_a)?
+        let na = mk_node(1i64, [100, 64, 0, 1], pk_a, "a")
+        let nb = mk_node(2i64, [100, 64, 0, 2], pk_b, "b")
+        nb.cap = 144i64
+        let _ = dp.apply_netmap(mk_state(na, [nb.clone()], []), now)?
+        let pair = dp.disco_advert_addrs(pk_b)
+        let .Some(p) = pair else { assert false; return }
+        let (src, dst) = p
+        assert src == std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([100, 64, 0, 1]))
+        assert dst == std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([100, 64, 0, 2]))
+
+        // Peer cap below 144 is not eligible.
+        nb.cap = 143i64
+        let _ = dp.apply_peer_delta(2i64, Option.Some(nb.clone()), now)?
+        assert dp.disco_advert_addrs(pk_b) is .None
+
+        // Wire format: 20-byte IPv4 header (proto 99) + 33-byte TSMP payload ('a' + 32 key bytes).
+        let key: [u8; 32] = [7u8; 32]
+        let out: Vec<u8> = []
+        assert tsmp_build_disco_advert(src, dst, key, mut out)
+        assert out.len() == 53u64
+        assert out[0] == 0x45u8 && out[3] == 53u8
+        assert out[9] == 99u8 && out[20] == 97u8
+        assert out[21] == 7u8 && out[52] == 7u8
         dp.wipe()
     }
 }

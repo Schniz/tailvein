@@ -1,0 +1,434 @@
+// Ported from Go crypto/internal/fips140/mlkem/mlkem768.go (BSD-3-Clause)
+/// FIPS 203 ML-KEM-768 key encapsulation mechanism.
+/// Sans-I/O: randomness is requested only via `std.sys.Random`.
+namespace mlkem
+
+/// Encapsulation key size in bytes (ML-KEM-768).
+pub const ENCAPSULATION_KEY_SIZE: u64 = 1184
+/// Expanded NIST decapsulation key size in bytes (ML-KEM-768).
+pub const DECAPSULATION_KEY_SIZE: u64 = 2400
+/// Ciphertext size in bytes (ML-KEM-768).
+pub const CIPHERTEXT_SIZE: u64 = 1088
+/// Shared secret size in bytes.
+pub const SHARED_KEY_SIZE: u64 = 32
+/// Seed size in bytes (`d || z`).
+pub const SEED_SIZE: u64 = 64
+
+/// Errors from parsing ML-KEM-768 keys or ciphertexts.
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    BadSeedLength
+    BadEncapsulationKeyLength
+    BadEncapsulationKeyEncoding
+    BadDecapsulationKeyLength
+    BadDecapsulationKeyEncoding
+    BadDecapsulationKeyHash
+    BadCiphertextLength
+}
+
+/// Public encapsulation key for ML-KEM-768.
+pub struct EncapsulationKey768 {
+    priv rho: [u8; 32]
+    priv h: [u8; 32]
+    priv t: [[u16; 256]; 3]
+    priv a: [[u16; 256]; 9]
+}
+
+/// Secret decapsulation key for ML-KEM-768. Intentionally neither `Copy` nor `Show`.
+pub struct DecapsulationKey768 {
+    priv d: [u8; 32]
+    priv z: [u8; 32]
+    priv rho: [u8; 32]
+    priv h: [u8; 32]
+    priv t: [[u16; 256]; 3]
+    priv s: [[u16; 256]; 3]
+    priv a: [[u16; 256]; 9]
+}
+
+/// Draws 32 random bytes from `std.sys.Random`.
+priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    if raw.len() != 32 { fail std.os.Errno { code: std.os.EIO } }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    out
+}
+
+/// Branchless equality returning `1u8` when `a == b` and `0u8` otherwise.
+@overflow(wrap)
+priv fn ct_eq_bit(a: [u8], b: [u8]) -> u8 {
+    if a.len != b.len { return 0u8 }
+    let diff: u8 = 0u8
+    for i in 0..a.len {
+        diff = diff | (a[i] ^ b[i])
+    }
+    let nz: u8 = (diff | (0u8 - diff)) >> 7u8
+    1u8 ^ nz
+}
+
+/// Encodes `t || rho` into the 1184-byte encapsulation key format.
+priv fn encode_ek(t: [[u16; 256]; 3], rho: [u8; 32]) -> [u8; 1184] {
+    let out: [u8; 1184] = [0; 1184]
+    for i in 0..K {
+        let start = i * ENCODING_SIZE_12
+        poly_byte_encode12(t[i], mut out[start..start + ENCODING_SIZE_12])
+    }
+    let rho_off = K * ENCODING_SIZE_12
+    for i in 0..32 { out[rho_off + i] = rho[i] }
+    out
+}
+
+/// Computes matrix A where `A[i*k + j] = SampleNTT(rho, j, i)`.
+priv fn expand_matrix(rho: [u8; 32]) -> [[u16; 256]; 9] {
+    let a: [[u16; 256]; 9] = [[0; 256]; 9]
+    for i in 0..K {
+        for j in 0..K {
+            a[i * K + j] = sample_ntt(rho, j.to_u8(), i.to_u8())
+        }
+    }
+    a
+}
+
+/// FIPS 203 Algorithm 14: K-PKE.Encrypt (with pre-parsed `t` and expanded `a`).
+priv fn pke_encrypt(
+    t: [[u16; 256]; 3],
+    a: [[u16; 256]; 9],
+    m: [u8; 32],
+    rnd: [u8],
+) -> [u8; 1088] {
+    let nonce: u8 = 0
+    let r: [[u16; 256]; 3] = [[0; 256]; 3]
+    for i in 0..K {
+        r[i] = ntt(sample_poly_cbd(rnd, nonce))
+        nonce += 1
+    }
+    let e1: [[u16; 256]; 3] = [[0; 256]; 3]
+    for i in 0..K {
+        e1[i] = sample_poly_cbd(rnd, nonce)
+        nonce += 1
+    }
+    let e2: [u16; 256] = sample_poly_cbd(rnd, nonce)
+
+    // u = NTT^-1(A^T o r) + e1
+    let u: [[u16; 256]; 3] = [[0; 256]; 3]
+    for i in 0..K {
+        let u_hat: [u16; 256] = [0; 256]
+        for j in 0..K {
+            u_hat = poly_add(u_hat, ntt_mul(a[j * K + i], r[j]))
+        }
+        u[i] = poly_add(e1[i], inverse_ntt(move u_hat))
+    }
+
+    let mu: [u16; 256] = ring_decode_decompress1(m)
+
+    // v = NTT^-1(t^T o r) + e2 + mu
+    let v_ntt: [u16; 256] = [0; 256]
+    for i in 0..K {
+        v_ntt = poly_add(v_ntt, ntt_mul(t[i], r[i]))
+    }
+    let v: [u16; 256] = poly_add(poly_add(inverse_ntt(move v_ntt), e2), mu)
+
+    let ct: [u8; 1088] = [0; 1088]
+    for i in 0..K {
+        let start = i * ENCODING_SIZE_10
+        ring_compress_encode10(u[i], mut ct[start..start + ENCODING_SIZE_10])
+    }
+    let v_off = K * ENCODING_SIZE_10
+    ring_compress_encode4(v, mut ct[v_off..v_off + ENCODING_SIZE_4])
+
+    for i in 0..K {
+        wipe_poly(mut r[i])
+        wipe_poly(mut e1[i])
+        wipe_poly(mut u[i])
+    }
+    wipe_poly(mut e2)
+    wipe_poly(mut mu)
+    wipe_poly(mut v)
+    ct
+}
+
+/// FIPS 203 Algorithm 15: K-PKE.Decrypt (with `s` in NTT domain).
+priv fn pke_decrypt(s: [[u16; 256]; 3], ct: [u8]) -> [u8; 32] {
+    let u: [[u16; 256]; 3] = [[0; 256]; 3]
+    for i in 0..K {
+        let start = i * ENCODING_SIZE_10
+        u[i] = ring_decode_decompress10(ct[start..start + ENCODING_SIZE_10])
+    }
+    let v_off = K * ENCODING_SIZE_10
+    let v: [u16; 256] = ring_decode_decompress4(ct[v_off..v_off + ENCODING_SIZE_4])
+
+    let mask: [u16; 256] = [0; 256]
+    for i in 0..K {
+        mask = poly_add(mask, ntt_mul(s[i], ntt(u[i])))
+    }
+    let w: [u16; 256] = poly_sub(v, inverse_ntt(move mask))
+    let m = ring_compress_encode1(w)
+
+    for i in 0..K {
+        wipe_poly(mut u[i])
+    }
+    wipe_poly(mut v)
+    wipe_poly(mut w)
+    m
+}
+
+/// Parses and validates a 1184-byte ML-KEM-768 encapsulation key (modulus check `< q`).
+pub fn EncapsulationKey768.from_bytes(bytes: [u8]) -> EncapsulationKey768 fails { Error } {
+    if bytes.len != ENCAPSULATION_KEY_SIZE { fail Error.BadEncapsulationKeyLength }
+    let h = std.crypto.sha3_256(bytes)
+    let t: [[u16; 256]; 3] = [[0; 256]; 3]
+    for i in 0..K {
+        let start = i * ENCODING_SIZE_12
+        let .Some(poly) = poly_byte_decode12(bytes[start..start + ENCODING_SIZE_12]) else {
+            fail Error.BadEncapsulationKeyEncoding
+        }
+        t[i] = poly
+    }
+    let rho: [u8; 32] = [0; 32]
+    let rho_off = K * ENCODING_SIZE_12
+    for i in 0..32 { rho[i] = bytes[rho_off + i] }
+    let a = expand_matrix(rho)
+    EncapsulationKey768 { rho, h, t, a }
+}
+
+/// Serializes the encapsulation key to 1184 bytes.
+pub fn EncapsulationKey768.to_bytes(ek: EncapsulationKey768) -> [u8; 1184] {
+    encode_ek(ek.t, ek.rho)
+}
+
+/// FIPS 203 Algorithm 17: ML-KEM.Encaps_internal with caller-supplied 32-byte randomness `m`.
+pub fn EncapsulationKey768.encapsulate_internal(ek: EncapsulationKey768, m: [u8; 32]) -> ([u8; 32], [u8; 1088]) {
+    let g_hash = std.crypto.Sha3_512.new()
+    g_hash.update(m)
+    g_hash.update(ek.h)
+    let g: [u8; 64] = [0; 64]
+    g_hash.finish_into_wipe(mut g)
+
+    let ss: [u8; 32] = [0; 32]
+    for i in 0..32 { ss[i] = g[i] }
+    let ct = pke_encrypt(ek.t, ek.a, m, g[32..64])
+    std.mem.volatile_zero(mut g)
+    (ss, ct)
+}
+
+/// Generates a shared secret (32 bytes) and ciphertext (1088 bytes) from `std.sys.Random`.
+pub fn EncapsulationKey768.encapsulate(ek: EncapsulationKey768) -> ([u8; 32], [u8; 1088]) needs { std.sys.Random } fails { std.os.Errno } {
+    let m = random_32()?
+    let res = ek.encapsulate_internal(m)
+    std.mem.volatile_zero(mut m)
+    res
+}
+
+/// FIPS 203 Algorithm 16 / Algorithm 13: ML-KEM.KeyGen_internal from seeds `d` and `z`.
+pub fn DecapsulationKey768.generate_internal(d: [u8; 32], z: [u8; 32]) -> DecapsulationKey768 {
+    let g_hash = std.crypto.Sha3_512.new()
+    g_hash.update(d)
+    let k_byte: [u8; 1] = [K.to_u8()]
+    g_hash.update(k_byte)
+    let g: [u8; 64] = [0; 64]
+    g_hash.finish_into_wipe(mut g)
+
+    let rho: [u8; 32] = [0; 32]
+    for i in 0..32 { rho[i] = g[i] }
+    let a = expand_matrix(rho)
+
+    let nonce: u8 = 0
+    let s: [[u16; 256]; 3] = [[0; 256]; 3]
+    for i in 0..K {
+        s[i] = ntt(sample_poly_cbd(g[32..64], nonce))
+        nonce += 1
+    }
+    let e: [[u16; 256]; 3] = [[0; 256]; 3]
+    for i in 0..K {
+        e[i] = ntt(sample_poly_cbd(g[32..64], nonce))
+        nonce += 1
+    }
+    std.mem.volatile_zero(mut g)
+
+    let t: [[u16; 256]; 3] = [[0; 256]; 3]
+    for i in 0..K {
+        let ti = e[i]
+        for j in 0..K {
+            ti = poly_add(ti, ntt_mul(a[i * K + j], s[j]))
+        }
+        t[i] = ti
+        wipe_poly(mut e[i])
+    }
+
+    let ek_bytes = encode_ek(t, rho)
+    let h = std.crypto.sha3_256(ek_bytes)
+    DecapsulationKey768 { d, z, rho, h, t, s, a }
+}
+
+/// Generates a fresh random ML-KEM-768 decapsulation key.
+pub fn DecapsulationKey768.generate() -> DecapsulationKey768 needs { std.sys.Random } fails { std.os.Errno } {
+    let d = random_32()?
+    let z = random_32()?
+    let dk = DecapsulationKey768.generate_internal(d, z)
+    std.mem.volatile_zero(mut d)
+    std.mem.volatile_zero(mut z)
+    dk
+}
+
+/// Constructs an ML-KEM-768 decapsulation key from a 64-byte `d || z` seed.
+pub fn DecapsulationKey768.from_seed(seed: [u8]) -> DecapsulationKey768 fails { Error } {
+    if seed.len != SEED_SIZE { fail Error.BadSeedLength }
+    let d: [u8; 32] = [0; 32]
+    let z: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        d[i] = seed[i]
+        z[i] = seed[32 + i]
+    }
+    let dk = DecapsulationKey768.generate_internal(d, z)
+    std.mem.volatile_zero(mut d)
+    std.mem.volatile_zero(mut z)
+    dk
+}
+
+/// Parses a 2400-byte expanded NIST ML-KEM-768 decapsulation key.
+/// Note: `to_seed_bytes` returns zeros for keys loaded from the expanded format.
+pub fn DecapsulationKey768.from_expanded_bytes(bytes: [u8]) -> DecapsulationKey768 fails { Error } {
+    if bytes.len != DECAPSULATION_KEY_SIZE { fail Error.BadDecapsulationKeyLength }
+    let s: [[u16; 256]; 3] = [[0; 256]; 3]
+    for i in 0..K {
+        let start = i * ENCODING_SIZE_12
+        let .Some(poly) = poly_byte_decode12(bytes[start..start + ENCODING_SIZE_12]) else {
+            fail Error.BadDecapsulationKeyEncoding
+        }
+        s[i] = poly
+    }
+    let ek_off = K * ENCODING_SIZE_12
+    let ek = EncapsulationKey768.from_bytes(bytes[ek_off..ek_off + ENCAPSULATION_KEY_SIZE])?
+    let h_off = ek_off + ENCAPSULATION_KEY_SIZE
+    if !std.crypto.ct_eq_fixed(ek.h, bytes[h_off..h_off + 32]) {
+        for i in 0..K { wipe_poly(mut s[i]) }
+        fail Error.BadDecapsulationKeyHash
+    }
+    let z_off = h_off + 32
+    let z: [u8; 32] = [0; 32]
+    for i in 0..32 { z[i] = bytes[z_off + i] }
+    DecapsulationKey768 {
+        d: [0; 32],
+        z,
+        rho: ek.rho,
+        h: ek.h,
+        t: ek.t,
+        s,
+        a: ek.a,
+    }
+}
+
+/// Exports the 64-byte `d || z` seed form of the decapsulation key.
+pub fn DecapsulationKey768.to_seed_bytes(dk: DecapsulationKey768) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        out[i] = dk.d[i]
+        out[32 + i] = dk.z[i]
+    }
+    out
+}
+
+/// Exports the 2400-byte expanded NIST representation of the decapsulation key.
+pub fn DecapsulationKey768.to_expanded_bytes(dk: DecapsulationKey768) -> [u8; 2400] {
+    let out: [u8; 2400] = [0; 2400]
+    for i in 0..K {
+        let start = i * ENCODING_SIZE_12
+        poly_byte_encode12(dk.s[i], mut out[start..start + ENCODING_SIZE_12])
+    }
+    let ek_off = K * ENCODING_SIZE_12
+    for i in 0..K {
+        let start = ek_off + i * ENCODING_SIZE_12
+        poly_byte_encode12(dk.t[i], mut out[start..start + ENCODING_SIZE_12])
+    }
+    let rho_off = ek_off + K * ENCODING_SIZE_12
+    for i in 0..32 { out[rho_off + i] = dk.rho[i] }
+    let h_off = ek_off + ENCAPSULATION_KEY_SIZE
+    for i in 0..32 { out[h_off + i] = dk.h[i] }
+    let z_off = h_off + 32
+    for i in 0..32 { out[z_off + i] = dk.z[i] }
+    out
+}
+
+/// Returns the public encapsulation key corresponding to `dk`.
+pub fn DecapsulationKey768.encapsulation_key(dk: DecapsulationKey768) -> EncapsulationKey768 {
+    EncapsulationKey768 { rho: dk.rho, h: dk.h, t: dk.t, a: dk.a }
+}
+
+/// Returns the serialized 1184-byte encapsulation key corresponding to `dk`.
+pub fn DecapsulationKey768.encapsulation_key_bytes(dk: DecapsulationKey768) -> [u8; 1184] {
+    encode_ek(dk.t, dk.rho)
+}
+
+/// FIPS 203 Algorithm 18: ML-KEM.Decaps_internal with constant-time implicit rejection.
+pub fn DecapsulationKey768.decapsulate(dk: DecapsulationKey768, ct: [u8]) -> [u8; 32] fails { Error } {
+    if ct.len != CIPHERTEXT_SIZE { fail Error.BadCiphertextLength }
+    let m = pke_decrypt(dk.s, ct)
+
+    let g_hash = std.crypto.Sha3_512.new()
+    g_hash.update(m)
+    g_hash.update(dk.h)
+    let g: [u8; 64] = [0; 64]
+    g_hash.finish_into_wipe(mut g)
+
+    let k_prime: [u8; 32] = [0; 32]
+    for i in 0..32 { k_prime[i] = g[i] }
+
+    let j_hash = std.crypto.Shake256.new()
+    j_hash.update(dk.z)
+    j_hash.update(ct)
+    let k_out: [u8; 32] = [0; 32]
+    j_hash.finish_into_wipe(mut k_out)
+
+    let c1 = pke_encrypt(dk.t, dk.a, m, g[32..64])
+    let eq_bit = ct_eq_bit(ct, c1)
+    std.crypto.ct_copy_if(eq_bit, mut k_out, k_prime)
+
+    std.mem.volatile_zero(mut m)
+    std.mem.volatile_zero(mut g)
+    std.mem.volatile_zero(mut k_prime)
+    std.mem.volatile_zero(mut c1)
+    k_out
+}
+
+/// Zeroizes all secret fields of the decapsulation key.
+pub fn DecapsulationKey768.wipe(mut dk: DecapsulationKey768) {
+    std.mem.volatile_zero(mut dk.d)
+    std.mem.volatile_zero(mut dk.z)
+    std.mem.volatile_zero(mut dk.rho)
+    std.mem.volatile_zero(mut dk.h)
+    for i in 0..K {
+        wipe_poly(mut dk.t[i])
+        wipe_poly(mut dk.s[i])
+    }
+    for i in 0..(K * K) {
+        wipe_poly(mut dk.a[i])
+    }
+}
+
+impl std.crypto.Wipe for DecapsulationKey768 {
+    fn wipe_in_place(mut x: DecapsulationKey768) {
+        x.wipe()
+    }
+    fn wipe_blank() -> DecapsulationKey768 {
+        DecapsulationKey768 {
+            d: [0; 32],
+            z: [0; 32],
+            rho: [0; 32],
+            h: [0; 32],
+            t: [[0; 256]; 3],
+            s: [[0; 256]; 3],
+            a: [[0; 256]; 9],
+        }
+    }
+    fn wipe_transfer(mut dst: DecapsulationKey768, mut src: DecapsulationKey768) {
+        dst.d = src.d
+        dst.z = src.z
+        dst.rho = src.rho
+        dst.h = src.h
+        dst.t = src.t
+        dst.s = src.s
+        dst.a = src.a
+        src.wipe()
+    }
+}

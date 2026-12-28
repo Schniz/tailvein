@@ -114,11 +114,12 @@ priv fn check_vector_case(c: VectorCase, seed: u64) -> () needs { std.sys.Random
     let init_opt = create_message_initiation_with(mut dev1, 0, wall_ms, init_eph, .Some(c.initiator_index))?
     let .Some(init_raw) = init_opt else { fail Error.BadKey }
     let init_vec = hex_vec(c.initiation_hex)
-    assert bytes_eq(init_raw[0..116], init_vec.view_of()[0..116])
+    assert bytes_eq(init_raw.view_of()[0..116], init_vec.view_of()[0..116])
 
-    let init_msg = init_raw
-    dev1.peers[0].cookie_generator.add_macs(mut init_msg, 1000)
-    assert bytes_eq(init_msg, init_vec.view_of())
+    let init_msg = init_raw.clone()
+    let init_len = init_msg.len()
+    dev1.peers[0].cookie_generator.add_macs(mut init_msg.slice_mut(0, init_len), 1000)
+    assert bytes_eq(init_msg.view_of(), init_vec.view_of())
     assert bytes_eq(dev1.peers[0].cookie_generator.last_mac1, hex_arr16(c.mac1_hex))
 
     // Cookie derivation, MAC2 and XChaCha20-Poly1305 cookie reply.
@@ -127,7 +128,7 @@ priv fn check_vector_case(c: VectorCase, seed: u64) -> () needs { std.sys.Random
     let cookie_calc = mac128(cookie_secret, src_vec.view_of(), "")
     assert bytes_eq(cookie_calc, hex_vec(c.cookie_hex).view_of())
     let cookie_arr = hex_arr16(c.cookie_hex)
-    let mac2_calc = mac128(cookie_arr, init_msg[0..132], "")
+    let mac2_calc = mac128(cookie_arr, init_msg.view_of()[0..132], "")
     assert bytes_eq(mac2_calc, hex_vec(c.mac2_hex).view_of())
 
     let xnonce = hex_arr24(c.xnonce_hex)
@@ -146,24 +147,25 @@ priv fn check_vector_case(c: VectorCase, seed: u64) -> () needs { std.sys.Random
     // CookieGenerator consumes the reply and then MAC2 appears.
     assert dev1.peers[0].cookie_generator.consume_reply(reply_vec.view_of(), 1000)
     assert bytes_eq(dev1.peers[0].cookie_generator.cookie, cookie_arr)
-    let init_cookie_msg = init_msg
-    dev1.peers[0].cookie_generator.add_macs(mut init_cookie_msg, 1000)
-    assert bytes_eq(init_cookie_msg, hex_vec(c.init_with_cookie_hex).view_of())
+    let init_cookie_msg = init_msg.clone()
+    dev1.peers[0].cookie_generator.add_macs(mut init_cookie_msg.slice_mut(0, init_len), 1000)
+    assert bytes_eq(init_cookie_msg.view_of(), hex_vec(c.init_with_cookie_hex).view_of())
 
     // Responder consumes the initiation and creates the response.
     let events: Vec<Event> = []
-    let pid2_opt = consume_message_initiation(mut dev2, init_msg, 1000, mut events)
+    let pid2_opt = consume_message_initiation(mut dev2, init_msg.view_of(), 1000, mut events)
     let .Some(pid2) = pid2_opt else { fail Error.BadKey }
     assert pid2 == 0
     assert events.len() == 0
     let resp_opt = create_message_response_with(mut dev2, 0, resp_eph, .Some(c.responder_index))?
     let .Some(resp_raw) = resp_opt else { fail Error.BadKey }
-    let resp_msg = resp_raw
-    dev2.peers[0].cookie_generator.add_macs(mut resp_msg, 1000)
-    assert bytes_eq(resp_msg, hex_vec(c.response_hex).view_of())
+    let resp_msg = resp_raw.clone()
+    let resp_len = resp_msg.len()
+    dev2.peers[0].cookie_generator.add_macs(mut resp_msg.slice_mut(0, resp_len), 1000)
+    assert bytes_eq(resp_msg.view_of(), hex_vec(c.response_hex).view_of())
 
     // Initiator consumes the response and both derive the symmetric session.
-    let pid1_opt = consume_message_response(mut dev1, resp_msg, 1000, wall_ms)
+    let pid1_opt = consume_message_response(mut dev1, resp_msg.view_of(), 1000, wall_ms)
     let .Some(pid1) = pid1_opt else { fail Error.BadKey }
     assert pid1 == 0
     assert bytes_eq(dev1.peers[0].handshake.hash, hex_vec(c.handshake_hash_hex).view_of())

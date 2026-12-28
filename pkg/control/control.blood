@@ -18,7 +18,7 @@
 namespace control
 
 /// The capability version this port advertises in `/key?v=`, `RegisterRequest.Version` and
-/// `MapRequest.Version`. It is [[tailcfg.CAPABILITY_VERSION]] (119), never the Go reference
+/// `MapRequest.Version`. It is [[tailcfg.CAPABILITY_VERSION]] (152), never the Go reference
 /// value (154).
 pub const CAPABILITY_VERSION: i64 = tailcfg.CAPABILITY_VERSION
 
