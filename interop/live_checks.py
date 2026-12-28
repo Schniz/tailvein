@@ -30,6 +30,44 @@ def log(msg):
     print(msg, flush=True)
 
 
+def _read_line(proc, buf, timeout):
+    """Reads one line from proc.stdout without mixing select() with TextIOWrapper buffering."""
+    deadline = time.time() + timeout
+    while True:
+        data = buf[0]
+        nl = data.find(b"\n")
+        if nl >= 0:
+            line = data[:nl]
+            buf[0] = data[nl + 1:]
+            return line.decode("utf-8", "replace")
+        left = deadline - time.time()
+        if left <= 0:
+            return None
+        r, _, _ = select.select([proc.stdout], [], [], min(1.0, left))
+        if not r:
+            if proc.poll() is not None:
+                try:
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                except Exception:
+                    chunk = b""
+                if chunk:
+                    buf[0] += chunk
+                    continue
+                return None
+            continue
+        try:
+            chunk = os.read(proc.stdout.fileno(), 65536)
+        except Exception:
+            chunk = b""
+        if not chunk:
+            if buf[0]:
+                line = buf[0]
+                buf[0] = b""
+                return line.decode("utf-8", "replace")
+            return None
+        buf[0] += chunk
+
+
 class Testnet:
     def __init__(self, extra=(), auth_key=AUTH_KEY):
         self.bin = None
@@ -37,6 +75,7 @@ class Testnet:
         self.ready = None
         self.extra = list(extra)
         self.auth_key = auth_key
+        self._buf = [b""]
 
     def start(self, tmpdir):
         self.bin = os.path.join(tmpdir, "testnet")
@@ -55,13 +94,10 @@ class Testnet:
         )
         deadline = time.time() + 120
         while time.time() < deadline:
-            r, _, _ = select.select([self.proc.stdout], [], [], 1)
-            if not r:
-                continue
-            line = self.proc.stdout.readline()
-            if not line:
+            raw = _read_line(self.proc, self._buf, max(0.1, deadline - time.time()))
+            if raw is None:
                 break
-            line = line.strip()
+            line = raw.strip()
             if not line.startswith("{"):
                 continue
             try:
@@ -81,13 +117,10 @@ class Testnet:
         self.proc.stdin.flush()
         deadline = time.time() + timeout
         while time.time() < deadline:
-            r, _, _ = select.select([self.proc.stdout], [], [], 1)
-            if not r:
-                continue
-            out = self.proc.stdout.readline()
-            if not out:
+            raw = _read_line(self.proc, self._buf, max(0.1, deadline - time.time()))
+            if raw is None:
                 break
-            out = out.strip()
+            out = raw.strip()
             if not out.startswith("{"):
                 continue
             try:
@@ -152,19 +185,15 @@ class Blood:
         self.ready_line = None
         self.ip4 = ""
         self.ip6 = ""
+        self._buf = [b""]
         if not wait_ready:
             return
         deadline = time.time() + 45
         while time.time() < deadline:
-            r, _, _ = select.select([self.proc.stdout], [], [], 1)
-            if not r:
-                if self.proc.poll() is not None:
-                    break
-                continue
-            line = self.proc.stdout.readline()
-            if not line:
+            raw = _read_line(self.proc, self._buf, max(0.1, deadline - time.time()))
+            if raw is None:
                 break
-            line = line.strip()
+            line = raw.strip()
             if line.startswith("READY "):
                 self.ready_line = line
                 for tok in line.split():
@@ -194,26 +223,17 @@ class Blood:
     def line(self, timeout=30):
         deadline = time.time() + timeout
         while time.time() < deadline:
-            r, _, _ = select.select([self.proc.stdout], [], [], 1)
-            if not r:
-                if self.proc.poll() is not None:
-                    return None
-                continue
-            out = self.proc.stdout.readline()
-            if not out:
+            raw = _read_line(self.proc, self._buf, max(0.1, deadline - time.time()))
+            if raw is None:
                 return None
-            out = out.strip()
+            out = raw.strip()
             if out:
                 return out
         return None
 
     def stop(self, timeout=15):
-        try:
-            self.proc.stdin.close()
-        except Exception:
-            pass
-        # Python 3.12 communicate() raises on a closed stdin.
-        self.proc.stdin = None
+        # communicate() closes stdin (EOF for the live driver) without touching a
+        # pre-closed file object, which Python 3.12 rejects.
         try:
             out, err = self.proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
