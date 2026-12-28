@@ -80,6 +80,93 @@ priv struct AddrPortVni {
     vni: u32
 }
 
+impl std.SipHash for PeerServerKey {
+    fn sip_hash(x: PeerServerKey, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 100] = [0; 100]
+        let pn = x.peer.raw32()
+        let sn = x.server.node_key.raw32()
+        let sd = x.server.disco_key.raw32()
+        for i in 0..32 {
+            buf[i] = pn[i]
+            buf[32 + i] = sn[i]
+            buf[64 + i] = sd[i]
+        }
+        let r = x.server.derp_home_region_id
+        buf[96] = ((r >> 24u32) & 0xFFu32).to_u8()
+        buf[97] = ((r >> 16u32) & 0xFFu32).to_u8()
+        buf[98] = ((r >> 8u32) & 0xFFu32).to_u8()
+        buf[99] = (r & 0xFFu32).to_u8()
+        key.hash13(buf)
+    }
+}
+
+impl std.SipHash for ServerDiscoPairKey {
+    fn sip_hash(x: ServerDiscoPairKey, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 96] = [0; 96]
+        let sn = x.server_node.raw32()
+        let ks = x.pair.get()
+        let a = ks[0].raw32()
+        let b = ks[1].raw32()
+        for i in 0..32 {
+            buf[i] = sn[i]
+            buf[32 + i] = a[i]
+            buf[64 + i] = b[i]
+        }
+        key.hash13(buf)
+    }
+}
+
+impl std.SipHash for PeerServerDiscoKey {
+    fn sip_hash(x: PeerServerDiscoKey, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 64] = [0; 64]
+        let pn = x.peer.raw32()
+        let sd = x.server_disco.raw32()
+        for i in 0..32 {
+            buf[i] = pn[i]
+            buf[32 + i] = sd[i]
+        }
+        key.hash13(buf)
+    }
+}
+
+impl std.SipHash for ServerDiscoVni {
+    fn sip_hash(x: ServerDiscoVni, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 36] = [0; 36]
+        let sd = x.server_disco.raw32()
+        for i in 0..32 { buf[i] = sd[i] }
+        buf[32] = ((x.vni >> 24u32) & 0xFFu32).to_u8()
+        buf[33] = ((x.vni >> 16u32) & 0xFFu32).to_u8()
+        buf[34] = ((x.vni >> 8u32) & 0xFFu32).to_u8()
+        buf[35] = (x.vni & 0xFFu32).to_u8()
+        key.hash13(buf)
+    }
+}
+
+impl std.SipHash for AddrPortVni {
+    fn sip_hash(x: AddrPortVni, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 24] = [0; 24]
+        match x.addr.ip() {
+            .V4(a) => {
+                let o = a.octets()
+                for i in 0..4 { buf[1 + i] = o[i] }
+            }
+            .V6(a) => {
+                buf[0] = 6
+                let o = a.octets()
+                for i in 0..16 { buf[1 + i] = o[i] }
+            }
+        }
+        let port = x.addr.port()
+        buf[17] = ((port >> 8u16) & 0xFFu16).to_u8()
+        buf[18] = (port & 0xFFu16).to_u8()
+        buf[19] = ((x.vni >> 24u32) & 0xFFu32).to_u8()
+        buf[20] = ((x.vni >> 16u32) & 0xFFu32).to_u8()
+        buf[21] = ((x.vni >> 8u32) & 0xFFu32).to_u8()
+        buf[22] = (x.vni & 0xFFu32).to_u8()
+        key.hash13(buf)
+    }
+}
+
 @derive(Copy, Eq)
 priv struct RelaySentPing {
     tx_id: [u8; 12]
@@ -168,42 +255,42 @@ pub struct RelayReady {
 
 /// Pure Peer Relay manager state machine owned by [[Magicsock]].
 pub struct RelayManager {
-    priv servers_by_node: Map<tskey.NodePublic, CandidatePeerRelay>
+    priv servers_by_node: std.SecureMap<tskey.NodePublic, CandidatePeerRelay>
     priv alloc_slots: Vec<Option<RelayAllocWork>>
     priv alloc_free: Vec<u64>
     priv alloc_count: u64 = 0u64
-    priv alloc_by_peer_server: Map<PeerServerKey, u64>
-    priv alloc_by_server_disco: Map<ServerDiscoPairKey, u64>
-    priv alloc_by_peer: Map<tskey.NodePublic, Vec<u64>>
+    priv alloc_by_peer_server: std.SecureMap<PeerServerKey, u64>
+    priv alloc_by_server_disco: std.SecureMap<ServerDiscoPairKey, u64>
+    priv alloc_by_peer: std.SecureMap<tskey.NodePublic, Vec<u64>>
     priv alloc_generation: u32 = 0u32
 
     priv handshake_slots: Vec<Option<RelayHandshakeWork>>
     priv handshake_free: Vec<u64>
     priv handshake_count: u64 = 0u64
-    priv handshake_by_peer_server: Map<PeerServerDiscoKey, u64>
-    priv handshake_by_sdv: Map<ServerDiscoVni, u64>
-    priv handshake_by_apv: Map<AddrPortVni, u64>
-    priv handshake_by_peer: Map<tskey.NodePublic, Vec<u64>>
+    priv handshake_by_peer_server: std.SecureMap<PeerServerDiscoKey, u64>
+    priv handshake_by_sdv: std.SecureMap<ServerDiscoVni, u64>
+    priv handshake_by_apv: std.SecureMap<AddrPortVni, u64>
+    priv handshake_by_peer: std.SecureMap<tskey.NodePublic, Vec<u64>>
     priv handshake_generation: u32 = 0u32
 
-    priv disco_info: Map<tskey.DiscoPublic, RelayDiscoCache>
+    priv disco_info: std.SecureMap<tskey.DiscoPublic, RelayDiscoCache>
 }
 
-pub fn RelayManager.new() -> RelayManager {
+pub fn RelayManager.new(sip_key: std.crypto.SipKey) -> RelayManager {
     RelayManager {
-        servers_by_node: Map.new<tskey.NodePublic, CandidatePeerRelay>()
+        servers_by_node: std.SecureMap.with_key<tskey.NodePublic, CandidatePeerRelay>(sip_key)
         alloc_slots: Vec.new<Option<RelayAllocWork>>()
         alloc_free: Vec.new<u64>()
-        alloc_by_peer_server: Map.new<PeerServerKey, u64>()
-        alloc_by_server_disco: Map.new<ServerDiscoPairKey, u64>()
-        alloc_by_peer: Map.new<tskey.NodePublic, Vec<u64>>()
+        alloc_by_peer_server: std.SecureMap.with_key<PeerServerKey, u64>(sip_key)
+        alloc_by_server_disco: std.SecureMap.with_key<ServerDiscoPairKey, u64>(sip_key)
+        alloc_by_peer: std.SecureMap.with_key<tskey.NodePublic, Vec<u64>>(sip_key)
         handshake_slots: Vec.new<Option<RelayHandshakeWork>>()
         handshake_free: Vec.new<u64>()
-        handshake_by_peer_server: Map.new<PeerServerDiscoKey, u64>()
-        handshake_by_sdv: Map.new<ServerDiscoVni, u64>()
-        handshake_by_apv: Map.new<AddrPortVni, u64>()
-        handshake_by_peer: Map.new<tskey.NodePublic, Vec<u64>>()
-        disco_info: Map.new<tskey.DiscoPublic, RelayDiscoCache>()
+        handshake_by_peer_server: std.SecureMap.with_key<PeerServerDiscoKey, u64>(sip_key)
+        handshake_by_sdv: std.SecureMap.with_key<ServerDiscoVni, u64>(sip_key)
+        handshake_by_apv: std.SecureMap.with_key<AddrPortVni, u64>(sip_key)
+        handshake_by_peer: std.SecureMap.with_key<tskey.NodePublic, Vec<u64>>(sip_key)
+        disco_info: std.SecureMap.with_key<tskey.DiscoPublic, RelayDiscoCache>(sip_key)
     }
 }
 
@@ -228,7 +315,7 @@ pub fn RelayManager.has_active_work_for_peer(rm: RelayManager, peer: tskey.NodeP
 }
 
 pub fn RelayManager.set_servers(mut rm: RelayManager, servers: Vec<CandidatePeerRelay>) {
-    rm.servers_by_node.clear()
+    std.SecureMap.clear(mut rm.servers_by_node)
     for s in servers {
         if s.is_valid() {
             rm.servers_by_node.insert(s.node_key, move s)
@@ -249,7 +336,7 @@ pub fn RelayManager.remove_server(mut rm: RelayManager, node_key: tskey.NodePubl
 }
 
 pub fn RelayManager.handle_derp_home_change(mut rm: RelayManager, node_key: tskey.NodePublic, region_id: u32) {
-    match rm.servers_by_node.lookup(node_key) {
+    match rm.servers_by_node.get_cloned(node_key) {
         .Some(c) => {
             let updated = c
             updated.derp_home_region_id = region_id
@@ -277,8 +364,8 @@ priv fn next_nonzero_gen(cur: u32) -> u32 {
     if g == 0u32 { 1u32 } else { g }
 }
 
-priv fn peer_list_add(mut map: Map<tskey.NodePublic, Vec<u64>>, peer: tskey.NodePublic, slot_idx: u64) {
-    let v = match map.lookup(peer) {
+priv fn peer_list_add(mut map: std.SecureMap<tskey.NodePublic, Vec<u64>>, peer: tskey.NodePublic, slot_idx: u64) {
+    let v = match map.get_cloned(peer) {
         .Some(existing) => existing.clone(),
         .None => Vec.new<u64>(),
     }
@@ -286,8 +373,8 @@ priv fn peer_list_add(mut map: Map<tskey.NodePublic, Vec<u64>>, peer: tskey.Node
     map.insert(peer, move v)
 }
 
-priv fn peer_list_remove(mut map: Map<tskey.NodePublic, Vec<u64>>, peer: tskey.NodePublic, slot_idx: u64) {
-    match map.lookup(peer) {
+priv fn peer_list_remove(mut map: std.SecureMap<tskey.NodePublic, Vec<u64>>, peer: tskey.NodePublic, slot_idx: u64) {
+    match map.get_cloned(peer) {
         .Some(existing) => {
             let kept = Vec.new<u64>()
             for x in existing {
@@ -309,7 +396,7 @@ priv fn ensure_disco_info(
     server_disco: tskey.DiscoPublic,
 ) -> Option<tskey.DiscoShared> {
     if server_disco.is_low_order() { return .None }
-    match rm.disco_info.lookup(server_disco) {
+    match rm.disco_info.get_cloned(server_disco) {
         .Some(entry) => {
             let updated = entry
             let sh = updated.shared
@@ -334,7 +421,7 @@ priv fn ensure_disco_info(
 }
 
 priv fn deref_disco_info(mut rm: RelayManager, server_disco: tskey.DiscoPublic) {
-    match rm.disco_info.lookup(server_disco) {
+    match rm.disco_info.get_cloned(server_disco) {
         .Some(entry) => {
             let updated = entry
             if updated.ref_count <= 1u64 {
@@ -390,11 +477,11 @@ priv fn remove_handshake_slot(mut rm: RelayManager, slot_idx: u64) {
 
 /// Cancels and removes all in-progress allocation and handshake work for `peer`.
 pub fn RelayManager.stop_work_for_peer(mut rm: RelayManager, peer: tskey.NodePublic) {
-    let a_slots: Vec<u64> = rm.alloc_by_peer.lookup(peer) ?? Vec.new<u64>()
+    let a_slots: Vec<u64> = rm.alloc_by_peer.get_cloned(peer) ?? Vec.new<u64>()
     for idx in a_slots {
         remove_alloc_slot(mut rm, idx)
     }
-    let h_slots: Vec<u64> = rm.handshake_by_peer.lookup(peer) ?? Vec.new<u64>()
+    let h_slots: Vec<u64> = rm.handshake_by_peer.get_cloned(peer) ?? Vec.new<u64>()
     for idx in h_slots {
         remove_handshake_slot(mut rm, idx)
     }
@@ -479,7 +566,7 @@ pub fn RelayManager.handle_new_server_endpoint(
         return out
     }
     let sdv = ServerDiscoVni { server_disco: se.server_disco, vni: se.vni }
-    match rm.handshake_by_sdv.lookup(sdv) {
+    match rm.handshake_by_sdv.get_cloned(sdv) {
         .Some(idx) => {
             let dup_or_older = if idx >= rm.handshake_slots.len() {
                 false
@@ -495,7 +582,7 @@ pub fn RelayManager.handle_new_server_endpoint(
         .None => {}
     }
     let psd = PeerServerDiscoKey { peer: peer, server_disco: se.server_disco }
-    match rm.handshake_by_peer_server.lookup(psd) {
+    match rm.handshake_by_peer_server.get_cloned(psd) {
         .Some(idx) => {
             let dup_or_older = if idx >= rm.handshake_slots.len() {
                 false
@@ -621,7 +708,7 @@ pub fn RelayManager.handle_alloc_response(
 ) -> RelayStartActions {
     let sorted = tskey.SortedPairOfDiscoPublic.new(resp.endpoint.client_disco[0], resp.endpoint.client_disco[1])
     let sdk = ServerDiscoPairKey { server_node: server_node_key, pair: sorted }
-    let slot_idx = match rm.alloc_by_server_disco.lookup(sdk) {
+    let slot_idx = match rm.alloc_by_server_disco.get_cloned(sdk) {
         .Some(idx) => idx,
         .None => return RelayStartActions.empty(),
     }
@@ -654,7 +741,7 @@ pub fn RelayManager.handle_challenge(
     ping_tx_id: [u8; 12],
 ) -> Option<RelayChallengeAction> {
     let sdv = ServerDiscoVni { server_disco: server_disco, vni: vni }
-    let slot_idx = rm.handshake_by_sdv.lookup(sdv) ?? return .None
+    let slot_idx = rm.handshake_by_sdv.get_cloned(sdv) ?? return .None
     if slot_idx >= rm.handshake_slots.len() { return .None }
     let w_opt = std.mem.replace(mut rm.handshake_slots[slot_idx], .None)
     let w = match w_opt {
@@ -722,7 +809,7 @@ pub fn RelayManager.handle_relayed_ping(
     ping_tx_id: [u8; 12],
 ) -> Option<(tskey.NodePublic, tskey.DiscoPublic)> {
     let apv = AddrPortVni { addr: from, vni: vni }
-    let slot_idx = rm.handshake_by_apv.lookup(apv) ?? return .None
+    let slot_idx = rm.handshake_by_apv.get_cloned(apv) ?? return .None
     if slot_idx >= rm.handshake_slots.len() { return .None }
     let w_opt = std.mem.replace(mut rm.handshake_slots[slot_idx], .None)
     let w = match w_opt {
@@ -750,7 +837,7 @@ pub fn RelayManager.handle_relayed_pong(
     tx_id: [u8; 12],
 ) -> Option<RelayReady> {
     let apv = AddrPortVni { addr: from, vni: vni }
-    let slot_idx = rm.handshake_by_apv.lookup(apv) ?? return .None
+    let slot_idx = rm.handshake_by_apv.get_cloned(apv) ?? return .None
     if slot_idx >= rm.handshake_slots.len() { return .None }
     let w = match rm.handshake_slots[slot_idx] {
         .Some(work) => work,

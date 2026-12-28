@@ -357,11 +357,13 @@ pub fn Peer.clear_best(mut p: Peer) {
     p.trust_until_ms = .None
 }
 
-/// Deletes one candidate endpoint and clears it as best if it was.
+/// Deletes one candidate direct endpoint and clears it as best if it was.
+/// Port of Go `endpoint.deleteEndpointLocked`: `epAddr` includes the VNI, so deleting a direct
+/// endpoint never clears a Peer Relay best even when the address matches.
 pub fn Peer.delete_endpoint(mut p: Peer, ep: std.sys.SocketAddr) {
     let _ = p.endpoint_states.remove(ep)
     let was_best = match p.best.addr {
-        .Some(a) => a == ep,
+        .Some(a) => a == ep && !p.best.vni.is_set(),
         .None => false,
     }
     if was_best { p.clear_best() }

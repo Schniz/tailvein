@@ -44,6 +44,10 @@ priv fn rm_aq(server_disco: tskey.DiscoPublic, vni: i32) -> AddrQuality {
     aq
 }
 
+priv fn rm_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([11u8, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121, 132, 143, 154, 165, 176])
+}
+
 priv fn rm_handshake_count(rm: RelayManager) -> u64 {
     let by_psd = rm.handshake_by_peer_server.len()
     let by_sdv = rm.handshake_by_sdv.len()
@@ -59,7 +63,7 @@ priv fn rm_handshake_count(rm: RelayManager) -> u64 {
 
 test "RelayManager validates untrusted endpoints and bounds handshake state" {
     provide { std.sys.Random.Live } {
-        let rm = RelayManager.new()
+        let rm = RelayManager.new(rm_sip_key())
         let (local_priv, _) = rm_disco_pair()?
         let peer_nk = rm_node()?
         let (_, peer_dk) = rm_disco_pair()?
@@ -154,7 +158,7 @@ priv fn real_node_and_disco() -> (tskey.NodePrivate, tskey.DiscoPrivate) needs {
 /// Port of Go TestRelayManagerInitAndIdle.
 test "RelayManager init and idle operations are no-ops" {
     provide { std.sys.Random.Live } {
-        let rm = RelayManager.new()
+        let rm = RelayManager.new(rm_sip_key())
         assert !rm.has_servers()
         assert !rm.has_active_work()
         assert rm.next_deadline() is .None
@@ -184,7 +188,7 @@ test "RelayManager init and idle operations are no-ops" {
 /// Port of Go TestRelayManagerStaleHandshakeChallenge.
 test "RelayManager rejects stale and mismatched-VNI challenges before accepting current" {
     provide { std.sys.Random.Live } {
-        let rm = RelayManager.new()
+        let rm = RelayManager.new(rm_sip_key())
         let (local_priv, _) = rm_disco_pair()?
         let (_, srv_dk) = rm_disco_pair()?
         let peer_nk = rm_node()?
@@ -220,7 +224,7 @@ test "RelayManager rejects stale and mismatched-VNI challenges before accepting 
 /// Port of Go TestRelayManagerZeroServerDisco.
 test "RelayManager ignores zero and low-order ServerDisco" {
     provide { std.sys.Random.Live } {
-        let rm = RelayManager.new()
+        let rm = RelayManager.new(rm_sip_key())
         let (local_priv, _) = rm_disco_pair()?
         let peer_nk = rm_node()?
         let (_, peer_dk) = rm_disco_pair()?
@@ -244,7 +248,7 @@ test "RelayManager ignores zero and low-order ServerDisco" {
 /// Port of Go TestRelayManagerHandleDERPHomeChange and TestRelayManagerGetServers.
 test "RelayManager get_servers and handle_derp_home_change" {
     provide { std.sys.Random.Live } {
-        let rm = RelayManager.new()
+        let rm = RelayManager.new(rm_sip_key())
         let nk = rm_node()?
         let (_, dk) = rm_disco_pair()?
         let c = CandidatePeerRelay { node_key: nk, disco_key: dk, derp_home_region_id: 1u32 }
@@ -275,7 +279,7 @@ priv fn rm_run_case(
     events: Vec<(tskey.NodePublic, tskey.DiscoPublic, AddrQuality, bool, udprelay.ServerEndpoint)>,
     wants: Vec<(tskey.NodePublic, tskey.DiscoPublic, u32)>,
 ) {
-    let rm = RelayManager.new()
+    let rm = RelayManager.new(rm_sip_key())
     for ev in events {
         let _ = rm.handle_new_server_endpoint(0u64, local_priv, ev.0, ev.1, ev.2, ev.3, ev.4, CandidatePeerRelay.zero())
     }
@@ -283,8 +287,8 @@ priv fn rm_run_case(
     for w in wants {
         let psd = PeerServerDiscoKey { peer: w.0, server_disco: w.1 }
         let sdv = ServerDiscoVni { server_disco: w.1, vni: w.2 }
-        let i1 = rm.handshake_by_peer_server.lookup(psd)
-        let i2 = rm.handshake_by_sdv.lookup(sdv)
+        let i1 = rm.handshake_by_peer_server.get_cloned(psd)
+        let i2 = rm.handshake_by_sdv.get_cloned(sdv)
         assert i1 is .Some(_)
         assert i1 == i2
     }
@@ -354,7 +358,7 @@ test "better_addr always prefers direct over PeerRelay regardless of latency" {
 
 test "RelayManager allocation retries at 3s and expires at 10s" {
     provide { std.sys.Random.Live } {
-        let rm = RelayManager.new()
+        let rm = RelayManager.new(rm_sip_key())
         let (_, local_pub) = rm_disco_pair()?
         let peer_nk = rm_node()?
         let (_, peer_dk) = rm_disco_pair()?
@@ -478,5 +482,58 @@ test "Magicsock encapsulates and decapsulates Geneve WireGuard frames" {
         assert out_b.recv[0].from == .Some(a_node_pub)
         assert out_b.recv[0].vni == vni
         assert out_b.recv_bytes(out_b.recv[0]) == wg_payload
+    }
+}
+
+test "CallMeMaybe endpoint deletion keeps relay best and relay owner bounded" {
+    provide { std.sys.Random.Live } {
+        let (a_node, _) = real_node()?
+        let (a_disco, _) = real_disco()?
+        let (_, b_node_pub) = real_node()?
+        let (b_disco, b_disco_pub) = real_disco()?
+        let (_, srv_dk) = real_disco()?
+        let a = make_core(a_node, a_disco, [])?
+        let relay_addr = rm_addr("198.51.100.50:40000")
+        a.set_peers(1000u64, [PeerInput {
+            node_key: b_node_pub
+            disco_key: b_disco_pub
+            home_derp: 1u32
+            endpoints: []
+            cap_version: 121i64
+        }])
+        let out = Output.new()
+
+        for round in 0..3 {
+            let vni = (77u32 + round.to_u32())
+            let aq = AddrQuality {
+                addr: .Some(relay_addr)
+                latency_ms: 10u64
+                wire_mtu: 0u64
+                vni: udprelay.VirtualNetworkID.from_vni(vni)
+                relay_server_disco: srv_dk
+            }
+            let idx = peer_idx(mut a, b_node_pub) ?? 0u64
+            let old_best = a.peers.values_view()[idx].best
+            a.peers.with_value_mut(idx, |mut p| { let _ = p.udp_relay_endpoint_ready(1000u64 + round * 100u64, aq) })
+            sync_peer_relay_owner(mut a, b_node_pub, old_best, aq)
+            assert must_status(Magicsock.peer_status(a, b_node_pub, 1100u64)).kind == PathKind.PeerRelay
+            assert a.relay_addr_owner.len() == 1u64
+
+            let pkt1 = seal_msg(b_disco, b_disco_pub, a.disco_public(), .CallMeMaybe(disco.CallMeMaybe { my_number: [relay_addr] }))?
+            a.on_derp(1200u64, 1u32, b_node_pub, pkt1.view_of(), mut out)
+            out.clear()
+            let pkt2 = seal_msg(b_disco, b_disco_pub, a.disco_public(), .CallMeMaybe(disco.CallMeMaybe { my_number: [] }))?
+            a.on_derp(1300u64, 1u32, b_node_pub, pkt2.view_of(), mut out)
+            out.clear()
+            let st_round = must_status(Magicsock.peer_status(a, b_node_pub, 1400u64))
+            assert st_round.kind == PathKind.PeerRelay
+            assert st_round.vni == .Some(vni)
+            assert a.relay_addr_owner.len() == 1u64
+        }
+
+        let st = must_status(Magicsock.peer_status(a, b_node_pub, 5000u64))
+        assert st.kind == PathKind.PeerRelay
+        assert st.vni == .Some(79u32)
+        assert a.relay_addr_owner.len() == 1u64
     }
 }

@@ -706,6 +706,32 @@ pub struct SortedPairOfDiscoPublic {
     priv k: [DiscoPublic; 2]
 }
 
+impl std.SipHash for NodePublic {
+    fn sip_hash(k: NodePublic, key: std.crypto.SipKey) -> u64 {
+        key.hash13(k.raw32())
+    }
+}
+
+impl std.SipHash for DiscoPublic {
+    fn sip_hash(k: DiscoPublic, key: std.crypto.SipKey) -> u64 {
+        key.hash13(k.raw32())
+    }
+}
+
+impl std.SipHash for SortedPairOfDiscoPublic {
+    fn sip_hash(k: SortedPairOfDiscoPublic, key: std.crypto.SipKey) -> u64 {
+        let buf: [u8; 64] = [0; 64]
+        let ks = k.get()
+        let a = ks[0].raw32()
+        let b = ks[1].raw32()
+        for i in 0..32 {
+            buf[i] = a[i]
+            buf[32 + i] = b[i]
+        }
+        key.hash13(buf)
+    }
+}
+
 /// Returns a pair holding `a` and `b` in ascending order.
 pub fn SortedPairOfDiscoPublic.new(a: DiscoPublic, b: DiscoPublic) -> SortedPairOfDiscoPublic {
     if a.compare(b) is .Less {

@@ -510,7 +510,7 @@ pub fn Magicsock.new(move config: Config) -> Magicsock fails { Error } {
         timed_peers: Set.new<tskey.NodePublic>()
         pending_cmm: Set.new<tskey.NodePublic>()
         lost_pings: Set.new<tskey.NodePublic>()
-        relay: RelayManager.new()
+        relay: RelayManager.new(sip_key)
         relay_client_enabled: config.relay_client_enabled
         relay_server_enabled: config.relay_server_enabled
         test_peer_probes: 0u64
@@ -2091,7 +2091,12 @@ priv fn Magicsock.handle_disco_message(
             if pv.disco_key != source { return }
             let eps: Vec<std.sys.SocketAddr> = cmm.my_number.clone()
             let old_addrs = pv.endpoint_states.keys()
+            let old_best = pv.best
             m.peers.with_value_mut(idx, |mut p| { p.handle_call_me_maybe(now_ms, eps.clone()) })
+            let new_best = m.peers.values_view()[idx].best
+            if old_best != new_best {
+                sync_peer_relay_owner(mut m, derp_node_src, old_best, new_best)
+            }
             m.sync_peer_addr_index(derp_node_src, old_addrs)
             m.last_activity_ms = .Some(now_ms)
             m.send_disco_pings_for_peer(now_ms, idx, false, mut out)

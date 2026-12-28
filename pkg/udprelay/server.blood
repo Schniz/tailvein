@@ -241,7 +241,7 @@ pub struct Server {
     priv slots: Vec<Option<EndpointRecord>>
     priv free_slots: Vec<u64>
     priv slot_by_vni: std.SecureMap<u32, u64>
-    priv slot_by_disco: Map<tskey.SortedPairOfDiscoPublic, u64>
+    priv slot_by_disco: std.SecureMap<tskey.SortedPairOfDiscoPublic, u64>
     priv active_count: u64 = 0u64
 }
 
@@ -269,7 +269,7 @@ pub fn Server.new(move config: ServerConfig) -> Server needs { std.sys.Random } 
         slots: Vec.new<Option<EndpointRecord>>()
         free_slots: Vec.new<u64>()
         slot_by_vni: std.SecureMap.with_key<u32, u64>(sip_key)
-        slot_by_disco: Map.new<tskey.SortedPairOfDiscoPublic, u64>()
+        slot_by_disco: std.SecureMap.with_key<tskey.SortedPairOfDiscoPublic, u64>(sip_key)
     }
 }
 
@@ -300,7 +300,7 @@ pub fn Server.close(mut s: Server) {
     s.mac_secret_count = 0u8
     s.mac_secret_rotated_at_ms = .None
     std.SecureMap.clear(mut s.slot_by_vni)
-    s.slot_by_disco.clear()
+    std.SecureMap.clear(mut s.slot_by_disco)
     s.slots.clear()
     s.free_slots.clear()
     s.active_count = 0u64
@@ -448,7 +448,7 @@ pub fn Server.allocate_endpoint(
         fail Error.ClientDiscoEqualsServer
     }
     let pair = tskey.SortedPairOfDiscoPublic.new(disco_a, disco_b)
-    match s.slot_by_disco.lookup(pair) {
+    match s.slot_by_disco.get_cloned(pair) {
         .Some(slot_idx) => {
             if slot_idx < s.slots.len() {
                 match s.slots[slot_idx] {
