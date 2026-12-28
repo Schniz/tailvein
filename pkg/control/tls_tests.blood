@@ -384,6 +384,7 @@ priv fn drain_tls(mut client: Client, mut poll: std.sys.Poller, mut obs: TlsObs,
                 .Netmap { changes: _ } => (),
                 .PingRequest { kind: _, url: _, ip: _, payload: _, log: _ } => (),
                 .PingHeadDone { ok: _, status: _ } => (),
+                .SetDnsDone { id: _, ok: _, status: _, message: _ } => (),
                 .Error { error, retry_at_ms: _ } => {
                     if error is .UpgradeStatus { status: _ } {
                         obs.saw_upgrade_status = true

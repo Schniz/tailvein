@@ -1,0 +1,1141 @@
+// Ported from tailscale.com/feature/acme/cert.go and certstore.go (BSD-3-Clause)
+/// ACME DNS-01 certificate worker: obtains, persists and renews certificates for the netmap's
+/// `DNSConfig.CertDomains`. Runs off the engine thread (blocking HTTP, DNS, Fs and sleeps) and
+/// reports `/machine/set-dns` requests to the engine through a channel; the engine owns control
+/// and the `set-dns` round trip.
+namespace tsnet
+
+/// One persisted or in-memory TLS certificate for an ACME domain.
+@derive(Eq)
+pub struct CertEntry {
+    pub domain: str
+    pub chain_pem: Vec<u8>
+    pub key_pem: Vec<u8>
+    pub not_before: i64
+    pub not_after: i64
+}
+
+/// Shared certificate cache updated by the worker and read by TLS listeners.
+pub struct CertCache {
+    pub entries: Vec<CertEntry>,
+}
+
+pub fn CertCache.new() -> CertCache {
+    CertCache { entries: [] }
+}
+
+/// Finds the cached certificate for `domain`.
+pub fn CertCache.find(c: CertCache, domain: str) -> Option<CertEntry> {
+    for i in 0..c.entries.len() {
+        if c.entries[i].domain == domain {
+            return .Some(c.entries[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn CertCache.put(mut c: CertCache, move entry: CertEntry) {
+    for i in 0..c.entries.len() {
+        if c.entries[i].domain == entry.domain {
+            c.entries[i] = entry
+            return
+        }
+    }
+    c.entries.push(entry)
+}
+
+pub fn CertCache.retain_domains(mut c: CertCache, domains: Vec<str>) {
+    let kept: Vec<CertEntry> = []
+    for i in 0..c.entries.len() {
+        if domains.contains(c.entries[i].domain) {
+            kept.push(c.entries[i].clone())
+        }
+    }
+    c.entries = kept
+}
+
+/// Snapshot of the current certificates.
+pub fn CertCache.snapshot(c: CertCache) -> Vec<CertEntry> {
+    c.entries.clone()
+}
+
+/// A certificate job for the worker: issue or load every listed domain.
+pub struct CertJob {
+    pub domains: Vec<str>,
+    pub directory_url: str,
+    pub dns_settle_ms: u64,
+    pub renew_before_ms: Option<u64>,
+    pub extra_roots_pem: Vec<u8>,
+    pub root_path: str,
+}
+
+/// Worker-to-engine `set-dns` completion.
+pub struct CertReply {
+    pub ok: bool,
+    pub message: str,
+}
+
+/// Events sent from the certificate worker to the engine.
+pub enum CertEvent {
+    SetDns {
+        id: u64,
+        name: str,
+        record_type: str,
+        value: str,
+        reply: std.sync.Sink<CertReply>,
+    }
+    Failed { domain: str, message: str }
+}
+
+/// Engine-side pending `set-dns` reply slot (linear sink).
+pub struct PendingCertDns {
+    pub id: u64,
+    pub reply: std.sync.Sink<CertReply>,
+}
+
+/// Worker handles held by the engine runtime.
+pub struct CertWorker {
+    pub jobs: std.sync.Sink<CertJob>,
+    pub events: std.sync.Channel<CertEvent>,
+    pub thread: std.sys.Thread<()>,
+}
+
+priv struct CertWorkerArgs {
+    jobs: std.sync.Channel<CertJob>
+    events: std.sync.Sink<CertEvent>
+    waker: std.sys.Waker
+    cache: Shared<Mutex<CertCache>>
+}
+
+priv struct CertState {
+    domains: Vec<str> = []
+    directory_url: str = ""
+    dns_settle_ms: u64 = 30_000u64
+    renew_before_ms: Option<u64> = Option.None
+    extra_roots_pem: Vec<u8> = []
+    root_path: str = ""
+    has_state: bool = false
+}
+
+/// Spawns the persistent certificate worker with a shared cache handle.
+pub fn cert_worker_spawn(move waker: std.sys.Waker, move cache: Shared<Mutex<CertCache>>) -> Result<CertWorker, Error> needs { std.sys.Threads, std.sys.TlsRoots, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    let jobs_ch = std.sync.Channel.unbounded<CertJob>()
+    let jobs_sink = jobs_ch.sink()
+    let events_ch = std.sync.Channel.unbounded<CertEvent>()
+    let events_sink = events_ch.sink()
+    let args = CertWorkerArgs { jobs: jobs_ch, events: events_sink, waker, cache }
+    let spawned = std.sys.Thread.spawn<CertWorkerArgs, ()>(move args, std.sys.Thread.Options {}, { move a => cert_worker_entry(move a) })
+    match move spawned {
+        .Ok(thread) => Result.Ok(CertWorker { jobs: jobs_sink, events: events_ch, thread })
+        .Err(e) => {
+            let CertWorkerArgs { jobs, events, waker: w, cache: cache_share } = move e.arg
+            w.release()
+            std.sync.Sink.release<CertEvent>(move events)
+            std.sync.Channel.release<CertJob>(move jobs)
+            std.sync.Sink.release<CertJob>(move jobs_sink)
+            std.sync.Channel.close_drain<CertEvent>(move events_ch, |move e: CertEvent| drop_cert_event(move e))
+            Shared.release_mutex_with<CertCache>(move cache_share) { move c => drop_cache(move c) }
+            Result.Err(Error.ThreadSpawn)
+        }
+    }
+}
+
+priv fn drop_cache(move c: CertCache) {
+    let _ = c
+}
+
+/// Sends a cert event to the engine, consuming nested linear reply sinks on send failure.
+pub fn send_cert_event(events: std.sync.Sink<CertEvent>, waker: std.sys.Waker, move ev: CertEvent) -> bool {
+    match std.sync.Sink.try_send<CertEvent>(events, move ev) {
+        .Ok(()) => {
+            waker.wake()
+            true
+        }
+        .Err(.Closed { item }) => {
+            drop_cert_event(move item)
+            false
+        }
+        .Err(.Full { item }) => {
+            drop_cert_event(move item)
+            false
+        }
+    }
+}
+
+pub fn drop_cert_event(move ev: CertEvent) {
+    match move ev {
+        .SetDns { id: _, name: _, record_type: _, value: _, reply } => {
+            std.sync.Sink.release<CertReply>(move reply)
+        }
+        .Failed { domain: _, message: _ } => {}
+    }
+}
+
+/// Replies to a pending worker `set-dns` request and releases its sink.
+pub fn reply_cert_dns(move p: PendingCertDns, ok: bool, message: str) {
+    let PendingCertDns { id: _, reply } = move p
+    let rep = CertReply { ok, message: message.clone() }
+    let _ = std.sync.Sink.try_send<CertReply>(reply, move rep)
+    std.sync.Sink.release<CertReply>(move reply)
+}
+
+/// Drops a pending worker `set-dns` request when the engine shuts down.
+pub fn drop_pending_cert_dns(move p: PendingCertDns) {
+    reply_cert_dns(move p, false, "engine closed")
+}
+
+priv fn cert_worker_entry(move a: CertWorkerArgs) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let CertWorkerArgs { jobs, events, waker, cache } = move a
+    cert_worker_loop(jobs, events, waker, cache)
+    std.sync.Sink.release<CertEvent>(move events)
+    waker.release()
+    std.sync.Channel.release<CertJob>(move jobs)
+    Shared.release_mutex_with<CertCache>(move cache) { move c => drop_cache(move c) }
+}
+
+priv fn wall_unix_now() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1_000_000_000i64
+}
+
+priv fn wall_ms_now() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns > 0i64 { (ts.ns / 1_000_000i64).to_u64() } else { 0u64 }
+}
+
+priv fn mono_ms_now() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn cert_file_name(domain: str) -> str {
+    let out: str = ""
+    if domain.starts_with("*.") {
+        out.push("wildcard_.")
+        out.push(domain[2..].clone())
+    } else {
+        out.push(domain)
+    }
+    out
+}
+
+priv fn certs_dir(root_path: str) -> str {
+    let out: str = root_path.clone()
+    out.push("/certs")
+    out
+}
+
+priv fn cert_pem_path(root_path: str, domain: str) -> str {
+    let out: str = certs_dir(root_path)
+    out.push("/")
+    out.push(cert_file_name(domain))
+    out.push(".crt")
+    out
+}
+
+priv fn key_pem_path(root_path: str, domain: str) -> str {
+    let out: str = certs_dir(root_path)
+    out.push("/")
+    out.push(cert_file_name(domain))
+    out.push(".key")
+    out
+}
+
+priv fn account_key_path(root_path: str) -> str {
+    let out: str = certs_dir(root_path)
+    out.push("/acme-account.key.pem")
+    out
+}
+
+priv fn ensure_certs_dir(root_path: str) -> bool needs { std.sys.Fs } {
+    let dir = certs_dir(root_path)
+    let ok: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+priv fn read_file_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let r: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option.None }
+    r
+}
+
+priv fn write_file_atomic(path: str, bytes: [u8], mode: u32) -> bool needs { std.sys.Fs } {
+    let f_opt: Option<std.sys.AtomicFile> = try { Option.Some(std.sys.AtomicFile.create(path, mode)?) } catch { std.sys.IoError { .. } => Option.None }
+    let f = match f_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let wrote: bool = try { std.sys.AtomicFile.write_all(f, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        std.sys.AtomicFile.abort(move f)
+        return false
+    }
+    let committed: bool = try { std.sys.AtomicFile.commit(move f)?; true } catch { std.sys.IoError { .. } => false }
+    committed
+}
+
+priv fn renew_margin_ms(entry: CertEntry, override_ms: Option<u64>) -> u64 {
+    match override_ms {
+        .Some(v) => v,
+        .None => {
+            let life_s = entry.not_after - entry.not_before
+            if life_s <= 0i64 { return 0u64 }
+            let life_ms = (life_s * 1000i64).to_u64()
+            life_ms / 3u64
+        }
+    }
+}
+
+priv fn renew_due_ms(entry: CertEntry, override_ms: Option<u64>) -> u64 {
+    let after_ms = if entry.not_after > 0i64 { (entry.not_after * 1000i64).to_u64() } else { 0u64 }
+    let margin = renew_margin_ms(entry, override_ms)
+    if after_ms > margin { after_ms - margin } else { 0u64 }
+}
+
+priv fn acme_error_text(e: acme.Error) -> str {
+    let s: str = "acme: "
+    s.push(std.text.show(e))
+    s
+}
+
+priv fn load_account_key(root_path: str) -> Result<acme.P256Key, str> needs { std.sys.Random, std.sys.Fs } {
+    let path = account_key_path(root_path)
+    match read_file_opt(path) {
+        .Some(pem) => {
+            let res: Result<acme.P256Key, acme.Error> = try { Result.Ok(acme.P256Key.from_pem(pem.view_of())?) } catch {
+                acme.Error.InvalidDomain
+                | acme.Error.BadUrl
+                | acme.Error.BadKey
+                | acme.Error.BadPem
+                | acme.Error.BadDer
+                | acme.Error.BadCsr
+                | acme.Error.BadJws
+                | acme.Error.BadSignature
+                | acme.Error.BadJson
+                | acme.Error.RandomFailed
+                | acme.Error.MissingDirectoryField
+                | acme.Error.MissingNonce
+                | acme.Error.MissingLocation
+                | acme.Error.MissingChallenge
+                | acme.Error.BodyTooLarge
+                | acme.Error.HttpStatus { .. }
+                | acme.Error.Problem { .. }
+                | acme.Error.ChallengeInvalid { .. }
+                | acme.Error.AuthzInvalid { .. }
+                | acme.Error.OrderInvalid { .. }
+                | acme.Error.TooManyNonceRetries
+                | acme.Error.TooManyPolls
+                | acme.Error.BadCertChain
+                | acme.Error.CertKeyMismatch
+                | acme.Error.InvalidState => Result.Err(acme.Error.BadPem),
+            }
+            match move res {
+                .Ok(k) => Result.Ok(k),
+                .Err(_) => Result.Err("stored ACME account key is invalid"),
+            }
+        }
+        .None => {
+            let gen_opt: Option<acme.P256Key> = try { Option.Some(acme.P256Key.generate()?) } catch {
+                acme.Error.RandomFailed | acme.Error.InvalidDomain | acme.Error.BadUrl | acme.Error.BadKey
+                | acme.Error.BadPem | acme.Error.BadDer | acme.Error.BadCsr | acme.Error.BadJws
+                | acme.Error.BadSignature | acme.Error.BadJson | acme.Error.MissingDirectoryField
+                | acme.Error.MissingNonce | acme.Error.MissingLocation | acme.Error.MissingChallenge
+                | acme.Error.BodyTooLarge | acme.Error.HttpStatus { .. } | acme.Error.Problem { .. }
+                | acme.Error.ChallengeInvalid { .. } | acme.Error.AuthzInvalid { .. }
+                | acme.Error.OrderInvalid { .. } | acme.Error.TooManyNonceRetries | acme.Error.TooManyPolls
+                | acme.Error.BadCertChain | acme.Error.CertKeyMismatch | acme.Error.InvalidState => Option.None,
+            }
+            let k = match gen_opt {
+                .Some(v) => v,
+                .None => return Result.Err("cannot generate ACME account key"),
+            }
+            let pem_opt: Option<Vec<u8>> = try { Option.Some(k.to_pkcs8_pem()?) } catch {
+                acme.Error.InvalidDomain | acme.Error.BadUrl | acme.Error.BadKey | acme.Error.BadPem
+                | acme.Error.BadDer | acme.Error.BadCsr | acme.Error.BadJws | acme.Error.BadSignature
+                | acme.Error.BadJson | acme.Error.RandomFailed | acme.Error.MissingDirectoryField
+                | acme.Error.MissingNonce | acme.Error.MissingLocation | acme.Error.MissingChallenge
+                | acme.Error.BodyTooLarge | acme.Error.HttpStatus { .. } | acme.Error.Problem { .. }
+                | acme.Error.ChallengeInvalid { .. } | acme.Error.AuthzInvalid { .. }
+                | acme.Error.OrderInvalid { .. } | acme.Error.TooManyNonceRetries | acme.Error.TooManyPolls
+                | acme.Error.BadCertChain | acme.Error.CertKeyMismatch | acme.Error.InvalidState => Option.None,
+            }
+            let pem = match pem_opt {
+                .Some(v) => v,
+                .None => {
+                    k.wipe()
+                    return Result.Err("cannot encode ACME account key")
+                }
+            }
+            if !ensure_certs_dir(root_path) {
+                k.wipe()
+                return Result.Err("cannot create certificate directory")
+            }
+            if !write_file_atomic(path, pem.view_of(), 0o600) {
+                k.wipe()
+                return Result.Err("cannot persist ACME account key")
+            }
+            Result.Ok(k)
+        }
+    }
+}
+
+priv fn parse_cert_dates(pem: [u8]) -> Option<(i64, i64)> {
+    let chain_opt: Option<Vec<Vec<u8>>> = try { Option.Some(tls.cfg_chain_pem(pem)?) } catch {
+        tls.ServerConfigError.EmptyChain
+        | tls.ServerConfigError.ChainTooLarge
+        | tls.ServerConfigError.BadPem
+        | tls.ServerConfigError.EncryptedKey
+        | tls.ServerConfigError.UnsupportedKey
+        | tls.ServerConfigError.KeyMismatch
+        | tls.ServerConfigError.BadChain { fault: _, depth: _ }
+        | tls.ServerConfigError.BadFallback
+        | tls.ServerConfigError.BadName => Option.None,
+    }
+    let chain = match chain_opt {
+        .Some(c) => c,
+        .None => return Option.None,
+    }
+    if chain.len() == 0u64 { return Option.None }
+    let leaf_der: [u8] = chain[0].view_of()
+    let dates: Option<(i64, i64)> = try {
+        let leaf = tls.Cert.parse(leaf_der)?
+        Option.Some((leaf.not_before, leaf.not_after))
+    } catch {
+        tls.CertRejected { fault: _, depth: _ } => Option.None,
+    }
+    dates
+}
+
+priv fn load_persisted_entry(root_path: str, domain: str, now_unix: i64) -> Option<CertEntry> needs { std.sys.Fs } {
+    let cert_opt = read_file_opt(cert_pem_path(root_path, domain))
+    let key_opt = read_file_opt(key_pem_path(root_path, domain))
+    let cert_pem = match cert_opt {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let key_pem = match key_opt {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let valid: bool = try {
+        let id = tls.ServerIdentity.from_pem(cert_pem.view_of(), key_pem.view_of(), [domain.clone()])?
+        id.wipe()
+        true
+    } catch {
+        tls.ServerConfigError.EmptyChain
+        | tls.ServerConfigError.ChainTooLarge
+        | tls.ServerConfigError.BadPem
+        | tls.ServerConfigError.EncryptedKey
+        | tls.ServerConfigError.UnsupportedKey
+        | tls.ServerConfigError.KeyMismatch
+        | tls.ServerConfigError.BadChain { fault: _, depth: _ }
+        | tls.ServerConfigError.BadFallback
+        | tls.ServerConfigError.BadName => false,
+    }
+    if !valid { return Option.None }
+    let dates = parse_cert_dates(cert_pem.view_of())
+    let (not_before, not_after) = match dates {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    if now_unix >= not_after { return Option.None }
+    Option.Some(CertEntry { domain: domain.clone(), chain_pem: cert_pem, key_pem, not_before, not_after })
+}
+
+priv fn cache_put_shared(cache: Shared<Mutex<CertCache>>, entry: CertEntry) {
+    Shared.with_mutex<CertCache, ()>(cache, |mut c: CertCache| {
+        c.put(entry.clone())
+    })
+}
+
+priv fn cache_prune_shared(cache: Shared<Mutex<CertCache>>, domains: Vec<str>) {
+    Shared.with_mutex<CertCache, ()>(cache, |mut c: CertCache| {
+        c.retain_domains(domains)
+    })
+}
+
+priv fn cache_snapshot_shared(cache: Shared<Mutex<CertCache>>) -> Vec<CertEntry> {
+    Shared.with_mutex<CertCache, Vec<CertEntry>>(cache, |mut c: CertCache| -> Vec<CertEntry> {
+        c.snapshot()
+    })
+}
+
+priv fn parse_response_headers(head: [u8]) -> Vec<acme.Header> {
+    let out: Vec<acme.Header> = []
+    let n = head.len()
+    let first_end = std.bytes.find(head, 0u64, n, b"\r\n")
+    if first_end >= n { return out }
+    let at = first_end + 2u64
+    while at < n {
+        let eol = std.bytes.find(head, at, n, b"\r\n")
+        if eol >= n { break }
+        let colon = std.bytes.find_byte(head, at, eol, ':')
+        if colon < eol && colon > at {
+            let name = std.text.from_utf8_slice(head[at..colon]) ?? ""
+            let s0 = colon + 1u64
+            let s1 = eol
+            while s0 < s1 && (head[s0] == ' ' || head[s0] == '\t') { s0 += 1u64 }
+            while s1 > s0 && (head[s1 - 1u64] == ' ' || head[s1 - 1u64] == '\t') { s1 -= 1u64 }
+            let value = std.text.from_utf8_slice(head[s0..s1]) ?? ""
+            if name.len() > 0u64 {
+                out.push(acme.Header { name, value })
+            }
+        }
+        at = eol + 2u64
+    }
+    out
+}
+
+priv enum HttpProgress {
+    NeedMore
+    Done { status: u16, headers: Vec<acme.Header>, body: Vec<u8> }
+    Bad { message: str }
+}
+
+priv const HTTP_MAX_BODY: u64 = 512u64 * 1024u64
+
+priv fn http_progress(rx: std.bytes.Bytes, method: str, eof: bool) -> HttpProgress {
+    let view = rx.view_of()
+    let end_opt = control.head_end(view)
+    let end = match end_opt {
+        .Some(v) => v,
+        .None => {
+            if eof { return HttpProgress.Bad { message: "truncated HTTP response head" } }
+            if rx.len() >= control.MAX_HEAD_BYTES { return HttpProgress.Bad { message: "HTTP response head too large" } }
+            return HttpProgress.NeedMore
+        }
+    }
+    let head: [u8] = view[0..end]
+    let status_opt = control.response_status(head)
+    let status = match status_opt {
+        .Some(v) => v,
+        .None => return HttpProgress.Bad { message: "bad HTTP status line" },
+    }
+    let headers = parse_response_headers(head)
+    if method == "HEAD" || status == 204u16 || status == 304u16 {
+        return HttpProgress.Done { status, headers, body: [] }
+    }
+    let cl_opt = control.header_value(head, "content-length")
+    match cl_opt {
+        .Some(cl_text) => {
+            let cl_opt2: Option<u64> = try { Option.Some(std.num.parse_u64(cl_text)?) } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow { .. } => Option.None,
+            }
+            let cl: u64 = match cl_opt2 {
+                .Some(v) => v,
+                .None => return HttpProgress.Bad { message: "bad Content-Length" },
+            }
+            if cl > HTTP_MAX_BODY { return HttpProgress.Bad { message: "HTTP response body too large" } }
+            let need = end + cl
+            if rx.len() >= need {
+                let body_v: [u8] = view[end..need]
+                let body: Vec<u8> = Vec.with_capacity<u8>(body_v.len())
+                for i in 0..body_v.len() { body.push(body_v[i]) }
+                return HttpProgress.Done { status, headers, body }
+            }
+            if eof { return HttpProgress.Bad { message: "truncated HTTP response body" } }
+            if rx.len() > end + HTTP_MAX_BODY { return HttpProgress.Bad { message: "HTTP response body too large" } }
+            return HttpProgress.NeedMore
+        }
+        .None => {
+            if eof {
+                let body_v: [u8] = view[end..view.len()]
+                if body_v.len() > HTTP_MAX_BODY { return HttpProgress.Bad { message: "HTTP response body too large" } }
+                let body: Vec<u8> = Vec.with_capacity<u8>(body_v.len())
+                for i in 0..body_v.len() { body.push(body_v[i]) }
+                return HttpProgress.Done { status, headers, body }
+            }
+            if rx.len() > end + HTTP_MAX_BODY { return HttpProgress.Bad { message: "HTTP response body too large" } }
+            return HttpProgress.NeedMore
+        }
+    }
+}
+
+priv struct AcmeHttpResult {
+    pub status: u16
+    pub headers: Vec<acme.Header>
+    pub body: Vec<u8>
+}
+
+priv fn http_request_plain(move fd: std.os.Fd, method: str, request: str, body: Vec<u8>) -> Result<AcmeHttpResult, str> needs { std.sys.Net } {
+    let req_v: Vec<u8> = std.bytes.of_str(request)
+    if body.len() > 0u64 { req_v.push_bytes(body.view_of()) }
+    let send_ok: bool = try { std.sys.Net.send(fd, req_v.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !send_ok {
+        std.sys.Net.close_quiet(move fd)
+        return Result.Err("ACME request send failed")
+    }
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let outcome = HttpProgress.NeedMore
+    let reading = true
+    while reading {
+        let got_res: Result<u64, std.sys.IoError> = try { Result.Ok(std.sys.Net.recv_upto(fd, mut rx, 65536u64)?) } catch { std.sys.IoError { .. } => Result.Err(std.sys.IoError { kind: .Invalid, path: "acme" }) }
+        let got: u64 = match move got_res {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+        let eof = got == 0u64
+        let p = http_progress(rx, method, eof)
+        match p {
+            .NeedMore => if eof {
+                outcome = HttpProgress.Bad { message: "truncated HTTP response" }
+                reading = false
+            },
+            .Done { status, headers, body: resp_body } => {
+                outcome = HttpProgress.Done { status, headers, body: resp_body }
+                reading = false
+            }
+            .Bad { message } => {
+                outcome = HttpProgress.Bad { message }
+                reading = false
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    match outcome {
+        .Done { status, headers, body: resp_body } => Result.Ok(AcmeHttpResult { status, headers, body: resp_body }),
+        .Bad { message } => Result.Err(message),
+        .NeedMore => Result.Err("incomplete HTTP response"),
+    }
+}
+
+priv fn tls_http_write(move s: tls.io.Stream, data: [u8]) -> (tls.io.Stream, bool) needs { std.sys.Net } {
+    loop (cur: tls.io.Stream = s, pos: u64 = 0u64) {
+        if pos >= data.len() { break (cur, true) }
+        let n = std.num.min<u64>(16000u64, data.len() - pos)
+        let chunk: [u8] = data[pos..pos + n]
+        let (next, flow) = cur.write(chunk)
+        match move flow {
+            .Moved { n: _ } => continue(next, pos + n),
+            .Blocked => break (next, false),
+            .Ended => break (next, false),
+            .Failed { error: _ } => break (next, false),
+        }
+    }
+}
+
+priv fn tls_http_read(move s: tls.io.Stream, method: str) -> (tls.io.Stream, HttpProgress) needs { std.sys.Net, std.sys.Clock } {
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    loop (cur: tls.io.Stream = s) {
+        let p = http_progress(rx, method, false)
+        match p {
+            .NeedMore => {}
+            .Done { status, headers, body } => break (cur, HttpProgress.Done { status, headers, body }),
+            .Bad { message } => break (cur, HttpProgress.Bad { message }),
+        }
+        let (next, flow) = cur.read(mut rx)
+        match move flow {
+            .Moved { n: _ } => continue(next),
+            .Blocked => {
+                std.sys.Clock.sleep(std.time.millis(1i64))
+                continue(next)
+            }
+            .Ended => {
+                let p2 = http_progress(rx, method, true)
+                break (next, p2)
+            }
+            .Failed { error: _ } => {
+                let p2 = http_progress(rx, method, true)
+                match p2 {
+                    .Done { status, headers, body } => break (next, HttpProgress.Done { status, headers, body }),
+                    .Bad { message } => break (next, HttpProgress.Bad { message }),
+                    .NeedMore => break (next, HttpProgress.Bad { message: "TLS read failed" }),
+                }
+            }
+        }
+    }
+}
+
+/// Performs one ACME HTTP request with a blocking socket (HTTPS via tls.io).
+priv fn acme_http_fetch(
+    method: str,
+    url: str,
+    content_type: str,
+    body: Vec<u8>,
+    extra_roots_pem: Vec<u8>,
+) -> Result<AcmeHttpResult, str> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let u_res: Result<control.ParsedUrl, control.UrlError> = try { Result.Ok(control.parse_url(url, true)?) } catch {
+        control.UrlError.Bad => Result.Err(control.UrlError.Bad),
+    }
+    let u = match move u_res {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err("bad ACME URL"),
+    }
+    let extra_headers: str = if content_type.len() > 0u64 {
+        let h: str = "Content-Type: "
+        h.push(content_type)
+        h
+    } else {
+        ""
+    }
+    let cl_opt: Option<u64> = if method == "GET" || method == "HEAD" { Option.None } else { Option.Some(body.len()) }
+    let request = control.build_request(method, u, extra_headers, cl_opt)
+    let host = u.host.clone()
+    let port = u.port
+    let is_https = u.scheme is .Https
+    let ip_opt: Option<std.sys.IpAddr> = try {
+        Option.Some(std.sys.IpAddr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    let addr_ip = match move ip_opt {
+        .Some(ip) => ip,
+        .None => {
+            let res: Result<Vec<str>, std.sys.DnsError> = try { Result.Ok(std.sys.Dns.resolve(host)?) } catch {
+                std.sys.DnsError.InvalidHost { host: _ } => Result.Err(std.sys.DnsError.InvalidHost { host: host.clone() }),
+                std.sys.DnsError.NotFound { host: _ } => Result.Err(std.sys.DnsError.NotFound { host: host.clone() }),
+                std.sys.DnsError.TemporaryFailure { host: _ } => Result.Err(std.sys.DnsError.TemporaryFailure { host: host.clone() }),
+                std.sys.DnsError.ServerFailure { host: _ } => Result.Err(std.sys.DnsError.ServerFailure { host: host.clone() }),
+                std.sys.DnsError.OutOfMemory { host: _ } => Result.Err(std.sys.DnsError.OutOfMemory { host: host.clone() }),
+                std.sys.DnsError.Platform { host: _, code } => Result.Err(std.sys.DnsError.Platform { host: host.clone(), code }),
+            }
+            let addrs = match move res {
+                .Ok(v) => v,
+                .Err(_) => return Result.Err("ACME server DNS lookup failed"),
+            }
+            let chosen: Option<std.sys.IpAddr> = .None
+            let v6: Option<std.sys.IpAddr> = .None
+            for a in addrs {
+                let p: Option<std.sys.IpAddr> = try {
+                    Option.Some(std.sys.IpAddr.parse(a)?)
+                } catch {
+                    std.Malformed { .. } => Option.None,
+                }
+                match p {
+                    .Some(ip) => {
+                        if ip is .V4(_) {
+                            if chosen is .None { chosen = .Some(ip) }
+                        } else if v6 is .None {
+                            v6 = .Some(ip)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            match chosen {
+                .Some(ip) => ip,
+                .None => match v6 {
+                    .Some(ip) => ip,
+                    .None => return Result.Err("ACME server DNS lookup failed"),
+                },
+            }
+        }
+    }
+    let addr = std.sys.SocketAddr.from_ip(addr_ip, port)
+    let timeout = Option.Some(std.os.Timespec { sec: 10i64, nsec: 0i64 })
+    let fd_opt: Option<std.os.Fd> = try { Option.Some(std.sys.Net.connect(addr, timeout)?) } catch { std.sys.IoError { .. } => Option.None }
+    let fd = match fd_opt {
+        .Some(f) => f,
+        .None => return Result.Err("ACME server connect failed"),
+    }
+    if is_https {
+        let roots_opt: Option<tls.TrustStore> = try {
+            let roots: tls.TrustStore = if extra_roots_pem.len() > 0u64 {
+                tls.TrustStore.from_pem(extra_roots_pem.view_of())?
+            } else {
+                tls.TrustStore.system()?
+            }
+            Option.Some(roots)
+        } catch {
+            tls.Error.Cert { .. } => Option.None,
+            tls.Error.Alert { .. } => Option.None,
+            tls.Error.Protocol { .. } => Option.None,
+            tls.Error.Truncated { .. } => Option.None,
+            tls.Error.Io { .. } => Option.None,
+        }
+        let roots = match roots_opt {
+            .Some(r) => r,
+            .None => {
+                std.sys.Net.close_quiet(move fd)
+                return Result.Err("cannot load ACME trust roots")
+            }
+        }
+        let sn_opt: Option<tls.ServerName> = try { Option.Some(tls.ServerName.parse(host)?) } catch {
+            tls.BadServerName {} => Option.None,
+        }
+        let sn = match sn_opt {
+            .Some(v) => v,
+            .None => {
+                std.sys.Net.close_quiet(move fd)
+                return Result.Err("bad ACME server name")
+            }
+        }
+        let seed_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Random.bytes(32u64)?) } catch { std.os.Errno { .. } => Option.None }
+        let seed_v = match seed_opt {
+            .Some(v) => v,
+            .None => {
+                std.sys.Net.close_quiet(move fd)
+                return Result.Err("ACME randomness failed")
+            }
+        }
+        if seed_v.len() != 32u64 {
+            std.sys.Net.close_quiet(move fd)
+            return Result.Err("ACME randomness failed")
+        }
+        let seed: [u8; 32] = [0u8; 32]
+        for i in 0..32u64 { seed[i] = seed_v[i] }
+        let cfg = tls.ClientConfig {
+            server_name: sn,
+            roots,
+            alpn: ["http/1.1"],
+            sig_schemes: [],
+        }
+        let wall = std.sys.Clock.wall()
+        let hs0 = tls.io.Handshake.client_manual(move cfg, move fd, seed, wall)
+        let drive_opt: Option<tls.io.Drive> = try {
+            Option.Some(hs0.advance()?)
+        } catch {
+            tls.Error.Cert { .. } => Option.None,
+            tls.Error.Alert { .. } => Option.None,
+            tls.Error.Protocol { .. } => Option.None,
+            tls.Error.Truncated { .. } => Option.None,
+            tls.Error.Io { .. } => Option.None,
+        }
+        let stream_opt: Option<tls.io.Stream> = match move drive_opt {
+            .None => Option.None,
+            .Some(drive) => match move drive {
+                .Waiting { hs } => {
+                    hs.close()
+                    Option.None
+                }
+                .Open { stream } => Option.Some(stream),
+            },
+        }
+        let stream = match move stream_opt {
+            .Some(s) => s,
+            .None => return Result.Err("ACME TLS handshake failed"),
+        }
+        let req_v: Vec<u8> = std.bytes.of_str(request)
+        if body.len() > 0u64 { req_v.push_bytes(body.view_of()) }
+        let (s1, ok_w) = tls_http_write(move stream, req_v.view_of())
+        if !ok_w {
+            tls.io.Stream.close(move s1)
+            return Result.Err("ACME request send failed")
+        }
+        let (s2, progress) = tls_http_read(move s1, method)
+        tls.io.Stream.close(move s2)
+        match progress {
+            .Done { status, headers, body: resp_body } => Result.Ok(AcmeHttpResult { status, headers, body: resp_body }),
+            .Bad { message } => Result.Err(message),
+            .NeedMore => Result.Err("incomplete HTTP response"),
+        }
+    } else {
+        http_request_plain(move fd, method, request, body)
+    }
+}
+
+priv fn acme_request(
+    events: std.sync.Sink<CertEvent>,
+    waker: std.sys.Waker,
+    next_id: u64,
+    name: str,
+    record_type: str,
+    value: str,
+) -> CertReply {
+    let ch = std.sync.Channel.unbounded<CertReply>()
+    let sink = ch.sink()
+    let ev = CertEvent.SetDns { id: next_id, name: name.clone(), record_type: record_type.clone(), value: value.clone(), reply: sink }
+    if !send_cert_event(events, waker, move ev) {
+        std.sync.Channel.release<CertReply>(move ch)
+        return CertReply { ok: false, message: "engine closed" }
+    }
+    let got: Result<CertReply, std.sync.ChannelClosed> = try { ch.recv()? }
+    std.sync.Channel.release<CertReply>(move ch)
+    match move got {
+        .Ok(r) => r,
+        .Err(_) => CertReply { ok: false, message: "engine closed" },
+    }
+}
+
+priv struct IssueResult {
+    pub ok: bool
+    pub chain_pem: Vec<u8> = []
+    pub key_pem: Vec<u8> = []
+    pub not_before: i64 = 0i64
+    pub not_after: i64 = 0i64
+    pub message: str = ""
+}
+
+priv fn issue_domain(
+    state: CertState,
+    domain: str,
+    events: std.sync.Sink<CertEvent>,
+    waker: std.sys.Waker,
+) -> IssueResult needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs } {
+    let acct_res = load_account_key(state.root_path)
+    let acct_key = match move acct_res {
+        .Ok(k) => k,
+        .Err(msg) => return IssueResult { ok: false, message: msg },
+    }
+    let cert_key_opt: Option<acme.P256Key> = try { Option.Some(acme.P256Key.generate()?) } catch {
+        acme.Error.RandomFailed | acme.Error.InvalidDomain | acme.Error.BadUrl | acme.Error.BadKey
+        | acme.Error.BadPem | acme.Error.BadDer | acme.Error.BadCsr | acme.Error.BadJws
+        | acme.Error.BadSignature | acme.Error.BadJson | acme.Error.MissingDirectoryField
+        | acme.Error.MissingNonce | acme.Error.MissingLocation | acme.Error.MissingChallenge
+        | acme.Error.BodyTooLarge | acme.Error.HttpStatus { .. } | acme.Error.Problem { .. }
+        | acme.Error.ChallengeInvalid { .. } | acme.Error.AuthzInvalid { .. }
+        | acme.Error.OrderInvalid { .. } | acme.Error.TooManyNonceRetries | acme.Error.TooManyPolls
+        | acme.Error.BadCertChain | acme.Error.CertKeyMismatch | acme.Error.InvalidState => Option.None,
+    }
+    let cert_key = match cert_key_opt {
+        .Some(k) => k,
+        .None => {
+            acct_key.wipe()
+            return IssueResult { ok: false, message: "cannot generate certificate key" }
+        }
+    }
+    let key_pem_opt: Option<Vec<u8>> = try { Option.Some(cert_key.to_pkcs8_pem()?) } catch {
+        acme.Error.InvalidDomain | acme.Error.BadUrl | acme.Error.BadKey | acme.Error.BadPem
+        | acme.Error.BadDer | acme.Error.BadCsr | acme.Error.BadJws | acme.Error.BadSignature
+        | acme.Error.BadJson | acme.Error.RandomFailed | acme.Error.MissingDirectoryField
+        | acme.Error.MissingNonce | acme.Error.MissingLocation | acme.Error.MissingChallenge
+        | acme.Error.BodyTooLarge | acme.Error.HttpStatus { .. } | acme.Error.Problem { .. }
+        | acme.Error.ChallengeInvalid { .. } | acme.Error.AuthzInvalid { .. }
+        | acme.Error.OrderInvalid { .. } | acme.Error.TooManyNonceRetries | acme.Error.TooManyPolls
+        | acme.Error.BadCertChain | acme.Error.CertKeyMismatch | acme.Error.InvalidState => Option.None,
+    }
+    let key_pem = match key_pem_opt {
+        .Some(v) => v,
+        .None => {
+            acct_key.wipe()
+            cert_key.wipe()
+            return IssueResult { ok: false, message: "cannot encode certificate key" }
+        }
+    }
+    let dir_url = if state.directory_url.len() > 0u64 { state.directory_url.clone() } else { acme.LETS_ENCRYPT_DIRECTORY_URL.clone() }
+    let cfg = acme.IssuanceConfig {
+        directory_url: dir_url,
+        domain: domain.clone(),
+        account_url: "",
+        contact_email: "",
+        dns_settle_ms: state.dns_settle_ms,
+        poll_interval_ms: 2_000u64,
+        max_poll_attempts: 30u64,
+    }
+    let now_ms0 = mono_ms_now()
+    let iss_opt: Option<acme.Issuance> = try { Option.Some(acme.Issuance.new(cfg, move acct_key, move cert_key, now_ms0)?) } catch {
+        acme.Error.InvalidDomain | acme.Error.BadUrl | acme.Error.BadKey | acme.Error.BadPem
+        | acme.Error.BadDer | acme.Error.BadCsr | acme.Error.BadJws | acme.Error.BadSignature
+        | acme.Error.BadJson | acme.Error.RandomFailed | acme.Error.MissingDirectoryField
+        | acme.Error.MissingNonce | acme.Error.MissingLocation | acme.Error.MissingChallenge
+        | acme.Error.BodyTooLarge | acme.Error.HttpStatus { .. } | acme.Error.Problem { .. }
+        | acme.Error.ChallengeInvalid { .. } | acme.Error.AuthzInvalid { .. }
+        | acme.Error.OrderInvalid { .. } | acme.Error.TooManyNonceRetries | acme.Error.TooManyPolls
+        | acme.Error.BadCertChain | acme.Error.CertKeyMismatch | acme.Error.InvalidState => Option.None,
+    }
+    let iss = match iss_opt {
+        .Some(v) => v,
+        .None => return IssueResult { ok: false, message: "cannot start ACME issuance" },
+    }
+    let done: bool = false
+    let ok_result = IssueResult { ok: false, message: "issuance did not complete" }
+    while !done {
+        let now_ms = mono_ms_now()
+        let act = iss.next_action(now_ms)
+        match move act {
+            .Wait { until_ms } => {
+                let now2 = mono_ms_now()
+                if until_ms > now2 {
+                    let delta = until_ms - now2
+                    std.sys.Clock.sleep(std.time.millis(delta.to_i64()))
+                }
+            }
+            .SetDns { name, record_type, value } => {
+                let req_id = std.sync.next_unique_id()
+                let rep = acme_request(events, waker, req_id, name, record_type, value)
+                let r: Result<(), acme.Error> = try { iss.on_set_dns_done(rep.ok, rep.message, mono_ms_now())? }
+                match move r {
+                    .Ok(()) => {}
+                    .Err(e) => {
+                        ok_result = IssueResult { ok: false, message: acme_error_text(e) }
+                        done = true
+                    }
+                }
+            }
+            .Http { method, url, content_type, body } => {
+                let http_res = acme_http_fetch(method, url, content_type, body, state.extra_roots_pem)
+                match move http_res {
+                    .Ok(resp) => {
+                        let r: Result<(), acme.Error> = try { iss.on_http_response(resp.status, resp.headers, resp.body.view_of(), mono_ms_now())? }
+                        match move r {
+                            .Ok(()) => {}
+                            .Err(e) => {
+                                ok_result = IssueResult { ok: false, message: acme_error_text(e) }
+                                done = true
+                            }
+                        }
+                    }
+                    .Err(msg) => {
+                        let r: Result<(), acme.Error> = try { iss.on_http_error(msg, mono_ms_now())? }
+                        let _ = r
+                        ok_result = IssueResult { ok: false, message: msg }
+                        done = true
+                    }
+                }
+            }
+            .Done { cert } => {
+                ok_result = IssueResult {
+                    ok: true,
+                    chain_pem: cert.chain_pem,
+                    key_pem: key_pem.clone(),
+                    not_before: cert.not_before,
+                    not_after: cert.not_after,
+                    message: "",
+                }
+                done = true
+            }
+            .Failed { error } => {
+                ok_result = IssueResult { ok: false, message: acme_error_text(error) }
+                done = true
+            }
+        }
+    }
+    iss.wipe()
+    if ok_result.ok {
+        if !ensure_certs_dir(state.root_path) {
+            return IssueResult { ok: false, message: "cannot create certificate directory" }
+        }
+        if !write_file_atomic(key_pem_path(state.root_path, domain), ok_result.key_pem.view_of(), 0o600) {
+            return IssueResult { ok: false, message: "cannot persist certificate key" }
+        }
+        if !write_file_atomic(cert_pem_path(state.root_path, domain), ok_result.chain_pem.view_of(), 0o644) {
+            return IssueResult { ok: false, message: "cannot persist certificate" }
+        }
+    }
+    ok_result
+}
+
+priv fn send_failed(events: std.sync.Sink<CertEvent>, waker: std.sys.Waker, domain: str, message: str) {
+    let ev = CertEvent.Failed { domain: domain.clone(), message: message.clone() }
+    let _ = send_cert_event(events, waker, move ev)
+}
+
+priv fn state_from_job(move job: CertJob) -> CertState {
+    let domains = job.domains.clone()
+    CertState {
+        domains,
+        directory_url: job.directory_url,
+        dns_settle_ms: job.dns_settle_ms,
+        renew_before_ms: job.renew_before_ms,
+        extra_roots_pem: job.extra_roots_pem,
+        root_path: job.root_path,
+        has_state: true,
+    }
+}
+
+/// Loads/serves every domain and issues or renews certificates that are missing or due.
+/// Returns true when none failed.
+priv fn ensure_domains(
+    state: CertState,
+    cache: Shared<Mutex<CertCache>>,
+    events: std.sync.Sink<CertEvent>,
+    waker: std.sys.Waker,
+    now_unix: i64,
+    now_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let all_ok: bool = true
+    for domain in state.domains {
+        let cached: Option<CertEntry> = match cache_snapshot_has(cache, domain) {
+            .Some(e) => .Some(e),
+            .None => {
+                let loaded = load_persisted_entry(state.root_path, domain, now_unix)
+                match loaded {
+                    .Some(e) => {
+                        cache_put_shared(cache, e)
+                        .Some(e)
+                    }
+                    .None => .None,
+                }
+            }
+        }
+        let need_issue = match cached {
+            .None => true,
+            .Some(e) => renew_due_ms(e, state.renew_before_ms) <= now_ms || now_unix >= e.not_after,
+        }
+        if need_issue {
+            let result = issue_domain(state, domain, events, waker)
+            if result.ok {
+                let entry = CertEntry {
+                    domain: domain.clone(),
+                    chain_pem: result.chain_pem,
+                    key_pem: result.key_pem,
+                    not_before: result.not_before,
+                    not_after: result.not_after,
+                }
+                cache_put_shared(cache, entry)
+            } else {
+                all_ok = false
+                send_failed(events, waker, domain, result.message)
+            }
+        }
+    }
+    all_ok
+}
+
+priv fn cache_snapshot_has(cache: Shared<Mutex<CertCache>>, domain: str) -> Option<CertEntry> {
+    Shared.with_mutex<CertCache, Option<CertEntry>>(cache, |mut c: CertCache| -> Option<CertEntry> {
+        c.find(domain)
+    })
+}
+
+priv fn next_wait_ms(state: CertState, cache: Shared<Mutex<CertCache>>, now_ms: u64, retry_at_ms: u64) -> u64 {
+    let wait = 3_600_000u64
+    let retrying = retry_at_ms > now_ms
+    if retrying {
+        wait = retry_at_ms - now_ms
+    }
+    let entries = cache_snapshot_shared(cache)
+    for entry in entries {
+        if state.domains.contains(entry.domain) {
+            let due = renew_due_ms(entry, state.renew_before_ms)
+            if due <= now_ms {
+                if retrying { continue }
+                return 0u64
+            }
+            let d = due - now_ms
+            if d < wait { wait = d }
+        }
+    }
+    wait
+}
+
+priv fn cert_worker_loop(
+    jobs: std.sync.Channel<CertJob>,
+    events: std.sync.Sink<CertEvent>,
+    waker: std.sys.Waker,
+    cache: Shared<Mutex<CertCache>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let state = CertState {}
+    let retry_at_ms: u64 = 0u64
+    let running = true
+    while running {
+        let now_ms = wall_ms_now()
+        let wait_ms = if state.has_state { next_wait_ms(state, cache, now_ms, retry_at_ms) } else { 3_600_000u64 }
+        let timeout_ns = if wait_ms == 0u64 { 1_000_000u64 } else { wait_ms * 1_000_000u64 }
+        let got = std.sync.Channel.recv_timeout<CertJob>(jobs, timeout_ns)
+        let job_opt: Option<CertJob> = .None
+        match move got {
+            .Ok(j) => job_opt = .Some(j.clone()),
+            .Err(std.sync.RecvTimeoutError.Timeout) => {}
+            .Err(std.sync.RecvTimeoutError.Closed) => running = false,
+        }
+        match move job_opt {
+            .Some(job) => {
+                let domains = job.domains.clone()
+                cache_prune_shared(cache, domains)
+                state = state_from_job(move job)
+                let now2 = wall_ms_now()
+                let unix2 = wall_unix_now()
+                let ok = ensure_domains(state, cache, events, waker, unix2, now2)
+                retry_at_ms = if ok { 0u64 } else { now2 + 5_000u64 }
+            }
+            .None => {
+                if state.has_state && retry_at_ms <= now_ms {
+                    let now2 = wall_ms_now()
+                    let unix2 = wall_unix_now()
+                    let ok = ensure_domains(state, cache, events, waker, unix2, now2)
+                    retry_at_ms = if ok { 0u64 } else { now2 + 5_000u64 }
+                }
+            }
+        }
+    }
+}

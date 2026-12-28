@@ -1,0 +1,212 @@
+// Ported from tailscale.com/feature/acme/cert.go (BSD-3-Clause)
+/// Canonical DER PKCS#10 CSR builder and self-signature verifier for ECDSA P-256.
+namespace acme
+
+priv const DER_TAG_INTEGER: u8 = 0x02u8
+priv const DER_TAG_BIT_STRING: u8 = 0x03u8
+priv const DER_TAG_OCTET_STRING: u8 = 0x04u8
+priv const DER_TAG_OID: u8 = 0x06u8
+priv const DER_TAG_UTF8_STRING: u8 = 0x0cu8
+priv const DER_TAG_IA5_STRING: u8 = 0x16u8
+priv const DER_TAG_SEQUENCE: u8 = 0x30u8
+priv const DER_TAG_SET: u8 = 0x31u8
+priv const DER_TAG_CTX0_C: u8 = 0xa0u8
+priv const DER_TAG_CTX2_P: u8 = 0x82u8
+
+/// OID ecdsa-with-SHA256 (1.2.840.10045.4.3.2) AlgorithmIdentifier DER (12 bytes).
+priv const ECDSA_SHA256_ALG_DER: [u8; 12] = [
+    0x30u8, 0x0au8,
+    0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x04u8, 0x03u8, 0x02u8,
+]
+
+/// OID commonName (2.5.4.3).
+priv const OID_CN: [u8; 3] = [0x55u8, 0x04u8, 0x03u8]
+/// OID extensionRequest (1.2.840.113549.1.9.14).
+priv const OID_EXT_REQ: [u8; 9] = [0x2au8, 0x86u8, 0x48u8, 0x86u8, 0xf7u8, 0x0du8, 0x01u8, 0x09u8, 0x0eu8]
+/// OID subjectAltName (2.5.29.17).
+priv const OID_SAN: [u8; 3] = [0x55u8, 0x1du8, 0x11u8]
+
+priv fn push_der_len(mut out: std.bytes.Bytes, len: u64) {
+    if len < 0x80u64 {
+        out.push_byte(len.to_u8())
+    } else if len <= 0xffu64 {
+        out.push_byte(0x81u8)
+        out.push_byte(len.to_u8())
+    } else if len <= 0xffffu64 {
+        out.push_byte(0x82u8)
+        out.push_byte((len >> 8u64).to_u8())
+        out.push_byte((len & 0xffu64).to_u8())
+    } else if len <= 0xffffffu64 {
+        out.push_byte(0x83u8)
+        out.push_byte((len >> 16u64).to_u8())
+        out.push_byte(((len >> 8u64) & 0xffu64).to_u8())
+        out.push_byte((len & 0xffu64).to_u8())
+    } else {
+        out.push_byte(0x84u8)
+        out.push_byte((len >> 24u64).to_u8())
+        out.push_byte(((len >> 16u64) & 0xffu64).to_u8())
+        out.push_byte(((len >> 8u64) & 0xffu64).to_u8())
+        out.push_byte((len & 0xffu64).to_u8())
+    }
+}
+
+priv fn push_tlv(mut out: std.bytes.Bytes, tag: u8, body: [u8]) {
+    out.push_byte(tag)
+    push_der_len(mut out, body.len)
+    out.push_bytes(body)
+}
+
+priv fn build_subject_cn_der(common_name: str) -> Vec<u8> {
+    let cn_bytes: Vec<u8> = std.bytes.of_str(common_name)
+    let oid_tlv = std.bytes.Bytes.new()
+    push_tlv(mut oid_tlv, DER_TAG_OID, OID_CN)
+    let val_tlv = std.bytes.Bytes.new()
+    push_tlv(mut val_tlv, DER_TAG_UTF8_STRING, cn_bytes.view_of())
+    let atv_body = std.bytes.Bytes.new()
+    atv_body.push_bytes(oid_tlv.view_of())
+    atv_body.push_bytes(val_tlv.view_of())
+    let atv = std.bytes.Bytes.new()
+    push_tlv(mut atv, DER_TAG_SEQUENCE, atv_body.view_of())
+    let rdn = std.bytes.Bytes.new()
+    push_tlv(mut rdn, DER_TAG_SET, atv.view_of())
+    let name = std.bytes.Bytes.new()
+    push_tlv(mut name, DER_TAG_SEQUENCE, rdn.view_of())
+    name.into_vec()
+}
+
+priv fn build_san_attrs_der(dns_names: Vec<str>) -> Vec<u8> {
+    let gnames_body = std.bytes.Bytes.new()
+    for name in dns_names {
+        let nb: Vec<u8> = std.bytes.of_str(name)
+        push_tlv(mut gnames_body, DER_TAG_CTX2_P, nb.view_of())
+    }
+    let gnames = std.bytes.Bytes.new()
+    push_tlv(mut gnames, DER_TAG_SEQUENCE, gnames_body.view_of())
+    // Non-critical SAN extension (critical omitted as DEFAULT FALSE) because CN is non-empty.
+    let ext_body = std.bytes.Bytes.new()
+    push_tlv(mut ext_body, DER_TAG_OID, OID_SAN)
+    push_tlv(mut ext_body, DER_TAG_OCTET_STRING, gnames.view_of())
+    let ext = std.bytes.Bytes.new()
+    push_tlv(mut ext, DER_TAG_SEQUENCE, ext_body.view_of())
+    let exts = std.bytes.Bytes.new()
+    push_tlv(mut exts, DER_TAG_SEQUENCE, ext.view_of())
+    let attr_vals = std.bytes.Bytes.new()
+    push_tlv(mut attr_vals, DER_TAG_SET, exts.view_of())
+    let attr_body = std.bytes.Bytes.new()
+    push_tlv(mut attr_body, DER_TAG_OID, OID_EXT_REQ)
+    attr_body.push_bytes(attr_vals.view_of())
+    let attr = std.bytes.Bytes.new()
+    push_tlv(mut attr, DER_TAG_SEQUENCE, attr_body.view_of())
+    let attrs = std.bytes.Bytes.new()
+    push_tlv(mut attrs, DER_TAG_CTX0_C, attr.view_of())
+    attrs.into_vec()
+}
+
+/// Builds a canonical DER-encoded PKCS#10 CSR signed with `key` (ECDSA P-256 + SHA-256).
+pub fn build_csr_der(key: P256Key, common_name: str, dns_names: Vec<str>) -> Vec<u8> fails { Error } {
+    if !valid_domain(common_name) { fail Error.InvalidDomain }
+    if dns_names.len() == 0u64 { fail Error.InvalidDomain }
+    for name in dns_names {
+        if !valid_domain(name) { fail Error.InvalidDomain }
+    }
+    let version: [u8; 3] = [DER_TAG_INTEGER, 0x01u8, 0x00u8]
+    let subject: Vec<u8> = build_subject_cn_der(common_name)
+    let spki: [u8; 91] = p256_spki_der(key)
+    let attrs: Vec<u8> = build_san_attrs_der(dns_names)
+
+    let cri_body = std.bytes.Bytes.with_capacity(160u64)
+    cri_body.push_bytes(version)
+    cri_body.push_bytes(subject.view_of())
+    cri_body.push_bytes(spki)
+    cri_body.push_bytes(attrs.view_of())
+    let cri = std.bytes.Bytes.with_capacity(cri_body.len() + 4u64)
+    push_tlv(mut cri, DER_TAG_SEQUENCE, cri_body.view_of())
+
+    let sig: Vec<u8> = key.sign_der_sha256(cri.view_of())
+    let sig_bits_body = std.bytes.Bytes.with_capacity(sig.len() + 1u64)
+    sig_bits_body.push_byte(0x00u8)
+    sig_bits_body.push_bytes(sig.view_of())
+
+    let csr_body = std.bytes.Bytes.with_capacity(cri.len() + ECDSA_SHA256_ALG_DER.len + sig_bits_body.len() + 4u64)
+    csr_body.push_bytes(cri.view_of())
+    csr_body.push_bytes(ECDSA_SHA256_ALG_DER)
+    push_tlv(mut csr_body, DER_TAG_BIT_STRING, sig_bits_body.view_of())
+
+    let csr = std.bytes.Bytes.with_capacity(csr_body.len() + 4u64)
+    push_tlv(mut csr, DER_TAG_SEQUENCE, csr_body.view_of())
+    csr.into_vec()
+}
+
+/// Builds a CSR for a single domain (for `*.example.com`, includes both `*.example.com` and
+/// `example.com` in SANs with `example.com` as CN).
+pub fn build_domain_csr_der(key: P256Key, domain: str) -> Vec<u8> fails { Error } {
+    let norm: str = ascii_lower(domain)
+    if !valid_domain(norm) { fail Error.InvalidDomain }
+    if norm.starts_with("*.") {
+        let base: str = strip_wildcard(norm)
+        let sans: Vec<str> = [norm, base.clone()]
+        return build_csr_der(key, base, sans)?
+    }
+    let sans: Vec<str> = [norm.clone()]
+    build_csr_der(key, norm, sans)?
+}
+
+/// Verifies the structure and self-signature of a DER-encoded P-256 PKCS#10 CSR.
+pub fn verify_csr_self_signature(csr_der: [u8]) fails { Error } {
+    let r = tls.DerReader.new(csr_der)
+    let outer = r.expect(csr_der, DER_TAG_SEQUENCE) catch {
+        tls.BadDer { at: _ } => fail Error.BadCsr,
+    }
+    r.finish() catch {
+        tls.BadDer { at: _ } => fail Error.BadCsr,
+    }
+    let inner = r.enter(outer) catch {
+        tls.BadDer { at: _ } => fail Error.BadCsr,
+    }
+    let cri = inner.expect(csr_der, DER_TAG_SEQUENCE) catch {
+        tls.BadDer { at: _ } => fail Error.BadCsr,
+    }
+    let alg = inner.expect(csr_der, DER_TAG_SEQUENCE) catch {
+        tls.BadDer { at: _ } => fail Error.BadCsr,
+    }
+    let sig_bits = inner.expect(csr_der, DER_TAG_BIT_STRING) catch {
+        tls.BadDer { at: _ } => fail Error.BadCsr,
+    }
+    inner.finish() catch {
+        tls.BadDer { at: _ } => fail Error.BadCsr,
+    }
+    if !std.crypto.ct_eq(span_slice(csr_der, alg.whole), ECDSA_SHA256_ALG_DER) {
+        fail Error.BadCsr
+    }
+    let bits = tls.der_bits(csr_der, sig_bits) catch {
+        tls.BadDer { at: _ } => fail Error.BadCsr,
+    }
+    if bits.unused != 0u8 { fail Error.BadCsr }
+    let cri_r = inner.enter(cri) catch {
+        tls.BadDer { at: _ } => fail Error.BadCsr,
+    }
+    let ver = cri_r.expect(csr_der, DER_TAG_INTEGER) catch {
+        tls.BadDer { at: _ } => fail Error.BadCsr,
+    }
+    let ver_u = tls.der_u64(csr_der, ver) catch {
+        tls.BadDer { at: _ } => fail Error.BadCsr,
+    }
+    if ver_u != 0u64 { fail Error.BadCsr }
+    let _subj = cri_r.expect(csr_der, DER_TAG_SEQUENCE) catch {
+        tls.BadDer { at: _ } => fail Error.BadCsr,
+    }
+    let spki = cri_r.expect(csr_der, DER_TAG_SEQUENCE) catch {
+        tls.BadDer { at: _ } => fail Error.BadCsr,
+    }
+    let spki_bytes: [u8] = span_slice(csr_der, spki.whole)
+    if spki_bytes.len != 91u64 { fail Error.BadCsr }
+    if !std.crypto.ct_eq(spki_bytes[0..26u64], P256_SPKI_PREFIX) {
+        fail Error.BadCsr
+    }
+    let point: [u8] = spki_bytes[26u64..91u64]
+    let digest: [u8; 32] = std.crypto.sha256(span_slice(csr_der, cri.whole))
+    let sig_bytes: [u8] = span_slice(csr_der, bits.bytes)
+    tls.ecdsa_verify(.P256, point, digest, sig_bytes) catch {
+        tls.BadSignature {} => fail Error.BadSignature,
+    }
+}

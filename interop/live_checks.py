@@ -136,15 +136,18 @@ def build_live(tmpdir, release=True):
 class Blood:
     """One Blood node process (live driver)."""
 
-    def __init__(self, live_bin, ready, state_dir, mode="serve", extra=(), ephemeral=False, auth_key=AUTH_KEY, wait_ready=True):
+    def __init__(self, live_bin, ready, state_dir, mode="serve", extra=(), ephemeral=False, auth_key=AUTH_KEY, wait_ready=True, env_extra=None):
         ca = ready.get("ca_pem_path") or ""
         args = [
             live_bin, ready["control_url"], ca, state_dir, auth_key, mode,
             "1" if ephemeral else "0",
         ] + list(extra)
+        proc_env = ENV.copy()
+        if env_extra:
+            proc_env.update(env_extra)
         self.proc = subprocess.Popen(
             args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, bufsize=1, env=ENV,
+            stderr=subprocess.PIPE, text=True, bufsize=1, env=proc_env,
         )
         self.ready_line = None
         self.ip4 = ""
@@ -960,6 +963,104 @@ def check_item8(t, live_bin, ready, tmp):
     return results
 
 
+def check_item9(t, live_bin, ready, tmp):
+    """ListenTLS: ACME DNS-01 issuance against the local test CA, TLS 1.3 echo, persistence, renewal."""
+    results = []
+    state = os.path.join(tmp, "state-item9")
+    os.makedirs(state, exist_ok=True)
+    domain = "blood-node.tail-scale.ts.net"
+    env_extra = {
+        "TS_DEBUG_ACME_DIRECTORY_URL": ready.get("acme_directory_url") or "",
+        "TS_DEBUG_ACME_DNS_SETTLE": "0",
+        # The fake CA issues 24h leaves (NotAfter = now+24h); renew 3s after issue.
+        "TS_DEBUG_ACME_RENEW_BEFORE_MS": "86397000",
+    }
+    if not env_extra["TS_DEBUG_ACME_DIRECTORY_URL"]:
+        results.append(("item9 testnet reports ACME directory URL", False, repr(ready)))
+        return results
+    b = Blood(live_bin, ready, state, mode="tls-serve", env_extra=env_extra)
+    try:
+        line = b.line(timeout=30)
+        ok = line == "TLS ok"
+        results.append(("item9 ListenTLS reports ready", ok, repr(line)))
+        if not ok:
+            return results
+        ip = b.ip4
+        assert wait_go_peer_known(t, ip), "go-peer did not learn blood-node in time"
+        root = ready.get("acme_root_pem_path") or ""
+        payload = "tls-hello-item9"
+
+        def dial():
+            return t.cmd("tls-dial %s 443 %s %s %s" % (ip, domain, root, payload), timeout=45)
+
+        first = dial()
+        serial1 = first.get("serial") or ""
+        ok1 = (bool(first.get("ok"))
+               and first.get("version") == "TLS 1.3"
+               and first.get("reply") == payload
+               and first.get("server_name") == domain
+               and serial1 != "")
+        results.append(("item9 TLS 1.3 echo with ACME cert", ok1, json.dumps(first)[:500]))
+
+        cert_path = os.path.join(state, "certs", domain + ".crt")
+        key_path = os.path.join(state, "certs", domain + ".key")
+        acct_path = os.path.join(state, "certs", "acme-account.key.pem")
+        persisted = (os.path.isfile(cert_path) and os.path.getsize(cert_path) > 0
+                     and os.path.isfile(key_path) and os.path.getsize(key_path) > 0
+                     and os.path.isfile(acct_path) and os.path.getsize(acct_path) > 0)
+        results.append(("item9 cert, key and ACME account key persisted", persisted,
+                        "cert=%s key=%s acct=%s" % (
+                            os.path.isfile(cert_path), os.path.isfile(key_path), os.path.isfile(acct_path))))
+        key_mode = oct(os.stat(key_path).st_mode & 0o777) if os.path.isfile(key_path) else "missing"
+        results.append(("item9 certificate key file is 0600", key_mode == "0o600", key_mode))
+
+        # Renewal: wait for a new certificate serial to be issued and served.
+        serial2 = ""
+        r2 = {}
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            r2 = dial()
+            serial2 = r2.get("serial") or ""
+            if serial2 and serial2 != serial1:
+                break
+            time.sleep(0.5)
+        ok2 = (serial2 != "" and serial2 != serial1
+               and bool(r2.get("ok")) and r2.get("version") == "TLS 1.3"
+               and r2.get("reply") == payload)
+        results.append(("item9 ACME certificate renewed and served", ok2,
+                        "serial1=%s serial2=%s resp=%s" % (serial1[:16], serial2[:16], json.dumps(r2)[:300])))
+    finally:
+        b.stop()
+
+    # Restart with the same state dir and the default renewal margin (about 1/3 of lifetime):
+    # the renewed certificate must load from disk and be served without a new issuance.
+    env_persist = {"TS_DEBUG_ACME_DIRECTORY_URL": env_extra["TS_DEBUG_ACME_DIRECTORY_URL"], "TS_DEBUG_ACME_DNS_SETTLE": "0"}
+    b2 = Blood(live_bin, ready, state, mode="tls-serve", env_extra=env_persist)
+    try:
+        line2 = b2.line(timeout=30)
+        ok_r = line2 == "TLS ok"
+        results.append(("item9 restart with persisted cert reports ready", ok_r, repr(line2)))
+        serial3 = ""
+        r3 = {}
+        if ok_r:
+            if not wait_go_peer_known(t, b2.ip4):
+                pass
+            for _ in range(10):
+                r3 = t.cmd("tls-dial %s 443 %s %s %s" % (b2.ip4, domain, root, payload), timeout=45)
+                serial3 = r3.get("serial") or ""
+                if serial3:
+                    break
+                time.sleep(0.5)
+        ok3 = (serial3 != "" and serial3 == serial2
+               and bool(r3.get("ok")) and r3.get("version") == "TLS 1.3"
+               and r3.get("reply") == payload)
+        results.append(("item9 restart serves persisted certificate without reissue", ok3,
+                        "serial2=%s serial3=%s resp=%s" % (serial2[:16], serial3[:16], json.dumps(r3)[:300])))
+    finally:
+        b2.stop()
+    return results
+
+
 CHECKS = [
     ("item1", check_item1),
     ("item2", check_item2),
@@ -969,6 +1070,7 @@ CHECKS = [
     ("item6", check_item6),
     ("item7", check_item7),
     ("item8", check_item8),
+    ("item9", check_item9),
 ]
 
 

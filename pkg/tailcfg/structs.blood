@@ -495,6 +495,20 @@ pub struct OverTLSPublicKeyResponse {
     pub public_key: tskey.MachinePublic,
 }
 
+/// Request to `/machine/set-dns`, Go `tailcfg.SetDNSRequest`.
+@derive(Eq)
+pub struct SetDNSRequest {
+    pub version: i64,
+    pub node_key: tskey.NodePublic,
+    pub name: str,
+    pub record_type: str,
+    pub value: str,
+}
+
+/// Response from `/machine/set-dns`, Go `tailcfg.SetDNSResponse`.
+@derive(Copy, Eq, std.Default)
+pub struct SetDNSResponse {}
+
 /// Zero value helpers for structs holding foreign key types (no `std.Default` impl there).
 pub fn Node.zero() -> Node {
     Node {
@@ -590,5 +604,15 @@ pub fn OverTLSPublicKeyResponse.zero() -> OverTLSPublicKeyResponse {
     OverTLSPublicKeyResponse {
         legacy_public_key: tskey.MachinePublic.from_raw32([0u8; 32]),
         public_key: tskey.MachinePublic.from_raw32([0u8; 32]),
+    }
+}
+
+pub fn SetDNSRequest.zero() -> SetDNSRequest {
+    SetDNSRequest {
+        version: 0i64,
+        node_key: tskey.NodePublic.from_raw32([0u8; 32]),
+        name: "",
+        record_type: "",
+        value: "",
     }
 }

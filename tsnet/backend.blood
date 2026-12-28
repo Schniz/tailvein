@@ -123,6 +123,10 @@ pub struct Status {
     pub auth_url: str = ""
     /// Last control-plane error, redacted; empty when none or after login succeeds.
     pub last_error: str = ""
+    /// Domains control will issue TLS certificates for (`DNSConfig.CertDomains`).
+    pub cert_domains: Vec<str> = []
+    /// Tailnet MagicDNS is enabled (`DNSConfig.Proxied`).
+    pub magic_dns_enabled: bool = false
 }
 
 /// Poller token ranges. `WAKE_TOKEN` (`u64::MAX`) and the wake channel (`u64::MAX - 255`)
@@ -163,6 +167,8 @@ pub trait Backend {
     /// the real backend registers control, magicsock and DNS-worker descriptors here under the
     /// token ranges above; pure test backends return the poller unchanged.
     fn start(b: Self);
+    /// Enables ACME certificate acquisition/renewal for the netmap's `CertDomains`.
+    fn start_certs(b: Self);
     /// Delivers this turn's ready poll events to the backend (after Poll.wait).
     fn on_ready(b: Self, events: Vec<std.sys.PollEvent>);
     /// Advances backend timers at monotonic `now_ms` and wall-clock `wall_ms`.
@@ -236,6 +242,9 @@ pub struct NoBackend {}
 
 impl Backend for NoBackend {
     fn start(b: NoBackend) {
+        let _ = b
+    }
+    fn start_certs(b: NoBackend) {
         let _ = b
     }
     fn on_ready(b: NoBackend, events: Vec<std.sys.PollEvent>) {
@@ -379,6 +388,14 @@ pub fn EngineBackend.start<F: Backend + ?Discard + std.Portable>(b: EngineBacken
             f.start()
             Result.Ok(())
         }
+    }
+}
+
+pub fn EngineBackend.start_certs<F: Backend + ?Discard + std.Portable>(b: EngineBackend<F>)
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    match b {
+        .Real(n) => Node.start_certs(n),
+        .Fake(f) => f.start_certs(),
     }
 }
 

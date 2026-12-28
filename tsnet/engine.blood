@@ -51,6 +51,7 @@ pub enum Reply {
 
 priv enum Cmd {
     Listen { network: str, host: Option<std.sys.IpAddr>, port: u16, reply: std.sync.Sink<Reply> }
+    StartCerts { reply: std.sync.Sink<Reply> }
     ListenPacket { network: str, ip: std.sys.IpAddr, port: u16, reply: std.sync.Sink<Reply> }
     Accept { listener: u64, timeout_ns: u64, reply: std.sync.Sink<Reply> }
     Dial { kind: NetKind, ip: std.sys.IpAddr, port: u16, timeout_ns: u64, reply: std.sync.Sink<Reply> }
@@ -99,6 +100,7 @@ priv fn reply_done(move sink: std.sync.Sink<Reply>) {
 priv fn reject_cmd(move cmd: Cmd) {
     match move cmd {
         .Listen { network: _, host: _, port: _, reply } => reply_err(move reply, Error.Closed)
+        .StartCerts { reply } => reply_err(move reply, Error.Closed)
         .ListenPacket { network: _, ip: _, port: _, reply } => reply_err(move reply, Error.Closed)
         .Accept { listener: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
         .Dial { kind: _, ip: _, port: _, timeout_ns: _, reply } => reply_err(move reply, Error.Closed)
@@ -897,6 +899,11 @@ priv fn handle_cmd<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
         }
         .ListenPacket { network, ip, port, reply } => {
             handle_listen_packet(mut st, backend, resolved, network, ip, port, move reply)
+            Option.None
+        }
+        .StartCerts { reply } => {
+            backend.start_certs()
+            reply_done(move reply)
             Option.None
         }
         .Accept { listener, timeout_ns, reply } => {
@@ -2023,6 +2030,7 @@ priv fn expire_one<B: Backend + ?Discard + std.Portable>(mut st: EngineState, ba
 pub struct Server {
     priv sink: std.sync.Sink<Cmd>
     priv waker: std.sys.Waker
+    priv cert_cache: Shared<Mutex<CertCache>>
 }
 
 pub struct Listener {
@@ -2056,7 +2064,11 @@ pub struct PacketInfo {
 }
 
 pub fn Server.share(server: Server) -> Server {
-    Server { sink: std.sync.Sink.share<Cmd>(server.sink), waker: server.waker.share() }
+    Server {
+        sink: std.sync.Sink.share<Cmd>(server.sink),
+        waker: server.waker.share(),
+        cert_cache: Shared.share<Mutex<CertCache>>(server.cert_cache),
+    }
 }
 
 pub fn Listener.share(listener: Listener) -> Listener {
@@ -2119,7 +2131,7 @@ priv fn submit(sink: std.sync.Sink<Cmd>, waker: std.sys.Waker, move cmd: Cmd, mo
     }
 }
 
-priv fn start_engine<B: Backend + ?Discard + std.Portable>(move resolved: Resolved, move backend: EngineBackend<B>, move store: EngineStore) -> (Server, std.sys.Thread<()>)
+priv fn start_engine<B: Backend + ?Discard + std.Portable>(move resolved: Resolved, move backend: EngineBackend<B>, move store: EngineStore, move cert_cache: Shared<Mutex<CertCache>>) -> (Server, std.sys.Thread<()>)
     needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Threads, UdpOffload } fails { Error } {
     let cmds = std.sync.Channel.unbounded<Cmd>()
     let sink = cmds.sink()
@@ -2138,6 +2150,7 @@ priv fn start_engine<B: Backend + ?Discard + std.Portable>(move resolved: Resolv
             std.sync.Sink.release<Cmd>(move sink)
             let cp = std.sys.test_poller()
             b.shutdown(mut cp)
+            Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => drop_cert_cache_engine(move c) }
             fail Error.ThreadSpawn
         }
     }
@@ -2147,20 +2160,26 @@ priv fn start_engine<B: Backend + ?Discard + std.Portable>(move resolved: Resolv
         .Err(_) => {
             let _ = std.sys.Thread.join(move thread)
             std.sync.Sink.release<Cmd>(move sink)
+            Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => drop_cert_cache_engine(move c) }
             fail Error.Io
         }
         .Ok(start) => match move start {
             .Failed { err } => {
                 let _ = std.sys.Thread.join(move thread)
                 std.sync.Sink.release<Cmd>(move sink)
+                Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => drop_cert_cache_engine(move c) }
                 fail err
             }
             .Ready { waker } => {
-                let server = Server { sink, waker }
+                let server = Server { sink, waker, cert_cache }
                 (server, thread)
             }
         }
     }
+}
+
+priv fn drop_cert_cache_engine(move c: CertCache) {
+    let _ = c
 }
 
 /// Test seam: starts the engine with an explicit fake `Backend` implementation.
@@ -2196,7 +2215,8 @@ priv fn start_with_backend_impl<B: Backend + ?Discard + std.Portable>(config: Co
             fail e
         }
     }
-    let r = start_engine(move resolved, EngineBackend.Fake(move backend), move store)?
+    let fake_cache: Shared<Mutex<CertCache>> = Shared.new_mutex<CertCache>(CertCache.new())
+    let r = start_engine(move resolved, EngineBackend.Fake(move backend), move store, move fake_cache)?
     r
 }
 
@@ -2237,8 +2257,9 @@ priv fn start_impl(config: Config) -> (Server, std.sys.Thread<()>)
     let r_for_node = resolved.clone()
     let st_for_node = EngineStore.share(store)
     let node: Node = Node.new(move r_for_node, move st_for_node)
+    let cert_cache = Node.cert_cache_share(node)
     let be: EngineBackend<NoBackend> = EngineBackend.Real(move node)
-    let r = start_engine(move resolved, be, move store)?
+    let r = start_engine(move resolved, be, move store, move cert_cache)?
     r
 }
 
@@ -2262,6 +2283,7 @@ priv fn server_shutdown(move server: Server) {
     }
     std.sync.Sink.release<Cmd>(move server.sink)
     server.waker.release()
+    Shared.release_mutex_with<CertCache>(move server.cert_cache) { move c: CertCache => drop_cert_cache_engine(move c) }
 }
 
 /// Stops the engine. Queued TCP bytes may not reach the peer; wait for the peer to observe
@@ -2275,6 +2297,7 @@ pub fn Server.close(move server: Server) {
 pub fn Server.release(move server: Server) {
     std.sync.Sink.release<Cmd>(move server.sink)
     server.waker.release()
+    Shared.release_mutex_with<CertCache>(move server.cert_cache) { move c: CertCache => drop_cert_cache_engine(move c) }
 }
 
 pub fn Server.close_join(move server: Server, move thread: std.sys.Thread<()>) {
@@ -2296,6 +2319,17 @@ pub fn Server.listen(server: Server, network: str, address: str) -> Listener fai
             sink: std.sync.Sink.share<Cmd>(server.sink),
             waker: server.waker.share(),
         }
+        .Err(err) => fail err
+        _ => fail Error.Unsupported
+    }
+}
+
+pub fn Server.enable_certs(server: Server) -> () fails { Error } {
+    let ch = std.sync.Channel.unbounded<Reply>()
+    let reply = ch.sink()
+    let rep = submit(server.sink, server.waker, Cmd.StartCerts { reply }, move ch)?
+    match rep {
+        .Done => ()
         .Err(err) => fail err
         _ => fail Error.Unsupported
     }
@@ -2383,6 +2417,15 @@ pub fn Server.status(server: Server) -> Status fails { Error } {
         .Status(st) => st
         .Err(err) => fail err
         _ => fail Error.Unsupported
+    }
+}
+
+/// Domains for which this server can provide TLS certificates (empty until the netmap arrives).
+pub fn Server.cert_domains(server: Server) -> Vec<str> {
+    let r: Result<Status, Error> = try { Server.status(server)? }
+    match move r {
+        .Ok(st) => st.cert_domains,
+        .Err(_) => [],
     }
 }
 

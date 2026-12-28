@@ -159,6 +159,8 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         0u8
     } else if mode == "serve" || mode == "login" {
         run_serve(server, ip4, ip6, args)
+    } else if mode == "tls-serve" {
+        run_tls_serve(server, args)
     } else if mode == "dial" {
         run_dial1(server, args)
     } else if mode == "udp" {
@@ -187,6 +189,76 @@ priv fn parse_port(s: str) -> u16 {
         std.Overflow { .. } => 0u64,
     }
     if v > 65535u64 { 0u16 } else { v.to_u16() }
+}
+
+// --- TLS server mode: TLS 1.3 echo on :443 with ACME-obtained certificate ---
+
+priv fn tls_echo_conn(move conn: tsnet.TlsConn) {
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    let open = true
+    while open {
+        buf.clear()
+        let r: Result<u64, tsnet.Error> = try { conn.read(mut buf, 65536u64)? }
+        match move r {
+            .Ok(n) => {
+                if n == 0u64 {
+                    open = false
+                } else {
+                    let data = buf.view_range(0, n)
+                    let w: Result<(), tsnet.Error> = try { conn.write(data)? }
+                    match move w {
+                        .Ok(()) => {}
+                        .Err(_) => open = false
+                    }
+                }
+            }
+            .Err(_) => open = false
+        }
+    }
+    tsnet.TlsConn.close(move conn)
+}
+
+priv fn tls_echo_loop(listener: tsnet.TlsListener, stop: std.sync.Atomic<bool>) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let running = true
+    while running && !stop.load(std.sync.Ordering.Acquire) {
+        let r: Result<tsnet.TlsConn, tsnet.Error> = try { listener.accept_timeout(100_000_000u64)? }
+        match move r {
+            .Ok(conn) => {
+                std.sys.Stdio.write_out("TLS conn ok\n") ?? ()
+                tls_echo_conn(move conn)
+            }
+            .Err(tsnet.Error.Timeout) => {}
+            .Err(tsnet.Error.Closed) => running = false
+            .Err(_) => {}
+        }
+    }
+}
+
+priv fn run_tls_serve(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let _ = args
+    let stop = std.sync.Atomic.new<bool>(false)
+    let lr: Result<tsnet.TlsListener, tsnet.Error> = try { server.listen_tls("tcp", ":443")? }
+    let listener = match move lr {
+        .Ok(l) => l
+        .Err(e) => {
+            let m: str = "TLS err="
+            m.push(show_err(e))
+            std.sys.Stdio.write_out(m) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            return 1u8
+        }
+    }
+    scope {
+        let tl = fork { tls_echo_loop(listener, stop) }
+        std.sys.Stdio.write_out("TLS ok\n") ?? ()
+        let input = read_stdin_all()
+        stop.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join_ok(move tl)
+        let _ = input
+    }
+    tsnet.TlsListener.close(move listener)
+    std.sys.Stdio.write_out("TLS stop\n") ?? ()
+    0u8
 }
 
 // --- server mode: TCP + UDP echo on ports, run until stdin EOF ---

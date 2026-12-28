@@ -33,6 +33,7 @@ pub const KEY_PATH: str = "/key"
 pub const UPGRADE_PATH: str = "/ts2021"
 pub const REGISTER_PATH: str = "/machine/register"
 pub const MAP_PATH: str = "/machine/map"
+pub const SET_DNS_PATH: str = "/machine/set-dns"
 
 /// `tailcfg.LBHeader`: optional load-balancer hint header.
 pub const LB_HEADER: str = "Ts-Lb"
@@ -58,6 +59,7 @@ pub const DIAL_TIMEOUT_MS: u64 = 5_000
 pub const CONNECT_TIMEOUT_MS: u64 = 10_000
 pub const REGISTER_TIMEOUT_MS: u64 = 30_000
 pub const UPDATE_TIMEOUT_MS: u64 = 30_000
+pub const SET_DNS_TIMEOUT_MS: u64 = 30_000
 pub const PING_TIMEOUT_MS: u64 = 15_000
 pub const WATCHDOG_MS: u64 = 120_000
 pub const BACKOFF_INITIAL_MS: u64 = 10
@@ -104,6 +106,7 @@ pub enum Stage {
     Register
     Map
     Update
+    SetDns
     Ping
     Logout
 }
@@ -273,6 +276,8 @@ pub enum Event {
     PingRequest { kind: PingKind, url: str, ip: Option<std.sys.IpAddr>, payload: Vec<u8>, log: bool }
     /// The simple HTTP HEAD ping finished (status 0 when the request failed before a status).
     PingHeadDone { ok: bool, status: u16 }
+    /// A `/machine/set-dns` request completed (status 0 when it failed before a response).
+    SetDnsDone { id: u64, ok: bool, status: u16, message: str }
     /// Typed error. `retry_at_ms` is set when the client scheduled a retry.
     Error { error: Error, retry_at_ms: Option<u64> }
 }

@@ -1,0 +1,986 @@
+// Ported from tailscale.com/feature/acme/acme.go (BSD-3-Clause)
+/// SANS-I/O RFC 8555 ACME v2 issuance state machine (DNS-01).
+namespace acme
+
+/// HTTP header name/value pair passed into the state machine.
+@derive(Eq, std.Show)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+/// Configuration for one certificate issuance attempt.
+@derive(Eq)
+pub struct IssuanceConfig {
+    pub directory_url: str,
+    pub domain: str,
+    pub account_url: str = "",
+    pub contact_email: str = "",
+    pub dns_settle_ms: u64 = DEFAULT_DNS_SETTLE_MS,
+    pub poll_interval_ms: u64 = DEFAULT_POLL_INTERVAL_MS,
+    pub max_poll_attempts: u64 = DEFAULT_MAX_POLL_ATTEMPTS,
+}
+
+/// Issued certificate chain and metadata after successful issuance.
+@derive(Eq)
+pub struct IssuedCert {
+    pub domain: str,
+    pub account_url: str,
+    pub chain_pem: Vec<u8>,
+    pub not_before: i64,
+    pub not_after: i64,
+}
+
+/// Action requested by [[Issuance.next_action]] for the owner I/O loop to execute.
+pub enum Action {
+    Http { method: str, url: str, content_type: str, body: Vec<u8> }
+    SetDns { name: str, record_type: str, value: str }
+    Wait { until_ms: u64 }
+    Done { cert: IssuedCert }
+    Failed { error: Error }
+}
+
+@derive(Copy, Eq, std.Show)
+priv enum Step {
+    FetchDirectory
+    FetchNonce
+    EnsureAccount
+    CreateOrder
+    FetchAuthz
+    WaitSetDns
+    WaitDnsSettle
+    AcceptChallenge
+    PollAuthz
+    PollOrder
+    FinalizeOrder
+    DownloadCert
+    Done
+    Failed
+}
+
+priv struct Directory {
+    pub new_nonce: str = "",
+    pub new_account: str = "",
+    pub new_order: str = "",
+}
+
+priv struct ChallengeInfo {
+    pub ch_type: str = "",
+    pub url: str = "",
+    pub token: str = "",
+    pub status: str = "",
+}
+
+priv struct AuthzResp {
+    pub status: str = "",
+    pub id_value: str = "",
+    pub challenges: Vec<ChallengeInfo> = [],
+}
+
+priv struct OrderResp {
+    pub status: str = "",
+    pub authorizations: Vec<str> = [],
+    pub finalize: str = "",
+    pub certificate: str = "",
+}
+
+priv struct ProblemResp {
+    pub problem_type: str = "",
+    pub detail: str = "",
+}
+
+/// SANS-I/O ACME v2 DNS-01 issuance state machine.
+/// Intentionally does not implement `std.Show` because it holds private keys.
+pub struct Issuance {
+    priv cfg: IssuanceConfig,
+    priv account_key: P256Key,
+    priv cert_key: P256Key,
+    priv step: Step,
+    priv resume_step: Step,
+    priv waiting_response: bool = false,
+    priv wait_until_ms: Option<u64> = .None,
+    priv nonce: str = "",
+    priv nonce_retries: u64 = 0u64,
+    priv poll_attempts: u64 = 0u64,
+    priv dir: Directory,
+    priv account_url: str = "",
+    priv order_url: str = "",
+    priv authz_urls: Vec<str> = [],
+    priv authz_idx: u64 = 0u64,
+    priv current_domain: str = "",
+    priv challenge_url: str = "",
+    priv challenge_token: str = "",
+    priv finalize_url: str = "",
+    priv cert_url: str = "",
+    priv result: Option<IssuedCert> = .None,
+    priv last_error: Option<Error> = .None,
+}
+
+/// Creates a new issuance state machine for `config.domain`.
+pub fn Issuance.new(
+    config: IssuanceConfig,
+    move account_key: P256Key,
+    move cert_key: P256Key,
+    now_ms: u64,
+) -> Issuance fails { Error } {
+    let _ = now_ms
+    let norm_domain: str = ascii_lower(config.domain)
+    if !valid_domain(norm_domain) {
+        fail Error.InvalidDomain
+    }
+    if url_origin(config.directory_url) is .None {
+        fail Error.BadUrl
+    }
+    let clean_cfg = IssuanceConfig {
+        directory_url: config.directory_url.clone(),
+        domain: norm_domain.clone(),
+        account_url: config.account_url.clone(),
+        contact_email: config.contact_email.clone(),
+        dns_settle_ms: config.dns_settle_ms,
+        poll_interval_ms: config.poll_interval_ms,
+        max_poll_attempts: if config.max_poll_attempts == 0u64 { 1u64 } else { config.max_poll_attempts },
+    }
+    Issuance {
+        cfg: clean_cfg,
+        account_key,
+        cert_key,
+        step: .FetchDirectory,
+        resume_step: .FetchDirectory,
+        waiting_response: false,
+        wait_until_ms: .None,
+        nonce: "",
+        nonce_retries: 0u64,
+        poll_attempts: 0u64,
+        dir: Directory {},
+        account_url: config.account_url.clone(),
+        order_url: "",
+        authz_urls: [],
+        authz_idx: 0u64,
+        current_domain: norm_domain,
+        challenge_url: "",
+        challenge_token: "",
+        finalize_url: "",
+        cert_url: "",
+        result: .None,
+        last_error: .None,
+    }
+}
+
+/// Returns the next timer deadline in monotonic milliseconds, when waiting.
+pub fn Issuance.next_deadline(iss: Issuance) -> Option<u64> {
+    iss.wait_until_ms
+}
+
+/// Whether the state machine reached a terminal state (`Done` or `Failed`).
+pub fn Issuance.is_done(iss: Issuance) -> bool {
+    (iss.step is .Done) || (iss.step is .Failed)
+}
+
+/// Returns the current account URL (either configured or returned by `newAccount`).
+pub fn Issuance.account_url(iss: Issuance) -> str {
+    iss.account_url.clone()
+}
+
+/// Returns and clears the issued certificate after completion.
+pub fn Issuance.take_result(mut iss: Issuance) -> Option<IssuedCert> {
+    let out: Option<IssuedCert> = .None
+    std.mem.swap(mut iss.result, mut out)
+    out
+}
+
+/// Wipes account and certificate private keys held by this state machine.
+pub fn Issuance.wipe(mut iss: Issuance) {
+    iss.account_key.wipe()
+    iss.cert_key.wipe()
+}
+
+/// Returns the next action the owner should perform.
+pub fn Issuance.next_action(mut iss: Issuance, now_ms: u64) -> Action {
+    if iss.step is .Done {
+        match iss.result.clone() {
+            .Some(cert) => return Action.Done { cert },
+            .None => return Action.Failed { error: Error.InvalidState },
+        }
+    }
+    if iss.step is .Failed {
+        return Action.Failed { error: iss.last_error.clone() ?? Error.InvalidState }
+    }
+    if iss.waiting_response {
+        return Action.Wait { until_ms: iss.wait_until_ms ?? add_ms_sat(now_ms, 1_000u64) }
+    }
+    if iss.step is .WaitDnsSettle {
+        if iss.wait_until_ms is .Some(until_ms) {
+            if now_ms < until_ms {
+                return Action.Wait { until_ms }
+            }
+        }
+        iss.wait_until_ms = .None
+        iss.step = .AcceptChallenge
+    }
+    if (iss.step is .PollAuthz) || (iss.step is .PollOrder) {
+        if iss.wait_until_ms is .Some(until_ms) {
+            if now_ms < until_ms {
+                return Action.Wait { until_ms }
+            }
+        }
+        iss.wait_until_ms = .None
+    }
+    if needs_nonce(iss.step) && iss.nonce.len == 0u64 {
+        iss.resume_step = iss.step
+        iss.step = .FetchNonce
+    }
+    match iss.step {
+        .FetchDirectory => {
+            iss.waiting_response = true
+            Action.Http {
+                method: "GET",
+                url: iss.cfg.directory_url.clone(),
+                content_type: "",
+                body: [],
+            }
+        },
+        .FetchNonce => {
+            iss.waiting_response = true
+            Action.Http {
+                method: "HEAD",
+                url: iss.dir.new_nonce.clone(),
+                content_type: "",
+                body: [],
+            }
+        },
+        .EnsureAccount => {
+            if iss.account_url.len > 0u64 {
+                iss.step = .CreateOrder
+                return iss.next_action(now_ms)
+            }
+            let payload: str = build_new_account_payload(iss.cfg.contact_email)
+            let pv: Vec<u8> = std.bytes.of_str(payload)
+            let nonce: str = take_nonce(mut iss)
+            let jws_res: std.Result<str, Error> = try {
+                std.Result.Ok(sign_jws_jwk(iss.account_key, nonce, iss.dir.new_account, pv.view_of())?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            match jws_res {
+                .Ok(jws) => {
+                    iss.waiting_response = true
+                    Action.Http {
+                        method: "POST",
+                        url: iss.dir.new_account.clone(),
+                        content_type: "application/jose+json",
+                        body: std.bytes.of_str(jws),
+                    }
+                },
+                .Err(e) => fail_iss(mut iss, e),
+            }
+        },
+        .CreateOrder => {
+            let payload: str = build_new_order_payload(iss.cfg.domain)
+            let pv: Vec<u8> = std.bytes.of_str(payload)
+            let jws_res = sign_post(mut iss, iss.dir.new_order, pv.view_of())
+            match jws_res {
+                .Ok(body) => {
+                    iss.waiting_response = true
+                    Action.Http {
+                        method: "POST",
+                        url: iss.dir.new_order.clone(),
+                        content_type: "application/jose+json",
+                        body,
+                    }
+                },
+                .Err(e) => fail_iss(mut iss, e),
+            }
+        },
+        .FetchAuthz => {
+            if iss.authz_idx >= iss.authz_urls.len() {
+                iss.step = .PollOrder
+                iss.poll_attempts = 0u64
+                return iss.next_action(now_ms)
+            }
+            let url: str = iss.authz_urls[iss.authz_idx].clone()
+            let jws_res = sign_post(mut iss, url, b"")
+            match jws_res {
+                .Ok(body) => {
+                    iss.waiting_response = true
+                    Action.Http { method: "POST", url, content_type: "application/jose+json", body }
+                },
+                .Err(e) => fail_iss(mut iss, e),
+            }
+        },
+        .WaitSetDns => {
+            iss.waiting_response = true
+            let name: str = dns01_record_name(iss.current_domain)
+            let value: str = dns01_txt_value(iss.account_key, iss.challenge_token)
+            Action.SetDns { name, record_type: "TXT", value }
+        },
+        .WaitDnsSettle => Action.Wait { until_ms: iss.wait_until_ms ?? now_ms },
+        .AcceptChallenge => {
+            let url: str = iss.challenge_url.clone()
+            let jws_res = sign_post(mut iss, url, b"{}")
+            match jws_res {
+                .Ok(body) => {
+                    iss.waiting_response = true
+                    Action.Http { method: "POST", url, content_type: "application/jose+json", body }
+                },
+                .Err(e) => fail_iss(mut iss, e),
+            }
+        },
+        .PollAuthz => {
+            let url: str = iss.authz_urls[iss.authz_idx].clone()
+            let jws_res = sign_post(mut iss, url, b"")
+            match jws_res {
+                .Ok(body) => {
+                    iss.waiting_response = true
+                    Action.Http { method: "POST", url, content_type: "application/jose+json", body }
+                },
+                .Err(e) => fail_iss(mut iss, e),
+            }
+        },
+        .PollOrder => {
+            let url: str = iss.order_url.clone()
+            let jws_res = sign_post(mut iss, url, b"")
+            match jws_res {
+                .Ok(body) => {
+                    iss.waiting_response = true
+                    Action.Http { method: "POST", url, content_type: "application/jose+json", body }
+                },
+                .Err(e) => fail_iss(mut iss, e),
+            }
+        },
+        .FinalizeOrder => {
+            let csr_res: std.Result<Vec<u8>, Error> = try {
+                std.Result.Ok(build_domain_csr_der(iss.cert_key, iss.cfg.domain)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            let csr_der: Vec<u8> = match csr_res {
+                .Ok(b) => b,
+                .Err(e) => return fail_iss(mut iss, e),
+            }
+            let w: std.json.Writer = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("csr", b64url(csr_der.view_of()))
+            w.end_object()
+            let pv: Vec<u8> = std.bytes.of_str(w.finish())
+            let url: str = iss.finalize_url.clone()
+            let jws_res = sign_post(mut iss, url, pv.view_of())
+            match jws_res {
+                .Ok(body) => {
+                    iss.waiting_response = true
+                    Action.Http { method: "POST", url, content_type: "application/jose+json", body }
+                },
+                .Err(e) => fail_iss(mut iss, e),
+            }
+        },
+        .DownloadCert => {
+            let url: str = iss.cert_url.clone()
+            let jws_res = sign_post(mut iss, url, b"")
+            match jws_res {
+                .Ok(body) => {
+                    iss.waiting_response = true
+                    Action.Http { method: "POST", url, content_type: "application/jose+json", body }
+                },
+                .Err(e) => fail_iss(mut iss, e),
+            }
+        },
+        .Done => match iss.result.clone() {
+            .Some(cert) => Action.Done { cert },
+            .None => fail_iss(mut iss, Error.InvalidState),
+        },
+        .Failed => Action.Failed { error: iss.last_error.clone() ?? Error.InvalidState },
+    }
+}
+
+/// Feeds the completion of a `SetDns` action back into the state machine.
+pub fn Issuance.on_set_dns_done(mut iss: Issuance, ok: bool, message: str, now_ms: u64) fails { Error } {
+    if !(iss.step is .WaitSetDns) || !iss.waiting_response {
+        fail Error.InvalidState
+    }
+    iss.waiting_response = false
+    if !ok {
+        let err = Error.ChallengeInvalid { detail: sanitize_detail(message) }
+        iss.last_error = .Some(err.clone())
+        iss.step = .Failed
+        fail err
+    }
+    if iss.cfg.dns_settle_ms > 0u64 {
+        iss.wait_until_ms = .Some(add_ms_sat(now_ms, iss.cfg.dns_settle_ms))
+        iss.step = .WaitDnsSettle
+    } else {
+        iss.wait_until_ms = .None
+        iss.step = .AcceptChallenge
+    }
+}
+
+/// Feeds a transport-level HTTP failure back into the state machine.
+pub fn Issuance.on_http_error(mut iss: Issuance, message: str, now_ms: u64) fails { Error } {
+    let _ = now_ms
+    iss.waiting_response = false
+    iss.wait_until_ms = .None
+    let err = Error.HttpStatus { status: 0u16, detail: sanitize_detail(message) }
+    iss.last_error = .Some(err.clone())
+    iss.step = .Failed
+    fail err
+}
+
+/// Feeds an HTTP response for the current in-flight `Action.Http` into the state machine.
+pub fn Issuance.on_http_response(
+    mut iss: Issuance,
+    status: u16,
+    headers: Vec<Header>,
+    body: [u8],
+    now_ms: u64,
+) fails { Error } {
+    if !iss.waiting_response { fail Error.InvalidState }
+    iss.waiting_response = false
+    if body.len > MAX_BODY_BYTES {
+        record_fail(mut iss, Error.BodyTooLarge)?
+    }
+    if find_header(headers, "replay-nonce") is .Some(n) {
+        if n.len > 0u64 { iss.nonce = n }
+    }
+    let step: Step = iss.step
+    // Handle RFC 8555 badNonce retry on any signed POST step.
+    if needs_nonce(step) && status == 400u16 {
+        let prob = parse_problem(body)
+        if is_bad_nonce(prob.problem_type) {
+            if iss.nonce_retries >= MAX_NONCE_RETRIES {
+                record_fail(mut iss, Error.TooManyNonceRetries)?
+            }
+            iss.nonce_retries += 1u64
+            if iss.nonce.len == 0u64 {
+                iss.resume_step = step
+                iss.step = .FetchNonce
+            }
+            return
+        }
+        record_fail(mut iss, Error.Problem {
+            status,
+            problem_type: sanitize_detail(prob.problem_type),
+            detail: sanitize_detail(prob.detail),
+        })?
+    }
+    match step {
+        .FetchDirectory => {
+            if status < 200u16 || status >= 300u16 {
+                record_fail(mut iss, http_error(status, body))?
+            }
+            let dir = parse_directory(body) catch { e => { set_fail(mut iss, e.clone()); fail e } }
+            iss.dir = dir
+            iss.step = if iss.account_url.len > 0u64 { .CreateOrder } else { .EnsureAccount }
+        },
+        .FetchNonce => {
+            if status < 200u16 || status >= 300u16 {
+                record_fail(mut iss, http_error(status, body))?
+            }
+            if iss.nonce.len == 0u64 {
+                record_fail(mut iss, Error.MissingNonce)?
+            }
+            iss.step = iss.resume_step
+        },
+        .EnsureAccount => {
+            if status != 200u16 && status != 201u16 {
+                record_fail(mut iss, http_error(status, body))?
+            }
+            let loc_opt = find_header(headers, "location")
+            let loc: str = match loc_opt {
+                .Some(v) => v,
+                .None => {
+                    set_fail(mut iss, Error.MissingLocation)
+                    fail Error.MissingLocation
+                }
+            }
+            if loc.len == 0u64 || url_origin(loc) is .None {
+                set_fail(mut iss, Error.MissingLocation)
+                fail Error.MissingLocation
+            }
+            iss.nonce_retries = 0u64
+            iss.account_url = loc
+            iss.step = .CreateOrder
+        },
+        .CreateOrder => {
+            if status != 200u16 && status != 201u16 {
+                record_fail(mut iss, http_error(status, body))?
+            }
+            iss.nonce_retries = 0u64
+            let loc: str = find_header(headers, "location") ?? ""
+            if loc.len > 0u64 { iss.order_url = loc }
+            let ord = parse_order(body) catch { e => { set_fail(mut iss, e.clone()); fail e } }
+            if ord.finalize.len > 0u64 { iss.finalize_url = ord.finalize }
+            if ord.certificate.len > 0u64 { iss.cert_url = ord.certificate }
+            iss.authz_urls = ord.authorizations
+            iss.authz_idx = 0u64
+            if ord.status == "valid" && iss.cert_url.len > 0u64 {
+                iss.step = .DownloadCert
+            } else if ord.status == "ready" {
+                iss.step = .FinalizeOrder
+            } else if ord.status == "processing" {
+                iss.poll_attempts = 0u64
+                iss.wait_until_ms = .Some(add_ms_sat(now_ms, iss.cfg.poll_interval_ms))
+                iss.step = .PollOrder
+            } else if ord.status == "invalid" {
+                record_fail(mut iss, Error.OrderInvalid { status: "invalid" })?
+            } else if iss.authz_urls.len() > 0u64 {
+                iss.step = .FetchAuthz
+            } else {
+                record_fail(mut iss, Error.MissingChallenge)?
+            }
+        },
+        .FetchAuthz => {
+            if status < 200u16 || status >= 300u16 {
+                record_fail(mut iss, http_error(status, body))?
+            }
+            iss.nonce_retries = 0u64
+            let az = parse_authz(body) catch { e => { set_fail(mut iss, e.clone()); fail e } }
+            if az.status == "valid" {
+                advance_authz(mut iss, now_ms)
+                return
+            }
+            if az.status == "invalid" || az.status == "deactivated" || az.status == "expired" || az.status == "revoked" {
+                record_fail(mut iss, Error.AuthzInvalid { status: sanitize_detail(az.status) })?
+            }
+            let ch_opt = find_dns01(az.challenges)
+            let ch: ChallengeInfo = match ch_opt {
+                .Some(v) => v,
+                .None => {
+                    set_fail(mut iss, Error.MissingChallenge)
+                    fail Error.MissingChallenge
+                }
+            }
+            if ch.url.len == 0u64 || ch.token.len == 0u64 {
+                record_fail(mut iss, Error.MissingChallenge)?
+            }
+            iss.current_domain = if az.id_value.len > 0u64 { ascii_lower(az.id_value) } else { iss.cfg.domain.clone() }
+            iss.challenge_url = ch.url
+            iss.challenge_token = ch.token
+            if ch.status == "valid" {
+                advance_authz(mut iss, now_ms)
+            } else if ch.status == "processing" {
+                iss.poll_attempts = 0u64
+                iss.wait_until_ms = .Some(add_ms_sat(now_ms, iss.cfg.poll_interval_ms))
+                iss.step = .PollAuthz
+            } else {
+                iss.step = .WaitSetDns
+            }
+        },
+        .AcceptChallenge => {
+            if status < 200u16 || status >= 300u16 {
+                record_fail(mut iss, http_error(status, body))?
+            }
+            iss.nonce_retries = 0u64
+            let ch = parse_challenge(body) catch { e => { set_fail(mut iss, e.clone()); fail e } }
+            if ch.status == "valid" {
+                advance_authz(mut iss, now_ms)
+            } else if ch.status == "invalid" {
+                record_fail(mut iss, Error.ChallengeInvalid { detail: "invalid" })?
+            } else {
+                iss.poll_attempts = 0u64
+                iss.wait_until_ms = .Some(add_ms_sat(now_ms, iss.cfg.poll_interval_ms))
+                iss.step = .PollAuthz
+            }
+        },
+        .PollAuthz => {
+            if status < 200u16 || status >= 300u16 {
+                record_fail(mut iss, http_error(status, body))?
+            }
+            iss.nonce_retries = 0u64
+            let az = parse_authz(body) catch { e => { set_fail(mut iss, e.clone()); fail e } }
+            if az.status == "valid" {
+                advance_authz(mut iss, now_ms)
+            } else if az.status == "invalid" || az.status == "deactivated" || az.status == "expired" || az.status == "revoked" {
+                record_fail(mut iss, Error.AuthzInvalid { status: sanitize_detail(az.status) })?
+            } else {
+                if iss.poll_attempts >= iss.cfg.max_poll_attempts {
+                    record_fail(mut iss, Error.TooManyPolls)?
+                }
+                iss.poll_attempts += 1u64
+                iss.wait_until_ms = .Some(add_ms_sat(now_ms, iss.cfg.poll_interval_ms))
+            }
+        },
+        .PollOrder => {
+            if status < 200u16 || status >= 300u16 {
+                record_fail(mut iss, http_error(status, body))?
+            }
+            iss.nonce_retries = 0u64
+            let ord = parse_order(body) catch { e => { set_fail(mut iss, e.clone()); fail e } }
+            if ord.finalize.len > 0u64 { iss.finalize_url = ord.finalize }
+            if ord.certificate.len > 0u64 { iss.cert_url = ord.certificate }
+            if ord.status == "valid" && iss.cert_url.len > 0u64 {
+                iss.step = .DownloadCert
+            } else if ord.status == "ready" {
+                iss.step = .FinalizeOrder
+            } else if ord.status == "invalid" {
+                record_fail(mut iss, Error.OrderInvalid { status: "invalid" })?
+            } else {
+                if iss.poll_attempts >= iss.cfg.max_poll_attempts {
+                    record_fail(mut iss, Error.TooManyPolls)?
+                }
+                iss.poll_attempts += 1u64
+                iss.wait_until_ms = .Some(add_ms_sat(now_ms, iss.cfg.poll_interval_ms))
+            }
+        },
+        .FinalizeOrder => {
+            if status < 200u16 || status >= 300u16 {
+                record_fail(mut iss, http_error(status, body))?
+            }
+            iss.nonce_retries = 0u64
+            let ord = parse_order(body) catch { e => { set_fail(mut iss, e.clone()); fail e } }
+            if ord.certificate.len > 0u64 { iss.cert_url = ord.certificate }
+            if ord.status == "valid" && iss.cert_url.len > 0u64 {
+                iss.step = .DownloadCert
+            } else if ord.status == "invalid" {
+                record_fail(mut iss, Error.OrderInvalid { status: "invalid" })?
+            } else {
+                iss.poll_attempts = 0u64
+                iss.wait_until_ms = .Some(add_ms_sat(now_ms, iss.cfg.poll_interval_ms))
+                iss.step = .PollOrder
+            }
+        },
+        .DownloadCert => {
+            if status < 200u16 || status >= 300u16 {
+                record_fail(mut iss, http_error(status, body))?
+            }
+            iss.nonce_retries = 0u64
+            let cert = validate_downloaded_chain(iss.cfg.domain, iss.account_url, iss.cert_key, body) catch {
+                e => { set_fail(mut iss, e.clone()); fail e },
+            }
+            iss.result = .Some(cert)
+            iss.wait_until_ms = .None
+            iss.step = .Done
+        },
+        .WaitSetDns | .WaitDnsSettle | .Done | .Failed => fail Error.InvalidState,
+    }
+}
+
+priv fn validate_downloaded_chain(
+    domain: str,
+    account_url: str,
+    cert_key: P256Key,
+    chain_pem: [u8],
+) -> IssuedCert fails { Error } {
+    let chain: Vec<Vec<u8>> = tls.cfg_chain_pem(chain_pem) catch {
+        tls.ServerConfigError.EmptyChain
+        | tls.ServerConfigError.ChainTooLarge
+        | tls.ServerConfigError.BadPem
+        | tls.ServerConfigError.EncryptedKey
+        | tls.ServerConfigError.UnsupportedKey
+        | tls.ServerConfigError.KeyMismatch
+        | tls.ServerConfigError.BadChain { fault: _, depth: _ }
+        | tls.ServerConfigError.BadFallback
+        | tls.ServerConfigError.BadName => fail Error.BadCertChain,
+    }
+    if chain.len() == 0u64 { fail Error.BadCertChain }
+    tls.cfg_validate_chain(chain) catch {
+        tls.ServerConfigError.EmptyChain
+        | tls.ServerConfigError.ChainTooLarge
+        | tls.ServerConfigError.BadPem
+        | tls.ServerConfigError.EncryptedKey
+        | tls.ServerConfigError.UnsupportedKey
+        | tls.ServerConfigError.KeyMismatch
+        | tls.ServerConfigError.BadChain { fault: _, depth: _ }
+        | tls.ServerConfigError.BadFallback
+        | tls.ServerConfigError.BadName => fail Error.BadCertChain,
+    }
+    let leaf_der: [u8] = chain[0].view_of()
+    let leaf: tls.Cert = tls.Cert.parse(leaf_der) catch {
+        tls.CertRejected { fault: _, depth: _ } => fail Error.BadCertChain,
+    }
+    if !spki_matches_p256_key(span_slice(leaf_der, leaf.spki), cert_key) {
+        fail Error.CertKeyMismatch
+    }
+    let pem_copy: Vec<u8> = Vec.with_capacity<u8>(chain_pem.len)
+    for i in 0..chain_pem.len { pem_copy.push(chain_pem[i]) }
+    IssuedCert {
+        domain: domain.clone(),
+        account_url: account_url.clone(),
+        chain_pem: pem_copy,
+        not_before: leaf.not_before,
+        not_after: leaf.not_after,
+    }
+}
+
+priv fn advance_authz(mut iss: Issuance, now_ms: u64) {
+    iss.authz_idx += 1u64
+    iss.poll_attempts = 0u64
+    iss.wait_until_ms = .None
+    if iss.authz_idx < iss.authz_urls.len() {
+        iss.step = .FetchAuthz
+    } else if iss.order_url.len > 0u64 {
+        iss.step = .PollOrder
+    } else {
+        let _ = now_ms
+        iss.step = .FinalizeOrder
+    }
+}
+
+priv fn needs_nonce(step: Step) -> bool {
+    match step {
+        .EnsureAccount
+        | .CreateOrder
+        | .FetchAuthz
+        | .AcceptChallenge
+        | .PollAuthz
+        | .PollOrder
+        | .FinalizeOrder
+        | .DownloadCert => true,
+        .FetchDirectory
+        | .FetchNonce
+        | .WaitSetDns
+        | .WaitDnsSettle
+        | .Done
+        | .Failed => false,
+    }
+}
+
+priv fn take_nonce(mut iss: Issuance) -> str {
+    let n: str = ""
+    std.mem.swap(mut iss.nonce, mut n)
+    n
+}
+
+priv fn sign_post(mut iss: Issuance, url: str, payload: [u8]) -> std.Result<Vec<u8>, Error> {
+    let nonce: str = take_nonce(mut iss)
+    let jws_res: std.Result<str, Error> = try {
+        std.Result.Ok(sign_jws_kid(iss.account_key, iss.account_url, nonce, url, payload)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match jws_res {
+        .Ok(jws) => std.Result.Ok(std.bytes.of_str(jws)),
+        .Err(e) => std.Result.Err(e),
+    }
+}
+
+priv fn fail_iss(mut iss: Issuance, move err: Error) -> Action {
+    iss.wait_until_ms = .None
+    iss.waiting_response = false
+    iss.last_error = .Some(err.clone())
+    iss.step = .Failed
+    Action.Failed { error: err }
+}
+
+priv fn set_fail(mut iss: Issuance, move err: Error) {
+    iss.wait_until_ms = .None
+    iss.waiting_response = false
+    iss.last_error = .Some(err)
+    iss.step = .Failed
+}
+
+priv fn record_fail(mut iss: Issuance, move err: Error) -> () fails { Error } {
+    set_fail(mut iss, err.clone())
+    fail err
+}
+
+priv fn add_ms_sat(now: u64, d: u64) -> u64 {
+    if d > std.u64.MAX - now { return std.u64.MAX }
+    now + d
+}
+
+priv fn find_header(headers: Vec<Header>, name_lower: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if ascii_lower(headers[i].name) == name_lower {
+            return .Some(headers[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_dns01(challenges: Vec<ChallengeInfo>) -> Option<ChallengeInfo> {
+    for ch in challenges {
+        if ch.ch_type == "dns-01" {
+            return .Some(ch.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_bad_nonce(problem_type: str) -> bool {
+    problem_type == "badNonce" || problem_type.ends_with(":badNonce")
+}
+
+priv fn http_error(status: u16, body: [u8]) -> Error {
+    let prob = parse_problem(body)
+    if prob.problem_type.len > 0u64 {
+        return Error.Problem {
+            status,
+            problem_type: sanitize_detail(prob.problem_type),
+            detail: sanitize_detail(prob.detail),
+        }
+    }
+    let raw: str = std.text.from_utf8_slice(body) ?? ""
+    Error.HttpStatus { status, detail: sanitize_detail(raw) }
+}
+
+priv fn build_new_account_payload(contact_email: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("termsOfServiceAgreed", true)
+    if contact_email.len > 0u64 {
+        w.key("contact")
+        w.begin_array()
+        let mailto: str = "mailto:"
+        mailto.push(contact_email)
+        w.str(mailto)
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_new_order_payload(domain: str) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("identifiers")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "dns")
+    w.field_str("value", domain)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn parse_problem(body: [u8]) -> ProblemResp {
+    let out = ProblemResp {}
+    if body.len == 0u64 { return out }
+    let p: std.json.Pull = std.json.Pull.new(body)
+    let ok_enter: bool = try { p.enter_object()?; true } catch { std.json.Bad { .. } => false }
+    if !ok_enter { return out }
+    loop {
+        let k_opt: Option<[u8]> = try { p.next_field_key()? } catch { std.json.Bad { .. } => return out }
+        if k_opt is .Some(raw) {
+            if std.json.key_eq(raw, "type") {
+                out.problem_type = try { p.read_str()? } catch { std.json.Bad { .. } => return out }
+            } else if std.json.key_eq(raw, "detail") {
+                out.detail = try { p.read_str()? } catch { std.json.Bad { .. } => return out }
+            } else {
+                let ok_skip: bool = try { p.skip_value()?; true } catch { std.json.Bad { .. } => false }
+                if !ok_skip { return out }
+            }
+        } else { break }
+    }
+    out
+}
+
+priv fn parse_directory(body: [u8]) -> Directory fails { Error } {
+    let p: std.json.Pull = std.json.Pull.new(body)
+    let out = Directory {}
+    p.enter_object() catch { std.json.Bad { .. } => fail Error.BadJson }
+    loop {
+        let k: Option<[u8]> = p.next_field_key() catch { std.json.Bad { .. } => fail Error.BadJson }
+        if k is .Some(raw) {
+            if std.json.key_eq(raw, "newNonce") {
+                out.new_nonce = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJson }
+            } else if std.json.key_eq(raw, "newAccount") {
+                out.new_account = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJson }
+            } else if std.json.key_eq(raw, "newOrder") {
+                out.new_order = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJson }
+            } else {
+                p.skip_value() catch { std.json.Bad { .. } => fail Error.BadJson }
+            }
+        } else { break }
+    }
+    if out.new_nonce.len == 0u64 || out.new_account.len == 0u64 || out.new_order.len == 0u64 {
+        fail Error.MissingDirectoryField
+    }
+    if url_origin(out.new_nonce) is .None || url_origin(out.new_account) is .None || url_origin(out.new_order) is .None {
+        fail Error.BadUrl
+    }
+    out
+}
+
+priv fn parse_order(body: [u8]) -> OrderResp fails { Error } {
+    let p: std.json.Pull = std.json.Pull.new(body)
+    let out = OrderResp {}
+    p.enter_object() catch { std.json.Bad { .. } => fail Error.BadJson }
+    loop {
+        let k: Option<[u8]> = p.next_field_key() catch { std.json.Bad { .. } => fail Error.BadJson }
+        if k is .Some(raw) {
+            if std.json.key_eq(raw, "status") {
+                out.status = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJson }
+            } else if std.json.key_eq(raw, "finalize") {
+                out.finalize = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJson }
+            } else if std.json.key_eq(raw, "certificate") {
+                out.certificate = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJson }
+            } else if std.json.key_eq(raw, "authorizations") {
+                p.enter_array() catch { std.json.Bad { .. } => fail Error.BadJson }
+                loop {
+                    let elem: Option<std.json.Kind> = p.next_elem_kind() catch { std.json.Bad { .. } => fail Error.BadJson }
+                    if elem is .Some(_kind) {
+                        out.authorizations.push(p.read_str() catch { std.json.Bad { .. } => fail Error.BadJson })
+                    } else { break }
+                }
+            } else {
+                p.skip_value() catch { std.json.Bad { .. } => fail Error.BadJson }
+            }
+        } else { break }
+    }
+    out
+}
+
+priv fn parse_challenge_obj(mut p: std.json.Pull) -> ChallengeInfo fails { Error } {
+    let ch = ChallengeInfo {}
+    p.enter_object() catch { std.json.Bad { .. } => fail Error.BadJson }
+    loop {
+        let k: Option<[u8]> = p.next_field_key() catch { std.json.Bad { .. } => fail Error.BadJson }
+        if k is .Some(raw) {
+            if std.json.key_eq(raw, "type") {
+                ch.ch_type = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJson }
+            } else if std.json.key_eq(raw, "url") {
+                ch.url = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJson }
+            } else if std.json.key_eq(raw, "token") {
+                ch.token = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJson }
+            } else if std.json.key_eq(raw, "status") {
+                ch.status = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJson }
+            } else {
+                p.skip_value() catch { std.json.Bad { .. } => fail Error.BadJson }
+            }
+        } else { break }
+    }
+    ch
+}
+
+priv fn parse_challenge(body: [u8]) -> ChallengeInfo fails { Error } {
+    let p: std.json.Pull = std.json.Pull.new(body)
+    parse_challenge_obj(mut p)?
+}
+
+priv fn parse_authz(body: [u8]) -> AuthzResp fails { Error } {
+    let p: std.json.Pull = std.json.Pull.new(body)
+    let out = AuthzResp {}
+    p.enter_object() catch { std.json.Bad { .. } => fail Error.BadJson }
+    loop {
+        let k: Option<[u8]> = p.next_field_key() catch { std.json.Bad { .. } => fail Error.BadJson }
+        if k is .Some(raw) {
+            if std.json.key_eq(raw, "status") {
+                out.status = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJson }
+            } else if std.json.key_eq(raw, "identifier") {
+                p.enter_object() catch { std.json.Bad { .. } => fail Error.BadJson }
+                loop {
+                    let ik: Option<[u8]> = p.next_field_key() catch { std.json.Bad { .. } => fail Error.BadJson }
+                    if ik is .Some(iraw) {
+                        if std.json.key_eq(iraw, "value") {
+                            out.id_value = p.read_str() catch { std.json.Bad { .. } => fail Error.BadJson }
+                        } else {
+                            p.skip_value() catch { std.json.Bad { .. } => fail Error.BadJson }
+                        }
+                    } else { break }
+                }
+            } else if std.json.key_eq(raw, "challenges") {
+                p.enter_array() catch { std.json.Bad { .. } => fail Error.BadJson }
+                loop {
+                    let elem: Option<std.json.Kind> = p.next_elem_kind() catch { std.json.Bad { .. } => fail Error.BadJson }
+                    if elem is .Some(_kind) {
+                        out.challenges.push(parse_challenge_obj(mut p)?)
+                    } else { break }
+                }
+            } else {
+                p.skip_value() catch { std.json.Bad { .. } => fail Error.BadJson }
+            }
+        } else { break }
+    }
+    out
+}

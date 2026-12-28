@@ -728,3 +728,29 @@ test "null and empty Prefix/AddrPort elements decode as invalid zeros like Go" {
     let ap0: AddrPort = std.json.decode<AddrPort>("\"\"")?
     assert ap0.port == 0u16 && ap0.addr == .V4(std.sys.Ipv4Addr.UNSPECIFIED)
 }
+
+test "SetDNSRequest and SetDNSResponse round-trip JSON and NetmapState.cert_domains" {
+    let raw: str = "{\"Version\":119,\"NodeKey\":\"nodekey:3155cb85ad78e4e5e4f3ae4d526ff60e75e589f172d75292b1abe00c0cf4d214\",\"Name\":\"_acme-challenge.node.tail.ts.net\",\"Type\":\"TXT\",\"Value\":\"abc123\"}"
+    let req: SetDNSRequest = std.json.decode<SetDNSRequest>(raw)?
+    assert req.version == 119i64
+    assert !req.node_key.is_zero()
+    assert req.name == "_acme-challenge.node.tail.ts.net"
+    assert req.record_type == "TXT"
+    assert req.value == "abc123"
+    let encoded: str = std.json.encode<SetDNSRequest>(req)
+    assert encoded == raw
+    let req2: SetDNSRequest = std.json.decode<SetDNSRequest>(encoded)?
+    assert req2 == req
+
+    let resp: SetDNSResponse = std.json.decode<SetDNSResponse>("{}")?
+    assert std.json.encode<SetDNSResponse>(resp) == "{}"
+    let resp_extra: SetDNSResponse = std.json.decode<SetDNSResponse>("{\"Extra\":1}")?
+    assert resp_extra == resp
+
+    let nm: NetmapState = NetmapState.new()
+    assert nm.cert_domains().len() == 0u64
+    let mr: MapResponse = std.json.decode<MapResponse>("{\"DNSConfig\":{\"CertDomains\":[\"node.tail.ts.net\"]}}")?
+    let ch: Vec<Change> = nm.apply(move mr, 1u64)
+    assert ch.len() == 1u64
+    assert nm.cert_domains() == ["node.tail.ts.net"]
+}

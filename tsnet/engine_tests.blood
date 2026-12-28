@@ -281,6 +281,9 @@ impl Backend for FakeBackend {
     fn start(b: FakeBackend) {
         let _ = b
     }
+    fn start_certs(b: FakeBackend) {
+        let _ = b
+    }
     fn peer_via(b: FakeBackend, peer: tskey.NodePublic, now_ms: u64) -> str {
         let _ = peer
         let _ = now_ms

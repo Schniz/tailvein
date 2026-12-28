@@ -97,6 +97,7 @@ pub fn Node.new_static(move resolved: Resolved, move store: EngineStore, move id
         static_identity: Option.Some(identity)
         events_sink: Option.Some(events_sink)
         initial_netmap: Option.None
+        cert_cache: Shared.new_mutex<CertCache>(CertCache.new())
     }
     Node { inner: Shared.new_mutex<NodeState>(st) }
 }
@@ -412,8 +413,9 @@ priv fn start_static_with_capacity_impl(config: Config, move identity: StaticIde
     let r_for_node = resolved.clone()
     let st_for_node = EngineStore.share(store)
     let node: Node = Node.new_static(move r_for_node, move st_for_node, move identity, move events_sink)
+    let cert_cache = Node.cert_cache_share(node)
     let be: EngineBackend<NoBackend> = EngineBackend.Real(move node)
-    match try { start_engine(move resolved, be, move store)? } {
+    match try { start_engine(move resolved, be, move store, move cert_cache)? } {
         .Ok((server, thread)) => (server, events, thread)
         .Err(e) => {
             std.sync.Channel.close_drain<StaticEvent>(move events, |move ev: StaticEvent| { let _ = ev })

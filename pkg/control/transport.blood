@@ -152,6 +152,15 @@ priv fn release_main(mut c: Client, emit: bool) needs { std.sys.Net } {
     c.update_deadline = .None
     c.head_stream = 0
     c.head_deadline = .None
+    if c.set_dns_stream != 0u32 {
+        let req_id: u64 = c.set_dns_id
+        c.set_dns_stream = 0
+        c.set_dns_id = 0
+        c.set_dns_deadline = .None
+        if emit {
+            c.events.push(Event.SetDnsDone { id: req_id, ok: false, status: 0u16, message: "connection closed" })
+        }
+    }
     c.map_stream = 0
     c.watchdog_at = .None
 }
