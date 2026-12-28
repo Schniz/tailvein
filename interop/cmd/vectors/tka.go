@@ -451,6 +451,8 @@ func genTKA() (any, error) {
 	})
 	_ = n3Bin
 
+	// Fake key for tests only. Tailscale did not issue it, and the private key after
+	// "--TL" derives from a public label. Secret scanners can ignore it.
 	plainAK := "tskey-auth-tka-wrapped-test"
 	wrappedAK := plainAK + "--TL" + base64.RawStdEncoding.EncodeToString(sigCred.Serialize()) + "-" + base64.RawStdEncoding.EncodeToString(cRaw)
 	gotPlain, isW, gotSig, gotPriv := tka.DecodeWrappedAuthkey(wrappedAK, logger.Discard)

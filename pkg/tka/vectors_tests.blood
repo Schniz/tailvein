@@ -408,6 +408,8 @@ test "all three NodeKeySignature kinds and wrapped authkey match Go vectors" {
     assert hex_of(got_wrapped.view_of()) == want_wrapped
     auth.node_key_authorized(n2, got_wrapped.view_of()) catch { _ => { assert false; return } }
 
+    // Fake key for tests only. Tailscale did not issue it, and the private key after
+    // "--TL" derives from a public label. Secret scanners can ignore it.
     let wrapped_ak = "tskey-auth-tka-wrapped-test--TLpAEDA1ggVmE1oguYECI9QAKHVIKgaazTVuC1WanhhEMVgqyuzxsEWEATB9M3mk/lt/PVOTZJlROYP8lIgGth14569q9W5I8KrL35g66r9e7UI4rmNWNyLKJdseqDtm+rdweknj4wN2gOBlggwzFhx0uf3cVvK/dAgIUELJ9C0rM8LVNoVuB+QlCh/0A-PIXH7Iyfr0UXyIVvKLLPKL7kb4Yughx8gRIT3QOBntTDMWHHS5/dxW8r90CAhQQsn0LSszwtU2hW4H5CUKH/QA"
     let parsed = decode_wrapped_authkey(wrapped_ak)
     assert parsed.is_wrapped
