@@ -768,7 +768,14 @@ pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
             }
         }
     }
-    let built = build_runtime(mut poller, resolved, machine_key, node_key, static_identity, cert_cache, nl_key)
+    let initial_tka_head: str = match tka_runtime {
+        .Some(tkr) => match tkr.authority {
+            .Some(a) => a.head().to_text()
+            .None => ""
+        }
+        .None => ""
+    }
+    let built = build_runtime(mut poller, resolved, machine_key, node_key, static_identity, cert_cache, nl_key, initial_tka_head)
     Shared.release_mutex_with<CertCache>(move cert_cache) { move c: CertCache => CertCache.wipe(move c) }
     match move built {
         .Ok(rt) => {
@@ -821,6 +828,7 @@ priv fn build_runtime(
     static_identity: Option<StaticIdentity>,
     cert_cache: Shared<Mutex<CertCache>>,
     nl_key: Option<tskey.TLPrivate>,
+    initial_tka_head: str,
 ) -> Result<NodeRuntime, Error>
     needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, UdpOffload } {
     let is_static: bool = static_identity is .Some(_)
@@ -1048,6 +1056,7 @@ priv fn build_runtime(
             extra_roots_pem: roots_str
             tags: resolved.advertise_tags.clone()
             nl_key
+            tka_head: initial_tka_head.clone()
             token_base: TOKEN_CONTROL_BASE
         }
         let ctl_res: Result<control.Client, control.Error> = try { control.Client.new(ctl_cfg)? }

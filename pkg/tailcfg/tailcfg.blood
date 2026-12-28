@@ -49,6 +49,10 @@ pub const CAPABILITY_VERSION: i64 = 119
 /// Kept for wire constants and tests; do not advertise it from a tsnet node (see above).
 pub const REFERENCE_CAPABILITY_VERSION: i64 = 154
 
+/// Go `tailcfg.PeerCapabilityIngress` (`peercap.Ingress`): the only peer capability an
+/// `UnsignedPeerAPIOnly` peer may hold.
+pub const PEER_CAPABILITY_INGRESS: str = "https://tailscale.com/cap/ingress"
+
 /// Tailscale's fake DERP endpoint IP.
 pub const DERP_MAGIC_IP: str = "127.3.3.40"
 

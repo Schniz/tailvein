@@ -28,6 +28,8 @@ pub struct DataPlane {
     priv dev: wg.Device
     priv filter: pktfilter.Filter
     priv rules: Vec<tailcfg.FilterRule>
+    priv raw_rules: Vec<tailcfg.FilterRule>
+    priv filter_guard_blocked: bool
     priv local_prefixes: Vec<tailcfg.Prefix>
     priv self_node: Option<tailcfg.Node>
     priv self_v4: Option<std.sys.IpAddr>
@@ -202,6 +204,8 @@ pub fn DataPlane.new_with_psk(node_key: tskey.NodePrivate, preshared_key: Option
         dev,
         filter: pktfilter.Filter.new_shields_up([]),
         rules: [],
+        raw_rules: [],
+        filter_guard_blocked: false,
         local_prefixes: [],
         self_node: Option.None,
         self_v4: Option.None,
@@ -302,10 +306,15 @@ pub fn DataPlane.set_tka_authority(
     dp.tka_authority = auth
     let nodes = dp_nodes_from_all(mut dp)
     match dp.tka_authority {
-        .Some(a) => dp.tka_allowed = tka_filter_nodes(a, nodes)
-        .None => dp.tka_allowed = Map.new<i64, bool>()
+        .Some(a) => {
+            dp.tka_allowed = tka_filter_nodes(a, nodes)
+            dp.tka_required = true
+        }
+        .None => {
+            dp.tka_required = false
+            dp.tka_allowed = Map.new<i64, bool>()
+        }
     }
-    if dp.tka_authority is .Some(_) { dp.tka_required = true }
     update_self_tka_authorized(mut dp)
     dp.wall_now_ms = now_wall_ms
     sync_peers(mut dp, now_wall_ms)?
@@ -350,9 +359,14 @@ priv fn tc_to_wg(p: tailcfg.Prefix) -> wg.Prefix {
     wg.Prefix { addr: p.addr, bits: p.bits }
 }
 
-/// Go capver 112 rule: nil AllowedIPs means Addresses.
+/// Go capver 112 rule: nil AllowedIPs means Addresses. UnsignedPeerAPIOnly peers may not
+/// advertise routes beyond their own addresses (Go `upgradeNode` strips extra AllowedIPs).
 priv fn peer_allowed(node: tailcfg.Node) -> Vec<wg.Prefix> {
     let out: Vec<wg.Prefix> = []
+    if node.unsigned_peer_api_only {
+        for p in node.addresses { out.push(tc_to_wg(p)) }
+        return out
+    }
     match node.allowed_ips {
         .Some(ps) => {
             for p in ps { out.push(tc_to_wg(p)) }
@@ -362,6 +376,156 @@ priv fn peer_allowed(node: tailcfg.Node) -> Vec<wg.Prefix> {
         }
     }
     out
+}
+
+// --- Tailnet Lock guards for UnsignedPeerAPIOnly peers (Go ipnlocal) ---
+
+priv fn octets_overlap(a: [u8], a_bits: u8, b: [u8], b_bits: u8) -> bool {
+    let max_bits: u64 = a.len * 8u64
+    if a_bits.to_u64() > max_bits || b_bits.to_u64() > max_bits { return false }
+    if a.len != b.len { return false }
+    let m: u64 = if a_bits < b_bits { a_bits.to_u64() } else { b_bits.to_u64() }
+    let full: u64 = m / 8u64
+    for i in 0..full {
+        if a[i] != b[i] { return false }
+    }
+    let rem: u8 = (m % 8u64).to_u8()
+    if rem == 0u8 { return true }
+    let mask: u8 = 0xFFu8 << (8u8 - rem)
+    (a[full] & mask) == (b[full] & mask)
+}
+
+priv fn prefixes_overlap(a: tailcfg.Prefix, b: tailcfg.Prefix) -> bool {
+    match (a.addr, b.addr) {
+        (.V4(x), .V4(y)) => {
+            let ao: [u8; 4] = x.octets()
+            let bo: [u8; 4] = y.octets()
+            octets_overlap(ao[..], a.bits, bo[..], b.bits)
+        }
+        (.V6(x), .V6(y)) => {
+            let ao: [u8; 16] = x.octets()
+            let bo: [u8; 16] = y.octets()
+            octets_overlap(ao[..], a.bits, bo[..], b.bits)
+        }
+        _ => false
+    }
+}
+
+priv fn has_unsigned_peer(peers: Map<i64, tailcfg.Node>) -> bool {
+    for id in peers.keys() {
+        match peers.lookup(id) {
+            .Some(n) => if n.unsigned_peer_api_only { return true },
+            .None => {}
+        }
+    }
+    false
+}
+
+/// Go `packetFilterPermitsUnlockedNodes`: true when any `UnsignedPeerAPIOnly` peer's own
+/// address is a source of a filter rule that has destinations (a traffic-permitting rule).
+/// A malicious control server must not grant an unlocked peer network access.
+priv fn packet_filter_permits_unlocked_nodes(
+    peers: Map<i64, tailcfg.Node>,
+    matches: Vec<pktfilter.Match>,
+) -> bool {
+    let unlocked: Vec<tailcfg.Prefix> = []
+    for id in peers.keys() {
+        match peers.lookup(id) {
+            .Some(n) => {
+                if n.unsigned_peer_api_only {
+                    for p in n.addresses { unlocked.push(p) }
+                }
+            }
+            .None => {}
+        }
+    }
+    if unlocked.len() == 0u64 { return false }
+    for m in matches {
+        if m.dsts.len() == 0u64 { continue }
+        for sp in m.srcs {
+            for up in unlocked.clone() {
+                if prefixes_overlap(sp, up) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn guard_for_rules(dp: DataPlane, rules: Vec<tailcfg.FilterRule>) -> bool {
+    if !has_unsigned_peer(dp.all_peers) { return false }
+    let mr = pktfilter.matches_from_filter_rules(rules)
+    packet_filter_permits_unlocked_nodes(dp.all_peers, mr.matches)
+}
+
+priv fn rebuild_filter(
+    mut dp: DataPlane,
+    new_rules: Vec<tailcfg.FilterRule>,
+    local: Vec<tailcfg.Prefix>,
+) -> Option<pktfilter.Error> {
+    let flow = pktfilter.Filter.state_copy(dp.filter)
+    let mr = pktfilter.matches_from_filter_rules(new_rules)
+    let err_opt = mr.error
+    let guard = packet_filter_permits_unlocked_nodes(dp.all_peers, mr.matches)
+    let effective: Vec<pktfilter.Match> = if guard { [] } else { mr.matches }
+    let next_filter = pktfilter.Filter.with_state(effective, local, flow)
+    dp.filter = move next_filter
+    dp.rules = new_rules.clone()
+    dp.raw_rules = new_rules.clone()
+    dp.local_prefixes = local.clone()
+    dp.filter_guard_blocked = guard
+    err_opt
+}
+
+/// Re-evaluates the unlocked-peer packet-filter guard after an unsigned peer changes.
+priv fn refresh_filter_guard(mut dp: DataPlane) {
+    if dp.raw_rules.len() == 0u64 && !dp.filter_guard_blocked { return }
+    let guard = guard_for_rules(dp, dp.raw_rules)
+    if guard == dp.filter_guard_blocked { return }
+    let flow = pktfilter.Filter.state_copy(dp.filter)
+    let mr = pktfilter.matches_from_filter_rules(dp.raw_rules)
+    let effective: Vec<pktfilter.Match> = if guard { [] } else { mr.matches }
+    let next_filter = pktfilter.Filter.with_state(effective, dp.local_prefixes, flow)
+    dp.filter = move next_filter
+    dp.filter_guard_blocked = guard
+}
+
+priv fn src_is_unsigned_peer(dp: DataPlane, src: std.sys.IpAddr) -> bool {
+    for id in dp.all_peers.keys() {
+        match dp.all_peers.lookup(id) {
+            .Some(n) => {
+                if n.unsigned_peer_api_only {
+                    for a in n.addresses {
+                        if a.addr == src { return true }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+/// Go `capsAllowedForUnsignedPeer`: an unsigned peer may hold only the ingress capability.
+priv fn caps_allowed_for_unsigned_peer(caps: Map<str, Vec<tailcfg.RawMessage>>) -> Map<str, Vec<tailcfg.RawMessage>> {
+    let out: Map<str, Vec<tailcfg.RawMessage>> = Map.new<str, Vec<tailcfg.RawMessage>>()
+    match caps.lookup(tailcfg.PEER_CAPABILITY_INGRESS) {
+        .Some(vals) => out.insert(tailcfg.PEER_CAPABILITY_INGRESS.clone(), vals)
+        .None => {}
+    }
+    out
+}
+
+/// Peer capabilities granted from `src` to `dst`, applying Go's unsigned-peer restriction.
+pub fn DataPlane.peer_caps(
+    dp: DataPlane,
+    src: std.sys.IpAddr,
+    dst: std.sys.IpAddr,
+) -> Map<str, Vec<tailcfg.RawMessage>> {
+    let caps = pktfilter.Filter.caps_with_values(dp.filter, src, dst)
+    if src_is_unsigned_peer(dp, src) {
+        return caps_allowed_for_unsigned_peer(caps)
+    }
+    caps
 }
 
 priv fn prefixes_eq(a: Vec<wg.Prefix>, b: Vec<wg.Prefix>) -> bool {
@@ -418,6 +582,19 @@ priv fn self_addrs(node: tailcfg.Node) -> (Option<std.sys.IpAddr>, Option<std.sy
 pub fn DataPlane.apply_netmap(mut dp: DataPlane, state: tailcfg.NetmapState, now_wall_ms: i64) -> Vec<DataEvent> fails { Error } {
     dp.wall_now_ms = now_wall_ms
     let events: Vec<DataEvent> = []
+    // Peer snapshots and user profiles first, so the packet-filter guard sees the new peers.
+    let users: Map<i64, tailcfg.UserProfile> = Map.new<i64, tailcfg.UserProfile>()
+    for uid in state.user_profiles.keys() {
+        if state.user_profiles.lookup(uid) is .Some(u) { users.insert(uid, u) }
+    }
+    dp.users = move users
+    let all: Map<i64, tailcfg.Node> = Map.new<i64, tailcfg.Node>()
+    let sorted = state.sorted_peers()
+    dp.peer_visits += sorted.len()
+    for n in sorted {
+        all.insert(n.id, n.clone())
+    }
+    dp.all_peers = move all
     // Self node and filter.
     let self_opt: Option<tailcfg.Node> = state.self_node.clone()
     match move self_opt {
@@ -438,35 +615,20 @@ pub fn DataPlane.apply_netmap(mut dp: DataPlane, state: tailcfg.NetmapState, now
             let local: Vec<tailcfg.Prefix> = node.addresses.clone()
             let new_rules: Vec<tailcfg.FilterRule> = state.packet_filter_rules.clone()
             let filter_changed = !tc_rules_eq(dp.rules, new_rules) || !tc_prefixes_eq(dp.local_prefixes, local)
-            if filter_changed {
-                let flow = pktfilter.Filter.state_copy(dp.filter)
-                let mr = pktfilter.matches_from_filter_rules(new_rules)
-                match mr.error {
+            let guard_changed = if !filter_changed && (has_unsigned_peer(dp.all_peers) || dp.filter_guard_blocked) {
+                guard_for_rules(dp, new_rules) != dp.filter_guard_blocked
+            } else {
+                false
+            }
+            if filter_changed || guard_changed {
+                match rebuild_filter(mut dp, new_rules, local) {
                     .Some(err) => events.push(DataEvent.FilterError(err))
                     .None => {}
                 }
-                // Keep the matches that parsed (Go controlclient/map.go): matches only allow.
-                let next_filter: pktfilter.Filter = pktfilter.Filter.with_state(mr.matches, local, flow)
-                dp.filter = move next_filter
-                dp.rules = move new_rules
-                dp.local_prefixes = move local
             }
             dp.self_node = Option.Some(node)
         }
     }
-    // Peer snapshots and user profiles.
-    let users: Map<i64, tailcfg.UserProfile> = Map.new<i64, tailcfg.UserProfile>()
-    for uid in state.user_profiles.keys() {
-        if state.user_profiles.lookup(uid) is .Some(u) { users.insert(uid, u) }
-    }
-    dp.users = move users
-    let all: Map<i64, tailcfg.Node> = Map.new<i64, tailcfg.Node>()
-    let sorted = state.sorted_peers()
-    dp.peer_visits += sorted.len()
-    for n in sorted {
-        all.insert(n.id, n.clone())
-    }
-    dp.all_peers = move all
     // Tailnet Lock: verify every raw peer against the current authority snapshot before
     // sync_peers activates any peer (fail-closed on a locked tailnet).
     match dp.tka_authority {
@@ -503,6 +665,7 @@ pub fn DataPlane.apply_netmap(mut dp: DataPlane, state: tailcfg.NetmapState, now
     let cap_ids: Vec<i64> = dp.all_peers.keys()
     dp.peer_visits += cap_ids.len()
     for id in cap_ids {
+        if !tka_peer_allowed(dp, id) { continue }
         match dp.all_peers.lookup(id) {
             .Some(n) => add_node_caps(mut caps, n)
             .None => {}
@@ -618,17 +781,16 @@ pub fn DataPlane.apply_self_delta(mut dp: DataPlane, state: view tailcfg.NetmapS
             let local: Vec<tailcfg.Prefix> = node.addresses.clone()
             let new_rules: Vec<tailcfg.FilterRule> = state.packet_filter_rules.clone()
             let filter_changed = !tc_rules_eq(dp.rules, new_rules) || !tc_prefixes_eq(dp.local_prefixes, local)
-            if filter_changed {
-                let flow = pktfilter.Filter.state_copy(dp.filter)
-                let mr = pktfilter.matches_from_filter_rules(new_rules)
-                match mr.error {
+            let guard_changed = if !filter_changed && (has_unsigned_peer(dp.all_peers) || dp.filter_guard_blocked) {
+                guard_for_rules(dp, new_rules) != dp.filter_guard_blocked
+            } else {
+                false
+            }
+            if filter_changed || guard_changed {
+                match rebuild_filter(mut dp, new_rules, local) {
                     .Some(err) => events.push(DataEvent.FilterError(err))
                     .None => {}
                 }
-                let next_filter: pktfilter.Filter = pktfilter.Filter.with_state(mr.matches, local, flow)
-                dp.filter = move next_filter
-                dp.rules = move new_rules
-                dp.local_prefixes = move local
             }
             dp.self_node = Option.Some(node)
         }
@@ -647,43 +809,43 @@ pub fn DataPlane.apply_peer_delta(mut dp: DataPlane, id: i64, move node_opt: Opt
         .Some(n) => if node_expired(n, now_wall_ms) { Option.None } else { Option.Some(n) }
         .None => Option.None
     }
-    let raw_copy: Option<tailcfg.Node> = raw_opt.clone()
-    let tka_rejected = false
-    let new_node: Option<tailcfg.Node> = match raw_opt {
-        .Some(n) => {
-            match dp.tka_authority {
-                .Some(a) => {
-                    let ok = tka_node_authorized(a, n)
-                    dp.tka_allowed.insert(id, ok)
-                    if ok {
-                        Option.Some(n)
-                    } else {
-                        tka_rejected = true
-                        Option.None
-                    }
+    let old_unsigned = match old_node_opt.clone() {
+        .Some(n) => n.unsigned_peer_api_only
+        .None => false
+    }
+    let new_unsigned = match raw_opt.clone() {
+        .Some(n) => n.unsigned_peer_api_only
+        .None => false
+    }
+    // TKA active (or required before bootstrap): re-filter all raw peers so rotation-obsolete
+    // keys drop regardless of delta arrival order and across key/authority changes.
+    if dp.tka_authority is .Some(_) || dp.tka_required {
+        let raw_present = raw_opt is .Some(_)
+        match raw_opt {
+            .Some(n) => dp.all_peers.insert(id, n)
+            .None => { let _ = dp.all_peers.remove(id) }
+        }
+        let nodes = dp_nodes_from_all(mut dp)
+        match dp.tka_authority {
+            .Some(a) => dp.tka_allowed = tka_filter_nodes(a, nodes)
+            .None => {
+                let allowed: Map<i64, bool> = Map.new<i64, bool>()
+                for i in 0..nodes.len() {
+                    allowed.insert(nodes[i].id, nodes[i].unsigned_peer_api_only)
                 }
-                .None => {
-                    if dp.tka_required {
-                        let ok = n.unsigned_peer_api_only
-                        dp.tka_allowed.insert(id, ok)
-                        if ok {
-                            Option.Some(n)
-                        } else {
-                            tka_rejected = true
-                            Option.None
-                        }
-                    } else {
-                        let _ = dp.tka_allowed.remove(id)
-                        Option.Some(n)
-                    }
-                }
+                dp.tka_allowed = allowed
             }
         }
-        .None => {
-            let _ = dp.tka_allowed.remove(id)
-            Option.None
-        }
+        if old_unsigned || new_unsigned { refresh_filter_guard(mut dp) }
+        if raw_present || old_node_opt is .Some(_) { dp.caps_dirty = true }
+        let evs = sync_peers(mut dp, now_wall_ms)?
+        for e in evs { events.push(e) }
+        return events
     }
+    // Non-TKA fast path: only the named peer is touched.
+    let raw_copy: Option<tailcfg.Node> = raw_opt.clone()
+    let new_node: Option<tailcfg.Node> = raw_opt
+    if old_unsigned != new_unsigned { dp.caps_dirty = true }
     // Capability index invalidation only when addresses or capabilities changed.
     match old_node_opt {
         .Some(old) => match new_node {
@@ -707,15 +869,7 @@ pub fn DataPlane.apply_peer_delta(mut dp: DataPlane, id: i64, move node_opt: Opt
                 }
                 .None => {}
             }
-            if tka_rejected {
-                // Keep the raw netmap entry so a later authority update can re-evaluate it.
-                match raw_copy {
-                    .Some(n) => dp.all_peers.insert(id, n)
-                    .None => {}
-                }
-            } else {
-                let _ = dp.all_peers.remove(id)
-            }
+            let _ = dp.all_peers.remove(id)
         }
         .Some(node) => {
             let allowed = peer_allowed(node)
@@ -788,6 +942,8 @@ pub fn DataPlane.apply_peer_delta(mut dp: DataPlane, id: i64, move node_opt: Opt
             }
         }
     }
+    if old_unsigned || new_unsigned { refresh_filter_guard(mut dp) }
+    let _ = raw_copy
     events
 }
 
@@ -885,6 +1041,9 @@ pub fn DataPlane.refresh_expiry(mut dp: DataPlane, now_wall_ms: i64) -> Vec<Data
 }
 
 priv fn add_node_caps(mut caps: pktfilter.CapIndex, n: tailcfg.Node) {
+    // Go `srcIPHasCapForFilter`: an UnsignedPeerAPIOnly peer never matches a `cap:`
+    // filter source, even if control granted it capabilities.
+    if n.unsigned_peer_api_only { return () }
     if n.capabilities.len() == 0u64 { return () }
     let cs: Vec<str> = []
     for c in n.capabilities { cs.push(c.clone()) }

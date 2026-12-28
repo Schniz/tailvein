@@ -52,6 +52,11 @@ pub const MAX_KEY_WIRE: u64 = MAX_HEAD_BYTES + 4u64 * MAX_KEY_RESPONSE
 /// JSON body cap for register/map-update/ping responses (Go register decode limit is 1 MiB).
 pub const MAX_SMALL_RESPONSE: u64 = 1024u64 * 1024u64
 
+/// Response body cap for `/machine/tka/*` RPCs (same 512 MiB bound as Go
+/// `ipnlocal.tkaMaxResponseBodySize`). TKA sync offers carry up to every AUM a node may miss,
+/// so the 1 MiB small-response cap is too small; exceeding this bound fails only that request.
+pub const MAX_TKA_RESPONSE: u64 = 512u64 * 1024u64 * 1024u64
+
 /// Cap for a non-200 error body read into a typed error message.
 pub const MAX_ERROR_BODY: u64 = 64u64 * 1024u64
 
@@ -326,6 +331,8 @@ pub struct Config {
     /// Node-key signature to send in `RegisterRequest.NodeKeySignature` (for a wrapped
     /// pre-auth credential or a rotated key). Empty means none.
     pub node_key_signature: Vec<u8> = []
+    /// Local Tailnet Lock authority head sent in `MapRequest.TKAHead` (Go SetTKAHead).
+    pub tka_head: str = ""
     /// First token reserved for this client's descriptors. The client uses `token_base + 1`
     /// for the main control connection and `token_base + 2` for the auxiliary `/key` or ping
     /// HEAD connection.

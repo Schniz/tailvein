@@ -1094,7 +1094,7 @@ def tka_state_keys(state_dir):
 def check_item10(t, live_bin, ready, tmp):
     """Tailnet Lock: control sync, chonk persistence, fail-closed peer filtering and restart."""
     results = []
-    state = os.path.join(tmp, "state-item9")
+    state = os.path.join(tmp, "state-item10")
     os.makedirs(state, exist_ok=True)
     b = Blood(live_bin, ready, state, mode="serve")
     ip = ""

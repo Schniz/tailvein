@@ -77,6 +77,7 @@ pub struct Client {
     priv set_dns_stream: u32 = 0,
     priv set_dns_id: u64 = 0,
     priv set_dns_deadline: Option<u64> = .None,
+    priv tka_head: str = "",
     priv tka_stream: u32 = 0,
     priv tka_deadline: Option<u64> = .None,
     priv tka_pending: Option<TkaPending> = .None,
@@ -208,6 +209,7 @@ pub fn Client.new(config: Config) -> Client needs { std.sys.TlsRoots } fails { E
         set_dns_stream: 0,
         set_dns_id: 0,
         set_dns_deadline: .None,
+        tka_head: cfg.tka_head.clone(),
         tka_stream: 0,
         tka_deadline: .None,
         tka_pending: .None,
@@ -702,6 +704,21 @@ priv fn queue_tka(
     true
 }
 
+/// Updates the local Tailnet Lock authority head sent in `MapRequest.TKAHead`. Returns whether
+/// it changed. When logged in, a lite map update carries the new value to control.
+pub fn Client.set_tka_head(
+    mut c: Client,
+    head: str,
+    now_ms: u64,
+    wall: std.time.Timestamp,
+) -> bool needs { std.sys.Net, std.sys.Random } {
+    if c.tka_head == head { return false }
+    c.tka_head = head.clone()
+    mark_update_needed(mut c)
+    if c.started { pump(mut c, now_ms, wall) }
+    true
+}
+
 /// Logs out: sends a register request with an expiry in the far past and, on success, closes
 /// the control connection and enters [[State.LoggedOut]].
 pub fn Client.logout(mut c: Client, now_ms: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
@@ -1088,10 +1105,7 @@ priv fn build_map_body(mut c: Client, stream: bool, omit_peers: bool) -> str fai
         eps.push(ep.addr)
         ep_types.push(ep.kind)
     }
-    let tka_head: str = match c.netmap.tka_info {
-        .Some(t) => if t.disabled { "" } else { t.head.clone() },
-        .None => "",
-    }
+    let tka_head: str = c.tka_head.clone()
     let req = tailcfg.MapRequest {
         version: CAPABILITY_VERSION,
         compress: "zstd",

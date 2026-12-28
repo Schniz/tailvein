@@ -37,6 +37,8 @@ priv struct TkaRuntime {
     want_head: str
     have_info: bool
     force_sync: bool
+    sync_target_want: str
+    last_synced_want: Option<str>
     applied_required: bool
     pending: Option<TkaIncoming>
     queued: Option<TkaAction>
@@ -78,6 +80,8 @@ priv fn tka_load(store: EngineStore) -> TkaRuntime needs { std.sys.Random } fail
         want_head: ""
         have_info: false
         force_sync: false
+        sync_target_want: ""
+        last_synced_want: Option.None
         applied_required: false
         pending: Option.None
         queued: Option.None
@@ -87,7 +91,9 @@ priv fn tka_load(store: EngineStore) -> TkaRuntime needs { std.sys.Random } fail
 /// Writes pending chonk mutations (AUMs, last-active-ancestor, deletes) into the state store.
 priv fn tka_flush(store: EngineStore, mut chonk: tka.KvChonk) needs { std.sys.Fs } fails { Error } {
     let prefix = tka_store_prefix(store)
-    let writes = chonk.drain_writes()
+    let writes = chonk.pending_writes()
+    if writes.len() == 0u64 { return () }
+    let entries: Vec<(str, Option<Vec<u8>>)> = Vec.with_capacity<(str, Option<Vec<u8>>)>(writes.len())
     for i in 0..writes.len() {
         let key: str = prefix.clone()
         key.push(writes[i].0.clone())
@@ -95,8 +101,12 @@ priv fn tka_flush(store: EngineStore, mut chonk: tka.KvChonk) needs { std.sys.Fs
             .Some(v) => Option.Some(v.clone())
             .None => Option.None
         }
-        store.write(key, value_opt)?
+        entries.push((key, value_opt))
     }
+    // One atomic state-file rewrite for the whole flush. Dirty entries stay pending on failure
+    // so the next flush retries the entire batch.
+    store.write_many(entries)?
+    let _ = chonk.drain_writes()
 }
 
 priv fn tka_schedule_retry(mut tkr: TkaRuntime, now_ms: u64) {
@@ -115,6 +125,8 @@ priv fn tka_clear_retry(mut tkr: TkaRuntime) {
 /// Records the latest control-plane TKA info from the netmap. An explicit `Disabled` (or no
 /// TKAInfo) disables TKA; a malformed non-empty head is treated as disabled, matching Go.
 priv fn tka_observe_info(mut tkr: TkaRuntime, info_opt: Option<tailcfg.TKAInfo>) {
+    let old_enabled = tkr.want_enabled
+    let old_head: str = tkr.want_head.clone()
     tkr.have_info = true
     match info_opt {
         .Some(info) => {
@@ -142,6 +154,9 @@ priv fn tka_observe_info(mut tkr: TkaRuntime, info_opt: Option<tailcfg.TKAInfo>)
             tkr.want_enabled = false
             tkr.want_head = ""
         }
+    }
+    if tkr.want_enabled != old_enabled || tkr.want_head != old_head {
+        tkr.last_synced_want = Option.None
     }
 }
 
@@ -213,8 +228,24 @@ priv fn tka_next_action(mut tkr: TkaRuntime, now_ms: u64) -> Option<TkaAction> {
             .Some(a) => a.clone_exact()
             .None => return Option.None
         }
-        let local_head: str = auth.head().to_text()
-        if local_head == tkr.want_head && !tkr.force_sync { return Option.None }
+        if !tkr.force_sync {
+            if tkr.want_head.len() > 0u64 {
+                // Compare canonical AUM hashes, not raw text: casing differences must not spin.
+                let wh_res: Result<tka.AUMHash, tka.Error> = try { tka.AUMHash.from_text(tkr.want_head)? }
+                match move wh_res {
+                    .Ok(want_h) => {
+                        if want_h == auth.head() { return Option.None }
+                    }
+                    .Err(_) => return Option.None,
+                }
+            }
+            // Never repeat an offer/send cycle for the same desired head (empty or a head
+            // control cannot satisfy); wait for a new TKAInfo head or local state change.
+            match tkr.last_synced_want {
+                .Some(done) => if done == tkr.want_head { return Option.None },
+                .None => {}
+            }
+        }
         let offer_res: Result<tka.SyncOffer, tka.Error> = try { auth.sync_offer(tkr.chonk)? }
         let offer = match move offer_res {
             .Ok(v) => v
@@ -224,6 +255,7 @@ priv fn tka_next_action(mut tkr: TkaRuntime, now_ms: u64) -> Option<TkaAction> {
             }
         }
         let (head, ancestors) = tka.from_sync_offer(offer)
+        tkr.sync_target_want = tkr.want_head.clone()
         tkr.phase = .WaitOffer
         return Option.Some(TkaAction.SyncOffer { head, ancestors })
     }
@@ -302,6 +334,8 @@ priv fn tka_do_bootstrap_response(mut tkr: TkaRuntime, body: Vec<u8>, now_ms: u6
                     tkr.authority = Option.None
                     tkr.dirty_authority = true
                     tkr.force_sync = false
+                    tkr.last_synced_want = Option.None
+                    tkr.sync_target_want = ""
                     tkr.flush_needed = true
                     tka_clear_retry(mut tkr)
                 }
@@ -339,6 +373,7 @@ priv fn tka_do_offer_response(mut tkr: TkaRuntime, body: Vec<u8>, now_ms: u64) {
     if control_offer.head == auth0.head() {
         tkr.authority = Option.Some(auth0)
         tkr.force_sync = false
+        tkr.last_synced_want = Option.Some(tkr.sync_target_want.clone())
         tka_clear_retry(mut tkr)
         return
     }
@@ -403,6 +438,7 @@ priv fn tka_do_send_response(mut tkr: TkaRuntime, body: Vec<u8>, now_ms: u64) {
         .Some(a) => a.clone_exact()
         .None => {
             tkr.force_sync = false
+            tkr.last_synced_want = Option.Some(tkr.sync_target_want.clone())
             tka_clear_retry(mut tkr)
             return
         }
@@ -415,6 +451,7 @@ priv fn tka_do_send_response(mut tkr: TkaRuntime, body: Vec<u8>, now_ms: u64) {
     tkr.authority = Option.Some(auth0)
     tkr.flush_needed = true
     tkr.force_sync = false
+    tkr.last_synced_want = Option.Some(tkr.sync_target_want.clone())
     tka_clear_retry(mut tkr)
 }
 
@@ -500,9 +537,17 @@ priv fn tka_pump(
             inputs.push(peer_input_from_node(n))
         }
         live.mc.set_peers(now_ms, inputs)
+        if tkr.authority is .None && want_required {
+            tkr.applied_required = false
+        }
         tkr.dirty_authority = false
         did = true
     }
+    let reported_head: str = match tkr.authority {
+        .Some(a) => a.head().to_text()
+        .None => ""
+    }
+    let _ = ctl.set_tka_head(reported_head, now_ms, wall)
     let act_opt = tka_next_action(mut tkr, now_ms)
     match move act_opt {
         .Some(act) => {

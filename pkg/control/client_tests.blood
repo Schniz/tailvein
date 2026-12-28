@@ -37,6 +37,8 @@ priv struct Scenario {
     pub dial_timeout_ms: u64 = 2_000u64
     pub connect_timeout_ms: u64 = 5_000u64
     pub empty_backend_log_id: bool = false
+    pub initial_tka_head: str = ""
+    pub tka_head_after_running: str = ""
     pub chunked_key_response: bool = false
     pub chunked_key_too_large: bool = false
     pub ping_mode: u64 = 0u64
@@ -72,6 +74,7 @@ priv struct FakeCtrl {
     pub logout_seen: bool = false,
     pub ephemeral_seen: bool = false,
     pub map_requests: u64 = 0,
+    pub map_tka_heads: Vec<str> = [],
     pub map_streams: u64 = 0,
     pub lite_updates: u64 = 0,
     pub endpoints_seen: Vec<tailcfg.AddrPort> = [],
@@ -144,6 +147,7 @@ priv struct Observed {
     pub resolve_requests: u64 = 0,
     pub saw_running: bool = false,
     pub sent_endpoints: bool = false,
+    pub sent_tka_head: bool = false,
     pub sent_logout: bool = false,
     pub peers_seen: Vec<i64> = [],
 }
@@ -563,6 +567,7 @@ priv fn server_handle_map(
         return
     }
     ctrl.map_requests += 1
+    ctrl.map_tka_heads.push(req.tka_head.clone())
     if req.compress == "zstd" { ctrl.saw_map_zstd = true }
     if req.keep_alive { ctrl.saw_keep_alive = true }
     if req.stream {
@@ -1056,6 +1061,10 @@ priv fn drain_client(
                             if scenario.send_set_dns {
                                 client.set_dns(77u64, "_acme-challenge.node.tail.ts.net", "TXT", "tok43", now, wall)
                             }
+                            if scenario.tka_head_after_running.len > 0u64 && !obs.sent_tka_head {
+                                obs.sent_tka_head = true
+                                let _ = client.set_tka_head(scenario.tka_head_after_running, now, wall)
+                            }
                         }
                     }
                 },
@@ -1173,6 +1182,7 @@ priv fn run_fake(scenario: Scenario) -> RunResult needs { std.sys.Net, std.sys.R
         ephemeral: true,
         hostinfo: .Some(hi),
         token_base: TEST_CLIENT_TOKEN_BASE,
+        tka_head: scenario.initial_tka_head.clone(),
         watchdog_ms: scenario.watchdog_ms,
         dial_timeout_ms: scenario.dial_timeout_ms,
         connect_timeout_ms: scenario.connect_timeout_ms,
@@ -1897,3 +1907,19 @@ test "control client sends POST /machine/set-dns over Noise H2 and reports 200 a
     }
 }
 
+
+
+test "control client sends the local TKA head in map requests and updates it" {
+    provide { std.sys.Host } {
+        let sc = Scenario {
+            initial_tka_head: "HEADINIT",
+            tka_head_after_running: "HEADAFTER",
+            steps: 400u64,
+        }
+        let res = run_fake(sc)?
+        assert res.ctrl.map_tka_heads.len() >= 1u64
+        assert res.ctrl.map_tka_heads[0] == "HEADINIT"
+        assert res.ctrl.map_tka_heads.contains("HEADAFTER")
+        assert res.ctrl.lite_updates >= 1u64
+    }
+}

@@ -296,6 +296,20 @@ pub fn KvChonk.from_entries(entries: Map<str, Vec<u8>>) -> KvChonk needs { std.s
     chonk
 }
 
+/// Returns a copy of pending `(relative_key, value)` writes without clearing them, so a failed
+/// durable flush can be retried.
+pub fn KvChonk.pending_writes(c: KvChonk) -> Vec<(str, Option<Vec<u8>>)> {
+    let out: Vec<(str, Option<Vec<u8>>)> = Vec.with_capacity<(str, Option<Vec<u8>>)>(c.dirty.len())
+    for i in 0..c.dirty.len() {
+        let value_opt: Option<Vec<u8>> = match c.dirty[i].1 {
+            .Some(v) => Option.Some(v.clone())
+            .None => Option.None
+        }
+        out.push((c.dirty[i].0.clone(), value_opt))
+    }
+    out
+}
+
 /// Drains pending `(relative_key, value)` writes (`None` means delete) for durable flush.
 pub fn KvChonk.drain_writes(mut c: KvChonk) -> Vec<(str, Option<Vec<u8>>)> {
     std.mem.replace(mut c.dirty, [])
