@@ -1866,6 +1866,27 @@ priv fn rebuild_transport(
     live2
 }
 
+/// Reconciles one peer in magicsock after a TKA re-filter activated or deactivated it.
+priv fn reconcile_magicsock_peer(
+    mut live: NodeLive,
+    nm: view tailcfg.NetmapState,
+    id: i64,
+    now_ms: u64,
+    rebuild: bool,
+) {
+    if rebuild { return }
+    match live.dp.peer_key(id) {
+        .Some(k) => match nm.peer(id) {
+            .Some(node) => live.mc.upsert_peer(now_ms, peer_input_from_node(node))
+            .None => live.mc.remove_peer(k)
+        }
+        .None => match nm.peer(id) {
+            .Some(node) => live.mc.remove_peer(node.key)
+            .None => {}
+        }
+    }
+}
+
 priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Client, changes: Vec<tailcfg.Change>, now_ms: u64, wall_ms: u64) {
     let _ = now_ms
     let self_changed = false
@@ -1942,9 +1963,17 @@ priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Cl
             .None => {}
         }
         let r: Result<Vec<DataEvent>, Error> = try { live.dp.apply_peer_delta(id, move node_to_apply, wall_ms.to_i64())? }
-        match move r {
-            .Ok(_) => {}
-            .Err(_) => {}
+        let evs: Vec<DataEvent> = match move r {
+            .Ok(v) => v
+            .Err(_) => []
+        }
+        for e in evs {
+            match e {
+                .PeerAdded(other) => if other != id { reconcile_magicsock_peer(mut live, nm, other, now_ms, rebuild) }
+                .PeerChanged(other) => if other != id { reconcile_magicsock_peer(mut live, nm, other, now_ms, rebuild) }
+                .PeerRemoved(other) => if other != id { reconcile_magicsock_peer(mut live, nm, other, now_ms, rebuild) }
+                _ => {}
+            }
         }
         let new_key = live.dp.peer_key(id)
         if !rebuild {

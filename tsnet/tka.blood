@@ -122,6 +122,42 @@ priv fn tka_clear_retry(mut tkr: TkaRuntime) {
     tkr.retry_at_ms = Option.None
 }
 
+/// Bounded backoff for a completed sync cycle that did not reach the wanted head.
+priv fn tka_schedule_sync_retry(mut tkr: TkaRuntime, now_ms: u64) {
+    tkr.retry_count += 1u64
+    let steps = if tkr.retry_count > 100u64 { 100u64 } else { tkr.retry_count }
+    let delay: u64 = 100u64 * steps
+    tkr.retry_at_ms = Option.Some(now_ms + delay)
+    tkr.phase = TkaPhase.Idle
+}
+
+/// True when the local authority head equals `target`. An empty target (no head advertised by
+/// control) is treated as already satisfied so it cannot spin sync forever.
+priv fn tka_target_reached(tkr: TkaRuntime, target: str) -> bool {
+    if target.len() == 0u64 { return true }
+    let auth: tka.Authority = match tkr.authority {
+        .Some(a) => a.clone_exact()
+        .None => return false
+    }
+    let hr: Result<tka.AUMHash, tka.Error> = try { tka.AUMHash.from_text(target)? }
+    match move hr {
+        .Ok(h) => h == auth.head()
+        .Err(_) => false
+    }
+}
+
+/// Records the result of a sync offer/send cycle: mark the target done only when the local head
+/// now equals it; otherwise retry later with bounded backoff.
+priv fn tka_note_sync_result(mut tkr: TkaRuntime, now_ms: u64) {
+    if tka_target_reached(tkr, tkr.sync_target_want) {
+        tkr.last_synced_want = Option.Some(tkr.sync_target_want.clone())
+        tka_clear_retry(mut tkr)
+    } else {
+        tkr.last_synced_want = Option.None
+        tka_schedule_sync_retry(mut tkr, now_ms)
+    }
+}
+
 /// Records the latest control-plane TKA info from the netmap. An explicit `Disabled` (or no
 /// TKAInfo) disables TKA; a malformed non-empty head is treated as disabled, matching Go.
 priv fn tka_observe_info(mut tkr: TkaRuntime, info_opt: Option<tailcfg.TKAInfo>) {
@@ -239,11 +275,14 @@ priv fn tka_next_action(mut tkr: TkaRuntime, now_ms: u64) -> Option<TkaAction> {
                     .Err(_) => return Option.None,
                 }
             }
-            // Never repeat an offer/send cycle for the same desired head (empty or a head
-            // control cannot satisfy); wait for a new TKAInfo head or local state change.
-            match tkr.last_synced_want {
-                .Some(done) => if done == tkr.want_head { return Option.None },
-                .None => {}
+            // An empty wanted head means control advertised no head; do one exchange and do
+            // not spin. Non-empty targets are retried when not reached (bounded backoff) and
+            // are skipped only by the canonical equality check above.
+            if tkr.want_head.len() == 0u64 {
+                match tkr.last_synced_want {
+                    .Some(done) => if done.len() == 0u64 { return Option.None },
+                    .None => {}
+                }
             }
         }
         let offer_res: Result<tka.SyncOffer, tka.Error> = try { auth.sync_offer(tkr.chonk)? }
@@ -373,8 +412,7 @@ priv fn tka_do_offer_response(mut tkr: TkaRuntime, body: Vec<u8>, now_ms: u64) {
     if control_offer.head == auth0.head() {
         tkr.authority = Option.Some(auth0)
         tkr.force_sync = false
-        tkr.last_synced_want = Option.Some(tkr.sync_target_want.clone())
-        tka_clear_retry(mut tkr)
+        tka_note_sync_result(mut tkr, now_ms)
         return
     }
     let missing_res: Result<Vec<tka.AUM>, tka.Error> = try { auth0.missing_aums(tkr.chonk, control_offer)? }
@@ -438,8 +476,7 @@ priv fn tka_do_send_response(mut tkr: TkaRuntime, body: Vec<u8>, now_ms: u64) {
         .Some(a) => a.clone_exact()
         .None => {
             tkr.force_sync = false
-            tkr.last_synced_want = Option.Some(tkr.sync_target_want.clone())
-            tka_clear_retry(mut tkr)
+            tka_note_sync_result(mut tkr, now_ms)
             return
         }
     }
@@ -451,8 +488,7 @@ priv fn tka_do_send_response(mut tkr: TkaRuntime, body: Vec<u8>, now_ms: u64) {
     tkr.authority = Option.Some(auth0)
     tkr.flush_needed = true
     tkr.force_sync = false
-    tkr.last_synced_want = Option.Some(tkr.sync_target_want.clone())
-    tka_clear_retry(mut tkr)
+    tka_note_sync_result(mut tkr, now_ms)
 }
 
 priv fn tka_handle_response(mut tkr: TkaRuntime, now_ms: u64) {
@@ -543,6 +579,7 @@ priv fn tka_pump(
         tkr.dirty_authority = false
         did = true
     }
+    live.dp.refresh_caps()
     let reported_head: str = match tkr.authority {
         .Some(a) => a.head().to_text()
         .None => ""
