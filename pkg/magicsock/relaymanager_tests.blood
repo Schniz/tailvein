@@ -57,6 +57,100 @@ priv fn rm_handshake_count(rm: RelayManager) -> u64 {
     by_psd
 }
 
+test "RelayManager validates untrusted endpoints and bounds handshake state" {
+    provide { std.sys.Random.Live } {
+        let rm = RelayManager.new()
+        let (local_priv, _) = rm_disco_pair()?
+        let peer_nk = rm_node()?
+        let (_, peer_dk) = rm_disco_pair()?
+        let (_, srv_dk) = rm_disco_pair()?
+        let addr = rm_addr("127.0.0.1:40000")
+
+        // Invalid VNI, zero port, and empty addr_ports create no work.
+        let bad_vni0 = rm_se(srv_dk, 1u64, 0u32, [addr])
+        assert rm.handle_new_server_endpoint(0u64, local_priv, peer_nk, peer_dk, AddrQuality.none(), false, bad_vni0, CandidatePeerRelay.zero()).binds.len() == 0u64
+        let bad_vni_hi = rm_se(srv_dk, 1u64, udprelay.MAX_VNI + 1u32, [addr])
+        assert rm.handle_new_server_endpoint(0u64, local_priv, peer_nk, peer_dk, AddrQuality.none(), false, bad_vni_hi, CandidatePeerRelay.zero()).binds.len() == 0u64
+        let zero_port = rm_se(srv_dk, 1u64, 1u32, [rm_addr("127.0.0.1:0")])
+        assert rm.handle_new_server_endpoint(0u64, local_priv, peer_nk, peer_dk, AddrQuality.none(), false, zero_port, CandidatePeerRelay.zero()).binds.len() == 0u64
+        assert rm.handshake_count == 0u64
+        assert rm.disco_info.len() == 0u64
+
+        // Fill to the handshake cap; additional distinct server endpoints are dropped.
+        let i: u64 = 0u64
+        while i < MAX_RELAY_HANDSHAKES {
+            let (_, sd) = rm_disco_pair()?
+            let se = rm_se(sd, 1u64, 1u32, [addr])
+            let acts = rm.handle_new_server_endpoint(0u64, local_priv, peer_nk, peer_dk, AddrQuality.none(), false, se, CandidatePeerRelay.zero())
+            assert acts.binds.len() == 1u64
+            i += 1u64
+        }
+        assert rm.handshake_count == MAX_RELAY_HANDSHAKES
+        let (_, extra_disco) = rm_disco_pair()?
+        let extra = rm_se(extra_disco, 1u64, 1u32, [addr])
+        assert rm.handle_new_server_endpoint(0u64, local_priv, peer_nk, peer_dk, AddrQuality.none(), false, extra, CandidatePeerRelay.zero()).binds.len() == 0u64
+        assert rm.handshake_count == MAX_RELAY_HANDSHAKES
+        rm.stop_work_for_peer(peer_nk)
+        assert rm_handshake_count(rm) == 0u64
+        assert rm.disco_info.len() == 0u64
+    }
+}
+
+test "Magicsock authorizes allocation requests with the relay peer capability" {
+    provide { std.sys.Random.Live } {
+        let (a_node, a_node_pub) = real_node()?
+        let (a_disco, a_disco_pub) = real_disco()?
+        let (b_node, b_disco) = real_node_and_disco()?
+        let b = Magicsock.new(move Config {
+            node_private: b_node
+            disco_private: b_disco
+            derp_map: test_derp_map()
+            local_endpoints: [rm_addr("203.0.113.1:40000")]
+            os_has_ipv6: false
+            relay_server_enabled: true
+        })?
+        b.set_peers(1000u64, [
+            PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [rm_addr("198.51.100.1:5000")], cap_version: 152i64 },
+        ])
+        let req = disco.AllocateUDPRelayEndpointRequest { client_disco: [a_disco_pub, b.disco_public()], generation: 7u32 }
+        let shared = a_disco.shared(b.disco_public())?
+        let pkt = std.bytes.Bytes.new()
+        disco.seal_envelope(shared, a_disco_pub, .AllocateUDPRelayEndpointRequest(req), mut pkt)?
+        let out = Output.new()
+        b.on_derp(2000u64, 1u32, a_node_pub, pkt.view_of(), mut out)
+        assert out.events.len() == 0u64
+
+        // Grant the peer tailscale.com/cap/relay (Go nodeHasCap).
+        b.upsert_peer(2000u64, PeerInput {
+            node_key: a_node_pub
+            disco_key: a_disco_pub
+            home_derp: 1
+            endpoints: [rm_addr("198.51.100.1:5000")]
+            cap_version: 152i64
+            may_use_relay: true
+        })
+        out.clear()
+        b.on_derp(2100u64, 1u32, a_node_pub, pkt.view_of(), mut out)
+        assert out.events.len() == 1u64
+        match out.events[0] {
+            .RelayAllocRequest { from, from_disco, derp_region, req: got } => {
+                assert from == a_node_pub
+                assert from_disco == a_disco_pub
+                assert derp_region == 1u32
+                assert got.generation == 7u32
+            }
+            _ => assert false
+        }
+        let _ = a_node
+    }
+}
+
+priv fn real_node_and_disco() -> (tskey.NodePrivate, tskey.DiscoPrivate) needs { std.sys.Random } fails { std.os.Errno } {
+    let n = tskey.NodePrivate.new()?
+    let d = tskey.DiscoPrivate.new()?
+    (n, d)
+}
+
 /// Port of Go TestRelayManagerInitAndIdle.
 test "RelayManager init and idle operations are no-ops" {
     provide { std.sys.Random.Live } {

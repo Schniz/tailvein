@@ -54,6 +54,13 @@ the direct upload benchmark. Overlapping ranges mean no clear difference.
   host key (`ssh/ssh_host_ed25519_key`, mode 0600) in the state directory, advertises it in
   `Hostinfo.SSH_HostKeys`, and handshakes on a bounded worker pool with a per-peer pending cap
   so stalled peers do not block other peers.
+  It advertises capability version 152 with ML-KEM-768 hybrid post-quantum WireGuard
+  handshakes (falling back to classic WireGuard per peer), verifies and syncs Tailnet Lock (TKA)
+  authority updates and rejects unsigned peers when lock is enabled, and has a Geneve/VNI peer
+  relay client (allocation, bind handshake, Geneve send/receive and direct > peer relay > DERP
+  path selection) with authorization checks for relay targets and relay users. The peer relay
+  server state machine is in `pkg/udprelay` for tests and golden vectors; `tsnet` does not link
+  or run a relay server, matching Go `tsnet`.
 - **`cmd/tailcat`**: `serve` (one-shot stdout, port sets, ranges, host:port and Unix-socket
   targets, catch-all Unix socket, proxy targets, `--allow`, `--psk`, `--log` and the idle-client
   sweep), `forward`, `ping` (`--until-direct`), `parse`, `resolve`, `genkey`, `printpub`,
@@ -66,8 +73,8 @@ the direct upload benchmark. Overlapping ranges mean no clear difference.
 
 ## Unsupported
 
-- **`tsnet`**: Funnel, OAuth / workload identity federation, peer relay, hybrid post-quantum
-  handshakes, tailnet lock, and DERP hash pins. `ListenSSH` runs session channels only: no OS
+- **`tsnet`**: Funnel, OAuth / workload identity federation, DERP hash pins, and running a
+  peer relay server. `ListenSSH` runs session channels only: no OS
   user switching, PTY spawning, port forwarding, session recording, check mode
   (`holdAndDelegate`), or non-ed25519 host key types.
 - **`tailcat`**: SSH, file copy/listing/receive, `exec`, exit-node, SOCKS5, web/browse, QR

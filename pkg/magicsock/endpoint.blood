@@ -255,6 +255,9 @@ pub struct Peer {
     pub cap_version: i64 = 0
     pub relay_capable: bool = false
     pub is_peer_relay: bool = false
+    /// Whether this peer is granted `tailscale.com/cap/relay` toward this node, so it may
+    /// request relay endpoint allocations when we run a relay server.
+    pub may_use_relay: bool = false
 
     pub endpoint_states: Map<std.sys.SocketAddr, EndpointState>
     priv netmap_eps: Vec<std.sys.SocketAddr>

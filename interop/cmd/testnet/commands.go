@@ -461,6 +461,7 @@ type statusPeer struct {
 	TailscaleIPs  []string `json:"tailscale_ips"`
 	CurAddr       string   `json:"cur_addr"`
 	Relay         string   `json:"relay"`
+	PeerRelay     string   `json:"peer_relay,omitempty"`
 	Addrs         []string `json:"addrs"`
 	Online        bool     `json:"online"`
 	Active        bool     `json:"active"`
@@ -489,6 +490,7 @@ func peerStatusToJSON(ps *ipnstate.PeerStatus) statusPeer {
 		DNSName:      ps.DNSName,
 		CurAddr:      ps.CurAddr,
 		Relay:        ps.Relay,
+		PeerRelay:    ps.PeerRelay,
 		Addrs:        ps.Addrs,
 		Online:       ps.Online,
 		Active:       ps.Active,
@@ -1374,6 +1376,17 @@ func (h *cmdHandler) runLine(line string) (answer any, quit bool) {
 		return h.cmdDerpBytes(), false
 	case "go-stats":
 		return h.cmdGoStats(), false
+	case "relay-enable":
+		return h.cmdRelayEnable(), false
+	case "relay-disable":
+		return h.cmdRelayDisable(), false
+	case "relay-sessions":
+		return h.cmdRelaySessions(), false
+	case "never-direct-udp":
+		if len(parts) < 2 {
+			return blockUDPResp{baseResp: failResp(errors.New("usage: never-direct-udp on|off"))}, false
+		}
+		return h.cmdNeverDirectUDP(parts[1]), false
 	case "quit":
 		return baseResp{OK: true}, true
 	default:

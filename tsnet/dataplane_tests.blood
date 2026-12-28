@@ -561,7 +561,7 @@ test "data plane: peer_has_cap reads filter CapGrant and gates relay candidates"
         assert !dp.peer_has_cap(unsigned, PEERCAP_RELAY_TARGET)
         assert !is_peer_relay_candidate(dp, unsigned)
 
-        let inp = peer_input_from_node(na, true)
+        let inp = peer_input_from_node(na, true, false)
         assert inp.cap_version == 121i64
         assert inp.is_peer_relay
         dp.wipe()

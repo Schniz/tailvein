@@ -173,6 +173,8 @@ priv fn run() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         run_listen_echo(server, args)
     } else if mode == "ping" {
         run_ping1(server, args)
+    } else if mode == "dial-loop" {
+        run_dial_loop(server, args)
     } else if mode == "whois-name" {
         run_whois_name(server, args)
     } else if mode == "throughput-down" {
@@ -673,6 +675,40 @@ priv fn run_dial_many(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sy
     std.sys.Stdio.write_out(out) ?? ()
     std.sys.Stdio.write_out("\n") ?? ()
     if ok == count { 0u8 } else { 1u8 }
+}
+
+priv fn run_dial_loop(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 8u64 {
+        std.sys.Stdio.write_out("ECHO err=usage\n") ?? ()
+        return 2u8
+    }
+    let addr = args[6].clone()
+    let payload = args[7].clone()
+    let iters: u64 = if args.len() > 8u64 {
+        parse_port(args[8].clone()).to_u64()
+    } else { 40u64 }
+    let count: u64 = if iters == 0u64 { 40u64 } else { iters }
+    let ok_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let ok = echo_client(server, addr, payload)
+        if ok == 1u64 { ok_count += 1u64 }
+        let line: str = "ECHO ok="
+        std.text.push_bool(mut line, ok == 1u64)
+        line.push(" ok_count=")
+        std.text.push_u64(mut line, ok_count)
+        std.sys.Stdio.write_out(line) ?? ()
+        std.sys.Stdio.write_out("\n") ?? ()
+        i += 1u64
+        std.sys.Clock.sleep(std.time.millis(200i64))
+    }
+    let out: str = "ECHO done ok_count="
+    std.text.push_u64(mut out, ok_count)
+    out.push(" count=")
+    std.text.push_u64(mut out, count)
+    std.sys.Stdio.write_out(out) ?? ()
+    std.sys.Stdio.write_out("\n") ?? ()
+    if ok_count == count { 0u8 } else { 1u8 }
 }
 
 priv fn run_ping1(server: tsnet.Server, args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock } {

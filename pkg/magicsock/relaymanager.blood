@@ -26,6 +26,10 @@ pub const MAX_HANDSHAKE_LIFETIME_MS: u64 = 30_000u64
 /// Maximum number of relayed discovery pings emitted during one bind handshake.
 pub const MAX_RELAY_HANDSHAKE_PINGS: u64 = 10u64
 
+/// Bound on active relay handshake state. Remote `CallMeMaybeVia` messages can propose new
+/// server endpoints; cap total state so a malicious relay-capable peer cannot grow it forever.
+pub const MAX_RELAY_HANDSHAKES: u64 = 256u64
+
 /// Identifiers and home DERP region for one candidate Peer Relay server.
 @derive(Eq, Hash)
 pub struct CandidatePeerRelay {
@@ -471,15 +475,19 @@ pub fn RelayManager.handle_new_server_endpoint(
     server: CandidatePeerRelay,
 ) -> RelayStartActions {
     let out = RelayStartActions.empty()
-    if se.server_disco.is_low_order() {
+    if se.server_disco.is_low_order() || se.vni < udprelay.MIN_VNI || se.vni > udprelay.MAX_VNI {
         return out
     }
     let sdv = ServerDiscoVni { server_disco: se.server_disco, vni: se.vni }
     match rm.handshake_by_sdv.lookup(sdv) {
         .Some(idx) => {
-            let dup_or_older = match rm.handshake_slots[idx] {
-                .Some(existing) => existing.se.lamport_id >= se.lamport_id,
-                .None => false,
+            let dup_or_older = if idx >= rm.handshake_slots.len() {
+                false
+            } else {
+                match rm.handshake_slots[idx] {
+                    .Some(existing) => existing.se.lamport_id >= se.lamport_id,
+                    .None => false,
+                }
             }
             if dup_or_older { return out }
             remove_handshake_slot(mut rm, idx)
@@ -489,9 +497,13 @@ pub fn RelayManager.handle_new_server_endpoint(
     let psd = PeerServerDiscoKey { peer: peer, server_disco: se.server_disco }
     match rm.handshake_by_peer_server.lookup(psd) {
         .Some(idx) => {
-            let dup_or_older = match rm.handshake_slots[idx] {
-                .Some(existing) => se.lamport_id <= existing.se.lamport_id,
-                .None => false,
+            let dup_or_older = if idx >= rm.handshake_slots.len() {
+                false
+            } else {
+                match rm.handshake_slots[idx] {
+                    .Some(existing) => se.lamport_id <= existing.se.lamport_id,
+                    .None => false,
+                }
             }
             if dup_or_older { return out }
             remove_handshake_slot(mut rm, idx)
@@ -510,7 +522,11 @@ pub fn RelayManager.handle_new_server_endpoint(
         return out
     }
 
-    if se.addr_ports.len() == 0u64 {
+    let valid_ports = 0u64
+    for ap in se.addr_ports {
+        if ap.port() != 0u16 { valid_ports += 1u64 }
+    }
+    if valid_ports == 0u64 || rm.handshake_count >= MAX_RELAY_HANDSHAKES {
         return out
     }
 
@@ -530,6 +546,7 @@ pub fn RelayManager.handle_new_server_endpoint(
         challenge: [0u8; 32]
     }
     for ap in se.addr_ports {
+        if ap.port() == 0u16 { continue }
         out.binds.push(RelayBindSend {
             to: ap
             vni: vni

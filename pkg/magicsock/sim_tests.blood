@@ -569,8 +569,8 @@ priv fn sim3_make() -> (Vec<SimNode>, Vec<Output>, udprelay.Server, std.sys.Sock
         PeerInput { node_key: r_node_pub, disco_key: r_disco_pub, home_derp: 1, endpoints: [r_mapped], cap_version: 121i64, is_peer_relay: true },
     ])
     nodes[2].core.set_peers(0, [
-        PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [a_mapped], cap_version: 121i64 },
-        PeerInput { node_key: b_node_pub, disco_key: b_disco_pub, home_derp: 1, endpoints: [b_mapped], cap_version: 121i64 },
+        PeerInput { node_key: a_node_pub, disco_key: a_disco_pub, home_derp: 1, endpoints: [a_mapped], cap_version: 121i64, may_use_relay: true },
+        PeerInput { node_key: b_node_pub, disco_key: b_disco_pub, home_derp: 1, endpoints: [b_mapped], cap_version: 121i64, may_use_relay: true },
     ])
     for i in 0..3 { nodes[i].core.on_derp_state(1, true) }
 
