@@ -651,6 +651,23 @@ priv fn ssh_watch_tick(watch: Shared<Mutex<SSHWatchState>>, policy_now: Option<O
     })
 }
 
+/// Bucket key for the pending handshake cap: stable node ID, then node key, then source IP.
+priv fn pending_peer_key(peer: PeerIdentity, peer_ip: std.sys.IpAddr) -> str {
+    if peer.stable_id.len > 0u64 {
+        let k: str = "sid:"
+        k.push(peer.stable_id)
+        return k
+    }
+    if !tskey.NodePublic.is_zero(peer.node_key) {
+        let k: str = "nkey:"
+        k.push(peer.node_key.to_text())
+        return k
+    }
+    let k: str = "ip:"
+    k.push(peer_ip.text())
+    k
+}
+
 priv fn pending_reserve(pending: Shared<Mutex<SSHPendingPeers>>, peer_id: str) -> bool {
     let key: str = peer_id.clone()
     Shared.with_mutex<SSHPendingPeers, bool>(pending, |mut ps: SSHPendingPeers| -> bool {
@@ -928,7 +945,8 @@ priv fn ssh_accept_entry(move a: SSHAcceptArgs) needs { std.sys.Clock } {
             Conn.close(move inner)
             continue
         }
-        if !pending_reserve(pending, peer.stable_id) {
+        let cap_key = pending_peer_key(peer, peer_ip)
+        if !pending_reserve(pending, cap_key) {
             Conn.close(move inner)
             continue
         }
@@ -943,15 +961,17 @@ priv fn ssh_accept_entry(move a: SSHAcceptArgs) needs { std.sys.Clock } {
         match move sent {
             .Ok(()) => {}
             .Err(.Full { item }) => {
-                let SSHHandshakeJob { conn, seed, peer: jpeer, peer_ip: _, deadline_ns: _ } = move item
-                pending_release(pending, jpeer.stable_id)
+                let SSHHandshakeJob { conn, seed, peer: jpeer, peer_ip: jip, deadline_ns: _ } = move item
+                let jkey = pending_peer_key(jpeer, jip)
+                pending_release(pending, jkey)
                 let mut_seed = seed
                 std.mem.volatile_zero(mut mut_seed)
                 Conn.close(move conn)
             }
             .Err(.Closed { item }) => {
-                let SSHHandshakeJob { conn, seed, peer: jpeer, peer_ip: _, deadline_ns: _ } = move item
-                pending_release(pending, jpeer.stable_id)
+                let SSHHandshakeJob { conn, seed, peer: jpeer, peer_ip: jip, deadline_ns: _ } = move item
+                let jkey = pending_peer_key(jpeer, jip)
+                pending_release(pending, jkey)
                 let mut_seed = seed
                 std.mem.volatile_zero(mut mut_seed)
                 Conn.close(move conn)
@@ -980,7 +1000,7 @@ priv fn ssh_worker_entry(move a: SSHWorkerArgs) needs { std.sys.Clock, std.sys.R
             .Err(_) => break,
         }
         let SSHHandshakeJob { conn, seed, peer, peer_ip, deadline_ns } = move job
-        let peer_id: str = peer.stable_id.clone()
+        let peer_id: str = pending_peer_key(peer, peer_ip)
         if cancel_requested(cancel) || std.sys.Clock.now() >= deadline_ns {
             pending_release(pending, peer_id)
             let mut_seed = seed

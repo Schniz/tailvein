@@ -744,8 +744,7 @@ impl Backend for FakeBackend {
             let known = ip.text() == "100.64.0.2" || s.extra_whois_peers.contains(ip)
             if known {
                 let ips: Vec<std.sys.IpAddr> = [ip]
-                let sid: str = ip.text()
-                return Option.Some(PeerIdentity { user_login: "peer@example.com", node_name: "peer-node", tailscale_ips: ips, node_key: tskey.NodePublic.from_raw32([0u8; 32]), stable_id: sid })
+                return Option.Some(PeerIdentity { user_login: "peer@example.com", node_name: "peer-node", tailscale_ips: ips, node_key: tskey.NodePublic.from_raw32([0u8; 32]) })
             }
             Option.None
         })

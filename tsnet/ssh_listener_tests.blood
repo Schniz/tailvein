@@ -499,3 +499,26 @@ test "watcher fails closed and exits when the server closes" {
         assert n == 0u64
     }
 }
+
+test "pending peer key falls back from stable id to node key then source IP" {
+    let ip_a = sl_ip("100.64.0.2")?
+    let ip_b = sl_ip("100.64.0.3")?
+    let p_s1 = sl_peer()?
+    let p_s2 = sl_peer()?
+    p_s2.node_key = tskey.NodePublic.from_raw32([9u8; 32])
+    assert pending_peer_key(p_s1, ip_a) == pending_peer_key(p_s2, ip_b)
+
+    let p_nk1 = sl_peer()?
+    p_nk1.stable_id = ""
+    p_nk1.node_key = tskey.NodePublic.from_raw32([1u8; 32])
+    let p_nk2 = sl_peer()?
+    p_nk2.stable_id = ""
+    p_nk2.node_key = tskey.NodePublic.from_raw32([2u8; 32])
+    assert pending_peer_key(p_nk1, ip_a) != pending_peer_key(p_nk2, ip_a)
+
+    let p_z1 = sl_peer()?
+    p_z1.stable_id = ""
+    let p_z2 = sl_peer()?
+    p_z2.stable_id = ""
+    assert pending_peer_key(p_z1, ip_a) != pending_peer_key(p_z2, ip_b)
+}
