@@ -1387,8 +1387,10 @@ test "tka: empty or differently-cased heads do not busy-loop sync offers" {
         let resp2 = tailcfg.TKASyncOfferResponse { head: head_text.clone(), ancestors: [], missing_aums: [] }
         let body2: str = std.json.encode<tailcfg.TKASyncOfferResponse>(resp2)
         tka_do_offer_response(mut tkr, std.bytes.of_str(body2), 1500u64)
-        assert tkr.last_synced_want == Option.Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
-        assert tka_next_action(mut tkr, 1600u64) is .None
+        // The wanted head was not reached, so it is not marked done; retry with backoff.
+        assert tkr.last_synced_want is .None
+        assert tka_next_action(mut tkr, 1550u64) is .None
+        assert tka_next_action(mut tkr, 1600u64) is .Some(_)
     }
 }
 
@@ -1429,6 +1431,320 @@ test "data plane: unsignedPeerAPIOnly peer only gets the ingress peer capability
         let caps_unsigned = dp.peer_caps(src_unsigned, dst)
         assert caps_unsigned.contains(tailcfg.PEER_CAPABILITY_INGRESS)
         assert !caps_unsigned.contains("tailscale.com/cap/debug")
+        dp.wipe()
+    }
+}
+
+test "data plane: TKA delta re-filters all peers (cross-peer activation and zero visits)" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let tl = tskey.TLPrivate.from_seed([42u8; 32])
+        let .Some(auth) = tka_test_authority(tl) else { assert false; return }
+        let rot = tskey.TLPrivate.from_seed([43u8; 32])
+        let rot_pub = tka_tl_pub32(rot)
+        let rot_bytes: Vec<u8> = Vec.with_capacity<u8>(32u64)
+        rot_bytes.push_bytes(rot_pub[..])
+        let self_k = tskey.NodePrivate.from_raw32([1u8; 32])
+        let self_pub = test_node_pub(self_k)
+        let .Some(self_sig) = tka_test_sign_direct(tl, self_pub, []) else { assert false; return }
+        let k0 = tskey.NodePrivate.from_raw32([10u8; 32])
+        let p0 = test_node_pub(k0)
+        let k1 = tskey.NodePrivate.from_raw32([11u8; 32])
+        let p1 = test_node_pub(k1)
+        let .Some(direct) = tka_test_sign_direct(tl, p0, rot_bytes) else { assert false; return }
+        let .Some(rot1) = tka_test_resign(rot, p1, tka_vec(direct.view_of())) else { assert false; return }
+        let self_n = mk_node(1i64, [100, 64, 0, 1], self_pub, "self")
+        self_n.key_signature = .Some(self_sig.clone())
+        let n0 = mk_node(10i64, [100, 64, 0, 10], p0, "old")
+        n0.key_signature = .Some(direct)
+        let n1 = mk_node(11i64, [100, 64, 0, 11], p1, "new")
+        n1.key_signature = .Some(rot1)
+        let dp: DataPlane = DataPlane.new(self_k)?
+        let _ = dp.set_tka_authority(Option.Some(auth), now)?
+        let _ = dp.apply_self_delta(mk_state(self_n, [], []), now)
+        let _ = dp.apply_peer_delta(11i64, Option.Some(n1.clone()), now)?
+        let _ = dp.apply_peer_delta(10i64, Option.Some(n0.clone()), now)?
+        assert dp.peer_key(11i64) is .Some(_)
+        assert dp.peer_key(10i64) is .None
+        // Removing the new peer reactivates the old peer as part of the OTHER peer's delta.
+        let visits_before = dp.peer_visit_count()
+        let evs = dp.apply_peer_delta(11i64, Option.None, now)?
+        let visits_after = dp.peer_visit_count()
+        assert dp.peer_key(10i64) is .Some(_)
+        let added_other = false
+        for e in evs {
+            match e {
+                .PeerAdded(id) => if id == 10i64 { added_other = true }
+                _ => {}
+            }
+        }
+        assert added_other
+        assert visits_after == visits_before
+        let _ = n1
+        let _ = n0
+        dp.wipe()
+    }
+}
+
+test "data plane: stale offer response retries sync for the same wanted head" {
+    provide { std.sys.Random.Live } {
+        let tl = tskey.TLPrivate.from_seed([42u8; 32])
+        let .Some(auth) = tka_test_authority(tl) else { assert false; return }
+        let ch_res: Result<tka.KvChonk, tka.Error> = try { tka.KvChonk.new()? }
+        let chonk = match move ch_res { .Ok(v) => v, .Err(_) => { assert false; return } }
+        let local_text: str = auth.head().to_text()
+        let want: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        assert local_text != want
+        let tkr = TkaRuntime {
+            chonk
+            authority: Option.Some(auth)
+            dirty_authority: false
+            flush_needed: false
+            phase: .Idle
+            retry_at_ms: Option.None
+            retry_count: 0u64
+            want_enabled: true
+            want_head: want.clone()
+            have_info: true
+            force_sync: false
+            sync_target_want: ""
+            last_synced_want: Option.None
+            applied_required: true
+            pending: Option.None
+            queued: Option.None
+        }
+        let act = tka_next_action(mut tkr, 1000u64)
+        match act {
+            .Some(a) => match a {
+                .SyncOffer { .. } => {}
+                _ => { assert false; return }
+            }
+            .None => { assert false; return }
+        }
+        assert tkr.sync_target_want == want
+        // Stale/racing control sync backend answers with the local head even though TKAInfo
+        // says `want`.
+        let resp = tailcfg.TKASyncOfferResponse { head: local_text, ancestors: [], missing_aums: [] }
+        let body: str = std.json.encode<tailcfg.TKASyncOfferResponse>(resp)
+        let body_v: Vec<u8> = std.bytes.of_str(body)
+        tka_do_offer_response(mut tkr, body_v, 1100u64)
+        let auth_head_is_want = match tkr.authority {
+            .Some(a) => a.head() == (tka.AUMHash.from_text(want) ?? tka.AUMHash.zero()),
+            .None => false,
+        }
+        assert !auth_head_is_want
+        let again = tka_next_action(mut tkr, 1200u64)
+        assert again is .Some(_)
+    }
+}
+
+test "data plane: unsigned guard toggles through delta path (add then remove unsigned)" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let tl = tskey.TLPrivate.from_seed([42u8; 32])
+        let .Some(auth) = tka_test_authority(tl) else { assert false; return }
+        let self_k = tskey.NodePrivate.from_raw32([1u8; 32])
+        let self_pub = test_node_pub(self_k)
+        let .Some(self_sig) = tka_test_sign_direct(tl, self_pub, []) else { assert false; return }
+        let self_n = mk_node(1i64, [100, 64, 0, 1], self_pub, "self")
+        self_n.key_signature = .Some(self_sig.clone())
+        let k1 = tskey.NodePrivate.from_raw32([2u8; 32])
+        let p1 = test_node_pub(k1)
+        let .Some(sig1) = tka_test_sign_direct(tl, p1, []) else { assert false; return }
+        let good = mk_node(2i64, [100, 64, 0, 2], p1, "signed")
+        good.key_signature = .Some(sig1)
+        let bad = mk_node(9i64, [100, 64, 0, 9], tskey.NodePublic.from_raw32([99u8; 32]), "evil")
+        bad.unsigned_peer_api_only = true
+        let rules: Vec<tailcfg.FilterRule> = [rule("*", "*", 6i64, 0u16, 65535u16)]
+        let dp: DataPlane = DataPlane.new(self_k)?
+        let _ = dp.set_tka_authority(Option.Some(auth), now)?
+        let _ = dp.apply_netmap(mk_state(self_n, [good.clone()], rules), now)?
+        let src_good = std.sys.IpAddr.parse("100.64.0.2")?
+        let dst = std.sys.IpAddr.parse("100.64.0.1")?
+        assert pktfilter.Filter.check_tcp(mut dp.filter, src_good, dst, 22u16) == pktfilter.Response.Accept
+        // Delta-add unsigned peer: guard must block the whole filter.
+        let _ = dp.apply_peer_delta(9i64, Option.Some(bad.clone()), now)?
+        assert dp.peer_key(9i64) is .Some(_)
+        assert pktfilter.Filter.check_tcp(mut dp.filter, src_good, dst, 22u16).is_drop()
+        // Delta-remove unsigned peer: filter restores.
+        let _ = dp.apply_peer_delta(9i64, Option.None, now)?
+        assert dp.peer_key(9i64) is .None
+        assert pktfilter.Filter.check_tcp(mut dp.filter, src_good, dst, 22u16) == pktfilter.Response.Accept
+        // Also non-TKA fast path toggling.
+        let dp2: DataPlane = DataPlane.new(self_k)?
+        let _ = dp2.apply_netmap(mk_state(self_n, [good.clone()], rules), now)?
+        assert pktfilter.Filter.check_tcp(mut dp2.filter, src_good, dst, 22u16) == pktfilter.Response.Accept
+        let _ = dp2.apply_peer_delta(9i64, Option.Some(bad), now)?
+        assert pktfilter.Filter.check_tcp(mut dp2.filter, src_good, dst, 22u16).is_drop()
+        let _ = dp2.apply_peer_delta(9i64, Option.None, now)?
+        assert pktfilter.Filter.check_tcp(mut dp2.filter, src_good, dst, 22u16) == pktfilter.Response.Accept
+        dp.wipe()
+        dp2.wipe()
+    }
+}
+
+test "data plane: tka_required fails closed when authority is missing" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let tl = tskey.TLPrivate.from_seed([42u8; 32])
+        let .Some(auth) = tka_test_authority(tl) else { assert false; return }
+        let self_k = tskey.NodePrivate.from_raw32([1u8; 32])
+        let self_pub = test_node_pub(self_k)
+        let .Some(self_sig) = tka_test_sign_direct(tl, self_pub, []) else { assert false; return }
+        let k1 = tskey.NodePrivate.from_raw32([2u8; 32])
+        let p1 = test_node_pub(k1)
+        let .Some(sig1) = tka_test_sign_direct(tl, p1, []) else { assert false; return }
+        let self_n = mk_node(1i64, [100, 64, 0, 1], self_pub, "self")
+        self_n.key_signature = .Some(self_sig)
+        let n1 = mk_node(2i64, [100, 64, 0, 2], p1, "signed")
+        n1.key_signature = .Some(sig1)
+        let n2 = mk_node(3i64, [100, 64, 0, 3], tskey.NodePublic.from_raw32([3u8; 32]), "unsigned")
+        n2.unsigned_peer_api_only = true
+        let dp: DataPlane = DataPlane.new(self_k)?
+        let _ = dp.apply_netmap(mk_state(self_n, [n1.clone(), n2.clone()], []), now)?
+        let _ = dp.set_tka_required(true, now)?
+        assert dp.tka_enabled() && !dp.tka_self_authorized()
+        assert dp.peer_key(2i64) is .None
+        assert dp.peer_key(3i64) is .Some(_)
+        let _ = dp.set_tka_authority(Option.Some(auth), now)?
+        assert dp.tka_self_authorized()
+        assert dp.peer_key(2i64) is .Some(_)
+        // Authority disappears while control still requires TKA: stay fail-closed.
+        let _ = dp.set_tka_authority(Option.None, now)?
+        assert dp.tka_enabled()
+        assert !dp.tka_self_authorized()
+        assert dp.peer_key(2i64) is .None
+        assert dp.peer_key(3i64) is .Some(_)
+        dp.wipe()
+    }
+}
+
+test "data plane: stale tka_checks after full-netmap removal defeats rotation obsolete on delta re-add" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let tl = tskey.TLPrivate.from_seed([42u8; 32])
+        let .Some(auth) = tka_test_authority(tl) else { assert false; return }
+        let rot = tskey.TLPrivate.from_seed([43u8; 32])
+        let rot_pub = tka_tl_pub32(rot)
+        let rot_bytes: Vec<u8> = Vec.with_capacity<u8>(32u64)
+        rot_bytes.push_bytes(rot_pub[..])
+        let self_k = tskey.NodePrivate.from_raw32([1u8; 32])
+        let self_pub = test_node_pub(self_k)
+        let .Some(self_sig) = tka_test_sign_direct(tl, self_pub, []) else { assert false; return }
+        let k0 = tskey.NodePrivate.from_raw32([10u8; 32])
+        let p0 = test_node_pub(k0)
+        let k1 = tskey.NodePrivate.from_raw32([11u8; 32])
+        let p1 = test_node_pub(k1)
+        let .Some(direct) = tka_test_sign_direct(tl, p0, rot_bytes) else { assert false; return }
+        let .Some(rot1) = tka_test_resign(rot, p1, tka_vec(direct.view_of())) else { assert false; return }
+        let self_n = mk_node(1i64, [100, 64, 0, 1], self_pub, "self")
+        self_n.key_signature = .Some(self_sig.clone())
+        let n0 = mk_node(10i64, [100, 64, 0, 10], p0, "old")
+        n0.key_signature = .Some(direct)
+        let n1 = mk_node(11i64, [100, 64, 0, 11], p1, "new")
+        n1.key_signature = .Some(rot1)
+        let dp: DataPlane = DataPlane.new(self_k)?
+        let _ = dp.set_tka_authority(Option.Some(auth), now)?
+        // Snapshot with both peers: n1's rotation makes n0 obsolete.
+        let _ = dp.apply_netmap(mk_state(self_n, [n0.clone(), n1.clone()], []), now)?
+        assert dp.peer_key(11i64) is .Some(_)
+        assert dp.peer_key(10i64) is .None
+        // Full netmap removes n1 only. Stale cache entry for id 11 remains.
+        let _ = dp.apply_netmap(mk_state(self_n, [n0.clone()], []), now)?
+        assert dp.peer_key(10i64) is .Some(_)
+        // Delta re-adds identical n1: rotation metadata "matches" stale cache, so obsolete is
+        // not recomputed and obsolete n0 stays allowed.
+        let _ = dp.apply_peer_delta(11i64, Option.Some(n1), now)?
+        assert dp.peer_key(11i64) is .Some(_)
+        assert dp.peer_key(10i64) is .None
+        let _ = n0
+        dp.wipe()
+    }
+}
+
+test "data plane: cache invalidation on signature change and key rotation same id" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let tl = tskey.TLPrivate.from_seed([42u8; 32])
+        let .Some(auth) = tka_test_authority(tl) else { assert false; return }
+        let rot = tskey.TLPrivate.from_seed([43u8; 32])
+        let rot_pub = tka_tl_pub32(rot)
+        let rot_bytes: Vec<u8> = Vec.with_capacity<u8>(32u64)
+        rot_bytes.push_bytes(rot_pub[..])
+        let self_k = tskey.NodePrivate.from_raw32([1u8; 32])
+        let self_pub = test_node_pub(self_k)
+        let .Some(self_sig) = tka_test_sign_direct(tl, self_pub, []) else { assert false; return }
+        let self_n = mk_node(1i64, [100, 64, 0, 1], self_pub, "self")
+        self_n.key_signature = .Some(self_sig)
+        let k0 = tskey.NodePrivate.from_raw32([10u8; 32])
+        let p0 = test_node_pub(k0)
+        let k1 = tskey.NodePrivate.from_raw32([11u8; 32])
+        let p1 = test_node_pub(k1)
+        let .Some(direct_p0) = tka_test_sign_direct(tl, p0, rot_bytes) else { assert false; return }
+        let .Some(direct_p1) = tka_test_sign_direct(tl, p1, []) else { assert false; return }
+        let .Some(rot_p1_from_p0) = tka_test_resign(rot, p1, tka_vec(direct_p0.view_of())) else { assert false; return }
+        let other = mk_node(20i64, [100, 64, 0, 20], p0, "other-same-key")
+        other.key_signature = .Some(direct_p0.clone())
+        let a0 = mk_node(10i64, [100, 64, 0, 10], p0, "node")
+        a0.key_signature = .Some(direct_p0.clone())
+        let dp: DataPlane = DataPlane.new(self_k)?
+        let _ = dp.set_tka_authority(Option.Some(tka.Authority.clone_exact(auth)), now)?
+        let _ = dp.apply_self_delta(mk_state(self_n, [], []), now)
+        let _ = dp.apply_peer_delta(20i64, Option.Some(other.clone()), now)?
+        let _ = dp.apply_peer_delta(10i64, Option.Some(a0.clone()), now)?
+        assert dp.peer_key(20i64) is .Some(_)
+        assert dp.peer_key(10i64) is .Some(_)
+        // Same id 10 changes node key to p1 with rotation sig rooted at p0: p0 becomes obsolete.
+        let a1 = mk_node(10i64, [100, 64, 0, 10], p1, "node-rotated")
+        a1.key_signature = .Some(rot_p1_from_p0.clone())
+        let _ = dp.apply_peer_delta(10i64, Option.Some(a1.clone()), now)?
+        assert dp.peer_key(10i64) is .Some(_)
+        assert dp.peer_key(20i64) is .None
+        // Same id 10 signature changed to invalid: must be dropped.
+        let a1_bad = mk_node(10i64, [100, 64, 0, 10], p1, "node-rotated")
+        a1_bad.key_signature = .Some(tka_vec(b"bad-sig"))
+        let _ = dp.apply_peer_delta(10i64, Option.Some(a1_bad), now)?
+        assert dp.peer_key(10i64) is .None
+        // Same id 10 re-signed valid direct for p1: allowed again.
+        let a1_good = mk_node(10i64, [100, 64, 0, 10], p1, "node-rotated")
+        a1_good.key_signature = .Some(direct_p1)
+        let _ = dp.apply_peer_delta(10i64, Option.Some(a1_good), now)?
+        assert dp.peer_key(10i64) is .Some(_)
+        let _ = other
+        let _ = a0
+        dp.wipe()
+    }
+}
+
+test "data plane: authority change clears cached verification and drops revoked peer" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000_000i64
+        let tl1 = tskey.TLPrivate.from_seed([42u8; 32])
+        let .Some(auth1) = tka_test_authority(tl1) else { assert false; return }
+        let tl2 = tskey.TLPrivate.from_seed([44u8; 32])
+        let .Some(auth2) = tka_test_authority(tl2) else { assert false; return }
+        let self_k = tskey.NodePrivate.from_raw32([1u8; 32])
+        let self_pub = test_node_pub(self_k)
+        let .Some(self_sig) = tka_test_sign_direct(tl1, self_pub, []) else { assert false; return }
+        let self_n = mk_node(1i64, [100, 64, 0, 1], self_pub, "self")
+        self_n.key_signature = .Some(self_sig)
+        let k1 = tskey.NodePrivate.from_raw32([2u8; 32])
+        let p1 = test_node_pub(k1)
+        let .Some(sig1) = tka_test_sign_direct(tl1, p1, []) else { assert false; return }
+        let n1 = mk_node(2i64, [100, 64, 0, 2], p1, "signed")
+        n1.key_signature = .Some(sig1)
+        let dp: DataPlane = DataPlane.new(self_k)?
+        let _ = dp.apply_netmap(mk_state(self_n, [n1.clone()], []), now)?
+        let _ = dp.set_tka_authority(Option.Some(auth1), now)?
+        assert dp.peer_key(2i64) is .Some(_)
+        let _ = dp.set_tka_authority(Option.Some(auth2), now)?
+        assert dp.peer_key(2i64) is .None
+        // Back to auth1: signature valid again, cache must not keep stale rejection.
+        let tl1b = tskey.TLPrivate.from_seed([42u8; 32])
+        let .Some(auth1b) = tka_test_authority(tl1b) else { assert false; return }
+        let _ = dp.set_tka_authority(Option.Some(auth1b), now)?
+        assert dp.peer_key(2i64) is .Some(_)
+        let _ = n1
         dp.wipe()
     }
 }
