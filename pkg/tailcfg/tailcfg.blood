@@ -12,38 +12,26 @@
 /// - Times are RFC 3339 strings, keeping the parsed numeric offset for re-encoding.
 namespace tailcfg
 
-/// The Tailscale capability version this port's node should advertise in MapRequest.Version
+/// The Tailscale capability version this port's node advertises in MapRequest.Version
 /// and RegisterRequest.Version.
 ///
-/// It is 119 (before peer relay). Reasons for not advertising higher:
-/// - 120/121: peer relay disco messages, peer client and relay server, and relay endpoint
-///   allocation. Peers that see >= 120 may use us as a relay or send peer relay messages we do
-///   not speak (`disco`/`magicsock` here have no peer relay). Not safely ignorable.
-/// - 126: seamless key renewal (control-side lifecycle we do not implement).
+/// Set to 152 so Go peers negotiate hybrid ML-KEM-768 post-quantum WireGuard handshakes
+/// (`ipn/ipnlocal/node_backend.go peerUsesHybridHandshakes`). Peers older than 152 or with
+/// [[CAP_DISABLE_HYBRID_HANDSHAKES]] stay on classical Noise_IKpsk2.
+///
+/// Advertising 152 also claims every intermediate capability 120..151. This port does not
+/// implement:
+/// - 120/121: peer relay disco messages, peer client/relay server and endpoint allocation.
+///   Peers that see >= 120 may use us as a relay or send peer relay messages we do not speak.
+/// - 126: seamless key renewal.
 /// - 130: hardware attestation key and signature in MapRequest.
 /// - 144: TSMP disco key advertisement around WireGuard handshakes (peers rely on it).
-/// - 150/153: conn25 app connectors and prefix grant enforcement.
-/// - 152: hybrid post-quantum WireGuard handshakes. Go peers with `Cap() >= 152` switch to
-///   ML-KEM hybrid handshakes (`ipn/ipnlocal/node_backend.go peerUsesHybridHandshakes`), while
-///   `pkg/wg` supports only the classic handshake. This is also why the absolute ceiling is 151.
-/// - 154: tsdns OS resolver fallback for unrouted non-local queries.
-///
-/// Promises up to 119 that this port keeps: delta maps (5), nil PacketFilter/DNSConfig unchanged
-/// (6, 15), IPv6 and SrcIPs ranges (7, 11), PingRequest/TSMP/disco (12, 31), FilterRule.IPProto
-/// (13), DNSConfig Routes/Resolvers (14), Online/OnlineChange (16), empty Domain/nil Node (17/18),
-/// Health (24), PeersChangedPatch fields (33, 36), Register NodeKeySignature (47), EarlyNoise (49),
-/// Node.Cap/patch Cap (54), PeerCapMap (67), Stream (68), named PacketFilters (81), SrcCaps and
-/// `cap:` filter sources (100, 109), HomeDERP (111), nil AllowedIPs means Addresses (112),
-/// Hostinfo.IngressEnabled (113), CapMap attributes such as MaxKeyDuration (114), DERPMap
-/// NoMeasureNoHome (115, parser/state here; netcheck must honour it), optional MagicDNS AAAA
-/// attribute (116, safely ignored if DNS omits it), DisplayMessages (117, parsed and exposed),
-/// Hostinfo.StateEncrypted (118, encoded truthfully as false unless set), Location.Priority
-/// (119, optional route preference we can ignore).
-///
-/// If the DERP client does not honour NoMeasureNoHome, 114 is safe; if DisplayMessages are not
-/// exposed to the app, 116 is safe. Versions through 119 otherwise only enable optional features
-/// that degrade gracefully when ignored.
-pub const CAPABILITY_VERSION: i64 = 119
+/// - 150: conn25 app connectors.
+/// Those are not safely ignorable. Advertising 152 accepts that trade-off for hybrid handshakes.
+pub const CAPABILITY_VERSION: i64 = 152
+
+/// Node capability name that opts a peer out of hybrid ML-KEM-768 WireGuard handshakes.
+pub const CAP_DISABLE_HYBRID_HANDSHAKES: str = "https://tailscale.com/cap/disable-hybrid-handshakes"
 
 /// The reference source's current capability version (`tailcfg.CurrentCapabilityVersion`), 154.
 /// Kept for wire constants and tests; do not advertise it from a tsnet node (see above).

@@ -6,6 +6,8 @@ namespace wg
 
 /// Noise IKpsk2 construction name for classic Curve25519 handshakes.
 pub const NOISE_CONSTRUCTION: str = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"
+/// Noise IKhfs+psk2 construction name for hybrid Curve25519 + ML-KEM-768 handshakes.
+pub const HYBRID_NOISE_CONSTRUCTION: str = "Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s"
 /// WireGuard v1 identifier mixed into every handshake hash.
 pub const WG_IDENTIFIER: str = "WireGuard v1 zx2c4 Jason@zx2c4.com"
 /// Label for the sender MAC1 key.
@@ -119,6 +121,24 @@ priv fn initial_hash() -> [u8; 32] {
 /// The initial chaining key: BLAKE2s(Noise construction name).
 priv fn initial_chain_key() -> [u8; 32] {
     std.crypto.blake2s_256(NOISE_CONSTRUCTION)
+}
+
+/// The initial hybrid handshake hash: BLAKE2s(hybrid chain key || WG identifier).
+priv fn hybrid_initial_hash() -> [u8; 32] {
+    let ck = std.crypto.blake2s_256(HYBRID_NOISE_CONSTRUCTION)
+    hash256(ck, WG_IDENTIFIER)
+}
+
+/// The initial hybrid chaining key: BLAKE2s(hybrid Noise construction name).
+priv fn hybrid_initial_chain_key() -> [u8; 32] {
+    std.crypto.blake2s_256(HYBRID_NOISE_CONSTRUCTION)
+}
+
+/// Little-endian nonce 1 used to encrypt the static key in hybrid initiations.
+priv fn one_nonce() -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    n[4] = 1u8
+    n
 }
 
 /// Whether every byte of `x` is zero, in constant time.

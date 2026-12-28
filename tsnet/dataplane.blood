@@ -21,7 +21,14 @@ pub enum DataEvent {
 priv struct ActivePeer {
     key: tskey.NodePublic
     allowed: Vec<wg.Prefix>
+    hybrid: bool
     node: tailcfg.Node
+}
+
+/// Whether `node` uses hybrid ML-KEM-768 WireGuard handshakes.
+/// Matches Go `ipn/ipnlocal/node_backend.go` `peerUsesHybridHandshakes`.
+pub fn peer_uses_hybrid_handshakes(node: tailcfg.Node) -> bool {
+    node.cap >= 152i64 && !node.has_cap(tailcfg.CAP_DISABLE_HYBRID_HANDSHAKES)
 }
 
 pub struct DataPlane {
@@ -466,6 +473,11 @@ pub fn DataPlane.self_addresses(dp: DataPlane) -> (Option<std.sys.IpAddr>, Optio
 
 pub fn DataPlane.active_peer_count(dp: DataPlane) -> u64 {
     dp.dev.peer_count()
+}
+
+/// Whether the peer's active WireGuard session was established with a hybrid ML-KEM-768 handshake.
+pub fn DataPlane.peer_session_is_hybrid(dp: DataPlane, key: tskey.NodePublic) -> Option<bool> {
+    dp.dev.peer_session_is_hybrid(key)
 }
 
 pub fn DataPlane.flow_state_len(dp: DataPlane) -> u64 {
@@ -1056,9 +1068,14 @@ pub fn DataPlane.apply_peer_delta(mut dp: DataPlane, id: i64, move node_opt: Opt
         }
         .Some(node) => {
             let allowed = peer_allowed(node)
+            let hybrid = peer_uses_hybrid_handshakes(node)
             let prev_key_opt = dp.peer_key(id)
             let same_allowed = match dp.peers.get_view(id) {
                 .Some(p) => allowed_equal(p.allowed, allowed)
+                .None => false
+            }
+            let same_hybrid = match dp.peers.get_view(id) {
+                .Some(p) => p.hybrid == hybrid
                 .None => false
             }
             let key_changed = match prev_key_opt {
@@ -1085,6 +1102,7 @@ pub fn DataPlane.apply_peer_delta(mut dp: DataPlane, id: i64, move node_opt: Opt
                         allowed_ips: allowed.clone()
                         preshared_key: Option.None
                         persistent_keepalive: 0u16
+                        hybrid
                     }
                     dp.dev.upsert_peer(conf) catch {
                         wg.Error.NoPrivateKey => fail Error.BadConfig,
@@ -1095,17 +1113,20 @@ pub fn DataPlane.apply_peer_delta(mut dp: DataPlane, id: i64, move node_opt: Opt
                     for pref in allowed {
                         dp.routes.insert(pref, id.to_u64())
                     }
-                    dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                    dp.peers.insert(id, ActivePeer { key: node.key, allowed, hybrid, node })
                     events.push(DataEvent.PeerAdded(id))
                 }
                 .Some(_) => {
-                    if !same_allowed {
-                        dp.routes.remove_by_peer(id.to_u64())
+                    if !same_allowed || !same_hybrid {
+                        if !same_allowed {
+                            dp.routes.remove_by_peer(id.to_u64())
+                        }
                         let conf = wg.PeerConfig {
                             public_key: node.key
                             allowed_ips: allowed.clone()
                             preshared_key: Option.None
                             persistent_keepalive: 0u16
+                            hybrid
                         }
                         dp.dev.upsert_peer(conf) catch {
                             wg.Error.NoPrivateKey => fail Error.BadConfig,
@@ -1113,13 +1134,15 @@ pub fn DataPlane.apply_peer_delta(mut dp: DataPlane, id: i64, move node_opt: Opt
                             wg.Error.TooManyPeers => fail Error.BadConfig,
                             wg.Error.UnknownPeer => fail Error.BadConfig
                         }
-                        for pref in allowed {
-                            dp.routes.insert(pref, id.to_u64())
+                        if !same_allowed {
+                            for pref in allowed {
+                                dp.routes.insert(pref, id.to_u64())
+                            }
                         }
-                        dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                        dp.peers.insert(id, ActivePeer { key: node.key, allowed, hybrid, node })
                         events.push(DataEvent.PeerChanged(id))
                     } else {
-                        dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                        dp.peers.insert(id, ActivePeer { key: node.key, allowed, hybrid, node })
                     }
                 }
             }
@@ -1277,6 +1300,7 @@ priv fn sync_desired_peer(mut dp: DataPlane, id: i64, now_wall_ms: i64) -> Vec<D
     if node_expired(node, now_wall_ms) { return events }
     if !tka_peer_allowed(dp, id) { return events }
     let allowed = peer_allowed(node)
+    let hybrid = peer_uses_hybrid_handshakes(node)
     match dp.peers.lookup(id) {
         .None => {
             let conf = wg.PeerConfig {
@@ -1284,6 +1308,7 @@ priv fn sync_desired_peer(mut dp: DataPlane, id: i64, now_wall_ms: i64) -> Vec<D
                 allowed_ips: allowed.clone(),
                 preshared_key: dp.peer_preshared_key,
                 persistent_keepalive: 0u16,
+                hybrid,
             }
             dp.dev.upsert_peer(conf) catch {
                 wg.Error.NoPrivateKey => fail Error.BadConfig,
@@ -1294,18 +1319,22 @@ priv fn sync_desired_peer(mut dp: DataPlane, id: i64, now_wall_ms: i64) -> Vec<D
             for pref in allowed {
                 dp.routes.insert(pref, id.to_u64())
             }
-            dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+            dp.peers.insert(id, ActivePeer { key: node.key, allowed, hybrid, node })
             events.push(DataEvent.PeerAdded(id))
         }
         .Some(prev) => {
             let same_allowed = prefixes_eq(prev.allowed, allowed)
-            if !same_allowed {
-                dp.routes.remove_by_peer(id.to_u64())
+            let same_hybrid = prev.hybrid == hybrid
+            if !same_allowed || !same_hybrid {
+                if !same_allowed {
+                    dp.routes.remove_by_peer(id.to_u64())
+                }
                 let conf = wg.PeerConfig {
                     public_key: node.key,
                     allowed_ips: allowed.clone(),
                     preshared_key: dp.peer_preshared_key,
                     persistent_keepalive: 0u16,
+                    hybrid,
                 }
                 dp.dev.upsert_peer(conf) catch {
                     wg.Error.NoPrivateKey => fail Error.BadConfig,
@@ -1313,13 +1342,15 @@ priv fn sync_desired_peer(mut dp: DataPlane, id: i64, now_wall_ms: i64) -> Vec<D
                     wg.Error.TooManyPeers => fail Error.BadConfig,
                     wg.Error.UnknownPeer => fail Error.BadConfig
                 }
-                for pref in allowed {
-                    dp.routes.insert(pref, id.to_u64())
+                if !same_allowed {
+                    for pref in allowed {
+                        dp.routes.insert(pref, id.to_u64())
+                    }
                 }
-                dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                dp.peers.insert(id, ActivePeer { key: node.key, allowed, hybrid, node })
                 events.push(DataEvent.PeerChanged(id))
             } else if !(prev.node == node) {
-                dp.peers.insert(id, ActivePeer { key: node.key, allowed, node })
+                dp.peers.insert(id, ActivePeer { key: node.key, allowed, hybrid, node })
             }
         }
     }

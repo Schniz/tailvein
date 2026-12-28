@@ -45,16 +45,18 @@ pub const DEFAULT_MTU: u64 = 1420
 /// Per-peer staged packet bound while no session exists.
 pub const MAX_STAGED_PACKETS: u64 = 128
 
-/// Handshake initiation message size.
-///
-/// This package implements classical Noise_IKpsk2 only; hybrid ML-KEM handshakes (larger
-/// messages, introduced by Tailscale) are not supported. A Go peer uses hybrid handshakes when
-/// our node advertises capability version >= 152 (see `ipnlocal/node_backend.go`
-/// `peerUsesHybridHandshakes`), so the control layer must advertise at most 151 when talking to
-/// this implementation.
+/// Size of the ML-KEM-768 encapsulation key carried in hybrid initiations.
+pub const NOISE_KEM_ENCAPSULATION_KEY_SIZE: u64 = mlkem.ENCAPSULATION_KEY_SIZE
+/// Size of the ML-KEM-768 ciphertext carried in hybrid responses.
+pub const NOISE_KEM_CIPHERTEXT_SIZE: u64 = mlkem.CIPHERTEXT_SIZE
+/// Handshake initiation message size (classical Noise_IKpsk2).
 pub const MESSAGE_INITIATION_SIZE: u64 = 148
-/// Handshake response message size.
+/// Handshake response message size (classical Noise_IKpsk2).
 pub const MESSAGE_RESPONSE_SIZE: u64 = 92
+/// Hybrid ML-KEM-768 handshake initiation message size.
+pub const MESSAGE_HYBRID_INITIATION_SIZE: u64 = MESSAGE_INITIATION_SIZE + NOISE_KEM_ENCAPSULATION_KEY_SIZE + 16
+/// Hybrid ML-KEM-768 handshake response message size.
+pub const MESSAGE_HYBRID_RESPONSE_SIZE: u64 = MESSAGE_RESPONSE_SIZE + NOISE_KEM_CIPHERTEXT_SIZE + 16
 /// Cookie reply message size.
 pub const MESSAGE_COOKIE_REPLY_SIZE: u64 = 64
 /// Transport header size (type, receiver, counter).
@@ -69,6 +71,11 @@ pub const MESSAGE_TRANSPORT_OFFSET_RECEIVER: u64 = 4
 pub const MESSAGE_TRANSPORT_OFFSET_COUNTER: u64 = 8
 /// Offset of the encrypted content in a transport message.
 pub const MESSAGE_TRANSPORT_OFFSET_CONTENT: u64 = 16
+
+/// Handshake retry hint bit in the 32-bit little-endian message type word (Tailscale extension).
+priv const HANDSHAKE_RETRY_MASK: u32 = 0x8000_0000u32
+/// Mask for the message type field without the retry hint bit.
+priv const MESSAGE_TYPE_MASK: u32 = 0x7fff_ffffu32
 
 /// Handshake state machine states, as in noise-protocol.go.
 priv const HS_ZEROED: u8 = 0
@@ -87,6 +94,8 @@ pub struct PeerConfig {
     pub preshared_key: Option<[u8; 32]>
     /// Persistent keepalive interval in seconds; 0 disables it.
     pub persistent_keepalive: u16
+    /// Use Tailscale's hybrid post-quantum Noise_IKhfs+psk2 ML-KEM-768 handshake.
+    pub hybrid: bool = false
 }
 
 /// Errors from configuration calls.
@@ -238,12 +247,15 @@ priv struct Handshake {
     priv hash: [u8; 32]
     priv chain_key: [u8; 32]
     priv preshared_key: [u8; 32]
+    priv hybrid: bool
     priv local_ephemeral: [u8; 32]
+    priv local_kem: Vec<mlkem.DecapsulationKey768>
     priv local_index: u32
     priv has_local_index: bool
     priv remote_index: u32
     priv remote_static: tskey.NodePublic
     priv remote_ephemeral: [u8; 32]
+    priv remote_kem: Vec<mlkem.EncapsulationKey768>
     priv precomputed_static_static: [u8; 32]
     priv has_static_static: bool
     priv last_timestamp: [u8; 12]
@@ -259,12 +271,15 @@ priv fn empty_handshake(remote_static: tskey.NodePublic) -> Handshake {
         hash: [0; 32],
         chain_key: [0; 32],
         preshared_key: [0; 32],
+        hybrid: false,
         local_ephemeral: [0; 32],
+        local_kem: [],
         local_index: 0,
         has_local_index: false,
         remote_index: 0,
         remote_static,
         remote_ephemeral: [0; 32],
+        remote_kem: [],
         precomputed_static_static: [0; 32],
         has_static_static: false,
         last_timestamp: [0; 12],
@@ -275,10 +290,20 @@ priv fn empty_handshake(remote_static: tskey.NodePublic) -> Handshake {
     }
 }
 
+/// Wipes any stored ephemeral KEM decapsulation key and clears both KEM slots.
+priv fn handshake_clear_kem(mut h: Handshake) {
+    for dk in mut h.local_kem {
+        dk.wipe()
+    }
+    h.local_kem.clear()
+    h.remote_kem.clear()
+}
+
 /// Wipes ephemeral secrets and resets the state (Go `Handshake.Clear`).
 priv fn handshake_clear(mut h: Handshake) {
     std.mem.volatile_zero(mut h.local_ephemeral)
     std.mem.volatile_zero(mut h.remote_ephemeral)
+    handshake_clear_kem(mut h)
     std.mem.volatile_zero(mut h.chain_key)
     std.mem.volatile_zero(mut h.hash)
     h.local_index = 0
@@ -298,6 +323,7 @@ priv struct Keypair {
     priv local_index: u32
     priv remote_index: u32
     priv is_initiator: bool
+    priv is_hybrid: bool
     priv replay: ReplayFilter
 }
 
@@ -324,6 +350,7 @@ priv fn empty_keypair() -> Keypair {
         local_index: 0,
         remote_index: 0,
         is_initiator: false,
+        is_hybrid: false,
         replay: ReplayFilter.new(),
     }
 }

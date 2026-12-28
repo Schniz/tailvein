@@ -160,7 +160,8 @@ pub fn Device.decrypt(
 ) -> () needs { std.sys.Random } fails { std.os.Errno } {
     if datagram.len < 4 { return }
     let raw_type = std.bytes.load_u32_le(datagram, 0)
-    let msg_type = raw_type & 0x7fffffff
+    let is_retry = (raw_type & HANDSHAKE_RETRY_MASK) != 0u32
+    let msg_type = raw_type & MESSAGE_TYPE_MASK
 
     if msg_type == 4 {
         if datagram.len < MESSAGE_TRANSPORT_SIZE { return }
@@ -173,19 +174,19 @@ pub fn Device.decrypt(
     }
 
     if msg_type == 1 {
-        if datagram.len != MESSAGE_INITIATION_SIZE { return }
+        if datagram.len != MESSAGE_INITIATION_SIZE && datagram.len != MESSAGE_HYBRID_INITIATION_SIZE { return }
         if !dev.cookie_checker.check_mac1(datagram) { return }
         if !handshake_under_load(mut dev, datagram, src, now_ms, mut out)? { return }
         let pid_opt = consume_message_initiation(mut dev, datagram, now_ms, mut events)
         let .Some(pid) = pid_opt else { return }
         timers_any_authenticated_packet_traversal(mut dev, pid, now_ms)
         timers_any_authenticated_packet_received(mut dev, pid)
-        send_handshake_response(mut dev, pid, false, now_ms, wall_ms, mut out)?
+        send_handshake_response(mut dev, pid, is_retry, now_ms, wall_ms, mut out)?
         return
     }
 
     if msg_type == 2 {
-        if datagram.len != MESSAGE_RESPONSE_SIZE { return }
+        if datagram.len != MESSAGE_RESPONSE_SIZE && datagram.len != MESSAGE_HYBRID_RESPONSE_SIZE { return }
         if !dev.cookie_checker.check_mac1(datagram) { return }
         if !handshake_under_load(mut dev, datagram, src, now_ms, mut out)? { return }
         let pid_opt = consume_message_response(mut dev, datagram, now_ms, wall_ms)

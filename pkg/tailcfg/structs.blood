@@ -444,6 +444,11 @@ pub struct Node {
     pub stable_tailnet_id: str,
 }
 
+/// Whether the node carries `cap` in its `cap_map` (matches Go `Node.HasCap`).
+pub fn Node.has_cap(n: Node, cap: str) -> bool {
+    n.cap_map.contains(cap)
+}
+
 /// Map response, Go `tailcfg.MapResponse`. Optional fields keep absent/null vs empty.
 @derive(Eq, std.Default)
 pub struct MapResponse {

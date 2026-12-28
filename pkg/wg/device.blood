@@ -82,6 +82,16 @@ pub fn Device.has_peer(dev: Device, public_key: tskey.NodePublic) -> bool {
     dev.peer_ids.contains(PeerKey { k: public_key })
 }
 
+/// Whether the peer's active keypair was established with a hybrid ML-KEM-768 handshake.
+/// Returns `.None` when the peer is unknown or has no valid current keypair.
+pub fn Device.peer_session_is_hybrid(dev: Device, public_key: tskey.NodePublic) -> Option<bool> {
+    let .Some(pid) = dev.peer_ids.get_cloned(PeerKey { k: public_key }) else { return .None }
+    if pid >= dev.peers.len() || !dev.peers[pid].active { return .None }
+    let .Some(kid) = dev.peers[pid].current_kp else { return .None }
+    if kid >= dev.keypairs.len() || !dev.keypairs[kid].valid { return .None }
+    .Some(dev.keypairs[kid].is_hybrid)
+}
+
 /// Marks the device as under load until `now_ms` + 1000 ms, so incoming handshakes require a
 /// cookie and are rate limited per source IP. Mirrors `Device.IsUnderLoad`'s sticky window.
 pub fn Device.set_under_load(mut dev: Device, now_ms: u64) {
@@ -245,6 +255,7 @@ pub fn Device.upsert_peer(mut dev: Device, conf: PeerConfig) -> () fails { Error
             dev.peers[pid].handshake.preshared_key = [0; 32]
         }
         dev.peers[pid].persistent_keepalive_s = conf.persistent_keepalive.to_u64()
+        dev.peers[pid].handshake.hybrid = conf.hybrid
         return
     }
 
@@ -264,6 +275,7 @@ pub fn Device.upsert_peer(mut dev: Device, conf: PeerConfig) -> () fails { Error
     dev.peers[pid].active = true
     dev.peers[pid].allowed_ips = conf.allowed_ips.clone()
     dev.peers[pid].persistent_keepalive_s = conf.persistent_keepalive.to_u64()
+    dev.peers[pid].handshake.hybrid = conf.hybrid
     if conf.preshared_key is .Some(psk) {
         dev.peers[pid].preshared_key = psk
         dev.peers[pid].handshake.preshared_key = psk
