@@ -121,6 +121,7 @@ priv fn sl_make_watched_session(
     let watch_state = SSHWatchState {
         next_id: 1u64,
         free: [],
+        tokens: Map.new<u64, u64>(),
         watches: Vec.new_linear<Option<SSHWatchEntry>>(),
         policy_gen: 1u64,
         policy_raw: Option.Some(tailcfg.RawMessage.from_text(sl_allow())),
@@ -348,5 +349,153 @@ test "pending handshakes are capped per source peer" {
         assert n > 0u64
         let banner = std.text.from_utf8_slice(buf.view_of()) ?? ""
         assert banner.starts_with("SSH-2.0-")
+    }
+}
+
+priv fn sl_build_session(
+    server: Server,
+    move inner: Conn,
+    move peer_id: PeerIdentity,
+    dur_ns: i64,
+    now_wall_ms: i64,
+    watch: Shared<Mutex<SSHWatchState>>,
+    gen: u64,
+) -> (SSHSession, u64) {
+    let peer = ssh.Peer { stable_id: "n1", ip: peer_id.tailscale_ips[0], user_login: "u@example.com" }
+    let raw = tailcfg.RawMessage.from_text(sl_allow())
+    let srv = ssh.Server.new([7u8; 32], Option.Some(raw), peer)
+    ssh.Server.test_force_session_state(mut srv, "alice", "alice", Option.None, dur_ns, now_wall_ms)
+    let wid = register_ssh_watch(watch, Conn.share(inner), peer_id, peer_id.tailscale_ips[0], srv, gen)
+    let sess = SSHSession {
+        inner,
+        ssh: srv,
+        server: Server.share(server),
+        tx: std.bytes.Bytes.with_capacity(64u64),
+        rx: std.bytes.Bytes.with_capacity(64u64),
+        peer: peer_id,
+        watch: Shared.share<Mutex<SSHWatchState>>(watch),
+        watch_id: wid,
+        policy_gen: gen,
+        closed: false,
+        write_closed: false,
+        io_error: false,
+    }
+    (sess, wid)
+}
+
+priv fn sl_watch_state_allow() -> SSHWatchState {
+    let init_raw = tailcfg.RawMessage.from_text(sl_allow())
+    SSHWatchState {
+        next_id: 1u64,
+        free: [],
+        tokens: Map.new<u64, u64>(),
+        watches: Vec.new_linear<Option<SSHWatchEntry>>(),
+        policy_gen: 1u64,
+        policy_raw: Option.Some(tailcfg.RawMessage.from_text(sl_allow())),
+        policy_parsed: tailcfg.parse_ssh_policy(init_raw),
+    }
+}
+
+test "watch ids are never reused so closing a revoked session keeps newer watches" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let peer_a = sl_peer()?
+        let peer_b = sl_peer()?
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let (client, sconn) = sl_pair(server, "100.64.0.1:9610")?
+        defer Conn.close(move client)
+        let watch = Shared.new_mutex<SSHWatchState>(sl_watch_state_allow())
+        let now = sl_now_ms()
+        let sconn_b = Conn.share(sconn)
+        let (sess_a, id_a) = sl_build_session(server, move sconn, move peer_a, 50_000_000i64, now, watch, 1u64)
+        // Revoke A via the watch tick; A's token is gone, its slot may be reused.
+        let rev = ssh_watch_tick(watch, Option.None, now + 200i64)
+        close_conn_vec(move rev)
+        let (sess_b, id_b) = sl_build_session(server, move sconn_b, move peer_b, 0i64, now, watch, 1u64)
+        assert id_b != id_a
+        // Closing revoked session A must not unregister B.
+        SSHSession.close(move sess_a)
+        let alive_b = Shared.with_mutex<SSHWatchState, bool>(watch, |mut ws: SSHWatchState| -> bool { watch_contains(ws, id_b) })
+        assert alive_b
+        SSHSession.close(move sess_b)
+        release_watch_handle(move watch)
+    }
+}
+
+test "watcher policy change revokes multiple entries" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let peer_a = sl_peer()?
+        let peer_b = sl_peer()?
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let (client, sconn) = sl_pair(server, "100.64.0.1:9612")?
+        defer Conn.close(move client)
+        defer Conn.close(move sconn)
+        let watch = Shared.new_mutex<SSHWatchState>(sl_watch_state_allow())
+        let peer_obj_a = ssh.Peer { stable_id: "n1", ip: peer_a.tailscale_ips[0], user_login: "u@example.com" }
+        let srv_a = ssh.Server.new([1u8; 32], Option.Some(tailcfg.RawMessage.from_text(sl_allow())), peer_obj_a)
+        ssh.Server.test_force_session_state(mut srv_a, "alice", "alice", Option.None, 0i64, 0i64)
+        let peer_obj_b = ssh.Peer { stable_id: "n1", ip: peer_b.tailscale_ips[0], user_login: "u@example.com" }
+        let srv_b = ssh.Server.new([2u8; 32], Option.Some(tailcfg.RawMessage.from_text(sl_allow())), peer_obj_b)
+        ssh.Server.test_force_session_state(mut srv_b, "alice", "alice", Option.None, 0i64, 0i64)
+        let id_a = register_ssh_watch(watch, Conn.share(sconn), peer_a, peer_a.tailscale_ips[0], srv_a, 1u64)
+        let id_b = register_ssh_watch(watch, Conn.share(sconn), peer_b, peer_b.tailscale_ips[0], srv_b, 1u64)
+        let deny = tailcfg.RawMessage.from_text(sl_deny())
+        let rev = ssh_watch_tick(watch, Option.Some(Option.Some(deny)), sl_now_ms())
+        let count = rev.len()
+        close_conn_vec(move rev)
+        let alive_a = Shared.with_mutex<SSHWatchState, bool>(watch, |mut ws: SSHWatchState| -> bool { watch_contains(ws, id_a) })
+        let alive_b = Shared.with_mutex<SSHWatchState, bool>(watch, |mut ws: SSHWatchState| -> bool { watch_contains(ws, id_b) })
+        release_watch_handle(move watch)
+        assert count == 2u64
+        assert !alive_a && !alive_b
+    }
+}
+
+test "watch tick fails closed when policy status is unavailable" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let peer_a = sl_peer()?
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let (client, sconn) = sl_pair(server, "100.64.0.1:9613")?
+        defer Conn.close(move client)
+        let watch = Shared.new_mutex<SSHWatchState>(sl_watch_state_allow())
+        let (sess, id_a) = sl_build_session(server, move sconn, move peer_a, 0i64, sl_now_ms(), watch, 1u64)
+        let rev = ssh_watch_tick(watch, Option.Some(Option.None), sl_now_ms())
+        let count = rev.len()
+        close_conn_vec(move rev)
+        let alive_a = Shared.with_mutex<SSHWatchState, bool>(watch, |mut ws: SSHWatchState| -> bool { watch_contains(ws, id_a) })
+        let policy_now = watch_policy_raw(watch)
+        let gen = watch_policy_generation(watch)
+        assert count == 1u64
+        assert !alive_a
+        assert policy_now is .None
+        assert gen == 2u64
+        SSHSession.close(move sess)
+        release_watch_handle(move watch)
+    }
+}
+
+test "watcher fails closed and exits when the server closes" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let (server, thread, bctl) = sl_start(sl_allow())?
+        defer FakeBackend.release(move bctl)
+        defer Server.close_join(move server, move thread)
+        let (sess, client, wh) = sl_make_watched_session(server, "100.64.0.1:9614", 0i64, Option.None, sl_now_ms())?
+        defer Conn.close(move client)
+        defer SSHSession.close(move sess)
+        let watch_id = sess.watch_id
+        let closer = Server.share(server)
+        Server.close(move closer)
+        let _ = std.sys.Thread.join(move wh.thread)
+        Shared.release_atomic<bool>(move wh.cancel)
+        let alive = Shared.with_mutex<SSHWatchState, bool>(sess.watch, |mut ws: SSHWatchState| -> bool { watch_contains(ws, watch_id) })
+        assert !alive
+        let buf = std.bytes.Bytes.with_capacity(16u64)
+        let n = sess.read(mut buf, 16u64)?
+        assert n == 0u64
     }
 }

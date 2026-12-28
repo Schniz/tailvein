@@ -71,7 +71,7 @@ priv struct SSHHandshakeJob {
     deadline_ns: u64
 }
 
-/// Per-source-peer pending handshake counts (queued jobs plus running handshakes).
+/// Per-peer pending handshake counts keyed by peer stable node ID (queued plus running).
 priv struct SSHPendingPeers {
     counts: Map<str, u64>
 }
@@ -79,6 +79,7 @@ priv struct SSHPendingPeers {
 /// One live or queued session watched by the listener thread so revocation does not depend on
 /// application I/O.
 priv struct SSHWatchEntry {
+    token: u64
     conn: Conn
     peer_stable_id: str
     peer_ip: std.sys.IpAddr
@@ -95,6 +96,7 @@ priv struct SSHWatchEntry {
 priv struct SSHWatchState {
     next_id: u64
     free: Vec<u64>
+    tokens: Map<u64, u64>
     watches: Vec<Option<SSHWatchEntry>>
     policy_gen: u64
     policy_raw: Option<tailcfg.RawMessage>
@@ -404,6 +406,7 @@ priv fn SSHWatchState.new(initial: Option<tailcfg.RawMessage>) -> SSHWatchState 
     SSHWatchState {
         next_id: 1u64,
         free: [],
+        tokens: Map.new<u64, u64>(),
         watches: Vec.new_linear<Option<SSHWatchEntry>>(),
         policy_gen: gen,
         policy_raw: clone_policy(initial),
@@ -412,7 +415,7 @@ priv fn SSHWatchState.new(initial: Option<tailcfg.RawMessage>) -> SSHWatchState 
 }
 
 priv fn close_watch_state(move ws: SSHWatchState) {
-    let SSHWatchState { next_id: _, free, watches, policy_gen: _, policy_raw: _, policy_parsed: _ } = move ws
+    let SSHWatchState { next_id: _, free, tokens: _, watches, policy_gen: _, policy_raw: _, policy_parsed: _ } = move ws
     let mut_watches = watches
     let conns: Vec<Conn> = []
     let n = mut_watches.len()
@@ -420,7 +423,7 @@ priv fn close_watch_state(move ws: SSHWatchState) {
         let got = std.mem.replace<Option<SSHWatchEntry>>(mut mut_watches[k], Option.None)
         match got {
             .Some(e) => {
-                let SSHWatchEntry { conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = e
+                let SSHWatchEntry { token: _, conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = e
                 conns.push(conn)
             }
             .None => {}
@@ -441,7 +444,7 @@ priv fn close_conn_vec(move conns: Vec<Conn>) {
 }
 
 priv fn discard_watch_entry(move e: SSHWatchEntry) {
-    let SSHWatchEntry { conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = move e
+    let SSHWatchEntry { token: _, conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = move e
     Conn.close(move conn)
 }
 
@@ -453,46 +456,49 @@ priv fn watch_drain_conns(watch: Shared<Mutex<SSHWatchState>>) -> Vec<Conn> {
             let got = std.mem.replace<Option<SSHWatchEntry>>(mut ws.watches[k], Option.None)
             match got {
                 .Some(e) => {
-                    let SSHWatchEntry { conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = e
+                    let SSHWatchEntry { token: _, conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = e
                     conns.push(conn)
                 }
                 .None => {}
             }
         }
+        ws.tokens = Map.new<u64, u64>()
         conns
     })
 }
 
 priv fn watch_contains(ws: SSHWatchState, watch_id: u64) -> bool {
-    if watch_id >= ws.watches.len() { return false }
-    match ws.watches[watch_id] {
-        .Some(_) => true,
-        .None => false,
-    }
+    ws.tokens.contains(watch_id)
 }
 
 priv fn take_watch(mut ws: SSHWatchState, watch_id: u64) -> Option<SSHWatchEntry> {
-    if watch_id >= ws.watches.len() { return Option.None }
-    let got = std.mem.replace<Option<SSHWatchEntry>>(mut ws.watches[watch_id], Option.None)
+    let slot_opt: Option<u64> = ws.tokens.remove(watch_id)
+    let slot = match slot_opt {
+        .Some(v) => v,
+        .None => return Option.None
+    }
+    if slot >= ws.watches.len() { return Option.None }
+    let got = std.mem.replace<Option<SSHWatchEntry>>(mut ws.watches[slot], Option.None)
     match got {
         .Some(e) => {
-            ws.free.push(watch_id)
+            ws.free.push(slot)
             Option.Some(e)
         }
         .None => Option.None,
     }
 }
 
-priv fn alloc_watch_id(mut ws: SSHWatchState) -> u64 {
-    let id: u64 = ws.free.pop() ?? ws.next_id
-    if id == ws.next_id { ws.next_id += 1u64 }
-    if ws.watches.len() <= id {
-        ws.watches.reserve(id + 1u64 - ws.watches.len())
-        while ws.watches.len() <= id {
+priv fn alloc_watch(mut ws: SSHWatchState) -> (u64, u64) {
+    let token = ws.next_id
+    ws.next_id += 1u64
+    let slot: u64 = ws.free.pop() ?? ws.watches.len()
+    if ws.watches.len() <= slot {
+        ws.watches.reserve(slot + 1u64 - ws.watches.len())
+        while ws.watches.len() <= slot {
             ws.watches.push_linear(Option.None)
         }
     }
-    id
+    (token, slot)
 }
 
 priv fn watch_policy_generation(watch: Shared<Mutex<SSHWatchState>>) -> u64 {
@@ -534,8 +540,12 @@ priv fn register_ssh_watch(
     let rule_exp: Option<i64> = ssh.Server.rule_expires_wall_ms(srv)
     let sess_exp: Option<i64> = ssh.Server.session_expires_wall_ms(srv)
     Shared.with_mutex<SSHWatchState, u64>(watch, |mut ws: SSHWatchState| -> u64 {
-        let id = alloc_watch_id(mut ws)
+        let alloc = alloc_watch(mut ws)
+        let token = alloc.0
+        let slot = alloc.1
+        ws.tokens.insert(token, slot)
         let entry = SSHWatchEntry {
+            token,
             conn,
             peer_stable_id: stable,
             peer_ip,
@@ -547,12 +557,12 @@ priv fn register_ssh_watch(
             session_expires_ms: sess_exp,
             policy_gen,
         }
-        let old = std.mem.replace<Option<SSHWatchEntry>>(mut ws.watches[id], Option.Some(entry))
+        let old = std.mem.replace<Option<SSHWatchEntry>>(mut ws.watches[slot], Option.Some(entry))
         match move old {
             .Some(e) => discard_watch_entry(move e),
             .None => {}
         }
-        id
+        token
     })
 }
 
@@ -560,7 +570,7 @@ priv fn unregister_ssh_watch(watch: Shared<Mutex<SSHWatchState>>, watch_id: u64)
     let old: Option<Conn> = Shared.with_mutex<SSHWatchState, Option<Conn>>(watch, |mut ws: SSHWatchState| -> Option<Conn> {
         match take_watch(mut ws, watch_id) {
             .Some(e) => {
-                let SSHWatchEntry { conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = e
+                let SSHWatchEntry { token: _, conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = e
                 Option.Some(conn)
             }
             .None => Option.None
@@ -573,10 +583,11 @@ priv fn unregister_ssh_watch(watch: Shared<Mutex<SSHWatchState>>, watch_id: u64)
 }
 
 priv fn watch_entry_should_revoke(mut e: SSHWatchEntry, policy: Option<tailcfg.SSHPolicy>, policy_gen: u64, now_wall_ms: i64) -> bool {
-    if e.policy_gen != policy_gen {
-        e.policy_gen = policy_gen
-        match policy {
-            .Some(pol) => {
+    match policy {
+        .None => return true,
+        .Some(pol) => {
+            if e.policy_gen != policy_gen {
+                e.policy_gen = policy_gen
                 let ev = pol.evaluate(e.peer_stable_id, e.peer_ip, e.peer_login, e.ssh_user, now_wall_ms)
                 if !(ev.decision is .Accept) { return true }
                 if ev.local_user != e.local_user { return true }
@@ -586,7 +597,6 @@ priv fn watch_entry_should_revoke(mut e: SSHWatchEntry, policy: Option<tailcfg.S
                 }
                 e.rule_expires_ms = ev.rule_expires_ms
             }
-            .None => return true
         }
     }
     match e.rule_expires_ms {
@@ -622,7 +632,8 @@ priv fn ssh_watch_tick(watch: Shared<Mutex<SSHWatchState>>, policy_now: Option<O
                     let e = entry
                     let revoke = watch_entry_should_revoke(mut e, ws.policy_parsed, gen, now_wall_ms)
                     if revoke {
-                        let SSHWatchEntry { conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = e
+                        let SSHWatchEntry { token, conn, peer_stable_id: _, peer_ip: _, peer_login: _, ssh_user: _, local_user: _, session_duration_ns: _, rule_expires_ms: _, session_expires_ms: _, policy_gen: _ } = e
+                        let _ = ws.tokens.remove(token)
                         conns.push(conn)
                         ws.free.push(k)
                     } else {
@@ -640,8 +651,8 @@ priv fn ssh_watch_tick(watch: Shared<Mutex<SSHWatchState>>, policy_now: Option<O
     })
 }
 
-priv fn pending_reserve(pending: Shared<Mutex<SSHPendingPeers>>, peer_ip: std.sys.IpAddr) -> bool {
-    let key = peer_ip.text()
+priv fn pending_reserve(pending: Shared<Mutex<SSHPendingPeers>>, peer_id: str) -> bool {
+    let key: str = peer_id.clone()
     Shared.with_mutex<SSHPendingPeers, bool>(pending, |mut ps: SSHPendingPeers| -> bool {
         let cur = ps.counts.lookup(key) ?? 0u64
         if cur >= SSH_MAX_PENDING_PER_PEER { return false }
@@ -650,8 +661,8 @@ priv fn pending_reserve(pending: Shared<Mutex<SSHPendingPeers>>, peer_ip: std.sy
     })
 }
 
-priv fn pending_release(pending: Shared<Mutex<SSHPendingPeers>>, peer_ip: std.sys.IpAddr) {
-    let key = peer_ip.text()
+priv fn pending_release(pending: Shared<Mutex<SSHPendingPeers>>, peer_id: str) {
+    let key: str = peer_id.clone()
     Shared.with_mutex<SSHPendingPeers, ()>(pending, |mut ps: SSHPendingPeers| {
         let cur = ps.counts.lookup(key) ?? 0u64
         if cur <= 1u64 {
@@ -676,14 +687,25 @@ priv fn ssh_watch_entry(move a: SSHWatchArgs) needs { std.sys.Clock } {
     let SSHWatchArgs { watch, cancel, server } = move a
     let running = true
     while running && !cancel_requested(cancel) {
-        let policy_update: Option<Option<tailcfg.RawMessage>> = match status_q(server) {
-            .Some(st) => Option.Some(st.ssh_policy),
-            .None => Option.None,
-        }
+        let st_res: Result<Status, Error> = try { Server.status(server)? }
         let now_wall = wall_ms_i64()
-        let conns = ssh_watch_tick(watch, policy_update, now_wall)
-        close_conn_vec(move conns)
-        cancel_sleep(cancel, SSH_POLICY_POLL_NS.to_i64() / 1_000_000i64)
+        match move st_res {
+            .Ok(st) => {
+                let conns = ssh_watch_tick(watch, Option.Some(st.ssh_policy), now_wall)
+                close_conn_vec(move conns)
+                cancel_sleep(cancel, SSH_POLICY_POLL_NS.to_i64() / 1_000_000i64)
+            }
+            .Err(err) => {
+                // A failed status read fails closed: deny new logins and revoke all watches.
+                let conns = ssh_watch_tick(watch, Option.Some(Option.None), now_wall)
+                close_conn_vec(move conns)
+                match err {
+                    Error.Closed => break,
+                    Error.NotRunning => break,
+                    _ => cancel_sleep(cancel, SSH_POLICY_POLL_NS.to_i64() / 1_000_000i64)
+                }
+            }
+        }
     }
     let left = watch_drain_conns(watch)
     close_conn_vec(move left)
@@ -906,7 +928,7 @@ priv fn ssh_accept_entry(move a: SSHAcceptArgs) needs { std.sys.Clock } {
             Conn.close(move inner)
             continue
         }
-        if !pending_reserve(pending, peer_ip) {
+        if !pending_reserve(pending, peer.stable_id) {
             Conn.close(move inner)
             continue
         }
@@ -921,15 +943,15 @@ priv fn ssh_accept_entry(move a: SSHAcceptArgs) needs { std.sys.Clock } {
         match move sent {
             .Ok(()) => {}
             .Err(.Full { item }) => {
-                let SSHHandshakeJob { conn, seed, peer: _, peer_ip: jip, deadline_ns: _ } = move item
-                pending_release(pending, jip)
+                let SSHHandshakeJob { conn, seed, peer: jpeer, peer_ip: _, deadline_ns: _ } = move item
+                pending_release(pending, jpeer.stable_id)
                 let mut_seed = seed
                 std.mem.volatile_zero(mut mut_seed)
                 Conn.close(move conn)
             }
             .Err(.Closed { item }) => {
-                let SSHHandshakeJob { conn, seed, peer: _, peer_ip: jip, deadline_ns: _ } = move item
-                pending_release(pending, jip)
+                let SSHHandshakeJob { conn, seed, peer: jpeer, peer_ip: _, deadline_ns: _ } = move item
+                pending_release(pending, jpeer.stable_id)
                 let mut_seed = seed
                 std.mem.volatile_zero(mut mut_seed)
                 Conn.close(move conn)
@@ -958,15 +980,16 @@ priv fn ssh_worker_entry(move a: SSHWorkerArgs) needs { std.sys.Clock, std.sys.R
             .Err(_) => break,
         }
         let SSHHandshakeJob { conn, seed, peer, peer_ip, deadline_ns } = move job
+        let peer_id: str = peer.stable_id.clone()
         if cancel_requested(cancel) || std.sys.Clock.now() >= deadline_ns {
-            pending_release(pending, peer_ip)
+            pending_release(pending, peer_id)
             let mut_seed = seed
             std.mem.volatile_zero(mut mut_seed)
             Conn.close(move conn)
             continue
         }
         let session_res = ssh_handshake(move conn, seed, move peer, peer_ip, deadline_ns, cancel, server, watch)
-        pending_release(pending, peer_ip)
+        pending_release(pending, peer_id)
         let mut_seed = seed
         std.mem.volatile_zero(mut mut_seed)
         match move session_res {

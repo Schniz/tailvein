@@ -305,7 +305,7 @@ gets a netmap with the Go testnet peer and dials its TCP echo) passes. Node key 
 creates `<state dir>/ssh/ssh_host_ed25519_key` (OpenSSH PEM, 0600) at startup and advertises
 its authorized-keys line in `Hostinfo.SSH_HostKeys`. `listen_ssh` starts one acceptor thread, a
 watch thread and 16 handshake workers: the acceptor resolves `WhoIs`, caps queued and running
-handshakes per source peer (4), then sends the raw `Conn` to a bounded job queue (16 pending);
+handshakes per peer stable ID (4), then sends the raw `Conn` to a bounded job queue (16 pending);
 extra connections are closed. A 120 s login-grace timeout and the listener's cancel flag bound
 each handshake, so a stalled peer does not block `Accept`. The watch thread caches the policy by
 netmap generation and revokes expired or policy-denied sessions independently of app I/O.
