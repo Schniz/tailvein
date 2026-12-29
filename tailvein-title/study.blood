@@ -1,0 +1,781 @@
+/// TAILVEIN title loop. Local axes: nose, ventral, near flank.
+/// Build and render steps are in README.md.
+namespace bloodshot.study
+
+priv fn v(x:f32,y:f32,z:f32) -> bloodshot.V3 { bloodshot.v3(x,y,z) }
+priv fn sin(a:f32) -> f32 { std.f32.sin(a) }
+priv fn cos(a:f32) -> f32 { std.f32.cos(a) }
+priv fn sat(a:f32) -> f32 { ui.clamp01(a) }
+priv fn ramp(a:f32) -> f32 { let b = sat(a); b*b*(3.0-2.0*b) }
+priv fn blend(a:f32,b:f32,f:f32) -> f32 { a+(b-a)*f }
+priv fn joint(o:bloodshot.V3,pitch:f32,yaw:f32) -> bloodshot.Transform3D {
+    bloodshot.Transform3D.at(o).yaw(-yaw).rotated_about(v(0.0,0.0,1.0),-pitch)
+}
+priv fn at(m:bloodshot.Transform3D,x:f32,y:f32,z:f32) -> bloodshot.V3 { m.point(v(x,y,z)) }
+priv fn link(parent:bloodshot.Transform3D,length:f32,pitch:f32,yaw:f32) -> bloodshot.Transform3D {
+    parent.compose(joint(v(length,0.0,0.0),pitch,yaw))
+}
+
+priv struct Pose {
+    sacrum:bloodshot.Transform3D, lumbar:bloodshot.Transform3D, ribs:bloodshot.Transform3D
+    shoulder:bloodshot.Transform3D, neck:bloodshot.Transform3D, atlas:bloodshot.Transform3D
+    skull:bloodshot.Transform3D, breath:f32
+}
+
+// Time-delayed recruitment: head leads, cervical and thoracic joints follow.
+priv fn kick(t:f32) -> f32 {
+    let u = t-6.32
+    let pulse = ramp(u/0.11)*(1.0-ramp((u-1.02)/0.48))
+    pulse*(0.26*sin(7.8*u+0.7)+0.065*sin(27.0*u)+0.035*sin(43.0*u))
+}
+priv fn lift(t:f32) -> f32 {
+    ramp((t-7.36)/0.86)-ramp((t-9.06)/0.72)
+}
+priv fn stare(t:f32) -> f32 { ramp((t-7.87)/0.47)*(1.0-ramp((t-9.06)/0.72)) }
+priv fn sniff(t:f32) -> f32 {
+    let u = t-2.28
+    ramp(u/0.15)*(1.0-ramp((u-0.58)/0.38))*sin(u*20.0)
+}
+priv fn flinch(t:f32) -> f32 { ramp((t-5.26)/0.13)-ramp((t-5.39)/0.52) }
+priv fn pose(t:f32) -> Pose {
+    let phase = t*4.2-4.1609*ramp((t-8.45)/1.51)
+    let breath = sin(phase+0.24*sin(2.52167*t))
+    let b = sin(phase-0.462)
+    let turn = ramp((t-1.5)/1.6)-ramp((t-3.7)/1.55)
+    let root = joint(v(232.0+1.4*b,201.0-1.3*b,0.0),0.97+0.017*b,0.0)
+    let lumbar = link(root,37.0,-0.36+0.011*b+0.06*flinch(t-0.13),0.0)
+    let ribs = link(lumbar,43.0,-0.28+0.035*kick(t-0.17)+0.053*lift(t-0.18),0.018*turn)
+    let shoulder = link(ribs,46.0,0.13+0.018*breath+0.13*kick(t-0.115)+0.07*lift(t-0.14),0.05*lift(t-0.16))
+    let neck = link(shoulder,28.0,0.15+0.26*kick(t-0.072)+0.115*lift(t-0.08),0.16*lift(t-0.1)+0.047*turn)
+    let atlas = link(neck,22.0,-0.14+0.32*kick(t-0.032)+0.11*lift(t-0.04),0.26*lift(t-0.035)+0.104*turn)
+    let pitch = -0.47-0.04*breath+0.065*sniff(t)+0.14*flinch(t)+0.61*kick(t)+0.42*lift(t)
+    let forward = at(atlas,1.0,0.0,0.0).sub(atlas.origin)
+    let elevation = std.f32.atan2(-forward.y,std.f32.sqrt(forward.x*forward.x+forward.z*forward.z))
+    let skull = bloodshot.Transform3D.at(at(atlas,16.0,0.0,0.0))
+        .rotated_about(v(0.0,0.0,1.0),blend(-elevation-pitch,0.035,stare(t)))
+        .rotated_about(v(0.0,1.0,0.0),blend(-0.29*turn-1.45*lift(t)+0.23*kick(t-0.04),-1.5707963,stare(t)))
+    return Pose { sacrum:root,lumbar,ribs,shoulder,neck,atlas,skull,breath }
+}
+
+// Bend in the pole plane without changing the lengths of either link.
+priv fn hinge(a:bloodshot.V3,b:bloodshot.V3,pole:bloodshot.V3,l:f32,r:f32) -> bloodshot.V3 {
+    let axis = b.sub(a).unit()
+    let d = a.distance(b)
+    let x = (l*l-r*r+d*d)/(2.0*d)
+    let h = std.f32.sqrt(std.num.max(0.0f32,l*l-x*x))
+    a.add(axis.mul(x)).add(pole.sub(axis.mul(pole.dot(axis))).unit().mul(h))
+}
+
+priv fn section(q:bloodshot.V3,w:f32,d:f32) -> bloodshot.Sweep3D { bloodshot.section3d(q,w,d) }
+priv fn round(q:bloodshot.V3,w:f32) -> bloodshot.Sweep3D { section(q,w,w) }
+priv struct Model {
+    coat:bloodshot.Mesh3D = bloodshot.Mesh3D {}
+    hide:bloodshot.Mesh3D = bloodshot.Mesh3D {}
+    onyx:bloodshot.Mesh3D = bloodshot.Mesh3D {}
+    highlight:bloodshot.Mesh3D = bloodshot.Mesh3D {}
+}
+priv fn oval(mut m:bloodshot.Mesh3D,frame:bloodshot.Transform3D,q:bloodshot.V3,x:f32,y:f32,z:f32) {
+    m.push_mesh(bloodshot.Mesh3D.sphere(1.0,0),frame.compose(bloodshot.Transform3D.at(q).scaled(x,y,z)))
+}
+priv fn limbs(mut m:Model,q:Pose,t:f32,s:f32,portrait:bool) {
+    let z = v(0.0,0.0,1.0)
+    let hip = at(q.sacrum,7.0,0.0,s*32.0)
+    let heel = v(248.0-17.0*s,if portrait { 274.0+3.0*s } else { 280.0+6.0*s },s*46.0)
+    let knee = hinge(hip,heel,v(1.0,0.0,0.24*s),65.0,62.0)
+    let foot = heel.add(v(50.0,7.0,3.0*s))
+    m.coat.sweep([round(hip.add(v(-21.0,-14.0,-13.0*s)),13.0),round(hip,33.0),round(hip.lerp(knee,0.48),38.0),round(knee,24.0),
+        round(knee.lerp(heel,0.54),14.0),round(heel,7.5)],z,18,4)
+    m.hide.sweep([round(heel.add(v(-6.0,-2.0,0.0)),2.0),round(heel,8.0),section(heel.lerp(foot,0.62),8.0,5.6),section(foot,10.0,4.6)],z,12,4)
+    let shoulder = at(q.shoulder,2.0,8.0,29.0*s)
+    let swing = kick(t-0.18)+0.22*flinch(t-0.09)
+    let reach = if portrait { 0.72f32 } else { 0.03f32 }
+    let elbow = shoulder.add(v(reach-s*0.19+swing*0.3,1.0,0.18*s).unit().mul(45.0))
+    let wrist = elbow.add(v(1.0,0.47+0.18*s+swing,0.12*s).unit().mul(if portrait { 49.0f32 } else { 37.0f32 }))
+    let paw = wrist.add(v(0.41+0.33*kick(t-0.22),1.0,0.05*s).unit().mul(18.0))
+    m.coat.sweep([round(shoulder.add(v(-10.0,-26.0,-14.0*s)),7.0),round(shoulder,19.0),round(shoulder.lerp(elbow,0.55),17.0),round(elbow,12.0),
+        round(elbow.lerp(wrist,0.56),10.0),round(wrist,6.0)],z,14,4)
+    m.hide.sweep([round(wrist,6.5),section(paw,8.0,4.3)],z,10,3)
+    for i in 0..5 {
+        let f = i.to_f32()-2.0
+        let toe = foot.add(v(21.0-f*f*1.9,f*1.4,f*5.1))
+        m.hide.sweep([round(foot.add(v(-5.0,0.0,f*3.2)),3.2),round(toe,2.1),
+            round(toe.add(v(6.0,3.0,0.0)),0.21)],z,6,3)
+        if i==4 { continue }
+        let tip = paw.add(v(3.5*f+1.5,11.0-f*f,f*4.0))
+        m.hide.sweep([round(paw.add(v(0.0,-2.0,f*2.4)),2.4),round(tip,1.6),
+            round(tip.add(v(-4.0,5.0,0.0)),0.17)],z,6,3)
+    }
+}
+
+priv fn sculpt(q:Pose,t:f32,portrait:bool) -> Model {
+    let m = Model {}
+    let h = q.skull
+    let z = v(0.0,0.0,1.0)
+    // Build the skin from the live chain. Shared rings across the shoulders
+    // keep the surface continuous through cervical flexion and axial twist.
+    let chest = 43.0+q.breath*1.6
+    m.coat.sweep([round(at(q.sacrum,-43.0,0.0,0.0),3.0),round(at(q.sacrum,-31.0,0.0,0.0),37.0),
+        section(q.sacrum.origin,49.0,54.0),section(q.lumbar.origin,55.0,66.0),
+        section(q.ribs.origin,52.0,if portrait { 71.0f32 } else { 65.0f32 }),section(q.shoulder.origin,chest,53.0),
+        section(q.neck.origin,37.0,42.0),section(q.atlas.origin,33.0,37.0),
+        section(h.origin,33.0,36.0),section(at(h,27.0,-2.0,0.0),36.0,36.0),
+        section(at(h,47.0,-3.0,0.0),32.0,31.0),section(at(h,68.0,0.0,0.0),24.0,22.0),
+        section(at(h,85.0,1.0,0.0),17.0,14.0),round(at(h,96.0,0.0,0.0),5.0)],z,36,5)
+    if portrait {
+        oval(mut m.onyx,h,v(93.0,-2.1,0.0),5.3,5.0,8.8)
+        oval(mut m.coat,h,v(65.0,14.0,0.0),21.0,10.0,17.0)
+    } else { oval(mut m.onyx,h,v(95.0,-1.5,0.0),6.7,5.6,9.0) }
+    for s in [-1.0f32,1.0] {
+        limbs(mut m,q,t,s,portrait)
+        oval(mut m.coat,h,v(72.0,7.0,13.0*s),19.0,12.0,12.0)
+        if portrait {
+            oval(mut m.coat,h,v(46.0,-20.0,27.0*s),14.0,5.5,6.0)
+            oval(mut m.coat,h,v(44.0,4.0,29.0*s),17.0,10.0,5.0)
+        }
+        oval(mut m.onyx,h,v(46.0,-13.0,29.5*s),8.0,6.9,5.4)
+        oval(mut m.highlight,h,v(47.0,-15.0,34.4*s),1.9,1.1,1.3)
+        let ear = h.compose(joint(v(3.0-7.0*s,-17.0,24.0*s),
+            0.22+0.29*s+0.22*sniff(t-0.045*s)+kick(t-0.056)-kick(t),-0.3*s))
+        oval(mut m.hide,ear,v(-3.0,-14.0,0.0),17.0,23.0,4.0)
+        if portrait {
+            if s<0.0 { continue }
+            for i in 0..12 {
+                let f = i.to_f32()/11.0
+                let a = -1.76+3.94*f+0.09*sin(18.0*f)
+                let r = 51.0+14.0*cos(22.0*f)
+                let root = v(73.0+6.0*sin(f*3.14),-5.0+16.0*f,24.0)
+                let end = root.add(v(r*cos(a),r*sin(a),41.0))
+                let mid = root.lerp(end,0.52).add(v(5.0*sin(a),-6.0*cos(a),7.0))
+                m.onyx.sweep([round(h.point(root),0.31),round(h.point(mid),0.22),
+                    round(h.point(end),0.045)],z,5,6)
+            }
+            continue
+        }
+        m.hide.sweep([round(at(ear,10.0,-3.0,s*1.0),3.0),round(at(ear,10.5,-24.0,s*2.0),2.6),
+            round(at(ear,-1.0,-36.0,s*2.0),2.2),round(at(ear,-16.0,-29.0,s*2.0),2.5),
+            round(at(ear,-17.0,-12.0,s*2.0),2.5),round(at(ear,-8.0,0.0,s*1.0),3.4)],z,9,4)
+        for i in 0..10 {
+            let f = i.to_f32()/9.0
+            m.onyx.sweep([round(at(h,80.0-f*7.0,f*8.0,s*18.0),0.44),
+                round(at(h,88.0-f*26.0,(f-0.4)*28.0,s*42.0),0.34),
+                round(at(h,122.0-f*93.0,(f-0.45)*82.0+kick(t-0.07)*16.0,s*78.0),0.055)],z,4,4)
+        }
+    }
+    // Follow the sacrum. Propagate the counterstroke down fixed-length
+    // links, with a delayed opposite impulse as the shoulders recover.
+    let tip = at(q.sacrum,-26.0,-9.0,0.0)
+    let tail:Vec<bloodshot.Sweep3D> = [round(tip,12.0)]
+    let rest = at(pose(0.0).sacrum,-26.0,-9.0,0.0)
+    let neutral = balance(0.0)
+    for d in [v(176.0,252.0,6.0),v(169.0,294.0,14.0),
+        v(200.0,318.0,33.0),v(262.0,323.0,40.0),v(352.0,299.0,27.0),v(399.0,299.0,10.0),v(441.0,316.0,-7.0)] {
+        let f = tail.len().to_f32()/7.0
+        let lag = t-0.04-0.36*f
+        let now = balance(lag)
+        let impulse = now.sub(balance(lag-0.14)).mul(0.93).add(now.sub(neutral).mul(0.39))
+        let wave = sin(3.78251*t-6.0*f)
+        let target = d.add(v(-impulse.x*0.53,-impulse.y*0.74+6.0*wave,-impulse.z+13.0*wave).mul(f))
+        tip = tip.add(target.sub(tip).unit().mul(d.distance(rest)))
+        rest = d
+        tail.push(round(tip,12.0-11.6*f))
+    }
+    m.hide.sweep(tail,z,15,6)
+    m
+}
+
+priv fn balance(t:f32) -> bloodshot.V3 {
+    let q = pose(t)
+    at(q.skull,59.0,0.0,0.0).lerp(q.shoulder.origin,0.21).sub(q.sacrum.origin)
+}
+
+priv struct Surface {
+    depth:Vec<f32> = Vec.filled<f32>(230400,-500.0)
+    light:Vec<f32> = Vec.filled<f32>(230400,0.0)
+    normal:Vec<bloodshot.V3> = Vec.filled<bloodshot.V3>(230400,v(0.0,0.0,0.0))
+    material:Vec<f32> = Vec.filled<f32>(230400,0.0)
+}
+priv fn draw(m:bloodshot.Mesh3D,mut surface:Surface,albedo:f32,offset:bloodshot.V3) {
+    for f in 0..m.indices.len()/3 {
+        let i = m.indices[3*f].to_u64()
+        let j = m.indices[3*f+1].to_u64()
+        let k = m.indices[3*f+2].to_u64()
+        let a = m.positions[i].add(offset)
+        let b = m.positions[j].add(offset)
+        let c = m.positions[k].add(offset)
+        let lo = a.min(b).min(c)
+        let hi = a.max(b).max(c)
+        let u = b.sub(a)
+        let w = c.sub(a)
+        let det = u.x*w.y-w.x*u.y
+        if std.f32.abs(det)<0.00001 { continue }
+        for y in std.num.max(0.0f32,lo.y).to_u64()..std.num.clamp(hi.y+1.0,0.0f32,360.0f32).to_u64() {
+            for x in std.num.max(0.0f32,lo.x).to_u64()..std.num.clamp(hi.x+1.0,0.0f32,640.0f32).to_u64() {
+                let dx = x.to_f32()-a.x
+                let dy = y.to_f32()-a.y
+                let s = (dx*w.y-dy*w.x)/det
+                let r = (dy*u.x-dx*u.y)/det
+                if s<0.0 || r<0.0 || s+r>1.0 { continue }
+                let p = y*640+x
+                let z = a.z+s*u.z+r*w.z
+                if z<=surface.depth[p] { continue }
+                surface.depth[p] = z
+                let n = m.normals[i].mul(1.0-s-r).add(m.normals[j].mul(s)).add(m.normals[k].mul(r)).unit()
+                let key = sat(-0.83*n.y+0.4*n.x+0.32*n.z)
+                let edge = 1.0-std.f32.abs(n.z)
+                surface.normal[p] = n
+                surface.material[p] = albedo
+                surface.light[p] = albedo*(0.11+0.58*key+0.56*edge*edge)+2.0
+            }
+        }
+    }
+}
+priv fn animal(q:Pose,t:f32,offset:bloodshot.V3,portrait:bool) -> Surface {
+    let m = sculpt(q,t,portrait)
+    let l = Surface {}
+    draw(m.coat,mut l,90.0,offset)
+    draw(m.hide,mut l,139.0,offset)
+    draw(m.onyx,mut l,14.0,offset)
+    draw(m.highlight,mut l,880.0,offset)
+    l
+}
+priv fn byte(x:f32) -> u8 { std.num.clamp(x,0.0f32,255.0f32).to_u8() }
+priv struct Plates { air:Vec<u8>,base:Vec<u8>,clean:Vec<u8>,cut:Vec<u8> }
+priv fn plate(path:str) -> Vec<u8> needs { bloodshot.Host } fails { bloodshot.Error } {
+    let img = bloodshot.decode_image_rgba(path)?
+    if img.width!=1920 || img.height!=1080 { fail bloodshot.err(.Io,"Invalid plate: $path") }
+    img.rgba
+}
+// Reconstruct the wake from recent joint displacements, so a random seek
+// and a sequential render give the same eddies.
+priv fn wake(t:f32) -> Vec<bloodshot.V3> {
+    let points:Vec<bloodshot.V3> = []
+    let motion:Vec<bloodshot.V3> = []
+    for i in 0..12 {
+        let age = i.to_f32()*0.065
+        let q = pose(t-age)
+        let a = pose(t-age-0.065)
+        let weight = 1.0-age/0.78
+        let head = at(q.skull,62.0,0.0,0.0)
+        points.push(head.add(v(-48.0,-19.0,0.0).mul(age)))
+        motion.push(head.sub(at(a.skull,62.0,0.0,0.0)).mul(weight))
+        points.push(q.shoulder.origin.add(v(-77.0,-28.0,0.0).mul(age)))
+        motion.push(q.shoulder.origin.sub(a.shoulder.origin).mul(weight))
+    }
+    let field:Vec<bloodshot.V3> = []
+    let noise = bloodshot.Noise { seed:137 }
+    for j in 0..121 {
+        let y = j.to_f32()*3.0
+        for i in 0..215 {
+            let x = i.to_f32()*3.0
+            let dx = 0.0f32
+            let dy = 0.0f32
+            for k in 0..points.len() {
+                let u = (x-points[k].x)/76.0
+                let h = (y-points[k].y)/61.0
+                let w = 1.0/(1.0+u*u+h*h)
+                let swirl = (u*motion[k].y-h*motion[k].x)*w*2.7
+                dx += w*w*(motion[k].x-h*swirl)
+                dy += w*w*(motion[k].y+u*swirl)
+            }
+            let a = (x-dx+27.0*t)*0.014
+            let b = (y-dy+13.0*t)*0.017
+            let f = noise.fbm3(a,b,0.23*t,4)
+            let g = noise.fbm3(a+5.2,b+0.84*f,0.17*t,4)
+            let c = noise.curl2(a+0.56*g,b+0.52*f)
+            let ridge = noise.fbm3(a+0.82*g+0.07*c.x,b+0.95*f+0.07*c.z,0.18*t,4)
+            field.push(v(x-dx+26.0*f+2.3*c.x,y-dy+24.0*g+2.3*c.z,ridge))
+        }
+    }
+    // Advect ribbons from the moving back and ears. Each point remembers
+    // the pose at emission, then rolls up in the same field as the clouds.
+    for j in 0..135 {
+        let u = j.to_f32()/134.0
+        let q = pose(t-u*1.24)
+        for id in 0..10 {
+            let seed = id.to_f32()*2.39
+            let a = id.to_f32()/9.0
+            let root = at(q.lumbar,0.0,-49.0,0.0).lerp(at(q.skull,3.0,-26.0,0.0),a)
+            let sign = if id%2==0 { 1.0f32 } else { -1.0f32 }
+            let theta = seed+sign*(u*u*10.0+t*1.17)
+            let radius = (16.0+11.0*sin(seed))*ramp(u*2.7)*(1.0-0.82*ramp((u-0.63)/0.37))
+            let x = root.x-(126.0+49.0*sin(seed))*ramp(u*1.39)+radius*cos(theta)
+            let y = root.y+12.0-43.0*u+14.0*sin(seed+u*5.0-t)*u+radius*sin(theta)
+            let f = flow(field,std.num.clamp(x,0.0f32,639.0f32).to_u64(),std.num.clamp(y,0.0f32,359.0f32).to_u64())
+            let cx = (x+0.33*(x-f.x))/3.0
+            let cy = (y+0.33*(y-f.y))/3.0
+            let r = 0.88+3.0*(1.0-u)*(1.0-u)
+            for h in std.num.max(0.0f32,cy-r).to_u64()..std.num.clamp(cy+r+1.0,0.0f32,121.0f32).to_u64() {
+                for w in std.num.max(0.0f32,cx-r).to_u64()..std.num.clamp(cx+r+1.0,0.0f32,215.0f32).to_u64() {
+                    let dx = w.to_f32()-cx
+                    let dy = h.to_f32()-cy
+                    let fall = sat(1.0-(dx*dx+dy*dy)/(r*r))
+                    field[h*215+w].z -= fall*fall*0.23*ramp(t-0.45)*ramp((1.0-u)*4.0)/r
+                }
+            }
+        }
+    }
+    field
+}
+priv fn flow(field:[bloodshot.V3],x:u64,y:u64) -> bloodshot.V3 {
+    let k = y/3*215+x/3
+    let s = (x%3).to_f32()/3.0
+    field[k].lerp(field[k+1],s).lerp(field[k+215].lerp(field[k+216],s),(y%3).to_f32()/3.0)
+}
+priv fn contact(x:f32,y:f32) -> f32 {
+    let u = sat((1558.0-x)/1218.0)
+    let arc = 442.0f32+494.0*u-238.0*u*u
+    5.28+0.18*(u+0.48*(u-ramp(u))+0.12*u*u*u*u)+(y-arc)*0.00017
+}
+priv fn effects(mut rgb:Vec<bloodshot.V3>,q:Pose,t:f32,offset:bloodshot.V3,sky:[bloodshot.V3]) {
+    if t>5.25 && t<5.92 {
+        for i in 0..470 {
+            let u = i.to_f32()/470.0
+            let x = 1558.0-1218.0*u
+            let seed = i.to_f32()*71.73
+            let y = 442.0+494.0*u-238.0*u*u+37.0*sin(seed)
+            let age = t-contact(x,y)
+            let e = sat(1.0-age/(0.21+0.18*cos(seed)))
+            if age<0.0 || e<=0.0 { continue }
+            let px = x/3.0-age*(152.0+128.0*cos(seed*2.3))+offset.x+12.0
+            let py = y/3.0+age*(97.0*sin(seed*1.2)-60.0+156.0*age)+offset.y+3.0
+            if px<3.0 || py<3.0 { continue }
+            for j in (py-2.0).to_u64()..(py+3.0).to_u64() {
+                for k in (px-2.0).to_u64()..(px+3.0).to_u64() {
+                    let dx = k.to_f32()-px
+                    let dy = j.to_f32()-py
+                    let p = j*640+k
+                    rgb[p] = rgb[p].add(v(375.0,153.0,48.0).mul(e*e/(1.0+4.0*(dx*dx+dy*dy))))
+                }
+            }
+        }
+    }
+    if t<5.76 { return }
+    let aim = stare(t)
+    let spread = ramp((t-8.39)/0.64)*aim
+    for s in [1.0f32,-1.0] {
+        let eye = at(q.skull,47.0,-15.0,34.4*s).add(offset)
+        let visibility = if s>0.0 { 1.0f32 } else { ramp((lift(t)-0.73)/0.2) }
+        if visibility<=0.0 { continue }
+        let angle = lift(t)*(1.55+0.21*s)+kick(t)*1.04+0.19*kick(t-0.055)
+        let ax = cos(angle)
+        let ay = -sin(angle)
+        let fire = ramp((t-6.06)/0.08)
+        for j in 0..360 {
+            for i in 0..640 {
+                let x = i.to_f32()-eye.x
+                let y = j.to_f32()-eye.y
+                let d = std.num.clamp(x*ax+y*ay,0.0f32,fire*540.0*(1.0-aim))
+                let r = 1.35+aim*2.3+d*0.003
+                let a = x-d*ax
+                let b = y-d*ay
+                let h = (a*a+b*b)/(r*r)
+                let l = fire/(1.0+0.32*h)
+                let glow = ramp((t-5.76)/0.29)/(1.0+(x*x+y*y)/81.0)
+                let p = j*640+i
+                if sky.len()>0 {
+                    let mist = sky[p]
+                    let scatter = (0.19+0.81*mist.x+mist.y)/(1.0+(a*a+b*b)/(420.0+4.0*r*r))
+                    let spill = ramp((t-5.76)/0.33)/(1.0+(x*x+y*y)/1100.0)
+                    rgb[p] = rgb[p].add(v(45.0,14.0,9.0).mul(visibility*(scatter*fire+spill)*(1.0-0.66*aim)))
+                }
+                rgb[p] = rgb[p].add(v(242.0,57.0,24.0).mul(visibility*(glow+l)))
+                    .add(v(140.0,201.0,194.0).mul(visibility*(sat(1.0-h)*fire+spread*l)))
+                if aim>0.0 {
+                    // Looking down the beam: the projected shaft collapses
+                    // into the pupil. Its scattered light saturates red first.
+                    let width = 8.0+spread*spread*204.0
+                    let dist = (x*x+y*y)/(width*width)
+                    let flare = aim*(0.14+1.9*spread+8.0*spread*spread*spread)
+                    let energy = flare/(1.0+dist)
+                    let streak = aim*(0.085+spread)/(1.0+x*x/7600.0+y*y/3.2)
+                    rgb[p] = rgb[p].add(v(346.0,103.0,71.0).mul(streak))
+                        .add(v(510.0,48.0+139.0*spread*spread,29.0+147.0*spread*spread).mul(energy))
+                }
+            }
+        }
+    }
+}
+priv fn expose(p:Plates,field:[bloodshot.V3],t:f32,rig:bool,offset:bloodshot.V3,mut sum:Vec<bloodshot.V3>) {
+    let q = pose(t)
+    let surface = animal(q,t,offset,false)
+    let l = surface.light.view_of()
+    let rgb = Vec.filled<bloodshot.V3>(230400,v(0.0,0.0,0.0))
+    for y in 0..360 {
+        for x in 0..640 {
+            let i = y*640+x
+            let fx = x.to_f32()
+            let fy = y.to_f32()
+            if rig {
+                let c = if l[i]>0.0 { l[i]*1.46 } else { 181.0f32-fy*0.16 }
+                rgb[i] = v(c*1.04,c,c*0.98)
+                continue
+            }
+            let f = flow(field,x,y)
+            let k = 4*((3*y+1)*1920+3*x+1)
+            let j = 4*(std.num.clamp(f.y*3.0,0.0f32,1079.0f32).to_u64()*1920+std.num.clamp(f.x*3.0,0.0f32,1919.0f32).to_u64())
+            let air = p.air[j].to_f32()*(0.88+0.43*f.z+0.23*sin(f.z*7.0))
+            let show = ramp((t-0.44+f.z*0.31)/1.42)
+            let dissolve = ramp((341.0-fx)/150.0)
+            let fog = ramp(0.47+f.z*1.55)*dissolve
+            let opacity = if l[i]>0.0 { show*(1.0-0.87*fog) } else { 0.0f32 }
+            let wakeInk = ramp((fy-38.0)/64.0)*ramp((295.0-fy)/71.0)*ramp((342.0-fx)/90.0)*ramp((fx-48.0)/115.0)
+            let smoke = air*(1.0-show*wakeInk*ramp(0.51-f.z*2.3)*0.88)
+            let shade = l[i]*(0.57+0.15*f.z)
+            let bg = v(smoke+9.0,smoke*0.102+5.0,smoke*0.135+9.0).lerp(v(shade+4.0,shade*0.32+3.0,shade*0.37+5.0),opacity)
+            let age = t-contact(fx*3.0,fy*3.0)
+            let cut = ramp(age*140.0+0.5)
+            let title = blend(p.clean[k].to_f32(),p.cut[k].to_f32(),cut)
+            let core = ramp((p.clean[k].to_f32()-135.0)/70.0)
+            let halo = std.num.max(0.0f32,title-p.base[k].to_f32())
+            let flash = sat(1.0-std.f32.abs(age)*37.0)*sat((p.clean[k].to_f32()-title)/80.0)
+            let metal = bg.add(v(1.0,0.045,0.04).mul(halo)).lerp(v(title,title*0.127,title*0.087),core)
+            rgb[i] = bg.lerp(metal,show).add(v(340.0,268.0,192.0).mul(flash))
+        }
+    }
+    if !rig { effects(mut rgb,q,t,offset,[]) }
+    for i in 0..230400 { sum[i] = sum[i].add(rgb[i].clamp(v(0.0,0.0,0.0),v(255.0,255.0,255.0))) }
+}
+priv fn movie(dst:str,preview:bool,rig:bool) needs { bloodshot.Host,std.sys.Fs,std.sys.Process } fails { bloodshot.Error } {
+    let p = Plates { air:plate("f243.png")?,base:plate("f180.png")?,clean:plate("f210.png")?,cut:plate("f240.png")? }
+    let art = bloodshot.decode_image_rgba("art.jpg")?
+    if art.width!=2000 || art.height!=1074 { fail bloodshot.err(.Io,"Expected 2000x1074 artwork") }
+    let letters = lettering(p)
+    let spec = bloodshot.CanvasSpec { width_px:bloodshot.EvenPx(640),height_px:bloodshot.EvenPx(360),fps:bloodshot.Fps(30u32),..bloodshot.CanvasSpec.hd1080p60() }
+    let enc = bloodshot.Encoder.open(dst,spec,[],bloodshot.RenderOptions {
+        backend:.AvFoundation,format:.Mp4H264,video_bitrate_kbps:5000,keyframe_interval:30
+    })?
+    let out = Vec.filled<u8>(640*360*4,255)
+    let count = if preview { 8u64 } else { 300u64 }
+    let samples = [237u64,244,251,255,259,264,270,285]
+    for i in 0..count {
+        let source = if preview { samples[i] } else { i }
+        let time = source.to_f32()/30.0
+        let t = if time>=9.1 && !rig { time-299.0/30.0 } else { time }
+        let field = wake(t)
+        let sum = Vec.filled<bloodshot.V3>(230400,v(0.0,0.0,0.0))
+        let n = if (t>5.24 && t<5.65) || (t>6.32 && t<8.22) { 7u64 } else { 4u64 }
+        let veil = wisps(pose(t),t)
+        let sky = if rig { Vec.with_capacity<bloodshot.V3>(0) } else { fogPreview(field,t) }
+        for a in 0..n {
+            let u = (a.to_f32()+0.5)/n.to_f32()-0.5
+            let dt = t+u*0.024
+            let offset = v(u,((a*3)%n).to_f32()/n.to_f32()-0.5,0.0)
+            if rig { expose(p,field,dt,true,offset,mut sum) }
+            else { look(p,art.rgba,field,veil,letters,sky,pose(dt),dt,offset.add(v(-12.0,-3.0,0.0)),mut sum,9) }
+        }
+        let afterimage = if rig || time<9.1 { 0.0f32 } else { 1.0-ramp((time-9.1)/0.86666) }
+        for k in 0..230400 {
+            let c = sum[k].mul(1.0/n.to_f32()).lerp(v(255.0,255.0,255.0),afterimage)
+            out[4*k] = byte(c.z)
+            out[4*k+1] = byte(c.y)
+            out[4*k+2] = byte(c.x)
+        }
+        try { enc.write_frame(out)? } catch {
+            e => { enc.abort(); fail e }
+        }
+    }
+    enc.close()?
+}
+// Profile projection in eye-relative coordinates. Keep the title out of
+// the texture and fade the painted cheek into the procedural guard hairs.
+priv fn pigment(art:[u8],x:f32,y:f32) -> bloodshot.V3 {
+    let u = std.num.clamp(1311.0+2.99*x,1000.0f32,1520.0f32)
+    let h = std.num.clamp(214.0+3.12*y+0.24*x,16.0f32,393.0f32)
+    let k = 4*(h.to_u64()*2000+u.to_u64())
+    v(art[k].to_f32(),art[k+1].to_f32(),art[k+2].to_f32())
+}
+priv fn wisps(q:Pose,t:f32) -> Vec<f32> {
+    let veil = Vec.filled<f32>(230400,0.0)
+    for id in 0..7 {
+        let seed = id.to_f32()*2.41
+        let anchor = q.lumbar.origin.lerp(q.neck.origin,id.to_f32()/6.0)
+        for j in 0..430 {
+            let u = j.to_f32()/430.0
+            let curl = ramp((u-0.41)/0.59)
+            let angle = seed+t*0.48+curl*5.6
+            let r = (22.0+11.0*sin(seed))*ramp(u*2.5)*(1.0-0.63*curl)
+            let x = anchor.x-10.0-(121.0+42.0*cos(seed))*ramp(u*1.23)+r*cos(angle)
+            let y = anchor.y-20.0-(26.0+21.0*sin(seed))*ramp(u*1.36)+r*sin(angle)+10.0*sin(13.0*u+seed+t)
+            let width = 1.0+(1.0-u)*(12.0+5.5*sin(17.0*u+seed))
+            for h in std.num.max(0.0f32,y-width).to_u64()..std.num.clamp(y+width+1.0,0.0f32,360.0f32).to_u64() {
+                for w in std.num.max(0.0f32,x-width).to_u64()..std.num.clamp(x+width+1.0,0.0f32,640.0f32).to_u64() {
+                    let dx = w.to_f32()-x
+                    let dy = h.to_f32()-y
+                    let d = sat(1.0-(dx*dx+dy*dy)/(width*width))
+                    let ridge = 0.19+0.43*ramp((d-0.59)*5.0)+0.38*ramp((d-0.92)*15.0)
+                    veil[h*640+w] += ridge*d*ramp((1.0-u)*4.0)*0.32/width
+                }
+            }
+        }
+    }
+    veil
+}
+// Downsample the emissive face separately from the light it casts.
+priv fn lettering(p:Plates) -> Vec<bloodshot.V3> {
+    let mask = Vec.filled<f32>(230400,0.0)
+    let horizontal = Vec.filled<f32>(230400,0.0)
+    let result = Vec.filled<bloodshot.V3>(230400,v(0.0,0.0,0.0))
+    for y in 122..280 {
+        for x in 96..548 {
+            for h in 0..3 {
+                for w in 0..3 {
+                    let k = 4*((3*y+h)*1920+3*x+w)
+                    mask[640*y+x] += ramp((p.clean[k].to_f32()-138.0)/68.0)/9.0
+                }
+            }
+        }
+    }
+    for radius in [5u64,19,43] {
+        let weight = 1.0/((radius+1).to_f32()*(radius+1).to_f32())
+        for y in 122..280 {
+            for x in 48..594 {
+                let i = y*640+x
+                horizontal[i] = mask[i]*(radius+1).to_f32()*weight
+                for d in 1..radius+1 {
+                    horizontal[i] += (mask[i-d]+mask[i+d])*(radius+1-d).to_f32()*weight
+                }
+            }
+        }
+        for y in 76..316 {
+            for x in 48..594 {
+                let i = y*640+x
+                let glow = horizontal[i]*(radius+1).to_f32()*weight
+                for d in 1..radius+1 {
+                    glow += (horizontal[i-640*d]+horizontal[i+640*d])*(radius+1-d).to_f32()*weight
+                }
+                result[i].x = mask[i]
+                if radius==5 { result[i].y = glow } else { result[i].z += glow }
+            }
+        }
+    }
+    result
+}
+// The camera and light are fixed for this study. Cache the cloud integral
+// once, independent of the subpixel samples used by the hair and whiskers.
+priv fn atmosphere(field:[bloodshot.V3],t:f32) -> Vec<bloodshot.V3> {
+    let layer:Vec<bloodshot.V3> = []
+    for y in 0..360 {
+        for x in 0..640 {
+            let f = flow(field,x,y)
+            layer.push(plume(blend(x.to_f32(),f.x,0.39),blend(y.to_f32(),f.y,0.39),t))
+        }
+    }
+    layer
+}
+priv fn fogPreview(field:[bloodshot.V3],t:f32) -> Vec<bloodshot.V3> {
+    let grid:Vec<bloodshot.V3> = []
+    for y in 0..121 {
+        for x in 0..215 {
+            let f = field[y*215+x]
+            grid.push(plume(blend(x.to_f32()*3.0,f.x,0.39),blend(y.to_f32()*3.0,f.y,0.39),t))
+        }
+    }
+    let sky:Vec<bloodshot.V3> = []
+    for y in 0..360 {
+        for x in 0..640 { sky.push(flow(grid,x,y)) }
+    }
+    sky
+}
+priv fn look(p:Plates,art:[u8],field:[bloodshot.V3],veil:[f32],letters:[bloodshot.V3],sky:[bloodshot.V3],q:Pose,t:f32,offset:bloodshot.V3,mut sum:Vec<bloodshot.V3>,phase:u64) {
+    let s = animal(q,t,offset,true)
+    let eye = at(q.skull,46.0,-13.0,29.5).add(offset)
+    let rgb = Vec.filled<bloodshot.V3>(230400,v(0.0,0.0,0.0))
+    let axis = q.skull.x
+    let pitch = std.f32.atan2(axis.y,axis.x)
+    let cs = cos(pitch)
+    let sn = sin(pitch)
+    let profile = 1.0-ramp((lift(t)-0.19)/0.5)
+    let anchor = q.ribs.origin.add(offset)
+    let noise = bloodshot.Noise { seed:413 }
+    for y in 0..360 {
+        for x in 0..640 {
+            let i = y*640+x
+            let fx = x.to_f32()
+            let fy = y.to_f32()
+            let neck = ramp((fx-anchor.x-6.0)/78.0)*ramp((178.0-fy)/53.0)
+            let u = blend(fx-anchor.x-140.0,(fx-eye.x)*cs+(fy-eye.y)*sn,neck)
+            let h = blend(fy-anchor.y+58.0,(fy-eye.y)*cs-(fx-eye.x)*sn,neck)
+            let f = if phase<9 {
+                let gx = (x*3+phase%3+8)/9
+                let gy = (y*3+phase/3+8)/9
+                let ix = if gx>0 { gx-1 } else { 0u64 }
+                let iy = if gy>0 { gy-1 } else { 0u64 }
+                let tx = sat((fx+(phase%3).to_f32()/3.0-0.33333)/3.0-ix.to_f32())
+                let ty = sat((fy+(phase/3).to_f32()/3.0-0.33333)/3.0-iy.to_f32())
+                let b = iy*215+ix
+                field[b].lerp(field[b+1],tx).lerp(field[b+215].lerp(field[b+216],tx),ty)
+            } else { flow(field,x,y) }
+            let j = 4*(std.num.clamp(f.y*3.0,0.0f32,1079.0f32).to_u64()*1920+std.num.clamp(f.x*3.0,0.0f32,1919.0f32).to_u64())
+            let cloud = noise.fbm3(fx*0.029,fy*0.034,f.z*0.6,5)
+            let dx = (fx-339.0)/301.0
+            let dy = (fy-176.0)/246.0
+            let falloff = sat(1.18-dx*dx-dy*dy)
+            let back = p.air[j].to_f32()
+            let halo = sat(1.0-(fx-eye.x)*(fx-eye.x)/25400.0-(fy-eye.y)*(fy-eye.y)/9500.0)
+            let volume = sky[i]
+            let air = (back*0.37+23.0*falloff+39.0*halo)*(0.73+0.52*volume.z+0.55*cloud+0.26*f.z)
+                +falloff*(81.0*volume.y+9.0*volume.x)*(0.8+0.52*cloud)
+            let bg = v(9.0,7.0,8.0).add(v(1.0,0.145,0.163).mul(std.num.max(0.0f32,air)))
+            let smoke = ramp((fy-19.0)/65.0)*ramp((315.0-fy)/75.0)*ramp((359.0-fx)/117.0)*ramp((fx-53.0)/122.0)
+            let ink = ramp(0.39-f.z*1.21-cloud*0.47)*smoke
+            let color = bg.lerp(v(10.0,6.0,8.0),ink*0.88)
+            let angle = 0.28+0.33*sin(u*0.047+h*0.035)+0.24*cloud
+            let strand = h+angle*4.0+0.15*u+2.1*sin(0.13*u+0.061*h)
+            let grain = noise.simplex2(u*0.096,strand*0.58).value
+            let clump = noise.simplex2(u*0.042,strand*0.146+0.29*grain).value
+            let face = ramp((u+97.0)/51.0)*ramp((61.0-h)/24.0)*profile
+            let tail = ramp((fy-250.0)/44.0)
+            let breakup = ramp((-u-52.0)/114.0)*(1.0-tail)
+            let reach = (3.1+17.0*breakup)*sat(0.4+0.72*grain+0.5*clump)
+            let src = std.num.min(639u64,(fx+reach).to_u64())+640*std.num.clamp(fy+reach*angle,0.0f32,359.0f32).to_u64()
+            let a = if s.material[src]==90.0 && s.material[i]<=0.0 { src } else { i }
+            let mat = s.material[a]
+            if mat>0.0 {
+                let n = s.normal[a]
+                let key = sat(-n.y*0.86+0.4*n.x+0.22*n.z)
+                let rim = sat(1.0-std.f32.abs(n.z))
+                let bounce = sat(n.y)*ramp((fy-87.0)/56.0)*ramp((300.0-fy)/62.0)
+                let wet = sat(n.dot(v(0.39,-0.58,0.71)))
+                let spec = wet*wet*wet*wet
+                let hair = pelage(u,h,n,angle,17.0)
+                let fleck = (0.88+0.23*clump+0.19*grain)*hair.x
+                let value = (6.0+23.0*key+11.0*rim+8.0*bounce)*fleck+hair.y*(11.0+17.0*rim)
+                let coat = v(8.0,5.0,7.0).add(v(1.0,0.43,0.45).mul(value))
+                let paint = pigment(art,u,h)
+                let fur = coat.lerp(paint.mul(0.91+0.36*key+0.16*grain),face*0.89)
+                let alpha = 1.0-breakup*ramp(0.54+0.65*f.z+0.55*cloud-0.3*clump-0.29*hair.z)*0.93
+                if mat==139.0 {
+                    let ear = ramp((102.0-fy)/35.0)*ramp((s.depth[a]+16.0)/28.0)*profile
+                    let scales = 0.87+0.12*sin(fx*2.2+fy*1.1+grain)+0.22*clump
+                    fur = v(9.0,5.0,6.0).add(v(1.0,0.32,0.35).mul((34.0*key+14.0*rim+14.0*spec)*scales))
+                        .lerp(pigment(art,u+1.0,h+4.0).mul(0.94+rim*0.43),ear*0.81)
+                    alpha = 0.94-0.14*tail
+                }
+                if mat==14.0 {
+                    let glass = sat(1.0-u*u/87.0-h*h/58.0)
+                    fur = v(7.0,4.0,5.0).add(v(1.0,0.31,0.27).mul(7.0*spec+15.0*spec*spec*spec))
+                        .lerp(paint,glass*0.72)
+                    alpha = if u>45.0 && h>5.0 && h<21.0 && u<56.0 { 0.93f32 } else { 0.7f32+0.3*glass }
+                    if u>39.0 && h>4.0 && h<19.0 && u<54.0 {
+                        fur = fur.lerp(pigment(art,u+1.0,h-1.0),0.77)
+                    }
+                }
+                if mat>500.0 { fur = v(135.0,39.0,31.0) }
+                color = color.lerp(fur,alpha)
+            }
+            let strandX = std.num.clamp(fx+cloud*3.0+grain*0.6,0.0f32,639.0f32).to_u64()
+            let strandY = std.num.clamp(fy+f.z*4.0+clump*0.8,0.0f32,359.0f32).to_u64()
+            let density = veil[strandY*640+strandX]
+            color = color.lerp(v(6.0,4.0,5.0),density/(density+0.54)*ramp(fy/40.0))
+            let light = letters[i]
+            let spill = if mat>0.0 { 0.54f32 } else { 1.0f32 }
+            let glow = (light.y*81.0+light.z*51.0)*spill
+            let k = if phase<9 { 4*((3*y+phase/3)*1920+3*x+phase%3) } else { 4*((3*y+1)*1920+3*x+1) }
+            let age = t-contact(fx*3.0,fy*3.0)
+            let damage = sat((p.clean[k].to_f32()-p.cut[k].to_f32())/204.0)
+            let heat = sat(1.0-std.f32.abs(age)*31.0)*damage
+            let metal = v(255.0,26.0,23.0).mul(1.0-0.94*damage*ramp(age*140.0+0.5))
+            let mask = if phase<9 { ramp((p.clean[k].to_f32()-138.0)/68.0) } else { light.x }
+            let result = color.add(v(1.0,0.058,0.042).mul(glow)).lerp(metal,mask)
+            let show = ramp((t-0.44+f.z*0.31)/1.42)
+            rgb[i] = bg.lerp(result,show).add(v(340.0,268.0,192.0).mul(heat))
+        }
+    }
+    effects(mut rgb,q,t,offset,sky)
+    for i in 0..230400 { sum[i] = sum[i].add(rgb[i].clamp(v(0.0,0.0,0.0),v(255.0,255.0,255.0))) }
+}
+priv fn still(dst:str) needs { bloodshot.Host,std.sys.Fs,std.sys.Process,std.sys.Stdio } fails { bloodshot.Error } {
+    let t = 5.02f32
+    let q = pose(t)
+    let art = bloodshot.decode_image_rgba("art.jpg")?
+    let veil = wisps(q,t)
+    if art.width!=2000 || art.height!=1074 { fail bloodshot.err(.Io,"Expected 2000x1074 artwork") }
+    let field = wake(t)
+    let p = Plates { air:plate("f243.png")?,base:plate("f180.png")?,clean:plate("f210.png")?,cut:plate("f240.png")? }
+    let sum = Vec.filled<bloodshot.V3>(230400,v(0.0,0.0,0.0))
+    let out = Vec.filled<u8>(921600,255)
+    let letters = lettering(p)
+    let sky = atmosphere(field,t)
+    for a in 0..16 {
+        let offset = v((a%4).to_f32()*0.25-0.375,(a/4).to_f32()*0.25-0.375,0.0)
+        look(p,art.rgba,field,veil,letters,sky,q,t,offset.add(v(-12.0,-3.0,0.0)),mut sum,9)
+    }
+    for i in 0..230400 {
+        let c = sum[i].mul(0.0625)
+        out[i*4] = byte(c.x)
+        out[i*4+1] = byte(c.y)
+        out[i*4+2] = byte(c.z)
+    }
+    bloodshot.save_rgba_png(dst,640,360,out)?
+}
+// Nine interleaved pixel grids sample the scene at 1/3-unit spacing.
+// Only broad lighting and fog are shared between adjacent pixels.
+priv fn fullFrames(worker:str) needs { bloodshot.Host,std.sys.Fs,std.sys.Process } fails { bloodshot.Error } {
+    let p = Plates { air:plate("f243.png")?,base:plate("f180.png")?,clean:plate("f210.png")?,cut:plate("f240.png")? }
+    let art = bloodshot.decode_image_rgba("art.jpg")?
+    if art.width!=2000 || art.height!=1074 { fail bloodshot.err(.Io,"Expected 2000x1074 artwork") }
+    let letters = lettering(p)
+    let out = Vec.filled<u8>(1920*1080*4,255)
+    for i in 0..600 {
+        let lane = i%8
+        if worker=="proof" { if i!=150 { continue } } else if worker!="$lane" { continue }
+        let time = i.to_f32()/60.0
+        let t = if time>=9.1 { time-599.0/60.0 } else { time }
+        let field = wake(t)
+        let veil = wisps(pose(t),t)
+        let sky = fogPreview(field,t)
+        let n = if (t>5.24 && t<5.65) || (t>6.32 && t<8.32) { 7u64 } else { 3u64 }
+        let white = if time<9.1 { 0.0f32 } else { 1.0-ramp((time-9.1)/0.86666) }
+        for phase in 0..9 {
+            let sum = Vec.filled<bloodshot.V3>(230400,v(0.0,0.0,0.0))
+            for a in 0..n {
+                let u = (a.to_f32()+0.5)/n.to_f32()-0.5
+                let dt = t+u*0.012
+                let jitter = ((a*2)%n).to_f32()/n.to_f32()+0.5/n.to_f32()-0.5
+                let offset = v(-12.0+(1.0-(phase%3).to_f32()+u)/3.0,-3.0+(1.0-(phase/3).to_f32()+jitter)/3.0,0.0)
+                look(p,art.rgba,field,veil,letters,sky,pose(dt),dt,offset,mut sum,phase)
+            }
+            for k in 0..230400 {
+                let c = sum[k].mul(1.0/n.to_f32()).lerp(v(255.0,255.0,255.0),white)
+                let j = 4*((k/640*3+phase/3)*1920+(k%640)*3+phase%3)
+                out[j] = byte(c.z)
+                out[j+1] = byte(c.y)
+                out[j+2] = byte(c.x)
+            }
+        }
+        try { std.sys.Fs.write_atomic("hd/f$i.bgra",out.view_of())? } catch {
+            std.sys.IoError { .. } => fail bloodshot.err(.Io,"Cannot write frame $i")
+        }
+    }
+}
+priv fn finish(dst:str,proof:bool) needs { bloodshot.Host,std.sys.Fs,std.sys.Process } fails { bloodshot.Error } {
+    let spec = bloodshot.CanvasSpec { fps:bloodshot.Fps(60u32),..bloodshot.CanvasSpec.hd1080p60() }
+    let enc = bloodshot.Encoder.open(dst,spec,[],bloodshot.RenderOptions {
+        backend:.AvFoundation,format:.Mp4H264,video_bitrate_kbps:40000,keyframe_interval:30
+    })?
+    for i in 0..600 {
+        if proof && i!=150 { continue }
+        let frame = try { std.sys.Fs.read("hd/f$i.bgra")? } catch {
+            std.sys.IoError { .. } => { enc.abort(); fail bloodshot.err(.Io,"Cannot read frame $i") }
+        }
+        try { enc.write_frame(frame.view_of())? } catch { e => { enc.abort(); fail e } }
+    }
+    enc.close()?
+}
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let args = std.os.args()
+        if args.len()==0 { return 2u8 }
+        if args.len()>1 && args[1]=="hd" {
+            return try { fullFrames(args[0])?; 0u8 } catch { e => { std.sys.Stdio.eprintln(e.detail); 1u8 } }
+        }
+        if args.len()>1 && args[1]=="finish" {
+            return try { finish(args[0],args.len()>2)?; 0u8 } catch { e => { std.sys.Stdio.eprintln(e.detail); 1u8 } }
+        }
+        if args.len()>1 && args[1]=="still" {
+            return try { still(args[0])?; 0u8 } catch { e => { std.sys.Stdio.eprintln(e.detail); 1u8 } }
+        }
+        try { movie(args[0],args.len()>1 && args[1]=="preview",args.len()>1 && args[1]=="rig")?; 0u8 }
+        catch { e => { std.sys.Stdio.eprintln(e.detail); 1u8 } }
+    }
+}
