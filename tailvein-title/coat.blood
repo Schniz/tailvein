@@ -1,0 +1,398 @@
+/// Coat micro-shading and atmospheric plume samples for the TAILVEIN still.
+/// Adapted from gokayfem/glsl-studies (MIT) files:
+///   fur/lib/08_sea_otter_coat.glsl
+///   fur/lib/04_red_fox_brush.glsl
+///   volumes/lib/02_self_shadowed_plume.glsl
+///   volumes/lib/01_backlit_cumulus.glsl
+/// See GLSL-NOTICES.md for the license and attribution.
+namespace bloodshot.study
+
+// ------------------------------------------------------------------ shared helpers
+priv fn coatVec(x:f32,y:f32,z:f32) -> bloodshot.V3 { bloodshot.v3(x,y,z) }
+priv fn coatSat(x:f32) -> f32 { std.f32.clamp(x,0.0f32,1.0f32) }
+priv fn coatMix(a:f32,b:f32,t:f32) -> f32 { a+(b-a)*t }
+priv fn coatSmooth(e0:f32,e1:f32,x:f32) -> f32 { std.f32.smoothstep(e0,e1,x) }
+priv fn coatFract(x:f32) -> f32 { x-std.f32.floor(x) }
+priv fn coatUnit(a:bloodshot.V3) -> bloodshot.V3 {
+    let r = a.length()
+    if r > 0.000000001 { a.mul(1.0/r) } else { coatVec(0.0,0.0,1.0) }
+}
+
+// Hash functions follow David Hoskins, "Hash without Sine" (MIT), as used by the
+// gokayfem fur studies. Keep the same constants and structure for stable disorder.
+priv fn coatHash12(x:f32,y:f32) -> f32 {
+    let qx = coatFract(x*0.1031)
+    let qy = coatFract(y*0.1031)
+    let qz = coatFract(x*0.1031)
+    let d = qx*(qy+33.33)+qy*(qz+33.33)+qz*(qx+33.33)
+    let ax = qx+d
+    let ay = qy+d
+    let az = qz+d
+    coatFract((ax+ay)*az)
+}
+priv fn coatHash13(x:f32,y:f32,z:f32) -> f32 {
+    let qx = coatFract(x*0.1031)
+    let qy = coatFract(y*0.1031)
+    let qz = coatFract(z*0.1031)
+    let d = qx*(qz+31.32)+qy*(qy+31.32)+qz*(qx+31.32)
+    let ax = qx+d
+    let ay = qy+d
+    let az = qz+d
+    coatFract((ax+ay)*az)
+}
+priv fn coatHash33(x:f32,y:f32,z:f32) -> bloodshot.V3 {
+    let qx = coatFract(x*0.1031)
+    let qy = coatFract(y*0.1030)
+    let qz = coatFract(z*0.0973)
+    let d = qx*(qy+33.33)+qy*(qx+33.33)+qz*(qz+33.33)
+    let ax = qx+d
+    let ay = qy+d
+    let az = qz+d
+    let sum = ax+ay
+    coatVec(coatFract(sum*az),coatFract(2.0*ax*ay),coatFract(sum*ax))
+}
+priv fn coatNoise1(x:f32,k:f32) -> f32 {
+    let i = std.f32.floor(x)
+    coatMix(coatHash12(i,k),coatHash12(i+1.0,k),coatSmooth(0.0,1.0,coatFract(x)))
+}
+priv fn coatVnoise2(x:f32,y:f32) -> f32 {
+    let ix = std.f32.floor(x)
+    let iy = std.f32.floor(y)
+    let fx = x-ix
+    let fy = y-iy
+    let ux = fx*fx*(3.0-2.0*fx)
+    let uy = fy*fy*(3.0-2.0*fy)
+    let a = coatHash12(ix,iy)
+    let b = coatHash12(ix+1.0,iy)
+    let c = coatHash12(ix,iy+1.0)
+    let d = coatHash12(ix+1.0,iy+1.0)
+    coatMix(coatMix(a,b,ux),coatMix(c,d,ux),uy)
+}
+priv fn coatFbm2(x:f32,y:f32) -> f32 {
+    let a = 0.5f32
+    let sum = 0.0f32
+    let px = x
+    let py = y
+    for i in 0..4 {
+        sum += a*coatVnoise2(px,py)
+        let nx = 1.6*px-1.2*py
+        let ny = 1.2*px+1.6*py
+        px = nx
+        py = ny
+        a *= 0.5
+    }
+    sum*1.0666667
+}
+priv fn coatVnoise3(x:f32,y:f32,z:f32) -> f32 {
+    let ix = std.f32.floor(x)
+    let iy = std.f32.floor(y)
+    let iz = std.f32.floor(z)
+    let fx = x-ix
+    let fy = y-iy
+    let fz = z-iz
+    let ux = fx*fx*(3.0-2.0*fx)
+    let uy = fy*fy*(3.0-2.0*fy)
+    let uz = fz*fz*(3.0-2.0*fz)
+    let a = coatMix(
+        coatMix(coatHash13(ix,iy,iz),coatHash13(ix+1.0,iy,iz),ux),
+        coatMix(coatHash13(ix,iy+1.0,iz),coatHash13(ix+1.0,iy+1.0,iz),ux),
+        uy)
+    let b = coatMix(
+        coatMix(coatHash13(ix,iy,iz+1.0),coatHash13(ix+1.0,iy,iz+1.0),ux),
+        coatMix(coatHash13(ix,iy+1.0,iz+1.0),coatHash13(ix+1.0,iy+1.0,iz+1.0),ux),
+        uy)
+    coatMix(a,b,uz)
+}
+// Billow octaves: rounded crests with deep seams, matching the cloud studies.
+priv fn coatBillow(x:f32,y:f32,z:f32) -> f32 {
+    let a = 0.5f32
+    let sum = 0.0f32
+    let px = x
+    let py = y
+    let pz = z
+    for i in 0..3 {
+        let n = coatVnoise3(px,py,pz)
+        sum += a*(1.0-std.f32.abs(2.0*n-1.0))
+        let nx = px*2.03+2.7
+        let ny = py*2.03+1.9
+        let nz = pz*2.03+4.1
+        px = nx
+        py = ny
+        pz = nz
+        a *= 0.5
+    }
+    sum*1.1428571
+}
+
+// In-plane fibre tangent, with a stable frame for any surface normal.
+priv fn coatFlow(normal:bloodshot.V3, angle:f32) -> bloodshot.V3 {
+    let n = coatUnit(normal)
+    let ref = if std.f32.abs(n.y) < 0.92 { coatVec(0.0,1.0,0.0) } else { coatVec(1.0,0.0,0.0) }
+    let side = coatUnit(ref.cross(n))
+    let up = coatUnit(n.cross(side))
+    let flow = side.mul(std.f32.cos(angle)).add(up.mul(std.f32.sin(angle)))
+    coatUnit(flow.sub(n.mul(flow.dot(n))))
+}
+
+priv fn coatGauss(x:f32,b:f32) -> f32 {
+    let w = std.f32.max(b,0.0001)
+    std.f32.exp(-0.5*x*x/(w*w))/(w*2.5066283)
+}
+priv fn coatPigment(a:f32,beta:f32) -> f32 {
+    let b = std.f32.clamp(beta,0.0f32,0.999f32)
+    let b2 = b*b
+    let k = 5.969-0.215*b+2.532*b2-10.73*b2*b+5.574*b2*b2
+    let l = std.f32.ln(std.f32.clamp(a,0.0001f32,0.999f32))/k
+    l*l
+}
+
+/// Screen-space pelage response: clumped guard hairs over matted underfur.
+/// `u` and `h` are local image-plane offsets in pixels (x right, y down, as in the
+/// study's eye-relative coordinates). `n` is the surface normal, `flowAngle` the
+/// in-plane fibre direction in radians, and `seed` offsets the lock/clump fields.
+/// Returns x = coat brightness multiplier [0.3, 1.8], y = directional fibre
+/// specular [0, 1], z = clump and undercoat density [0, 1].
+priv fn pelage(u:f32,h:f32,n:bloodshot.V3,flowAngle:f32,seed:f32) -> bloodshot.V3 {
+    let normal = coatUnit(n)
+    let tangent = coatFlow(normal,flowAngle)
+    let ca = std.f32.cos(flowAngle)
+    let sa = std.f32.sin(flowAngle)
+    let along = u*ca+h*sa
+    let across = -u*sa+h*ca
+    let off = seed*0.173+0.37
+
+    // Clump, tuft and parting fields. Frequencies are in pixels so the coat
+    // reads at the 640 x 360 study size.
+    let clump = coatFbm2(across*0.031+off,along*0.022+off*0.37)
+    let tuft = coatFbm2(along*0.047+off*2.3,across*0.061+off)
+    let billow = coatVnoise2(along*0.115+tuft*2.4+off,across*0.083+tuft*1.6)
+    let part = coatVnoise2(across*0.19+tuft*1.5+off*0.7,along*0.055+0.8)
+    let clumpMix = coatSmooth(0.28,0.74,clump+0.24*(tuft-0.5))
+    let guard = coatSmooth(0.36,0.68,clump+0.20*(billow-0.5)+0.10*(tuft-0.5))
+    let plush = 1.0-coatSmooth(0.38,0.72,clump+0.20*(tuft-0.5)-0.12*(part-0.5))
+    let opening = coatSmooth(0.42,0.78,part)
+
+    // Red fox lock: each lock has a root-to-tip age and bends across the flow.
+    let span = 24.0+25.0*coatHash12(seed,21.0)
+    let age = coatFract(along/span+coatHash12(seed,43.0))
+    let side = std.f32.clamp(across/48.0,-1.0f32,1.0f32)
+    let bend = 0.045*std.f32.sin(age*6.2831853+seed*0.7+flowAngle*2.0)
+    let tailness = coatSat(along*0.006+0.45)
+    let laneBend = ((0.20-0.38*coatSmooth(0.7,1.0,tailness))*side-0.078+bend)*span*(age-0.5)
+    let laneArc = 0.037*span*(age-0.35)*(age-0.35)
+    let laneRipple = 0.008*span*std.f32.sin(7.0*age+seed)
+    let laneNoise = 0.014*span*(coatNoise1(across*0.25,seed-2.0)-0.5)*std.f32.sin(age*5.0)
+    let lane = across-laneBend+laneArc+laneRipple+laneNoise
+
+    // Sea otter fine fibre grid sampled inside each lock. Neighbour mixing hides
+    // cell seams while retaining crisp tapered guard-hair cores.
+    let lock = coatNoise1(lane*0.14,seed+3.0)
+    let wisp = coatNoise1(lane*0.37,seed+18.0)
+    let fineOffset = 0.22*std.f32.sin(14.0*age+seed*1.3+lane*0.09)
+    let fine = (lane+1.1*(lock-0.5)+0.45*(wisp-0.5)+fineOffset)*0.74
+    let cell = std.f32.floor(fine)
+    let rnd = coatHash33(cell,seed,13.0)
+    let ff = coatFract(fine)
+    let d = ff-0.5-0.6*(rnd.z-0.5)
+    let sgn = if d >= 0.0 { 1.0f32 } else { -1.0f32 }
+    let adj = coatHash33(cell+sgn,seed,13.0)
+    let d2 = ff-0.5-sgn-0.6*(adj.z-0.5)
+    let width = 0.40-0.29*age
+    let w = width+0.52*0.55
+    let hair = std.f32.exp(-(d/w)*(d/w))
+    let other = std.f32.exp(-(d2/w)*(d2/w))
+    let denom = std.f32.max(hair+other,0.0001)
+    let neighbour = other/denom
+    let tone = coatMix(rnd.x,adj.x,neighbour)
+    let shadeHash = coatMix(rnd.y,adj.y,neighbour)
+    let jitter = coatMix(rnd.z,adj.z,neighbour)
+    let hairMix = std.f32.min(1.0,hair+other)
+    let cover = coatSmooth(0.0,0.18,age)*(1.0-coatSmooth(0.68,1.0,age+0.12*(tone-0.5)))
+    let t = age+0.32*(0.5-lock)+0.15*(0.5-tone)
+    let reach = 0.58+0.35*lock+0.23*wisp+0.27*jitter
+    let strandCover = cover*coatSmooth(0.0,0.22,hairMix)
+    let guardMask = coatSat(guard*strandCover*(1.0-0.55*opening))
+
+    // Undercoat is dense and diffuse; guard tips are sparse, tapered and glossy.
+    let undercut = plush*(0.72+0.20*tuft)
+    let guardMass = guardMask*(0.30+0.62*hairMix)
+    let clumpMass = 0.18*clumpMix*(0.60+0.40*billow)
+    let densityBase = undercut*0.72+guardMass+clumpMass-0.22*opening*plush+0.10*reach*clumpMix
+    let density = coatSat(densityBase)
+
+    // Fixed studio rig: key from upper right/front, viewer near +z, cool sky
+    // strip behind the left shoulder. All directions match the study axes.
+    let light = coatUnit(coatVec(0.38,-0.82,0.43))
+    let view = coatUnit(coatVec(0.18,-0.12,0.98))
+    let sky = coatUnit(coatVec(-0.55,-0.62,0.56))
+    let ndl = normal.dot(light)
+    let ndv = coatSat(normal.dot(view))
+    let wrap = coatSat((ndl+0.42)/1.42)
+    let rim = std.f32.pow(1.0-ndv,2.4)
+
+    // Marschner R / TT / TRT lobes for a tilted cuticle, with a dry-to-wet
+    // roughness split (sea otter coat).
+    let sI = std.f32.clamp(light.dot(tangent),-1.0f32,1.0f32)
+    let sR = std.f32.clamp(view.dot(tangent),-1.0f32,1.0f32)
+    let th = 0.5*(std.f32.asin(sI)+std.f32.asin(sR))
+    let td = 0.5*(std.f32.asin(sI)-std.f32.asin(sR))
+    let lp = light.sub(tangent.mul(sI))
+    let vp = view.sub(tangent.mul(sR))
+    let cphi = std.f32.clamp(lp.dot(vp)/std.f32.sqrt(std.f32.max(lp.dot(lp)*vp.dot(vp),0.00000001)),-1.0f32,1.0f32)
+    let chalf = std.f32.sqrt(0.5+0.5*cphi)
+    let shalf = std.f32.sqrt(0.5-0.5*cphi)
+    let cd = std.f32.max(std.f32.cos(td),0.28)
+    let cI = std.f32.sqrt(std.f32.max(1.0-sI*sI,0.0))
+    let norm = cI/(cd*cd)
+    let film = coatSat(0.24+0.48*guard*coatSmooth(0.30,0.88,clump)+0.18*clumpMix)
+    let rough = coatMix(0.28,0.095,film)
+    let albedo = coatSat(0.16+0.20*tuft+0.10*billow+0.12*guard)
+    let sigma = coatPigment(albedo,std.f32.max(rough,0.14))
+    let F = 0.045+0.955*std.f32.pow(coatSat(1.0-cd*chalf),5.0)
+    let ct = std.f32.sqrt(std.f32.max(1.0-(1.0-cd*cd)/2.4,0.22))
+    let A1 = std.f32.exp(-sigma*(0.85+0.35*chalf*chalf)/ct)
+    let tilt = 0.040
+    let rDry = F*0.22*chalf*coatGauss(th+2.0*tilt,std.f32.max(rough,0.20))*norm
+    let fw = 0.035+0.965*std.f32.pow(1.0-ndv,3.6)
+    let rWet = (0.40*F+0.60*fw)*0.31*chalf*coatGauss(th+tilt,0.078)*norm
+    let refl = coatMix(rDry,rWet,film)
+    let nTT = std.f32.exp(-8.0*chalf*chalf)*0.45+std.f32.pow(shalf,16.0)*0.65
+    let TT = (1.0-F)*(1.0-F)*A1*std.f32.sqrt(A1)*0.32*nTT*coatGauss(th-tilt,0.65*rough+0.05)*norm
+    let TRT = (1.0-F)*(1.0-F)*0.12*A1*A1*(0.4+0.6*chalf)*coatGauss(th-3.0*tilt,2.0*std.f32.max(rough,0.16))*norm
+    let specCore = coatSat((refl+TRT+TT*0.34)*coatMix(0.42,1.25,film))
+
+    // Red fox directional gloss along the fibre, used as a thin guard-hair lobe.
+    let halfVec = coatUnit(light.add(view))
+    let cosHalf = tangent.dot(halfVec)
+    let foxArg = (cosHalf+0.11)/(rough*1.67)
+    let foxLobe = std.f32.exp(-foxArg*foxArg)*0.44*coatSmooth(0.25,0.85,guard)
+
+    let shadow = std.f32.exp(-3.75*(1.0-guard)/std.f32.max(0.32,ndl+0.35))*coatSmooth(-0.22,0.34,ndl)
+    let skyHalf = coatUnit(sky.add(view))
+    let glint = tangent.dot(skyHalf)
+    let gloss = std.f32.exp(-72.0*glint*glint)*std.f32.max(0.0,normal.dot(sky)+0.41)
+    let specCoreMix = (specCore*0.80+foxLobe*0.55)*(0.35+0.65*guardMask)*(0.20+0.80*shadow)
+    let spec = coatSat(specCoreMix+gloss*(0.12*film+0.26*guardMask))
+
+    let lightWrap = 0.62+0.56*wrap+0.18*rim
+    let cavity = 0.72+0.36*clumpMix+0.20*(1.0-part)
+    let occlusion = 0.42+0.58*coatSmooth(0.15,0.85,clumpMix+0.25*(1.0-opening))
+    let baseTone = 0.78+0.30*tuft+0.22*(tone-0.5)
+    let guardTone = 0.80+0.42*tone+0.24*(shadeHash-0.5)+0.18*hairMix
+    let layerTone = coatMix(0.66+0.18*hairMix,guardTone,guardMask)
+    let tipLift = 0.14*guardMask*coatSmooth(0.55,1.0,t)
+    let coatBright = baseTone*layerTone*lightWrap*cavity*occlusion*(1.0+0.20*clumpMix)
+    let raw = (coatBright+tipLift)*(1.0-0.28*opening*plush)*1.15
+    coatVec(std.f32.clamp(raw,0.30f32,1.80f32),spec,density)
+}
+
+// ------------------------------------------------------------------ plume / cloud
+// One layer of the combined plume and cumulus volume. Coordinates are in the
+// normalized volume domain: x across the frame, y up, z through the cloud.
+priv fn plumeRaw(px:f32,py:f32,pz:f32,t:f32) -> f32 {
+    // Self-shadowed plume: rising column, bending axis, widening section.
+    let h = coatSat((py+0.98)/2.1)
+    let axis = 0.42*std.f32.sin(h*5.0-0.3*t)+0.27*h
+    let width = 0.08+0.50*h
+    let roll = 1.9*std.f32.sin(8.0*h-0.44*t)
+    let sx = (px-axis)/width
+    let sz = (pz-0.17*std.f32.cos(h*7.0))/width
+    let rx = sx+0.20*h*std.f32.sin(3.0*sz+roll)
+    let rz = sz+0.20*h*std.f32.cos(3.0*sx-roll)
+    let dist = std.f32.sqrt(rx*rx+rz*rz)
+    let plumeBillow = coatBillow(px*4.0,py*4.0-0.29*t,pz*4.0)
+    let plumeD = (1.0-coatSmooth(0.83,1.0,h))*6.2*coatSmooth(-0.12,0.36,1.0-dist+1.5*(plumeBillow-0.5))*(1.0-0.46*h)
+
+    // Backlit cumulus: three overlapping lobes with a warped billow edge.
+    let ex = (px+0.10)/1.38
+    let ey = (py-0.04)/0.67
+    let ez = pz/0.80
+    let e = 1.0-std.f32.sqrt(ex*ex+ey*ey+ez*ez)
+    let tx = (px-0.37)/0.58
+    let ty = (py-0.34)/0.51
+    let tz = (pz+0.02)/0.60
+    let tower = 1.0-std.f32.sqrt(tx*tx+ty*ty+tz*tz)
+    let cx = (px+0.64)/0.46
+    let cy = (py-0.18)/0.43
+    let cz = (pz-0.13)/0.51
+    let cauliflower = 1.0-std.f32.sqrt(cx*cx+cy*cy+cz*cz)
+    let shape = std.f32.max(e,std.f32.max(tower+0.08,cauliflower))
+    let wx = px+0.13*std.f32.sin(3.6*py+0.22*t)
+    let wz = pz+0.13*std.f32.sin(3.6*py+0.6)
+    let cloudBillow = coatBillow(wx*3.8+0.07*t,py*3.8,wz*3.8)
+    let cloudD = 5.1*coatSmooth(-0.24,0.16,shape+(cloudBillow-0.5)*1.65)
+    std.f32.max(plumeD,cloudD*0.86+plumeD*0.24)
+}
+
+priv fn plumeShapeWeight(px:f32,py:f32,pz:f32,t:f32) -> f32 {
+    let h = coatSat((py+0.98)/2.1)
+    let axis = 0.42*std.f32.sin(h*5.0-0.3*t)+0.27*h
+    let width = 0.08+0.50*h
+    let sx = (px-axis)/width
+    let sz = pz/width
+    let plumeCore = 1.0-coatSmooth(0.0,0.78,std.f32.sqrt(sx*sx+sz*sz))
+    let cloudCore = coatSmooth(-0.22,0.20,1.0-std.f32.sqrt(
+        ((px+0.10)/1.38)*((px+0.10)/1.38)+((py-0.04)/0.67)*((py-0.04)/0.67)))
+    coatSat(0.15+0.55*plumeCore+0.55*cloudCore)
+}
+
+/// Screen-space self-shadowed plume/cumulus sample. `x` in 0..640 and `y` in
+/// 0..360 (screen y down), `t` in seconds. Returns x = normalized cloud density
+/// [0, 1], y = self-shadowed, forward-scattered lighting [0, 1], z = view
+/// transmittance through the cloud [0, 1].
+priv fn plume(x:f32,y:f32,t:f32) -> bloodshot.V3 {
+    let transmission = 1.0f32
+    let scatter = 0.0f32
+    let mass = 0.0f32
+    for i in 0..9 {
+        let z = -0.8+0.2*i.to_f32()
+        let layer = plumeLayer(x,y,t,z)
+        let pass = std.f32.pow(layer.z,0.16f32)
+        scatter += transmission*(1.0-pass)*layer.y
+        transmission *= pass
+        mass += layer.x/9.0
+    }
+    coatVec(mass,scatter,transmission)
+}
+priv fn plumeLayer(x:f32,y:f32,t:f32,pz:f32) -> bloodshot.V3 {
+    let px = (x-320.0)/180.0
+    let py = (360.0-y)/180.0-1.0
+    let raw = plumeRaw(px,py,pz,t)
+    let density = coatSat(raw/5.8)
+
+    // March three short steps toward a backlit upper-left lamp. Optical depth
+    // accumulated across the lobe gives self-shadowing inside dense regions.
+    let lightDir = coatUnit(coatVec(-0.42,0.62,-0.66))
+    let b1 = plumeRaw(px+lightDir.x*0.10,py+lightDir.y*0.10,pz+lightDir.z*0.10,t)
+    let b2 = plumeRaw(px+lightDir.x*0.24,py+lightDir.y*0.24,pz+lightDir.z*0.24,t)
+    let b3 = plumeRaw(px+lightDir.x*0.46,py+lightDir.y*0.46,pz+lightDir.z*0.46,t)
+    let tau = (raw*0.42+b1*0.55+b2*0.36+b3*0.20)*0.86
+    let lightT = std.f32.exp(-tau)
+
+    // Blend the two source palettes/ambients: smoke plume -> backlit cumulus.
+    let cumulus = coatSat((raw-0.0)/5.1)
+    let mixCloud = coatSmooth(0.25,0.85,cumulus)
+    let albedo = coatMix(0.71,0.98,mixCloud)
+    let ambient = coatMix(0.10,0.39,mixCloud)
+    let skyLow = coatMix(0.046,0.19,mixCloud)
+    let skyHigh = coatMix(0.075,0.31,mixCloud)
+    let anisotropy = coatMix(0.32,0.64,mixCloud)
+
+    // Henyey-Greenstein forward peak for a lamp behind the cloud.
+    let viewDir = coatVec(0.0,0.0,1.0)
+    let cosTheta = std.f32.clamp(-lightDir.dot(viewDir),-1.0f32,1.0f32)
+    let g2 = anisotropy*anisotropy
+    let denom = std.f32.pow(std.f32.max(1.0+g2-2.0*anisotropy*cosTheta,0.05),1.5)
+    let phase = coatSat(0.72*(1.0-g2)/denom)
+
+    let skyMix = coatSat(py*0.42+0.5)
+    let sky = coatMix(skyLow,skyHigh,skyMix)
+    let shapeLight = 0.45+0.55*plumeShapeWeight(px,py,pz,t)
+    let ambientTerm = ambient*shapeLight+sky*0.55
+    let direct = lightT*phase*albedo*(0.62+0.38*shapeLight)
+    let presence = coatSmooth(0.02,0.30,density)
+    let lit = coatSat((ambientTerm*0.72+direct*1.10*(0.55+0.45*density))*presence)
+
+    let trans = std.f32.exp(-(3.0*density+1.2*density*density))
+    coatVec(density,lit,trans)
+}
