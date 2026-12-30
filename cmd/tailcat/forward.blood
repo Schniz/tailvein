@@ -256,7 +256,7 @@ priv struct ForwardLoopArg<P, D> {
     priv phantom: ForwardPhantom<P>
 }
 
-priv fn forward_accept_entry<P: Peer + ?Discard + std.Portable, D: ForwardDial<P> + ?Discard + std.Portable>(move arg: ForwardLoopArg<P, D>) needs { std.sys.Net, std.sys.Poll, std.sys.Threads, std.sys.Stdio } {
+priv fn forward_accept_entry<P: Peer + ?Discard + std.Portable + std.Storable, D: ForwardDial<P> + ?Discard + std.Portable>(move arg: ForwardLoopArg<P, D>) needs { std.sys.Net, std.sys.Poll, std.sys.Threads, std.sys.Stdio } {
     let ForwardLoopArg { poller, listeners, dialer, stop, chunk, verbose, phantom: _ } = move arg
     defer std.sync.Shared.release_atomic<u64>(move stop)
     defer pipe_poller_close(mut poller)
@@ -363,7 +363,7 @@ priv struct ForwardLoop {
 
 /// Starts the accept loop for already-bound `listeners` on one dedicated thread. On spawn
 /// failure, closes the listeners and dialer (including shutting down a `ServerDialer`'s server).
-priv fn forward_loop_start<P: Peer + ?Discard + std.Portable, D: ForwardDial<P> + ?Discard + std.Portable>(
+priv fn forward_loop_start<P: Peer + ?Discard + std.Portable + std.Storable, D: ForwardDial<P> + ?Discard + std.Portable>(
     move listeners: Vec<ForwardListener>,
     move dialer: D,
     chunk: u64,

@@ -22,7 +22,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 INTEROP = os.path.join(ROOT, "interop")
 AUTH_KEY = "tskey-auth-test-key-123"
 ENV = os.environ.copy()
-ENV["PATH"] = os.path.expanduser("~/.blood/toolchains/v0.0.23") + ":" + ENV.get("PATH", "")
+ENV["PATH"] = os.path.expanduser("~/.blood/toolchains/v0.0.28") + ":" + ENV.get("PATH", "")
 ENV["TS_NO_LOGS_NO_SUPPORT"] = "1"
 
 

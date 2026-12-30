@@ -12,8 +12,8 @@ runs:
     # The version must match `toolchain` in workspace.blood.
     - shell: bash
       run: |
-        echo "BLOOD_VERSION=0.0.23" >> "$GITHUB_ENV"
-        echo "BLOOD_SHA256=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a" >> "$GITHUB_ENV"
+        echo "BLOOD_VERSION=0.0.28" >> "$GITHUB_ENV"
+        echo "BLOOD_SHA256=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b" >> "$GITHUB_ENV"
 
     - id: toolchain
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

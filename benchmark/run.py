@@ -52,8 +52,8 @@ def check_prereqs():
         raise BenchError("Go %d.%d.%d or newer is required (found %r)" % (GO_MIN + (go.stdout.strip(),)))
     blood = shutil.which("blood")
     bv = subprocess.run([blood, "--version"], capture_output=True, text=True) if blood else None
-    if not bv or bv.returncode != 0 or "blood 0.0.23" not in bv.stdout:
-        raise BenchError("Blood 0.0.23 is required (found %r)" % ((bv.stdout or bv.stderr).strip() if bv else "no blood in PATH",))
+    if not bv or bv.returncode != 0 or "blood 0.0.28" not in bv.stdout:
+        raise BenchError("Blood 0.0.28 is required (found %r)" % ((bv.stdout or bv.stderr).strip() if bv else "no blood in PATH",))
     env = os.environ.copy()
     env["GOPROXY"] = "off"
     for mod in ("tailscale.com", "github.com/tailscale/wireguard-go"):

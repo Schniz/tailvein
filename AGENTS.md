@@ -4,14 +4,14 @@ Rules for everyone who changes the `tailvein` repository.
 
 ## Compiler and environment
 
-- This project uses Blood **0.0.23**. The pin is `toolchain: "0.0.23"` in `workspace.blood`.
+- This project uses Blood **0.0.28**. The pin is `toolchain: "0.0.28"` in `workspace.blood`.
 - Any `blood` command run in this repository reads the pin and switches to
-  `~/.blood/toolchains/v0.0.23` before it loads the workspace.
+  `~/.blood/toolchains/v0.0.28` before it loads the workspace.
 - Do not change the global default. Do not run `blood update`, `blood toolchain default` or
   `blood toolchain install`.
-- `export PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"` is safe for your shell.
+- `export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"` is safe for your shell.
 - `BLOOD_TOOLCHAIN=local` ignores the pin. Do not use it for the finish gate.
-- Check the version with `blood --version` in the repository root: `blood 0.0.23`.
+- Check the version with `blood --version` in the repository root: `blood 0.0.28`.
 - `interop/` is the Go harness; when you change it, run `go vet ./... && go test ./...` there and regenerate the vectors with the documented command.
 - Put temporary files under `.tmp.dontcommit/<your-topic>/`. Never write temporary files in the
   repository root or in package folders.
@@ -68,11 +68,11 @@ Use `blood map --sig 'pkg.*'` or `blood show --docs` when you need the real sign
   - A protocol package that needs randomness declares `caps: [.Random]`.
   - Each workspace dependency edge declares `Dep { name: "...", caps: [...] }`.
   - Your own `caps` and the `Dep.caps` must cover what the dependency declares and passes on.
-  - External deps: `http` needs `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`, `tls`
-    needs `[.Fs]`, `tls.io` needs `[.Fs, .Net]`.
+  - External deps: `http` needs `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler,
+    .Stdio]`, `tls` needs `[.Fs]`, `tls.io` needs `[.Fs, .Net]`.
   - A direct dependency is approved on its `Dep` edge. Do not also write a `Grant` for it.
-    `Grant` is only for transitive packages (here: `Grant { via: ["http", "schedule"], caps:
-    [.Clock] }`).
+    `Grant` is only for transitive packages (here: `Grant { via: ["http", "schedule"], source:
+    .Blood, caps: [.Clock] }`).
 - **Crypto.**
   - Reuse `std.crypto.x25519`, `std.crypto.x25519_public`, `std.crypto.poly1305_mac` and
     `std.crypto.ct_eq_fixed`.
@@ -103,9 +103,9 @@ Use `blood map --sig 'pkg.*'` or `blood show --docs` when you need the real sign
 
 Gotchas found while building this workspace. Other implementors must know them.
 
-- `toolchain: "0.0.23"` in `workspace.blood` is the pin. `blood --version` in the repository
-  root prints `blood 0.0.23`. The global default stays 0.0.20.
-- The 0.0.23 default store is in `~/.cache/blood`. A `.blood/` folder in the checkout is ignored
+- `toolchain: "0.0.28"` in `workspace.blood` is the pin. `blood --version` in the repository
+  root prints `blood 0.0.28`. The global default stays 0.0.26.
+- The 0.0.28 default store is in `~/.cache/blood`. A `.blood/` folder in the checkout is ignored
   with a warning. No store directory is created in the repository.
 - Sibling workspace packages must be listed in `deps` or `test_deps`. A dot call to a missing
   sibling fails (`no trait impl providing ...`).
@@ -137,7 +137,7 @@ Gotchas found while building this workspace. Other implementors must know them.
   `std.mem.volatile_zero` or `std.crypto.Wipe.wipe_in_place`.
 - `std.crypto.x25519_shared` returns `std.crypto.X25519Error.LowOrderPoint` for an all-zero
   secret. Map it to the package's own typed error. Do not trap on a low-order peer key.
-- In 0.0.23, reads of `priv` fields from other packages are refused. Keep `priv` field access
+- In 0.0.28, reads of `priv` fields from other packages are refused. Keep `priv` field access
   inside the same package.
 - External packages in `.Blood` sources need a `namespace` line (relevant when you read them in
   the cache; not for this repo's files).
@@ -145,14 +145,19 @@ Gotchas found while building this workspace. Other implementors must know them.
   package are refused (`'grants' names 'tls' twice`).
 - A grant for a package that is also a direct dependency is refused: "a direct dependency's
   authority stays on its Dep edge, not a grant". Keep the approval on `Dep.caps`.
-- External dep `caps` must match the lock: `http` `[.Clock, .Fs, .Net, .Process, .Random,
-  .Scheduler]`, `tls` `[.Fs]`, `tls.io` `[.Fs, .Net]`. Run `blood pkg lock` after changes.
+- External dep `caps` must match the lock: `http` `[.Clock, .Env, .Fs, .Net, .Process,
+  .Random, .Scheduler, .Stdio]`, `tls` `[.Fs]`, `tls.io` `[.Fs, .Net]`. Run `blood pkg lock`
+  after changes.
 - `blood pkg add` refuses to write anything unless every `Dep.caps` and `Grant` is approved
   first. Editing the manifests directly and running `blood pkg lock` is faster.
 - `blood test` exits 2 when no test matches.
 - Base64 for the short key string is `std.enc.base64_str(bytes, .Standard)`.
+- `tls.Tls` is a service layer. `tls.Unaudited` has per-`provide` state: provide it inside a
+  dedicated thread entry (the engine and cert workers do this), not in a caller scope whose
+  spawned closure needs `tls.Tls` (`worker_violation`). Helpers on that thread declare
+  `needs { tls.Tls }`.
 
-### Known 0.0.23 regressions to avoid
+### Known regressions to avoid
 
 - anomalyco/blood#5418: a generic function cannot return an owned result through a
   closure-taking wrapper (`view_escapes`). Do not add that pattern.

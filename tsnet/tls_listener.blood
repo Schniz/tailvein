@@ -270,6 +270,7 @@ priv fn tls_server_handshake(move inner: Conn, move server: tls.TlsServer, seed:
             tls.Error.Protocol { .. } => Result.Err(tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.ClientHello }),
             tls.Error.Truncated { .. } => Result.Err(tls.Error.Truncated { at: tls.Phase.ClientHello }),
             tls.Error.Io { .. } => Result.Err(tls.Error.Io { fault: std.sys.IoError { kind: .Invalid, path: "tls" } }),
+            tls.Error.Disabled => Result.Err(tls.Error.Disabled),
         }
         let progress = match move step_res {
             .Ok(p) => p,
@@ -366,6 +367,7 @@ pub fn TlsConn.read(mut conn: TlsConn, mut buf: std.bytes.Bytes, max: u64) -> u6
             tls.Error.Protocol { .. } => Result.Err(tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Connected }),
             tls.Error.Truncated { .. } => Result.Err(tls.Error.Truncated { at: tls.Phase.Connected }),
             tls.Error.Io { .. } => Result.Err(tls.Error.Io { fault: std.sys.IoError { kind: .Invalid, path: "tls" } }),
+            tls.Error.Disabled => Result.Err(tls.Error.Disabled),
         }
         let opened = match move opened_res {
             .Ok(v) => v,

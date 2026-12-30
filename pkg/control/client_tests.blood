@@ -1013,7 +1013,7 @@ priv fn drain_client(
     scenario: Scenario,
     now: u64,
     wall: std.time.Timestamp,
-) needs { std.sys.Poll, std.sys.Net, std.sys.Random } {
+) needs { std.sys.Poll, std.sys.Net, std.sys.Random, tls.Tls } {
     let rounds: u64 = 0
     while rounds < 8u64 {
         rounds += 1u64
@@ -1113,7 +1113,7 @@ priv fn drain_client(
     }
 }
 
-priv fn run_fake(scenario: Scenario) -> RunResult needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } fails { std.sys.IoError, Error } {
+priv fn run_fake(scenario: Scenario) -> RunResult needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, tls.Tls } fails { std.sys.IoError, Error } {
     let control_priv = make_test_key(100u8)
     let control_pub: tskey.MachinePublic = control_priv.public() catch {
         tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
@@ -1302,6 +1302,7 @@ priv fn run_fake(scenario: Scenario) -> RunResult needs { std.sys.Net, std.sys.R
 }
 
 test "control client registers, polls map, updates endpoints, gets kEEPALIVE and delta, logs out" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             auth_key_expected: "tskey-auth-test-key-123",
@@ -1337,9 +1338,11 @@ test "control client registers, polls map, updates endpoints, gets kEEPALIVE and
         assert res.final_peers.contains(42i64)
     }
 }
+}
 
 
 test "control client follows AuthURL then the Followup register to Running" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             auth_url_then_ok: true,
@@ -1373,9 +1376,11 @@ test "control client follows AuthURL then the Followup register to Running" {
         assert res.final_state is .Running
     }
 }
+}
 
 
 test "control client rotates an expired node key with OldNodeKey" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             expired_once: true,
@@ -1406,9 +1411,11 @@ test "control client rotates an expired node key with OldNodeKey" {
         assert nk_idx >= 0i64 && nm_idx > nk_idx
     }
 }
+}
 
 
 test "control client keeps the same trying key for an AuthURL Followup after a rotation" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             expired_once: true,
@@ -1438,8 +1445,10 @@ test "control client keeps the same trying key for an AuthURL Followup after a r
         assert nk_idx >= 0i64 && nm_idx > nk_idx
     }
 }
+}
 
 test "control client rotates at most once when NodeKeyExpired again then backs off" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             always_expired: true,
@@ -1481,8 +1490,10 @@ test "control client rotates at most once when NodeKeyExpired again then backs o
         assert res.ctrl.register_count <= 30u64
     }
 }
+}
 
 test "control client turns RegisterResponse.Error into a permanent typed failure with redaction" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             register_error: "invalid authkey tskey-auth-secret-999",
@@ -1504,9 +1515,11 @@ test "control client turns RegisterResponse.Error into a permanent typed failure
         assert saw
     }
 }
+}
 
 
 test "control client backs off and retries a 429 register with Retry-After" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             register_rate_limit_once: true,
@@ -1529,9 +1542,11 @@ test "control client backs off and retries a 429 register with Retry-After" {
         assert res.final_state is .Running
     }
 }
+}
 
 
 test "control client watchdog ends a silent map stream and retries with a fresh poll" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             silence_map: true,
@@ -1550,9 +1565,11 @@ test "control client watchdog ends a silent map stream and retries with a fresh 
         assert res.obs.netmap_events == 0u64
     }
 }
+}
 
 
 test "control client retries a bad /key body and then runs" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             bad_key_response_first: true,
@@ -1568,9 +1585,11 @@ test "control client retries a bad /key body and then runs" {
         assert res.final_state is .Running
     }
 }
+}
 
 
 test "control client reports NeedsMachineAuth until the server authorizes the machine" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             machine_unauthorized: true,
@@ -1581,9 +1600,11 @@ test "control client reports NeedsMachineAuth until the server authorizes the ma
         assert !res.final_self_authorized
     }
 }
+}
 
 
 test "control client bounds a hostile map frame length and retries the map" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             bad_map_frame: true,
@@ -1598,10 +1619,12 @@ test "control client bounds a hostile map frame length and retries the map" {
         assert res.ctrl.map_streams >= 1u64
     }
 }
+}
 
 
 
 test "control client reads a chunked /key response in many small chunks" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             chunked_key_response: true,
@@ -1614,8 +1637,10 @@ test "control client reads a chunked /key response in many small chunks" {
         assert res.ctrl.register_count == 1u64
     }
 }
+}
 
 test "control client bounds an oversized chunked /key response" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             chunked_key_too_large: true,
@@ -1631,8 +1656,10 @@ test "control client bounds an oversized chunked /key response" {
         assert !(res.final_state is .Running)
     }
 }
+}
 
 test "control client rejects an empty hostinfo backend_log_id" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             empty_backend_log_id: true,
@@ -1649,8 +1676,10 @@ test "control client rejects an empty hostinfo backend_log_id" {
         assert res.ctrl.register_count == 0u64
     }
 }
+}
 
 test "control client fails over when the first resolved address times out" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             control_host: "control.test",
@@ -1668,8 +1697,10 @@ test "control client fails over when the first resolved address times out" {
         assert res.obs.fd_registers >= 2u64
     }
 }
+}
 
 test "control client fails over when the first resolved address refuses" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             control_host: "control.test",
@@ -1685,8 +1716,10 @@ test "control client fails over when the first resolved address refuses" {
         assert res.obs.resolve_requests >= 1u64
     }
 }
+}
 
 test "control client backs off when every resolved address fails" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             control_host: "control.test",
@@ -1713,8 +1746,10 @@ test "control client backs off when every resolved address fails" {
         assert res.ctrl.register_count == 0u64
     }
 }
+}
 
 test "control client backs off on an empty resolved address list" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             control_host: "control.test",
@@ -1738,8 +1773,10 @@ test "control client backs off on an empty resolved address list" {
         assert res.ctrl.register_count == 0u64
     }
 }
+}
 
 test "control client answers a PingRequest HEAD over Noise" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             ping_mode: 1u64,
@@ -1753,8 +1790,10 @@ test "control client answers a PingRequest HEAD over Noise" {
         assert res.final_state is .Running
     }
 }
+}
 
 test "control client answers a PingRequest HEAD over the auxiliary connection" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             ping_mode: 2u64,
@@ -1768,8 +1807,10 @@ test "control client answers a PingRequest HEAD over the auxiliary connection" {
         assert res.final_state is .Running
     }
 }
+}
 
 test "control client dedupes a repeated PingRequest URL" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             ping_mode: 6u64,
@@ -1781,8 +1822,10 @@ test "control client dedupes a repeated PingRequest URL" {
         assert res.obs.errors.len() == 0u64
     }
 }
+}
 
 test "control client refuses PingRequest URLs outside the allowed rules" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         // ftp scheme.
         let sc = Scenario { ping_mode: 3u64, steps: 200u64 }
@@ -1807,8 +1850,10 @@ test "control client refuses PingRequest URLs outside the allowed rules" {
         assert res.final_state is .Running
     }
 }
+}
 
 test "control client retries Followup after the long poll ends with EOF, silently" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             auth_url_then_ok: true,
@@ -1825,8 +1870,10 @@ test "control client retries Followup after the long poll ends with EOF, silentl
         assert res.final_state is .Running
     }
 }
+}
 
 test "control client recovers from 410 on the repeated Followup, silently" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             auth_url_then_ok: true,
@@ -1844,8 +1891,10 @@ test "control client recovers from 410 on the repeated Followup, silently" {
         assert res.final_state is .Running
     }
 }
+}
 
 test "control client recovers from 410 on one Followup, silently" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             auth_url_then_ok: true,
@@ -1860,8 +1909,10 @@ test "control client recovers from 410 on one Followup, silently" {
         assert res.final_state is .Running
     }
 }
+}
 
 test "control client replaces an expired AuthURL after 410 with a new register and URL" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             auth_url_then_ok: true,
@@ -1882,8 +1933,10 @@ test "control client replaces an expired AuthURL after 410 with a new register a
         assert res.final_state is .Running
     }
 }
+}
 
 test "control client sends POST /machine/set-dns over Noise H2 and reports 200 and 403" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario { send_set_dns: true, set_dns_status: 200u16, steps: 250u64 }
         let res = run_fake(sc)?
@@ -1906,10 +1959,12 @@ test "control client sends POST /machine/set-dns over Noise H2 and reports 200 a
         assert res.final_state is .Running
     }
 }
+}
 
 
 
 test "control client sends the local TKA head in map requests and updates it" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let sc = Scenario {
             initial_tka_head: "HEADINIT",
@@ -1922,4 +1977,5 @@ test "control client sends the local TKA head in map requests and updates it" {
         assert res.ctrl.map_tka_heads.contains("HEADAFTER")
         assert res.ctrl.lite_updates >= 1u64
     }
+}
 }

@@ -136,6 +136,7 @@ pub fn P256Key.to_pkcs8_pem(k: P256Key) -> Vec<u8> fails { Error } {
         | tls.CertWriteError.InvalidSerial
         | tls.CertWriteError.BadKey
         | tls.CertWriteError.BadHost
+        | tls.CertWriteError.BadUri
         | tls.CertWriteError.BadCa { fault: _ }
         | tls.CertWriteError.CaKeyMismatch => fail Error.BadKey,
     }

@@ -615,7 +615,7 @@ priv fn cleanup_dns(
 
 /// Best-effort flush of a logout register request for an ephemeral node before close.
 priv fn flush_logout(mut control: control.Client, mut poller: std.sys.Poller)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     let start = std.sys.Clock.now()
     let deadline = if start > std.u64.MAX - 2_000_000_000u64 { std.u64.MAX } else { start + 2_000_000_000u64 }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
@@ -665,7 +665,7 @@ priv fn flush_logout(mut control: control.Client, mut poller: std.sys.Poller)
 }
 
 priv fn release_live(move live: NodeLive, mut poller: std.sys.Poller, ephemeral: bool)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     let now = now_ms_now()
     let wall = wall_ts_now()
     let NodeLive { waker, udp4, udp6, control, mc, dermgr, dp, stack, dns_requests, dns_results, dns_thread, crypto_pool, crypto_workers_target } = move live
@@ -721,12 +721,12 @@ priv fn take_node_live(mut rt: NodeRuntime) -> Option<Vec<NodeLive>> {
 }
 
 priv fn put_node_live(mut rt: NodeRuntime, move live: NodeLive, mut poller: std.sys.Poller)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     put_node_live_box(mut rt, move one(live), mut poller)
 }
 
 priv fn put_node_live_box(mut rt: NodeRuntime, move live: Vec<NodeLive>, mut poller: std.sys.Poller)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     let old = std.mem.replace(mut rt.live, Option.Some(live))
     match move old {
         .Some(v) => std.Vec.drain_with(move v, |move l: NodeLive| {
@@ -737,7 +737,7 @@ priv fn put_node_live_box(mut rt: NodeRuntime, move live: Vec<NodeLive>, mut pol
 }
 
 pub fn Node.start(n: Node, mut poller: std.sys.Poller) -> Result<(), Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, UdpOffload } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, UdpOffload, tls.Tls } {
     let keys: Option<(tskey.MachinePrivate, tskey.NodePrivate)> = Shared.with_mutex<NodeState, Option<(tskey.MachinePrivate, tskey.NodePrivate)>>(n.inner, |mut st: NodeState| -> Option<(tskey.MachinePrivate, tskey.NodePrivate)> {
         match (st.machine_key, st.node_key) {
             (.Some(m), .Some(nd)) => Option.Some((m, nd))
@@ -873,7 +873,7 @@ priv fn build_runtime(
     initial_tka_head: str,
     ssh_host_seed: [u8; 32],
 ) -> Result<NodeRuntime, Error>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, UdpOffload } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Threads, std.sys.Fs, UdpOffload, tls.Tls } {
     let is_static: bool = static_identity is .Some(_)
     let node_key: tskey.NodePrivate = match static_identity {
         .Some(si) => si.node_key,
@@ -1468,7 +1468,7 @@ priv fn queue_dns(mut rt: NodeRuntime, mut live: NodeLive, kind: DnsKind, host: 
 }
 
 priv fn pump_control(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64) -> bool
-    needs { std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    needs { std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Random, tls.Tls } {
     let ctl_opt = take_control(mut live)
     let ctl = match move ctl_opt {
         .Some(c) => c,
@@ -1640,7 +1640,7 @@ priv fn handle_cert_set_dns_done(mut rt: NodeRuntime, id: u64, ok: bool, message
 }
 
 priv fn pump_certs(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) -> bool
-    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio, tls.Tls } {
     let ch_opt = std.mem.replace<Option<std.sync.Channel<CertEvent>>>(mut rt.cert_events, Option.None)
     let ch = match move ch_opt {
         .Some(c) => c,
@@ -1669,7 +1669,7 @@ priv fn pump_certs(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms
 }
 
 priv fn handle_cert_event(mut rt: NodeRuntime, mut live: NodeLive, move ev: CertEvent, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio, tls.Tls } {
     match move ev {
         .SetDns { id, name, record_type, value, reply } => {
             let ctl_opt = take_control(mut live)
@@ -1697,7 +1697,7 @@ priv fn handle_cert_event(mut rt: NodeRuntime, mut live: NodeLive, move ev: Cert
 }
 
 priv fn pump_dns(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64) -> bool
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, tls.Tls } {
     let round = 0u64
     let did = false
     while round < 16u64 {
@@ -1774,7 +1774,7 @@ priv fn pump_derp_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64) -
 }
 
 priv fn pump_mc_events(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) -> bool
-    needs { std.sys.Random, std.sys.Net } {
+    needs { std.sys.Random, std.sys.Net, tls.Tls } {
     let evs: Vec<magicsock.Event> = std.mem.replace(mut rt.mc_out.events, [])
     let did = evs.len() > 0u64
     let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
@@ -1842,7 +1842,7 @@ priv fn rebuild_derp(
     dm_tc: tailcfg.DERPMap,
     now_ms: u64,
 ) -> (NodeLive, bool)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, tls.Tls } {
     let mc_map = to_mc_derp_map(dm_tc)
     let mac_cfg = magicsock.Config {
         node_private: rt.node_key
@@ -1912,7 +1912,7 @@ priv fn rebuild_transport(
     mut poller: std.sys.Poller,
     now_ms: u64,
 ) -> NodeLive
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, tls.Tls } {
     let pk_opt = std.mem.replace(mut rt.pending_key, Option.None)
     let new_key = match move pk_opt {
         .Some(k) => {
@@ -2186,7 +2186,7 @@ priv fn on_netmap_event(mut rt: NodeRuntime, mut live: NodeLive, ctl: control.Cl
     }
 }
 
-priv fn report_control(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) needs { std.sys.Net, std.sys.Random } {
+priv fn report_control(mut rt: NodeRuntime, mut live: NodeLive, now_ms: u64, wall_ms: u64) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let _ = rt
     let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
     let eps_sas = live.mc.endpoints()
@@ -2213,7 +2213,7 @@ priv fn sync_netmap(
     now_ms: u64,
     wall_ms: u64,
 ) -> NodeLive
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, tls.Tls } {
     let nm_opt = std.mem.replace(mut rt.pending_nm, Option.None)
     let nm = match move nm_opt {
         .Some(v) => v
@@ -2768,7 +2768,7 @@ priv fn route_mc_out_udp(mut o: UdpOutbox, out: magicsock.Output, gso_ready: boo
 }
 
 priv fn route_mc_out(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64) -> (bool, bool)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, UdpOffload } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, UdpOffload, tls.Tls } {
     let did = false
     let gso_ready: bool = rt.udp_gso && rt.mc_out.udp.len() >= 2u64 && rt.mc_out.udp.len() <= UDP_OUTBOX_LIMIT
         && rt.udp_outbox.queue.len() == 0u64 && !rt.udp_outbox.gso_disabled
@@ -3405,7 +3405,7 @@ priv fn read_udp_fd(mut rt: NodeRuntime, mut live: NodeLive, is_v4: bool, now_ms
 }
 
 priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, events: Vec<std.sys.PollEvent>, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, UdpOffload } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, UdpOffload, tls.Tls } {
     let wall = std.time.Timestamp { ns: (wall_ms * 1_000_000u64).to_i64() }
     for i in 0..events.len() {
         let ev = events[i]
@@ -3438,7 +3438,7 @@ priv fn rt_handle_ready(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std
 }
 
 priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Threads, UdpOffload } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Threads, UdpOffload, tls.Tls } {
     let round = 0u64
     let more = true
     while more && round < 16u64 {
@@ -3489,7 +3489,7 @@ priv fn rt_pump(mut rt: NodeRuntime, mut live: NodeLive, mut poller: std.sys.Pol
 }
 
 priv fn put_node_live_quiet(mut rt: NodeRuntime, move live: Vec<NodeLive>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     let old = std.mem.replace(mut rt.live, Option.Some(live))
     match move old {
         .Some(v) => std.Vec.drain_with(move v, |move l: NodeLive| {
@@ -3501,7 +3501,7 @@ priv fn put_node_live_quiet(mut rt: NodeRuntime, move live: Vec<NodeLive>)
 }
 
 priv fn consume_rt(move rt: NodeRuntime, mut poller: std.sys.Poller, ephemeral: bool)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     let NodeRuntime { live, store, events_sink, cert_pending, cert_jobs, cert_events, cert_thread, .. } = move rt
     match move events_sink {
         .Some(s) => std.sync.Sink.release<StaticEvent>(move s)
@@ -3538,12 +3538,12 @@ priv fn consume_rt(move rt: NodeRuntime, mut poller: std.sys.Poller, ephemeral: 
 }
 
 priv fn restore_rt(mut st: NodeState, move rt: NodeRuntime)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     restore_rt_box(mut st, move one(rt))
 }
 
 priv fn restore_rt_box(mut st: NodeState, move rtb: Vec<NodeRuntime>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     let old = std.mem.replace(mut st.rt, Option.Some(rtb))
     match move old {
         .Some(v) => std.Vec.drain_with(move v, |move r: NodeRuntime| {
@@ -3580,7 +3580,7 @@ priv fn put_fd(mut live: NodeLive, v4: bool, move f: Option<std.os.Fd>)
 }
 
 pub fn Node.release(move n: Node, mut poller: std.sys.Poller)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.release_mutex_with<NodeState>(move n.inner) { move st =>
         let NodeState { resolved, store, machine_key: _, node_key: _, rt, static_identity: _, events_sink, initial_netmap: _, cert_cache, ssh_host_seed: _ } = move st
         EngineStore.release(move store)
@@ -3599,7 +3599,7 @@ pub fn Node.release(move n: Node, mut poller: std.sys.Poller)
 }
 
 pub fn Node.on_ready(n: Node, mut poller: std.sys.Poller, events: Vec<std.sys.PollEvent>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Threads, UdpOffload } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Threads, UdpOffload, tls.Tls } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -3624,7 +3624,7 @@ pub fn Node.on_ready(n: Node, mut poller: std.sys.Poller, events: Vec<std.sys.Po
 }
 
 pub fn Node.on_timer(n: Node, mut poller: std.sys.Poller, now_ms: u64, wall_ms: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Threads, UdpOffload } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.sys.Threads, UdpOffload, tls.Tls } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -3709,7 +3709,7 @@ priv fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 /// Enables ACME certificate acquisition/renewal for the current netmap certificate domains.
-pub fn Node.start_certs(n: Node) needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+pub fn Node.start_certs(n: Node) needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -3724,7 +3724,7 @@ pub fn Node.start_certs(n: Node) needs { std.sys.Poll, std.sys.Clock, std.sys.Ra
 }
 
 pub fn Node.listen(n: Node, kind: NetKind, ip: Option<std.sys.IpAddr>, port: u16) -> u64
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } fails { Error } {
     let res: Result<u64, Error> = Shared.with_mutex<NodeState, Result<u64, Error>>(n.inner, |mut st: NodeState| -> Result<u64, Error> {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: Result<u64, Error> = Result.Err(Error.NotRunning)
@@ -3798,7 +3798,7 @@ priv fn rt_listen(mut rt: NodeRuntime, mut live: NodeLive, kind: NetKind, ip: Op
 }
 
 pub fn Node.unlisten(n: Node, listener: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -3833,7 +3833,7 @@ pub fn Node.unlisten(n: Node, listener: u64)
 }
 
 pub fn Node.accept(n: Node, listener: u64) -> Option<Accepted>
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, Option<Accepted>>(n.inner, |mut st: NodeState| -> Option<Accepted> {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: Option<Accepted> = Option.None
@@ -3879,7 +3879,7 @@ pub fn Node.accept(n: Node, listener: u64) -> Option<Accepted>
 }
 
 pub fn Node.dial(n: Node, kind: NetKind, ip: std.sys.IpAddr, port: u16) -> DialStart
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, DialStart>(n.inner, |mut st: NodeState| -> DialStart {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: DialStart = DialStart { dial: 0u64, state: DialState.Refused }
@@ -3932,7 +3932,7 @@ pub fn Node.dial(n: Node, kind: NetKind, ip: std.sys.IpAddr, port: u16) -> DialS
 }
 
 pub fn Node.cancel_dial(n: Node, dial: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -3956,7 +3956,7 @@ pub fn Node.cancel_dial(n: Node, dial: u64)
 }
 
 pub fn Node.read(n: Node, conn: u64, max: u64) -> IoRead
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, IoRead>(n.inner, |mut st: NodeState| -> IoRead {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: IoRead = IoRead.Closed
@@ -4012,7 +4012,7 @@ pub fn Node.read(n: Node, conn: u64, max: u64) -> IoRead
 }
 
 pub fn Node.write(n: Node, conn: u64, data: [u8]) -> IoWrite
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, IoWrite>(n.inner, |mut st: NodeState| -> IoWrite {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: IoWrite = IoWrite.Closed
@@ -4053,7 +4053,7 @@ pub fn Node.write(n: Node, conn: u64, data: [u8]) -> IoWrite
 }
 
 pub fn Node.close_write(n: Node, conn: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -4078,7 +4078,7 @@ pub fn Node.close_write(n: Node, conn: u64)
 }
 
 pub fn Node.close(n: Node, conn: u64)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -4106,7 +4106,7 @@ pub fn Node.close(n: Node, conn: u64)
 }
 
 pub fn Node.drain_events(n: Node, mut out: Vec<BackendEvent>)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -4121,7 +4121,7 @@ pub fn Node.drain_events(n: Node, mut out: Vec<BackendEvent>)
 }
 
 pub fn Node.udp_send(n: Node, conn: u64, to: std.sys.SocketAddr, data: [u8]) -> SendOutcome
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, SendOutcome>(n.inner, |mut st: NodeState| -> SendOutcome {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: SendOutcome = SendOutcome.Closed
@@ -4159,7 +4159,7 @@ pub fn Node.udp_send(n: Node, conn: u64, to: std.sys.SocketAddr, data: [u8]) -> 
 }
 
 pub fn Node.udp_recv(n: Node, conn: u64, max: u64) -> UdpRecv
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, UdpRecv>(n.inner, |mut st: NodeState| -> UdpRecv {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: UdpRecv = UdpRecv.Closed
@@ -4249,7 +4249,7 @@ priv fn rt_ping(mut rt: NodeRuntime, mut live: NodeLive, ip: std.sys.IpAddr) -> 
 }
 
 pub fn Node.ping(n: Node, ip: std.sys.IpAddr) -> bool
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, bool>(n.inner, |mut st: NodeState| -> bool {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out = false

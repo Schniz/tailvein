@@ -315,7 +315,7 @@ priv fn roots_failed(err: tls.Error) -> Error {
         tls.Error.Alert { .. } => Error.TlsRoots,
         tls.Error.Protocol { .. } => Error.TlsRoots,
         tls.Error.Truncated { .. } => Error.TlsRoots,
-        tls.Error.Io { .. } => Error.TlsRoots,
+        tls.Error.Io { .. } | tls.Error.Disabled => Error.TlsRoots,
     }
 }
 
@@ -364,7 +364,7 @@ pub fn DerpManager.new(move config: DerpManagerConfig) -> DerpManager needs { st
             tls.Error.Alert { .. } => false,
             tls.Error.Protocol { .. } => false,
             tls.Error.Truncated { .. } => false,
-            tls.Error.Io { .. } => false,
+            tls.Error.Io { .. } | tls.Error.Disabled => false,
         },
         .None => if config.use_system_roots && !config.plain_http {
             try {
@@ -375,7 +375,7 @@ pub fn DerpManager.new(move config: DerpManagerConfig) -> DerpManager needs { st
                 tls.Error.Alert { .. } => false,
                 tls.Error.Protocol { .. } => false,
                 tls.Error.Truncated { .. } => false,
-                tls.Error.Io { .. } => false,
+                tls.Error.Io { .. } | tls.Error.Disabled => false,
             }
         } else {
             true
@@ -452,7 +452,7 @@ priv fn make_roots(m: DerpManager) -> Option<tls.TrustStore> needs { std.sys.Tls
                 tls.Error.Alert { .. } => .None,
                 tls.Error.Protocol { .. } => .None,
                 tls.Error.Truncated { .. } => .None,
-                tls.Error.Io { .. } => .None,
+                tls.Error.Io { .. } | tls.Error.Disabled => .None,
             }
             r
         }
@@ -464,7 +464,7 @@ priv fn make_roots(m: DerpManager) -> Option<tls.TrustStore> needs { std.sys.Tls
                 tls.Error.Alert { .. } => .None,
                 tls.Error.Protocol { .. } => .None,
                 tls.Error.Truncated { .. } => .None,
-                tls.Error.Io { .. } => .None,
+                tls.Error.Io { .. } | tls.Error.Disabled => .None,
             }
             r
         } else {
@@ -552,7 +552,7 @@ priv fn deregister_os_fd(mut poll: std.sys.Poller, fd: std.os.Fd) needs { std.sy
     deregister_fd(mut poll, bf)
 }
 
-priv fn close_owned_stream(mut poll: std.sys.Poller, move s: tls.io.Stream) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_owned_stream(mut poll: std.sys.Poller, move s: tls.io.Stream) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     deregister_stream(mut poll, s)
     s.close()
 }
@@ -562,12 +562,12 @@ priv fn close_owned_wire(mut poll: std.sys.Poller, move w: tls.io.Wire) needs { 
     w.close()
 }
 
-priv fn close_owned_hs(mut poll: std.sys.Poller, move h: tls.io.Handshake) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_owned_hs(mut poll: std.sys.Poller, move h: tls.io.Handshake) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     deregister_hs(mut poll, h)
     h.close()
 }
 
-priv fn put_stream(mut poll: std.sys.Poller, mut slot: Option<tls.io.Stream>, move s: tls.io.Stream) needs { std.sys.Net, std.sys.Poll } {
+priv fn put_stream(mut poll: std.sys.Poller, mut slot: Option<tls.io.Stream>, move s: tls.io.Stream) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let next: Option<tls.io.Stream> = .Some(s)
     let old = std.mem.replace<Option<tls.io.Stream>>(mut slot, move next)
     match old {
@@ -576,7 +576,7 @@ priv fn put_stream(mut poll: std.sys.Poller, mut slot: Option<tls.io.Stream>, mo
     }
 }
 
-priv fn put_hs(mut poll: std.sys.Poller, mut slot: Option<tls.io.Handshake>, move h: tls.io.Handshake) needs { std.sys.Net, std.sys.Poll } {
+priv fn put_hs(mut poll: std.sys.Poller, mut slot: Option<tls.io.Handshake>, move h: tls.io.Handshake) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let next: Option<tls.io.Handshake> = .Some(h)
     let old = std.mem.replace<Option<tls.io.Handshake>>(mut slot, move next)
     match old {
@@ -606,7 +606,7 @@ priv fn put_fd(mut poll: std.sys.Poller, mut slot: Option<std.os.Fd>, move fd: s
     }
 }
 
-priv fn conn_close_resources(mut c: DerpConn, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+priv fn conn_close_resources(mut c: DerpConn, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let s = take_stream(mut c.stream)
     match move s {
         .Some(st) => close_owned_stream(mut poll, move st),
@@ -641,7 +641,7 @@ priv fn conn_fail(
     reason: DerpConnError,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     conn_close_resources(mut c, mut poll)
     if c.connected_emitted {
         c.connected_emitted = false
@@ -669,7 +669,7 @@ priv fn fail_conn_at(
     reason: DerpConnError,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let idx = find_conn(m, derp_region) ?? return
     with_conn(mut m.conns, idx, |mut c| {
         conn_fail(mut c, now_ms, reason, mut poll, mut out)
@@ -792,7 +792,7 @@ priv fn conn_flush(
     now_ms: u64,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if c.phase != .Running && c.phase != .Upgrade { return }
     // NotePreferred is sent once when the DERP handshake is done, and again on home changes.
     if c.phase == .Running && c.connected_emitted {
@@ -945,7 +945,7 @@ priv fn conn_feed_client(
     data: [u8],
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
     let cl_opt = take_client(mut c.client)
     match move cl_opt {
         .None => {}
@@ -1013,7 +1013,7 @@ priv fn conn_process_plain(
     data: [u8],
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
     if c.phase == .Upgrade {
         let res = c.parser.feed(data, mut c.leftover)
         match move res {
@@ -1050,7 +1050,7 @@ priv fn conn_read(
     now_ms: u64,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
     c.read_pending = false
     let iterations: u64 = 0
     while iterations < 64 {
@@ -1172,7 +1172,7 @@ priv fn conn_begin_upgrade(
     now_ms: u64,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
     c.phase = .Upgrade
     c.parser = derp.UpgradeResponseParser.new()
     c.pending_plain.clear()
@@ -1262,7 +1262,7 @@ priv fn conn_begin_io(
     move roots: tls.TrustStore,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let token = token_for_region_base(c.token_base, c.derp_region)
     if c.plain_http {
         let wire = tls.io.Wire.new(move fd)
@@ -1308,7 +1308,19 @@ priv fn conn_begin_io(
         }
     }
     let wall = std.sys.Clock.wall()
-    let hs0 = tls.io.Handshake.client_manual(move cfg, move fd, seed, wall)
+    let hs_opt: Option<tls.io.Handshake> = try {
+        .Some(tls.io.Handshake.client_manual(move cfg, move fd, seed, wall)?)
+    } catch {
+        tls.Error.Cert { .. } => .None,
+        tls.Error.Alert { .. } => .None,
+        tls.Error.Protocol { .. } => .None,
+        tls.Error.Truncated { .. } => .None,
+        tls.Error.Io { .. } | tls.Error.Disabled => .None,
+    }
+    let .Some(hs0) = hs_opt else {
+        conn_fail(mut c, now_ms, DerpConnError.Tls, mut poll, mut out)
+        return
+    }
     let drive_opt: Option<tls.io.Drive> = try {
         .Some(hs0.advance()?)
     } catch {
@@ -1316,7 +1328,7 @@ priv fn conn_begin_io(
         tls.Error.Alert { .. } => .None,
         tls.Error.Protocol { .. } => .None,
         tls.Error.Truncated { .. } => .None,
-        tls.Error.Io { .. } => .None,
+        tls.Error.Io { .. } | tls.Error.Disabled => .None,
     }
     match move drive_opt {
         .None => {
@@ -1362,7 +1374,7 @@ priv fn conn_finish_tcp(
     mut poll: std.sys.Poller,
     move roots: tls.TrustStore,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let fd_opt = take_fd(mut c.tcp_fd)
     match move fd_opt {
         .None => {}
@@ -1397,7 +1409,7 @@ priv fn conn_on_socket_ready(
     move roots: tls.TrustStore,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     match c.phase {
         .Connecting => {
             conn_finish_tcp(mut c, now_ms, mut poll, roots, mut out)
@@ -1414,7 +1426,7 @@ priv fn conn_on_socket_ready(
                         tls.Error.Alert { .. } => .None,
                         tls.Error.Protocol { .. } => .None,
                         tls.Error.Truncated { .. } => .None,
-                        tls.Error.Io { .. } => .None,
+                        tls.Error.Io { .. } | tls.Error.Disabled => .None,
                     }
                     match move drive_opt {
                         .None => {
@@ -1547,7 +1559,7 @@ priv fn conn_dial_next(
     move roots: tls.TrustStore,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     if c.candidate_addrs.len() == 0 {
         conn_fail(mut c, now_ms, DerpConnError.InvalidNode, mut poll, mut out)
         return
@@ -1593,7 +1605,7 @@ priv fn dial_next(
     derp_region: u32,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let idx = find_conn(m, derp_region) ?? return
     let roots_opt = make_roots(m)
     let roots = match roots_opt {
@@ -1612,7 +1624,7 @@ priv fn start_connection(
     derp_region: u32,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let idx = find_conn(m, derp_region) ?? return
     m.conns[idx].last_write_ms = now_ms
     let pv = m.conns[idx]
@@ -1655,7 +1667,7 @@ pub fn DerpManager.ensure_region(
     derp_region: u32,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let existing = find_conn(m, derp_region)
     match existing {
         .Some(idx) => {
@@ -1717,7 +1729,7 @@ pub fn DerpManager.set_home(
     derp_region: u32,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if derp_region != 0 {
         let reg_opt = m.derp_map.derp_region(derp_region)
         let exists = match reg_opt {
@@ -1771,7 +1783,7 @@ pub fn DerpManager.send_packet(
     payload: [u8],
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if payload.len() > derp.MAX_PACKET_SIZE { return false }
     m.ensure_region(now_ms, derp_region, mut poll, mut out)
     let idx = find_conn(m, derp_region) ?? return false
@@ -1811,7 +1823,7 @@ pub fn DerpManager.on_resolved(
     addrs: Vec<std.sys.IpAddr>,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let capped = if addrs.len() > 32 { addrs.slice(0, 32) } else { addrs.clone() }
     m.resolved_cache.insert(host.clone(), capped)
     let keys = conn_regions(m)
@@ -1848,7 +1860,7 @@ pub fn DerpManager.on_socket_ready(
     ready: PollReady,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let idx = find_conn(m, derp_region) ?? return
     let phase = m.conns[idx].phase
     let roots: tls.TrustStore = if phase == ConnPhase.Connecting {
@@ -1904,7 +1916,7 @@ priv fn conn_on_timer(
     is_home: bool,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
     match c.phase {
         .Resolving | .Connecting | .Handshake | .Upgrade => {
             let deadline = match c.connect_deadline_ms {
@@ -1992,7 +2004,7 @@ pub fn DerpManager.on_timer(
     now_ms: u64,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let keys = conn_regions(m)
     for r in keys {
         let idx = find_conn(m, r) ?? continue
@@ -2026,7 +2038,7 @@ pub fn DerpManager.close_region(
     derp_region: u32,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let idx_opt = find_conn(m, derp_region)
     match idx_opt {
         .Some(idx) => {
@@ -2053,14 +2065,14 @@ pub fn DerpManager.close_all(
     now_ms: u64,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let keys = conn_regions(m)
     for r in keys {
         m.close_region(now_ms, r, mut poll, mut out)
     }
 }
 
-priv fn conn_consume(move c: DerpConn, mut poll: std.sys.Poller, mut out: DerpOutput) needs { std.sys.Net, std.sys.Poll } {
+priv fn conn_consume(move c: DerpConn, mut poll: std.sys.Poller, mut out: DerpOutput) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let DerpConn {
         tcp_fd,
         hs,
@@ -2100,7 +2112,7 @@ pub fn DerpManager.close(
     now_ms: u64,
     mut poll: std.sys.Poller,
     mut out: DerpOutput,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let conns = move m.conns
     for c in move conns {
         conn_consume(move c, mut poll, mut out)

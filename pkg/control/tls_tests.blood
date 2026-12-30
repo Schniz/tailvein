@@ -60,7 +60,7 @@ priv fn tls_srv_new() -> TlsSrv {
     }
 }
 
-priv fn tls_srv_close(move s: TlsSrv) needs { std.sys.Net } {
+priv fn tls_srv_close(move s: TlsSrv) needs { std.sys.Net, tls.Tls } {
     let TlsSrv { hs, stream, .. } = s
     match move hs {
         .Some(h) => h.close(),
@@ -72,7 +72,7 @@ priv fn tls_srv_close(move s: TlsSrv) needs { std.sys.Net } {
     }
 }
 
-priv fn tls_put_hs(mut s: TlsSrv, move next: tls.io.Handshake) needs { std.sys.Net } {
+priv fn tls_put_hs(mut s: TlsSrv, move next: tls.io.Handshake) needs { std.sys.Net, tls.Tls } {
     let old = std.mem.replace(mut s.hs, .Some(next))
     match move old {
         .Some(o) => o.close(),
@@ -80,7 +80,7 @@ priv fn tls_put_hs(mut s: TlsSrv, move next: tls.io.Handshake) needs { std.sys.N
     }
 }
 
-priv fn tls_put_stream(mut s: TlsSrv, move next: tls.io.Stream) needs { std.sys.Net } {
+priv fn tls_put_stream(mut s: TlsSrv, move next: tls.io.Stream) needs { std.sys.Net, tls.Tls } {
     let old = std.mem.replace(mut s.stream, .Some(next))
     match move old {
         .Some(o) => o.close(),
@@ -88,7 +88,7 @@ priv fn tls_put_stream(mut s: TlsSrv, move next: tls.io.Stream) needs { std.sys.
     }
 }
 
-priv fn tls_make_handshake(move fd: std.os.Fd, chain: str, key_pem: str) -> Option<tls.io.Handshake> needs { std.sys.Net } {
+priv fn tls_make_handshake(move fd: std.os.Fd, chain: str, key_pem: str) -> Option<tls.io.Handshake> needs { std.sys.Net, tls.Tls } {
     let chain_v: Vec<u8> = std.bytes.of_str(chain)
     let key_v: Vec<u8> = std.bytes.of_str(key_pem)
     let ident_opt: Option<tls.ServerIdentity> = try {
@@ -100,8 +100,8 @@ priv fn tls_make_handshake(move fd: std.os.Fd, chain: str, key_pem: str) -> Opti
         std.sys.Net.close_quiet(move fd)
         return .None
     }
-    let cfg_opt: Option<tls.TlsServer> = try {
-        Option.Some(tls.TlsServer.from_config(tls.ServerConfig {
+    let cfg_opt: Option<tls.Server> = try {
+        Option.Some(tls.Tls.open_server(tls.ServerConfig {
             identities: [ident],
             fallback: Option.Some(0u64),
         })?)
@@ -113,9 +113,13 @@ priv fn tls_make_handshake(move fd: std.os.Fd, chain: str, key_pem: str) -> Opti
         return .None
     }
     let seed: [u8; 32] = [0x5Au8; 32]
-    let hs = tls.io.Handshake.server_manual(server, move fd, seed)
-    server.close()
-    Option.Some(hs)
+    let hs_opt: Option<tls.io.Handshake> = try {
+        Option.Some(tls.io.Handshake.server_manual(server, move fd, seed)?)
+    } catch {
+        e => { let _ = e; Option.None },
+    }
+    tls.Tls.close_server(move server)
+    hs_opt
 }
 
 priv fn tls_srv_process_request(mut s: TlsSrv, control_pub: tskey.MachinePublic) {
@@ -143,7 +147,7 @@ priv fn tls_srv_process_request(mut s: TlsSrv, control_pub: tskey.MachinePublic)
     }
 }
 
-priv fn tls_srv_tick(mut s: TlsSrv, control_pub: tskey.MachinePublic) needs { std.sys.Net } {
+priv fn tls_srv_tick(mut s: TlsSrv, control_pub: tskey.MachinePublic) needs { std.sys.Net, tls.Tls } {
     if !s.active { return }
     if s.stage == 1u8 {
         let hs_o = std.mem.replace(mut s.hs, .None)
@@ -154,7 +158,7 @@ priv fn tls_srv_tick(mut s: TlsSrv, control_pub: tskey.MachinePublic) needs { st
         } catch {
             tls.Error.Cert { fault: _, depth: _ } | tls.Error.Alert { code: _, at: _ }
                 | tls.Error.Protocol { rule: _, at: _ } | tls.Error.Truncated { at: _ }
-                | tls.Error.Io { fault: _ } => Option.None,
+                | tls.Error.Io { fault: _ } | tls.Error.Disabled => Option.None,
         }
         match move drive_opt {
             .None => {
@@ -248,7 +252,7 @@ priv fn tls_srv_tick(mut s: TlsSrv, control_pub: tskey.MachinePublic) needs { st
     tls_put_stream(mut s, move stream2)
 }
 
-priv fn tls_accept_one(mut s: TlsSrv, mut listener: std.os.Fd, chain: str, key_pem: str) needs { std.sys.Net } {
+priv fn tls_accept_one(mut s: TlsSrv, mut listener: std.os.Fd, chain: str, key_pem: str) needs { std.sys.Net, tls.Tls } {
     if s.active { return }
     let acc_opt: Option<std.os.Fd> = try {
         Option.Some(std.sys.Net.accept_nonblocking(listener)?)
@@ -273,7 +277,7 @@ priv fn tls_wall(now: u64) -> std.time.Timestamp {
     std.time.Timestamp { ns: ((TLS_WALL_MS + now) * 1_000_000u64).to_i64() }
 }
 
-priv fn run_tls_case(kind: TlsCaseKind) -> TlsRunResult needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } fails { std.sys.IoError, Error } {
+priv fn run_tls_case(kind: TlsCaseKind) -> TlsRunResult needs { std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, tls.Tls } fails { std.sys.IoError, Error } {
     let control_priv = make_test_key(100u8)
     let control_pub: tskey.MachinePublic = control_priv.public() catch {
         tskey.Error.TooShort | tskey.Error.BadPrefix | tskey.Error.BadLength
@@ -359,7 +363,7 @@ priv fn run_tls_case(kind: TlsCaseKind) -> TlsRunResult needs { std.sys.Net, std
     TlsRunResult { obs, final_state }
 }
 
-priv fn drain_tls(mut client: Client, mut poll: std.sys.Poller, mut obs: TlsObs, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Random } {
+priv fn drain_tls(mut client: Client, mut poll: std.sys.Poller, mut obs: TlsObs, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Random, tls.Tls } {
     let rounds: u64 = 0u64
     while rounds < 8u64 {
         rounds += 1u64
@@ -401,6 +405,7 @@ priv fn drain_tls(mut client: Client, mut poll: std.sys.Poller, mut obs: TlsObs,
 }
 
 test "control client completes a verified TLS key fetch and upgrade attempt" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let res = run_tls_case(TlsCaseKind.Good)?
         assert res.obs.key_requests >= 1u64
@@ -409,8 +414,10 @@ test "control client completes a verified TLS key fetch and upgrade attempt" {
         assert !res.obs.saw_tls_failure
     }
 }
+}
 
 test "control client refuses an unknown TLS CA" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let res = run_tls_case(TlsCaseKind.UnknownCa)?
         assert res.obs.key_requests == 0u64
@@ -419,8 +426,10 @@ test "control client refuses an unknown TLS CA" {
         assert !res.obs.saw_upgrade_status
     }
 }
+}
 
 test "control client refuses a TLS certificate for the wrong host name" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let res = run_tls_case(TlsCaseKind.WrongHost)?
         assert res.obs.key_requests == 0u64
@@ -428,4 +437,5 @@ test "control client refuses a TLS certificate for the wrong host name" {
         assert res.obs.saw_tls_failure
         assert !res.obs.saw_upgrade_status
     }
+}
 }

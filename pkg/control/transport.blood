@@ -110,7 +110,7 @@ priv fn update_aux_watch(mut c: Client, want_read: bool, want_write: bool) {
     }
 }
 
-priv fn release_main(mut c: Client, emit: bool) needs { std.sys.Net } {
+priv fn release_main(mut c: Client, emit: bool) needs { std.sys.Net, tls.Tls } {
     if c.main_registered {
         if emit {
             c.events.push(Event.Fd {
@@ -176,7 +176,7 @@ priv fn release_main(mut c: Client, emit: bool) needs { std.sys.Net } {
     c.watchdog_at = .None
 }
 
-priv fn release_aux(mut c: Client, emit: bool) needs { std.sys.Net } {
+priv fn release_aux(mut c: Client, emit: bool) needs { std.sys.Net, tls.Tls } {
     if c.aux_registered {
         if emit {
             c.events.push(Event.Fd {
@@ -216,7 +216,7 @@ priv fn release_aux(mut c: Client, emit: bool) needs { std.sys.Net } {
     c.aux_eof = false
 }
 
-priv fn store_main_hs(mut c: Client, move next: tls.io.Handshake) needs { std.sys.Net } {
+priv fn store_main_hs(mut c: Client, move next: tls.io.Handshake) needs { std.sys.Net, tls.Tls } {
     let old = std.mem.replace(mut c.main_hs, .Some(next))
     match move old {
         .Some(o) => o.close(),
@@ -224,7 +224,7 @@ priv fn store_main_hs(mut c: Client, move next: tls.io.Handshake) needs { std.sy
     }
 }
 
-priv fn store_aux_hs(mut c: Client, move next: tls.io.Handshake) needs { std.sys.Net } {
+priv fn store_aux_hs(mut c: Client, move next: tls.io.Handshake) needs { std.sys.Net, tls.Tls } {
     let old = std.mem.replace(mut c.aux_hs, .Some(next))
     match move old {
         .Some(o) => o.close(),
@@ -232,7 +232,7 @@ priv fn store_aux_hs(mut c: Client, move next: tls.io.Handshake) needs { std.sys
     }
 }
 
-priv fn store_main_tls(mut c: Client, move next: tls.io.Stream) needs { std.sys.Net } {
+priv fn store_main_tls(mut c: Client, move next: tls.io.Stream) needs { std.sys.Net, tls.Tls } {
     let old = std.mem.replace(mut c.main_tls, .Some(next))
     match move old {
         .Some(o) => o.close(),
@@ -240,7 +240,7 @@ priv fn store_main_tls(mut c: Client, move next: tls.io.Stream) needs { std.sys.
     }
 }
 
-priv fn store_aux_tls(mut c: Client, move next: tls.io.Stream) needs { std.sys.Net } {
+priv fn store_aux_tls(mut c: Client, move next: tls.io.Stream) needs { std.sys.Net, tls.Tls } {
     let old = std.mem.replace(mut c.aux_tls, .Some(next))
     match move old {
         .Some(o) => o.close(),
@@ -252,7 +252,7 @@ priv fn store_aux_tls(mut c: Client, move next: tls.io.Stream) needs { std.sys.N
 // Main control connection (Noise over HTTP Upgrade over TCP/TLS)
 // ---------------------------------------------------------------------------
 
-priv fn begin_main_connect(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn begin_main_connect(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let sk_opt: Option<tskey.MachinePublic> = c.server_key
     let .Some(control_key) = sk_opt else {
         fail_main(mut c, now, Error.ServerKeyMissing)
@@ -295,7 +295,7 @@ priv fn begin_main_connect(mut c: Client, now: u64, wall: std.time.Timestamp) ne
     }
 }
 
-priv fn main_try_next_addr(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn main_try_next_addr(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     loop {
         if c.main_addr_idx >= c.main_addrs.len() {
             fail_main(mut c, now, Error.ConnectFailed { stage: .Dial })
@@ -334,7 +334,7 @@ priv fn main_try_next_addr(mut c: Client, now: u64, wall: std.time.Timestamp) ne
     }
 }
 
-priv fn main_on_connected(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn main_on_connected(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if c.ctl.scheme is .Https {
         main_start_tls(mut c, now, wall)
         return
@@ -343,7 +343,7 @@ priv fn main_on_connected(mut c: Client, now: u64, wall: std.time.Timestamp) nee
     main_after_open(mut c)
 }
 
-priv fn main_start_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn main_start_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let sn_opt: Option<tls.ServerName> = try {
         Option.Some(tls.ServerName.parse(c.ctl.host)?)
     } catch {
@@ -371,14 +371,24 @@ priv fn main_start_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs 
     let fd = std.os.from_raw(c.main_raw_fd)
     c.main_fd_owned = false
     let tls_cfg = tls.ClientConfig { server_name: sn, roots: c.roots.clone(), alpn: [], sig_schemes: [] }
-    let hs = tls.io.Handshake.client_manual(move tls_cfg, move fd, seed, wall)
+    let hs_opt: Option<tls.io.Handshake> = try {
+        Option.Some(tls.io.Handshake.client_manual(move tls_cfg, move fd, seed, wall)?)
+    } catch {
+        tls.Error.Cert { fault: _, depth: _ } | tls.Error.Alert { code: _, at: _ }
+            | tls.Error.Protocol { rule: _, at: _ } | tls.Error.Truncated { at: _ }
+            | tls.Error.Io { fault: _ } | tls.Error.Disabled => Option.None,
+    }
+    let .Some(hs) = hs_opt else {
+        fail_main(mut c, now, Error.TlsFailure)
+        return
+    }
     store_main_hs(mut c, move hs)
     c.main_stage = .TlsHandshake
     // The first advance builds and queues the ClientHello; watch both until then.
     update_main_watch(mut c, true, true)
 }
 
-priv fn drive_main_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn drive_main_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let hs_o = std.mem.take(mut c.main_hs)
     let .Some(hs) = hs_o else { return }
     let drive_opt: Option<tls.io.Drive> = try {
@@ -386,7 +396,7 @@ priv fn drive_main_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs 
     } catch {
         tls.Error.Cert { fault: _, depth: _ } | tls.Error.Alert { code: _, at: _ }
             | tls.Error.Protocol { rule: _, at: _ } | tls.Error.Truncated { at: _ }
-            | tls.Error.Io { fault: _ } => Option.None,
+            | tls.Error.Io { fault: _ } | tls.Error.Disabled => Option.None,
     }
     let .Some(drive) = drive_opt else {
         fail_main(mut c, now, Error.TlsFailure)
@@ -419,7 +429,7 @@ priv fn main_after_open(mut c: Client) {
     update_main_watch(mut c, true, pending || ww)
 }
 
-priv fn read_main(mut c: Client) -> ReadResult needs { std.sys.Net } {
+priv fn read_main(mut c: Client) -> ReadResult needs { std.sys.Net, tls.Tls } {
     let tls_o = std.mem.take(mut c.main_tls)
     if move tls_o is .Some(s) {
         return read_main_tls(mut c, move s)
@@ -433,7 +443,7 @@ priv fn read_main(mut c: Client) -> ReadResult needs { std.sys.Net } {
     .Ok
 }
 
-priv fn read_main_tls(mut c: Client, move s0: tls.io.Stream) -> ReadResult needs { std.sys.Net } {
+priv fn read_main_tls(mut c: Client, move s0: tls.io.Stream) -> ReadResult needs { std.sys.Net, tls.Tls } {
     loop (s: tls.io.Stream = s0) {
         let (next, flow) = s.read(mut c.main_rx)
         match flow {
@@ -489,7 +499,7 @@ priv fn read_main_fd(mut c: Client, fd: std.os.Fd) -> ReadResult needs { std.sys
     res
 }
 
-priv fn write_main(mut c: Client) -> WriteResult needs { std.sys.Net } {
+priv fn write_main(mut c: Client) -> WriteResult needs { std.sys.Net, tls.Tls } {
     let tls_o = std.mem.take(mut c.main_tls)
     if move tls_o is .Some(s) {
         return write_main_tls(mut c, move s)
@@ -503,7 +513,7 @@ priv fn write_main(mut c: Client) -> WriteResult needs { std.sys.Net } {
     .Ok
 }
 
-priv fn write_main_tls(mut c: Client, move s0: tls.io.Stream) -> WriteResult needs { std.sys.Net } {
+priv fn write_main_tls(mut c: Client, move s0: tls.io.Stream) -> WriteResult needs { std.sys.Net, tls.Tls } {
     loop (s: tls.io.Stream = s0) {
         if c.main_tx_at < c.main_tx.len() {
             let chunk = c.main_tx.view_range(c.main_tx_at, c.main_tx.len())
@@ -579,7 +589,7 @@ priv fn write_main_fd(mut c: Client, fd: std.os.Fd) -> WriteResult needs { std.s
 }
 
 /// Attempts to flush `main_tx` and refreshes readiness. Calls [[fail_main]] on failure.
-priv fn write_main_attempt(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Random } {
+priv fn write_main_attempt(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if !(c.main_stage is .Open) { return }
     let has_tls: bool = c.main_tls is .Some(_)
     let wr = write_main(mut c)
@@ -604,7 +614,7 @@ priv fn write_main_attempt(mut c: Client, now: u64) needs { std.sys.Net, std.sys
 
 /// Feeds `main_rx` into the protocol core, drains outbound bytes into `main_tx`, and handles
 /// resulting protocol events.
-priv fn feed_main(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn feed_main(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if c.proto is .None {
         c.main_rx.clear()
         return
@@ -649,7 +659,7 @@ priv fn feed_main(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std
     }
 }
 
-priv fn finish_main_eof(mut c: Client, now: u64, res: ReadResult) needs { std.sys.Net, std.sys.Random } {
+priv fn finish_main_eof(mut c: Client, now: u64, res: ReadResult) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     match res {
         .Ok => (),
         .Eof => fail_main(mut c, now, Error.Io { stage: .Http, kind: .UnexpectedEof }),
@@ -668,7 +678,7 @@ priv fn finish_main_eof(mut c: Client, now: u64, res: ReadResult) needs { std.sy
 // Auxiliary HTTP/1.1 connection (GET /key, HEAD ping)
 // ---------------------------------------------------------------------------
 
-priv fn begin_aux_key_fetch(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn begin_aux_key_fetch(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     release_aux(mut c, true)
     let target: str = join_path(c.base_path, KEY_PATH)
     target.push("?v=")
@@ -687,7 +697,7 @@ priv fn begin_aux_key_fetch(mut c: Client, now: u64, wall: std.time.Timestamp) n
     begin_aux_connect(mut c, now, wall)
 }
 
-priv fn begin_aux_ping(mut c: Client, url: ParsedUrl, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn begin_aux_ping(mut c: Client, url: ParsedUrl, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     release_aux(mut c, true)
     c.aux_role = .HeadPing
     c.aux_url = .Some(url.clone())
@@ -695,7 +705,7 @@ priv fn begin_aux_ping(mut c: Client, url: ParsedUrl, now: u64, wall: std.time.T
     begin_aux_connect(mut c, now, wall)
 }
 
-priv fn begin_aux_connect(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn begin_aux_connect(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     c.aux_rx.clear()
     c.aux_tx.clear()
     c.aux_tx_at = 0
@@ -733,7 +743,7 @@ priv fn begin_aux_connect(mut c: Client, now: u64, wall: std.time.Timestamp) nee
     }
 }
 
-priv fn aux_try_next_addr(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn aux_try_next_addr(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     loop {
         if c.aux_addr_idx >= c.aux_addrs.len() {
             aux_link_failed(mut c, now, Error.ConnectFailed { stage: .Dial })
@@ -772,7 +782,7 @@ priv fn aux_try_next_addr(mut c: Client, now: u64, wall: std.time.Timestamp) nee
     }
 }
 
-priv fn aux_on_connected(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn aux_on_connected(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let u_opt: Option<ParsedUrl> = c.aux_url.clone()
     let .Some(u) = u_opt else {
         aux_link_failed(mut c, now, Error.Protocol)
@@ -785,7 +795,7 @@ priv fn aux_on_connected(mut c: Client, now: u64, wall: std.time.Timestamp) need
     aux_on_open(mut c, now)
 }
 
-priv fn aux_start_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn aux_start_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let u_opt: Option<ParsedUrl> = c.aux_url.clone()
     let .Some(u) = u_opt else {
         aux_link_failed(mut c, now, Error.Protocol)
@@ -818,14 +828,24 @@ priv fn aux_start_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs {
     let fd = std.os.from_raw(c.aux_raw_fd)
     c.aux_fd_owned = false
     let tls_cfg = tls.ClientConfig { server_name: sn, roots: c.roots.clone(), alpn: [], sig_schemes: [] }
-    let hs = tls.io.Handshake.client_manual(move tls_cfg, move fd, seed, wall)
+    let hs_opt: Option<tls.io.Handshake> = try {
+        Option.Some(tls.io.Handshake.client_manual(move tls_cfg, move fd, seed, wall)?)
+    } catch {
+        tls.Error.Cert { fault: _, depth: _ } | tls.Error.Alert { code: _, at: _ }
+            | tls.Error.Protocol { rule: _, at: _ } | tls.Error.Truncated { at: _ }
+            | tls.Error.Io { fault: _ } | tls.Error.Disabled => Option.None,
+    }
+    let .Some(hs) = hs_opt else {
+        aux_link_failed(mut c, now, Error.TlsFailure)
+        return
+    }
     store_aux_hs(mut c, move hs)
     c.aux_stage = .TlsHandshake
     // The first advance builds and queues the ClientHello; watch both until then.
     update_aux_watch(mut c, true, true)
 }
 
-priv fn drive_aux_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn drive_aux_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let hs_o = std.mem.take(mut c.aux_hs)
     let .Some(hs) = hs_o else { return }
     let drive_opt: Option<tls.io.Drive> = try {
@@ -833,7 +853,7 @@ priv fn drive_aux_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs {
     } catch {
         tls.Error.Cert { fault: _, depth: _ } | tls.Error.Alert { code: _, at: _ }
             | tls.Error.Protocol { rule: _, at: _ } | tls.Error.Truncated { at: _ }
-            | tls.Error.Io { fault: _ } => Option.None,
+            | tls.Error.Io { fault: _ } | tls.Error.Disabled => Option.None,
     }
     let .Some(drive) = drive_opt else {
         aux_link_failed(mut c, now, Error.TlsFailure)
@@ -852,7 +872,7 @@ priv fn drive_aux_tls(mut c: Client, now: u64, wall: std.time.Timestamp) needs {
     }
 }
 
-priv fn aux_on_open(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Random } {
+priv fn aux_on_open(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let u_opt: Option<ParsedUrl> = c.aux_url.clone()
     let .Some(u) = u_opt else {
         aux_link_failed(mut c, now, Error.Protocol)
@@ -871,7 +891,7 @@ priv fn aux_on_open(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Random
     update_aux_watch(mut c, true, true)
 }
 
-priv fn read_aux(mut c: Client) -> ReadResult needs { std.sys.Net } {
+priv fn read_aux(mut c: Client) -> ReadResult needs { std.sys.Net, tls.Tls } {
     let tls_o = std.mem.take(mut c.aux_tls)
     if move tls_o is .Some(s) {
         return read_aux_tls(mut c, move s)
@@ -885,7 +905,7 @@ priv fn read_aux(mut c: Client) -> ReadResult needs { std.sys.Net } {
     .Ok
 }
 
-priv fn read_aux_tls(mut c: Client, move s0: tls.io.Stream) -> ReadResult needs { std.sys.Net } {
+priv fn read_aux_tls(mut c: Client, move s0: tls.io.Stream) -> ReadResult needs { std.sys.Net, tls.Tls } {
     loop (s: tls.io.Stream = s0) {
         let (next, flow) = s.read(mut c.aux_rx)
         match flow {
@@ -941,7 +961,7 @@ priv fn read_aux_fd(mut c: Client, fd: std.os.Fd) -> ReadResult needs { std.sys.
     res
 }
 
-priv fn write_aux(mut c: Client) -> WriteResult needs { std.sys.Net } {
+priv fn write_aux(mut c: Client) -> WriteResult needs { std.sys.Net, tls.Tls } {
     let tls_o = std.mem.take(mut c.aux_tls)
     if move tls_o is .Some(s) {
         return write_aux_tls(mut c, move s)
@@ -955,7 +975,7 @@ priv fn write_aux(mut c: Client) -> WriteResult needs { std.sys.Net } {
     .Ok
 }
 
-priv fn write_aux_tls(mut c: Client, move s0: tls.io.Stream) -> WriteResult needs { std.sys.Net } {
+priv fn write_aux_tls(mut c: Client, move s0: tls.io.Stream) -> WriteResult needs { std.sys.Net, tls.Tls } {
     loop (s: tls.io.Stream = s0) {
         if c.aux_tx_at < c.aux_tx.len() {
             let chunk = c.aux_tx.view_range(c.aux_tx_at, c.aux_tx.len())
@@ -1030,7 +1050,7 @@ priv fn write_aux_fd(mut c: Client, fd: std.os.Fd) -> WriteResult needs { std.sy
     }
 }
 
-priv fn write_aux_attempt(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Random } {
+priv fn write_aux_attempt(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if !(c.aux_stage is .Open) { return }
     let has_tls: bool = c.aux_tls is .Some(_)
     let wr = write_aux(mut c)
@@ -1053,7 +1073,7 @@ priv fn write_aux_attempt(mut c: Client, now: u64) needs { std.sys.Net, std.sys.
     }
 }
 
-priv fn aux_link_failed(mut c: Client, now: u64, err: Error) needs { std.sys.Net, std.sys.Random } {
+priv fn aux_link_failed(mut c: Client, now: u64, err: Error) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let role: AuxRole = c.aux_role
     release_aux(mut c, true)
     c.aux_role = .None
@@ -1075,7 +1095,7 @@ priv fn aux_link_failed(mut c: Client, now: u64, err: Error) needs { std.sys.Net
 }
 
 /// Parses the auxiliary response head as it arrives and completes the key fetch or ping HEAD.
-priv fn handle_aux_data(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn handle_aux_data(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if c.aux_role is .None { return }
     if !c.aux_head_done {
         let total_len: u64 = c.aux_rx.len()
@@ -1203,7 +1223,7 @@ priv fn handle_aux_data(mut c: Client, now: u64, wall: std.time.Timestamp) needs
     }
 }
 
-priv fn handle_aux_eof(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn handle_aux_eof(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if c.aux_role is .None { return }
     match c.aux_role {
         .HeadPing => {
@@ -1235,7 +1255,7 @@ pub fn parse_key_response_json(body: [u8]) -> Option<tailcfg.OverTLSPublicKeyRes
     parsed
 }
 
-priv fn finish_key_fetch(mut c: Client, body: [u8], now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn finish_key_fetch(mut c: Client, body: [u8], now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let parsed: Option<tailcfg.OverTLSPublicKeyResponse> = parse_key_response_json(body)
     match parsed {
         .Some(resp) => {

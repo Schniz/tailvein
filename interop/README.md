@@ -132,7 +132,7 @@ Builds:
   pinned by the `tool` line in `go.mod`, built with `GOPROXY=off` (Go module
   cache only). If the cache is cold, run `go mod download` in `interop/` once.
 - Blood `tailcat`: `blood build cmd/tailcat -o ...` from the workspace root
-  with the 0.0.23 toolchain.
+  with the 0.0.28 toolchain.
 - `cmd/derphelper`: local DERP relay + TLS CA + DERP-map HTTP server on
   `127.0.0.1`, plus a STUN server unless `--no-stun` is set. It prints one
   JSON ready line (`event`, `derpmap_url`, `ca_pem_path`, `derp_port`,

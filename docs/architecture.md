@@ -128,10 +128,10 @@ failure.
 ## Workspace and compiler pin
 
 `workspace.blood` lists `members: ["pkg/*", "tsnet"]`, the workspace `grants`, and
-`toolchain: "0.0.23"`. Blood reads the pin in this folder and runs
-`~/.blood/toolchains/v0.0.23` before it loads the workspace. The global compiler default stays
-0.0.20. `package.lock` pins Blood's own packages (`http`, `tls`, `tls.io`, `schedule`) to the
-matching `v0.0.23` tag.
+`toolchain: "0.0.28"`. Blood reads the pin in this folder and runs
+`~/.blood/toolchains/v0.0.28` before it loads the workspace. The global compiler default stays
+0.0.26. `package.lock` pins Blood's own packages (`http`, `tls`, `tls.io`, `schedule`) to the
+matching `v0.0.28` tag.
 
 ## The tsnet engine and handles (Phase A findings)
 

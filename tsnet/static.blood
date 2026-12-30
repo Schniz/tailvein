@@ -67,7 +67,7 @@ priv fn take_control(mut live: NodeLive) -> Option<Vec<control.Client>> {
 }
 
 /// Puts a control client back; an impossible replaced client is closed.
-priv fn put_control(mut live: NodeLive, move c: Option<Vec<control.Client>>) needs { std.sys.Net } {
+priv fn put_control(mut live: NodeLive, move c: Option<Vec<control.Client>>) needs { std.sys.Net, tls.Tls } {
     let old = std.mem.replace(mut live.control, move c)
     match move old {
         .Some(v) => std.Vec.drain_with(move v, |move x: control.Client| { x.close() }),
@@ -105,7 +105,7 @@ pub fn Node.new_static(move resolved: Resolved, move store: EngineStore, move id
 
 /// Replaces the node's netmap (self node, peers, DERP map and packet filter) in static mode.
 pub fn Node.set_netmap(n: Node, move nm: tailcfg.NetmapState)
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } {
     Shared.with_mutex<NodeState, ()>(n.inner, |mut st: NodeState| {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         match move rt_opt {
@@ -119,7 +119,7 @@ pub fn Node.set_netmap(n: Node, move nm: tailcfg.NetmapState)
 }
 
 /// Queues one raw DERP packet for transmission (static mode).
-pub fn Node.send_raw_derp(n: Node, derp_region: u32, to: tskey.NodePublic, data: [u8]) -> () needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
+pub fn Node.send_raw_derp(n: Node, derp_region: u32, to: tskey.NodePublic, data: [u8]) -> () needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } fails { Error } {
     let res: Result<(), Error> = Shared.with_mutex<NodeState, Result<(), Error>>(n.inner, |mut st: NodeState| -> Result<(), Error> {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: Result<(), Error> = Result.Err(Error.NotRunning)
@@ -202,7 +202,7 @@ pub fn Node.busy_peers(n: Node) -> Vec<std.sys.IpAddr> {
 
 /// Catch-all TCP listener: accepts a connection to any destination port on the tunnel.
 pub fn Node.listen_any(n: Node) -> u64
-    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net } fails { Error } {
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Net, tls.Tls } fails { Error } {
     let res: Result<u64, Error> = Shared.with_mutex<NodeState, Result<u64, Error>>(n.inner, |mut st: NodeState| -> Result<u64, Error> {
         let rt_opt = std.mem.replace(mut st.rt, Option.None)
         let out: Result<u64, Error> = Result.Err(Error.NotRunning)

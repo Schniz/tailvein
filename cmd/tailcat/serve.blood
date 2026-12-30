@@ -264,7 +264,7 @@ priv fn serve_copy_peer_to_stdout<P: Peer + ?Discard>(move peer: P, out_raw: i32
     ok
 }
 
-priv fn serve_dispatch<P: Peer + ?Discard + std.Portable>(
+priv fn serve_dispatch<P: Peer + ?Discard + std.Portable + std.Storable>(
     move peer: P,
     port: u16,
     spec: PortSpec,

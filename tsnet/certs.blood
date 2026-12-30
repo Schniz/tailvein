@@ -197,12 +197,14 @@ pub fn drop_pending_cert_dns(move p: PendingCertDns) {
 }
 
 priv fn cert_worker_entry(move a: CertWorkerArgs) needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
-    let CertWorkerArgs { jobs, events, waker, cache } = move a
-    cert_worker_loop(jobs, events, waker, cache)
-    std.sync.Sink.release<CertEvent>(move events)
-    waker.release()
-    std.sync.Channel.release<CertJob>(move jobs)
-    Shared.release_mutex_with<CertCache>(move cache) { move c: CertCache => CertCache.wipe(move c) }
+    provide { tls.Unaudited } {
+        let CertWorkerArgs { jobs, events, waker, cache } = move a
+        cert_worker_loop(jobs, events, waker, cache)
+        std.sync.Sink.release<CertEvent>(move events)
+        waker.release()
+        std.sync.Channel.release<CertJob>(move jobs)
+        Shared.release_mutex_with<CertCache>(move cache) { move c: CertCache => CertCache.wipe(move c) }
+    }
 }
 
 priv fn wall_unix_now() -> i64 needs { std.sys.Clock } {
@@ -720,7 +722,7 @@ priv fn tls_http_write(
     mut poll: std.sys.Poller,
     deadline_ms: u64,
 ) -> (tls.io.Stream, bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     loop (cur: tls.io.Stream = s, pos: u64 = 0u64) {
         if mono_ms_now() >= deadline_ms { break (cur, false) }
         if pos < data.len && !cur.wants_write() {
@@ -758,7 +760,7 @@ priv fn tls_http_read(
     mut poll: std.sys.Poller,
     deadline_ms: u64,
 ) -> (tls.io.Stream, HttpProgress)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let rx = std.bytes.Bytes.with_capacity(8192u64)
     loop (cur: tls.io.Stream = s) {
         let p = http_progress(rx, method, false)
@@ -804,7 +806,7 @@ priv fn acme_http_fetch(
     extra_roots_pem: Vec<u8>,
     timeout_ms: u64,
 ) -> Result<AcmeHttpResult, str>
-    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let u_res: Result<control.ParsedUrl, control.UrlError> = try { Result.Ok(control.parse_url(url, true)?) } catch {
         control.UrlError.Bad => Result.Err(control.UrlError.Bad),
     }
@@ -927,7 +929,7 @@ priv fn acme_http_fetch(
             tls.Error.Alert { .. } => Option.None,
             tls.Error.Protocol { .. } => Option.None,
             tls.Error.Truncated { .. } => Option.None,
-            tls.Error.Io { .. } => Option.None,
+            tls.Error.Io { .. } | tls.Error.Disabled => Option.None,
         }
         let roots = match roots_opt {
             .Some(r) => r,
@@ -967,7 +969,18 @@ priv fn acme_http_fetch(
             sig_schemes: [],
         }
         let wall = std.sys.Clock.wall()
-        let hs0 = tls.io.Handshake.client_manual(move cfg, move fd, seed, wall)
+        let hs_opt: Option<tls.io.Handshake> = try {
+            Option.Some(tls.io.Handshake.client_manual(move cfg, move fd, seed, wall)?)
+        } catch {
+            tls.Error.Cert { .. } => Option.None,
+            tls.Error.Alert { .. } => Option.None,
+            tls.Error.Protocol { .. } => Option.None,
+            tls.Error.Truncated { .. } => Option.None,
+            tls.Error.Io { .. } | tls.Error.Disabled => Option.None,
+        }
+        let .Some(hs0) = hs_opt else {
+            return Result.Err("ACME TLS handshake failed")
+        }
         let stream = loop (hs: tls.io.Handshake = hs0) {
             if mono_ms_now() >= deadline_ms {
                 hs.close()
@@ -980,7 +993,7 @@ priv fn acme_http_fetch(
                 tls.Error.Alert { .. } => Option.None,
                 tls.Error.Protocol { .. } => Option.None,
                 tls.Error.Truncated { .. } => Option.None,
-                tls.Error.Io { .. } => Option.None,
+                tls.Error.Io { .. } | tls.Error.Disabled => Option.None,
             }
             match move drive_opt {
                 .None => return Result.Err("ACME TLS handshake failed"),
@@ -1053,7 +1066,7 @@ priv fn issue_domain(
     domain: str,
     events: std.sync.Sink<CertEvent>,
     waker: std.sys.Waker,
-) -> IssueResult needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs } {
+) -> IssueResult needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, tls.Tls } {
     let acct_res = load_account_key(state.root_path)
     let acct_key = match move acct_res {
         .Ok(k) => k,
@@ -1231,7 +1244,7 @@ priv fn ensure_domains(
     waker: std.sys.Waker,
     now_unix: i64,
     now_ms: u64,
-) -> bool needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) -> bool needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let all_ok: bool = true
     for domain in state.domains {
         let cached: Option<CertEntry> = match cache_snapshot_has(cache, domain) {
@@ -1303,7 +1316,7 @@ priv fn cert_worker_loop(
     events: std.sync.Sink<CertEvent>,
     waker: std.sys.Waker,
     cache: Shared<Mutex<CertCache>>,
-) needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+) needs { std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, tls.Tls } {
     let state = CertState {}
     let retry_at_ms: u64 = 0u64
     let running = true
