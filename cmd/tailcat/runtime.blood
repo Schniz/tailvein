@@ -1264,7 +1264,7 @@ priv fn rt_client_start(parsed: Parsed, addr: tailcat.Addr, watcher: std.sys.Sig
         let got: Result<tsnet.StaticEvent, std.sync.RecvTimeoutError> = events.recv_timeout(20_000_000u64)
         match move got {
             .Ok(ev) => {
-                match move ev {
+                match ev {
                     .RawDerpPacket { derp_region: _, from, data } => {
                         let mevs: Vec<tailcat.MeowClientEvent> = []
                         let _ = mc.on_derp_packet(rt_now_ms(), from, data.view_of(), mut mevs)

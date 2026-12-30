@@ -223,7 +223,7 @@ priv fn peer_fd_child<P: Peer + ?Discard + std.Portable>(move arg: PeerFdChildAr
 /// Supervisor: copies peer -> local fd, joins the local fd -> peer child, then closes the local
 /// descriptor and disposes both peer handles. Its own thread handle is joined by the listener's
 /// reaper.
-priv fn peer_fd_supervisor<P: Peer + ?Discard + std.Portable>(move arg: PeerFdArg<P>) needs { std.sys.Net, std.sys.Threads } {
+priv fn peer_fd_supervisor<P: Peer + ?Discard + std.Portable + std.Storable>(move arg: PeerFdArg<P>) needs { std.sys.Net, std.sys.Threads } {
     let PeerFdArg { peer, raw, chunk } = move arg
     let fd: std.os.Fd = std.os.from_raw(raw)
     let out_peer = peer.peer_share()
@@ -250,7 +250,7 @@ priv fn peer_fd_supervisor<P: Peer + ?Discard + std.Portable>(move arg: PeerFdAr
 /// Starts relaying a `tsnet.Conn` to a connected local socket descriptor. Takes ownership of
 /// both; on thread-spawn failure it closes both and returns None. The returned thread handle
 /// joins when the relay ends and must be reaped/joined by the caller.
-priv fn relay_peer_fd_spawn<P: Peer + ?Discard + std.Portable>(move peer: P, local_raw: i32, chunk: u64) -> Option<std.sys.Thread<()>> needs { std.sys.Net, std.sys.Threads } {
+priv fn relay_peer_fd_spawn<P: Peer + ?Discard + std.Portable + std.Storable>(move peer: P, local_raw: i32, chunk: u64) -> Option<std.sys.Thread<()>> needs { std.sys.Net, std.sys.Threads } {
     let arg = PeerFdArg { peer, raw: local_raw, chunk }
     let spawned = std.sys.Thread.spawn<PeerFdArg<P>, ()>(move arg, relay_thread_options(), { move a => peer_fd_supervisor(move a) })
     match spawned {

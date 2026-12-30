@@ -517,7 +517,7 @@ priv fn tka_pump(
     now_ms: u64,
     wall_ms: u64,
     wall: std.time.Timestamp,
-) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Fs } {
+) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Fs, tls.Tls } {
     let tkr_opt = std.mem.take(mut rt.tka)
     let .Some(tkr0) = tkr_opt else { return false }
     let tkr = tkr0

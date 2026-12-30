@@ -26,7 +26,7 @@ priv fn base_manager_config(move n: DerpNode) -> DerpManagerConfig needs { std.s
     }
 }
 
-priv fn new_err(move cfg: DerpManagerConfig, mut p: std.sys.Poller, mut out: DerpOutput) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.TlsRoots } {
+priv fn new_err(move cfg: DerpManagerConfig, mut p: std.sys.Poller, mut out: DerpOutput) -> Option<Error> needs { std.sys.Net, std.sys.Poll, std.sys.TlsRoots, tls.Tls } {
     let res: Option<Error> = try {
         let m = DerpManager.new(move cfg)?
         m.close(0, mut p, mut out)
@@ -52,6 +52,7 @@ test "DERP poll tokens round-trip regions and reject foreign tokens" {
 }
 
 test "DERP node pin and InsecureForTests refuse without extra certificate roots" {
+    provide { tls.Unaudited } {
     provide { std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Poll.Test, std.sys.Net.Live, std.sys.Clock.Live } {
         let p: std.sys.Poller = std.sys.Poll.open()?
         let out = DerpOutput.new()
@@ -75,8 +76,10 @@ test "DERP node pin and InsecureForTests refuse without extra certificate roots"
         assert new_err(move cfg3, mut p, mut out) == .Some(Error.BadCertName)
     }
 }
+}
 
 test "DERP manager accepts a plain DNS CertName and plain-HTTP test mode" {
+    provide { tls.Unaudited } {
     provide { std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Poll.Test, std.sys.Net.Live, std.sys.Clock.Live } {
         let p: std.sys.Poller = std.sys.Poll.open()?
         let out = DerpOutput.new()
@@ -106,8 +109,10 @@ test "DERP manager accepts a plain DNS CertName and plain-HTTP test mode" {
         assert out2.events.len() == 0
     }
 }
+}
 
 test "DERP ensure_region rejects a region with no DERP nodes" {
+    provide { tls.Unaudited } {
     provide { std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Poll.Test, std.sys.Net.Live, std.sys.Clock.Live } {
         let p: std.sys.Poller = std.sys.Poll.open()?
         let n = node_for_tests()
@@ -128,6 +133,7 @@ test "DERP ensure_region rejects a region with no DERP nodes" {
         m.close(0, mut p, mut out2)
     }
 }
+}
 
 // Non-clock test vectors for a self-signed TLS chain (example.test), from the TLS stream tests.
 priv const RX_TLS_LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
@@ -142,12 +148,12 @@ priv fn rx_hex(s: str) -> Vec<u8> {
     std.enc.hex_decode_vec(s) ?? []
 }
 
-priv fn rx_tls_server() -> tls.TlsServer fails { tls.ServerConfigError } {
+priv fn rx_tls_server() -> tls.Server needs { tls.Tls } fails { tls.Error, tls.ServerConfigError } {
     let leaf = rx_hex(RX_TLS_LEAF)
     let keyraw = rx_hex(RX_TLS_KEY)
     let key = tls.ServerKey.ed25519(tls.array32(keyraw.view_of()))
     std.crypto.Wipe.wipe_in_place(mut keyraw)
-    tls.TlsServer.from_config(tls.ServerConfig {
+    tls.Tls.open_server(tls.ServerConfig {
         identities: [tls.ServerIdentity { chain: [leaf], key, names: ["example.test"] }]
         alpn: ["http/1.1"]
     })?
@@ -172,7 +178,7 @@ priv fn rx_must_stream(move opt: Option<tls.io.Stream>) -> tls.io.Stream {
     }
 }
 
-priv fn rx_server_write(move stream: tls.io.Stream, data: [u8]) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock } {
+priv fn rx_server_write(move stream: tls.io.Stream, data: [u8]) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, tls.Tls } {
     loop (cur: tls.io.Stream = stream, left: u64 = 5000) {
         let (next, flow) = cur.write(data)
         match move flow {
@@ -188,6 +194,7 @@ priv fn rx_server_write(move stream: tls.io.Stream, data: [u8]) -> tls.io.Stream
 }
 
 test "DERP conn_read reschedules buffered TLS records after the per-turn cap" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let client_priv = tskey.NodePrivate.from_raw32({
             let raw = rx_hex(RX_CLIENT_PRIV)
@@ -197,7 +204,7 @@ test "DERP conn_read reschedules buffered TLS records after the per-turn cap" {
         })
         let _ = client_priv.public()?
         let identity = rx_tls_server()?
-        defer identity.close()
+        defer tls.Tls.close_server(move identity)
         let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
         defer std.sys.Net.close_quiet(move ln)
         let port = std.sys.Net.local_port(ln)?
@@ -229,7 +236,7 @@ test "DERP conn_read reschedules buffered TLS records after the per-turn cap" {
         let accepted_fd = std.sys.Net.accept(ln)?
         let _ = std.sys.Net.set_nonblocking(accepted_fd, true) ?? ()
         let seed: [u8; 32] = [7u8; 32]
-        let server_hs: Option<tls.io.Handshake> = Option.Some(tls.io.Handshake.server_manual(identity, move accepted_fd, seed))
+        let server_hs: Option<tls.io.Handshake> = Option.Some(tls.io.Handshake.server_manual(identity, move accepted_fd, seed)?)
         let server_stream: Option<tls.io.Stream> = Option.None
         let spins: u64 = 0u64
         while server_stream is .None && spins < 1_000_000u64 {
@@ -245,7 +252,7 @@ test "DERP conn_read reschedules buffered TLS records after the per-turn cap" {
                             tls.Error.Alert { .. } => Option.None,
                             tls.Error.Protocol { .. } => Option.None,
                             tls.Error.Truncated { .. } => Option.None,
-                            tls.Error.Io { .. } => Option.None,
+                            tls.Error.Io { .. } | tls.Error.Disabled => Option.None,
                         }
                         match move drive_opt {
                             .Some(d) => match move d {
@@ -355,8 +362,10 @@ test "DERP conn_read reschedules buffered TLS records after the per-turn cap" {
         }
     }
 }
+}
 
 test "DERP TLS receive of 64 MiB keeps connection buffers bounded" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let client_priv = tskey.NodePrivate.from_raw32({
             let raw = rx_hex(RX_CLIENT_PRIV)
@@ -366,7 +375,7 @@ test "DERP TLS receive of 64 MiB keeps connection buffers bounded" {
         })
         let _ = client_priv.public()?
         let identity = rx_tls_server()?
-        defer identity.close()
+        defer tls.Tls.close_server(move identity)
         let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
         defer std.sys.Net.close_quiet(move ln)
         let port = std.sys.Net.local_port(ln)?
@@ -398,7 +407,7 @@ test "DERP TLS receive of 64 MiB keeps connection buffers bounded" {
         let accepted_fd = std.sys.Net.accept(ln)?
         let _ = std.sys.Net.set_nonblocking(accepted_fd, true) ?? ()
         let seed: [u8; 32] = [7u8; 32]
-        let server_hs: Option<tls.io.Handshake> = Option.Some(tls.io.Handshake.server_manual(identity, move accepted_fd, seed))
+        let server_hs: Option<tls.io.Handshake> = Option.Some(tls.io.Handshake.server_manual(identity, move accepted_fd, seed)?)
         let server_stream: Option<tls.io.Stream> = Option.None
         let spins: u64 = 0u64
         while server_stream is .None && spins < 1_000_000u64 {
@@ -414,7 +423,7 @@ test "DERP TLS receive of 64 MiB keeps connection buffers bounded" {
                             tls.Error.Alert { .. } => Option.None,
                             tls.Error.Protocol { .. } => Option.None,
                             tls.Error.Truncated { .. } => Option.None,
-                            tls.Error.Io { .. } => Option.None,
+                            tls.Error.Io { .. } | tls.Error.Disabled => Option.None,
                         }
                         match move drive_opt {
                             .Some(d) => match move d {
@@ -502,8 +511,10 @@ test "DERP TLS receive of 64 MiB keeps connection buffers bounded" {
         }
     }
 }
+}
 
 test "DERP plain receive of 64 MiB keeps connection buffers bounded" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host } {
         let client_priv = tskey.NodePrivate.from_raw32({
             let raw = rx_hex(RX_CLIENT_PRIV)
@@ -594,4 +605,5 @@ test "DERP plain receive of 64 MiB keeps connection buffers bounded" {
         }
         std.sys.Net.close_quiet(move accepted_fd)
     }
+}
 }

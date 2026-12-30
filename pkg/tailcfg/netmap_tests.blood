@@ -225,7 +225,7 @@ test "DERPMap delta inherits regions, omitDefaultRegions and home params" {
     })
     let _ = st.apply(move r2, 0u64)
     assert st.derp_map.is_some()
-    let dm2: DERPMap = st.derp_map ?? std.Default.default()
+    let dm2: DERPMap = (st.derp_map ?? std.Default.default()).clone()
     assert dm2.regions.is_some()
     assert (dm2.regions ?? Map.new<i64, DERPRegion>()).len() == 2
     assert dm2.home_params.is_some()
@@ -240,7 +240,7 @@ test "DERPMap delta inherits regions, omitDefaultRegions and home params" {
         omit_default_regions: true,
     })
     let _ = st.apply(move r3, 0u64)
-    let dm3: DERPMap = st.derp_map ?? std.Default.default()
+    let dm3: DERPMap = (st.derp_map ?? std.Default.default()).clone()
     assert st.derp_region_ids() == [3i64]
     assert dm3.omit_default_regions
     assert dm3.home_params.is_some()

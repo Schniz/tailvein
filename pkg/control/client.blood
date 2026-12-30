@@ -153,13 +153,13 @@ pub fn Client.new(config: Config) -> Client needs { std.sys.TlsRoots } fails { E
         tls.TrustStore.from_pem(pem_v.view_of()) catch {
             tls.Error.Cert { fault: _, depth: _ } | tls.Error.Alert { code: _, at: _ }
                 | tls.Error.Protocol { rule: _, at: _ } | tls.Error.Truncated { at: _ }
-                | tls.Error.Io { fault: _ } => fail Error.TlsConfig,
+                | tls.Error.Io { fault: _ } | tls.Error.Disabled => fail Error.TlsConfig,
         }
     } else {
         tls.TrustStore.system() catch {
             tls.Error.Cert { fault: _, depth: _ } | tls.Error.Alert { code: _, at: _ }
                 | tls.Error.Protocol { rule: _, at: _ } | tls.Error.Truncated { at: _ }
-                | tls.Error.Io { fault: _ } => fail Error.TlsConfig,
+                | tls.Error.Io { fault: _ } | tls.Error.Disabled => fail Error.TlsConfig,
         }
     }
     let base_path: str = base_path_of(ctl.target)
@@ -267,7 +267,7 @@ pub fn Client.new(config: Config) -> Client needs { std.sys.TlsRoots } fails { E
 /// Releases every descriptor, TLS stream and the Noise connection, and wipes the private
 /// key fields and the auth key field as far as Blood allows (`str` has no in-place wipe, so
 /// the auth key buffer is dropped after the field is replaced with empty text).
-pub fn Client.close(move c: Client) needs { std.sys.Net } {
+pub fn Client.close(move c: Client) needs { std.sys.Net, tls.Tls } {
     let zero_machine = tskey.MachinePrivate.from_raw32([0u8; 32])
     let zero_node = tskey.NodePrivate.from_raw32([0u8; 32])
     c.cfg.machine_key = zero_machine
@@ -406,7 +406,7 @@ pub fn Client.next_deadline(c: Client) -> Option<u64> {
 }
 
 /// Starts the login workflow. Call once after [[Client.new]]. Requires hostinfo to be set.
-pub fn Client.start(mut c: Client, now_ms: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+pub fn Client.start(mut c: Client, now_ms: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if c.started { return }
     c.started = true
     let hi_opt: Option<tailcfg.Hostinfo> = effective_hostinfo(c)
@@ -431,7 +431,7 @@ pub fn Client.on_ready(
     ready: Ready,
     now_ms: u64,
     wall: std.time.Timestamp,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if token == c.main_token {
         on_main_ready(mut c, ready.readable, ready.writable, now_ms, wall)
     } else if token == c.aux_token {
@@ -442,7 +442,7 @@ pub fn Client.on_ready(
 
 /// A timer for [[Client.next_deadline]] expired (or the owner woke for a timer early; late is
 /// fine).
-pub fn Client.on_timer(mut c: Client, now_ms: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+pub fn Client.on_timer(mut c: Client, now_ms: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     handle_timers(mut c, now_ms, wall)
     pump(mut c, now_ms, wall)
 }
@@ -454,7 +454,7 @@ pub fn Client.on_resolved(
     addrs: Vec<str>,
     now_ms: u64,
     wall: std.time.Timestamp,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if c.main_stage is .Resolve && c.main_host == host {
         let list: Vec<std.sys.SocketAddr> = []
         for a in addrs {
@@ -507,7 +507,7 @@ pub fn Client.set_hostinfo(
     move hi: tailcfg.Hostinfo,
     now_ms: u64,
     wall: std.time.Timestamp,
-) -> bool needs { std.sys.Net, std.sys.Random } {
+) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let changed: bool = if c.hostinfo is .Some(old) {
         !(old == hi)
     } else {
@@ -526,7 +526,7 @@ pub fn Client.set_netinfo(
     move ni: tailcfg.NetInfo,
     now_ms: u64,
     wall: std.time.Timestamp,
-) -> bool needs { std.sys.Net, std.sys.Random } {
+) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let changed: bool = if c.netinfo is .Some(old) {
         !(old == ni)
     } else {
@@ -545,7 +545,7 @@ pub fn Client.set_endpoints(
     move endpoints: Vec<Endpoint>,
     now_ms: u64,
     wall: std.time.Timestamp,
-) -> bool needs { std.sys.Net, std.sys.Random } {
+) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let changed: bool = !(c.endpoints == endpoints)
     if !changed { return false }
     c.endpoints = endpoints
@@ -560,7 +560,7 @@ pub fn Client.set_disco_key(
     k: tskey.DiscoPublic,
     now_ms: u64,
     wall: std.time.Timestamp,
-) -> bool needs { std.sys.Net, std.sys.Random } {
+) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let changed: bool = if c.disco_key is .Some(old) { old != k } else { true }
     if !changed { return false }
     c.disco_key = .Some(k)
@@ -579,7 +579,7 @@ pub fn Client.set_dns(
     value: str,
     now_ms: u64,
     wall: std.time.Timestamp,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if c.state is .Failed { error: _ } {
         c.events.push(Event.SetDnsDone { id, ok: false, status: 0u16, message: "control client failed" })
         return
@@ -618,7 +618,7 @@ pub fn Client.tka_bootstrap(
     head: str,
     now_ms: u64,
     wall: std.time.Timestamp,
-) -> bool needs { std.sys.Net, std.sys.Random } {
+) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let nk_opt: Option<tskey.NodePublic> = Client.node_public(c)
     let .Some(nk) = nk_opt else { return false }
     let req = tailcfg.TKABootstrapRequest {
@@ -637,7 +637,7 @@ pub fn Client.tka_sync_offer(
     ancestors: Vec<str>,
     now_ms: u64,
     wall: std.time.Timestamp,
-) -> bool needs { std.sys.Net, std.sys.Random } {
+) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let nk_opt: Option<tskey.NodePublic> = Client.node_public(c)
     let .Some(nk) = nk_opt else { return false }
     let req = tailcfg.TKASyncOfferRequest {
@@ -658,7 +658,7 @@ pub fn Client.tka_sync_send(
     interactive: bool,
     now_ms: u64,
     wall: std.time.Timestamp,
-) -> bool needs { std.sys.Net, std.sys.Random } {
+) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let nk_opt: Option<tskey.NodePublic> = Client.node_public(c)
     let .Some(nk) = nk_opt else { return false }
     let req = tailcfg.TKASyncSendRequest {
@@ -678,7 +678,7 @@ pub fn Client.tka_sign(
     signature: Vec<u8>,
     now_ms: u64,
     wall: std.time.Timestamp,
-) -> bool needs { std.sys.Net, std.sys.Random } {
+) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let nk_opt: Option<tskey.NodePublic> = Client.node_public(c)
     let .Some(nk) = nk_opt else { return false }
     let req = tailcfg.TKASubmitSignatureRequest {
@@ -697,7 +697,7 @@ priv fn queue_tka(
     body: Vec<u8>,
     now: u64,
     wall: std.time.Timestamp,
-) -> bool needs { std.sys.Net, std.sys.Random } {
+) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if c.tka_pending is .Some(_) || c.tka_stream != 0u32 { return false }
     c.tka_pending = .Some(TkaPending { kind, path: path.clone(), body: body.clone() })
     if c.started { pump(mut c, now, wall) }
@@ -711,7 +711,7 @@ pub fn Client.set_tka_head(
     head: str,
     now_ms: u64,
     wall: std.time.Timestamp,
-) -> bool needs { std.sys.Net, std.sys.Random } {
+) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if c.tka_head == head { return false }
     c.tka_head = head.clone()
     mark_update_needed(mut c)
@@ -721,7 +721,7 @@ pub fn Client.set_tka_head(
 
 /// Logs out: sends a register request with an expiry in the far past and, on success, closes
 /// the control connection and enters [[State.LoggedOut]].
-pub fn Client.logout(mut c: Client, now_ms: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+pub fn Client.logout(mut c: Client, now_ms: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if !c.started {
         set_state(mut c, State.LoggedOut)
         return
@@ -753,7 +753,7 @@ priv fn emit_error(mut c: Client, err: Error, retry_at: Option<u64>) {
     c.events.push(Event.Error { error: err.clone(), retry_at_ms: retry_at })
 }
 
-priv fn fail_permanent(mut c: Client, err: Error) needs { std.sys.Net } {
+priv fn fail_permanent(mut c: Client, err: Error) needs { std.sys.Net, tls.Tls } {
     let ev_err: Error = err.clone()
     emit_error(mut c, ev_err, .None)
     set_state(mut c, State.Failed { error: err.clone() })
@@ -870,7 +870,7 @@ priv fn cancel_proto_stream(mut c: Client, sid: u32) {
     }
 }
 
-priv fn fail_main(mut c: Client, now: u64, err: Error) needs { std.sys.Net, std.sys.Random } {
+priv fn fail_main(mut c: Client, now: u64, err: Error) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let was_logged: bool = c.logged_in
     let was_pending_logout: bool = c.pending_logout
     let was_registering: bool = c.registering
@@ -1190,7 +1190,7 @@ priv fn send_register_request(
     followup: str,
     logout: bool,
     is_followup: bool,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let was_logout: bool = logout
     let _ = wall
     if !logout && c.trying_node_key is .None {
@@ -1236,7 +1236,7 @@ priv fn send_register_request(
     }
 }
 
-priv fn open_map_stream(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn open_map_stream(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let _ = wall
     let body: str = build_map_body(mut c, true, false) catch {
         e => {
@@ -1270,7 +1270,7 @@ priv fn open_map_stream(mut c: Client, now: u64, wall: std.time.Timestamp) needs
     }
 }
 
-priv fn send_set_dns_request(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn send_set_dns_request(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let _ = wall
     if c.set_dns_queue.len() == 0u64 { return }
     let items: Vec<PendingSetDns> = []
@@ -1333,7 +1333,7 @@ priv fn send_set_dns_request(mut c: Client, now: u64, wall: std.time.Timestamp) 
     }
 }
 
-priv fn send_tka_request(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Random } {
+priv fn send_tka_request(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let pending_opt = std.mem.take(mut c.tka_pending)
     let .Some(pending) = pending_opt else { return }
     let path: str = join_path(c.base_path, pending.path)
@@ -1412,7 +1412,7 @@ priv fn on_main_ready(
     writable: bool,
     now: u64,
     wall: std.time.Timestamp,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     match c.main_stage {
         .Closed | .Resolve => (),
         .TcpConnecting => {
@@ -1467,7 +1467,7 @@ priv fn on_aux_ready(
     writable: bool,
     now: u64,
     wall: std.time.Timestamp,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     match c.aux_stage {
         .Closed | .Resolve => (),
         .TcpConnecting => {
@@ -1534,7 +1534,7 @@ priv fn on_aux_ready(
     }
 }
 
-priv fn handle_timers(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn handle_timers(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     // Main link deadlines.
     if c.main_stage is .TcpConnecting {
         if c.main_dial_deadline is .Some(d) && now >= d {
@@ -1659,7 +1659,7 @@ priv fn handle_timers(mut c: Client, now: u64, wall: std.time.Timestamp) needs {
 // Main pump
 // ---------------------------------------------------------------------------
 
-priv fn pump(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random } {
+priv fn pump(mut c: Client, now: u64, wall: std.time.Timestamp) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     // 1. Retry timers that are due.
     if c.retry_at is .Some(t) && now >= t {
         c.retry_at = .None
@@ -1759,7 +1759,7 @@ priv fn handle_proto_event(
     move ev: ProtoEvent,
     now: u64,
     wall: std.time.Timestamp,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     match move ev {
         .EarlyNoise { challenge } => {
             c.events.push(Event.EarlyNoise { node_key_challenge: challenge })
@@ -1957,7 +1957,7 @@ priv fn handle_register_response(
     is_followup: bool,
     now: u64,
     wall: std.time.Timestamp,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let _ = wall
     if is_rate_limited(status, retry_after) {
         let delay: u64 = rate_limit_delay(retry_after)
@@ -2104,7 +2104,7 @@ priv fn handle_logout_response(
     body: Vec<u8>,
     now: u64,
     wall: std.time.Timestamp,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     let _ = wall
     let _ = now
     c.pending_logout = false
@@ -2174,7 +2174,7 @@ priv fn handle_map_data(
     end_stream: bool,
     now: u64,
     wall: std.time.Timestamp,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if data.len() > 0u64 {
         let pushed: Option<tailcfg.FrameError> = try {
             c.framer.push_bytes(data.view_of())?
@@ -2241,7 +2241,7 @@ priv fn handle_map_response(
     move resp: tailcfg.MapResponse,
     now: u64,
     wall: std.time.Timestamp,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     c.watchdog_at = .Some(add_ms(now, c.cfg.watchdog_ms))
     if resp.keep_alive {
         let ping_opt: Option<tailcfg.PingRequest> = resp.ping_request.clone()
@@ -2316,7 +2316,7 @@ priv fn handle_ping_request(
     move pr: tailcfg.PingRequest,
     now: u64,
     wall: std.time.Timestamp,
-) needs { std.sys.Net, std.sys.Random } {
+) needs { std.sys.Net, std.sys.Random, tls.Tls } {
     if pr.url.len == 0u64 { return }
     if pr.url == c.last_ping_url { return }
     c.last_ping_url = pr.url.clone()

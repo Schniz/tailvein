@@ -80,7 +80,7 @@ class BenchTests(unittest.TestCase):
 
     def test_markdown_and_sanitizer(self):
         meta = {"command": "python3 benchmark/run.py", "date": "2026-01-01 00:00:00 UTC",
-                "git_commit": "abc123", "git_dirty": False, "blood_version": "blood 0.0.23",
+                "git_commit": "abc123", "git_dirty": False, "blood_version": "blood 0.0.28",
                 "go_version": "go1.27.5", "tailscale_version": "v1.2.3", "os": "Linux test",
                 "cpu_model": "Test CPU", "cpu_cores": 4, "ram_gib": 8.0,
                 "load_before": "0.10 0.20 0.30", "load_after": "0.10 0.20 0.30",

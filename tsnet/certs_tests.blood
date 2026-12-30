@@ -30,7 +30,7 @@ priv fn silent_server_loop(ln: std.os.Fd, stop: std.sync.Atomic<bool>) needs { s
     }
 }
 
-priv fn timed_silent_request(use_https: bool) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn timed_silent_request(use_https: bool) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError } {
     let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4 })?
     let port_res: Result<u16, std.sys.IoError> = try { std.sys.Net.local_port(ln)? }
     let port = match move port_res {
@@ -62,6 +62,7 @@ priv fn timed_silent_request(use_https: bool) -> u64 needs { std.sys.Net, std.sy
 }
 
 test "ACME HTTP requests time out when the server accepts and never responds" {
+    provide { tls.Unaudited } {
     provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let plain_ms = timed_silent_request(false)?
         assert plain_ms >= 250u64
@@ -70,4 +71,5 @@ test "ACME HTTP requests time out when the server accepts and never responds" {
         assert https_ms >= 250u64
         assert https_ms < 3_000u64
     }
+}
 }

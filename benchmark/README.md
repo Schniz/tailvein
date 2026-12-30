@@ -14,7 +14,7 @@ real Tailscale service or public relays.
 - Go 1.27.5 or newer, with the pinned modules in the Go module cache (`benchmark/go/go.mod` and
   `interop/go.mod`). If a build says a module is missing, run `go mod download` in `benchmark/go`
   and in `interop/` once.
-- Blood 0.0.23 on `PATH`, with the workspace packages fetched (`blood pkg fetch` once).
+- Blood 0.0.28 on `PATH`, with the workspace packages fetched (`blood pkg fetch` once).
 - On Linux: Clang 16 or newer and `lld` (`sudo apt install clang lld`), needed by Blood to
   build and test.
 

@@ -36,7 +36,7 @@ import urllib.request
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 INTEROP = os.path.join(ROOT, "interop")
-TOOLCHAIN = os.path.expanduser("~/.blood/toolchains/v0.0.23")
+TOOLCHAIN = os.path.expanduser("~/.blood/toolchains/v0.0.28")
 
 BLOOD_ENV = os.environ.copy()
 BLOOD_ENV["PATH"] = TOOLCHAIN + os.pathsep + BLOOD_ENV.get("PATH", "")
